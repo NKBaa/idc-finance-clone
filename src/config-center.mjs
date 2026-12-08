@@ -76,6 +76,7 @@ export const CONFIG_FIELDS = [
   { key: 'UNPAID_ORDER_LOCK_MINUTES', label: '未支付订单占用库存时间（分钟）', group: 'delivery', type: 'number', ...minuteRange, min: 1, placeholder: '15', hotReload: true },
   { key: 'AUTO_RENEW_ENABLED', label: '启用到期自动续费', group: 'delivery', type: 'boolean', defaultValue: '1', hotReload: true },
   { key: 'AUTO_RENEW_DAYS_BEFORE', label: '到期前自动续费天数（1-29）', group: 'delivery', type: 'number', ...dayRange, min: 1, max: 29, placeholder: '3', hotReload: true },
+  { key: 'AUTO_RENEW_NOTIFY_ENABLED', label: '自动续费结果邮件通知', group: 'delivery', type: 'boolean', defaultValue: '1', hotReload: true },
 
   // 生命周期全局策略
   { key: 'LIFECYCLE_WARNING_DAYS', label: '实例到期提醒提前天数', group: 'lifecycle', type: 'number', ...dayRange, placeholder: '7', hotReload: true },

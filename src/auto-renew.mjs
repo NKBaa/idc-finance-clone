@@ -1,6 +1,7 @@
 import { addRow, log, now } from './store.mjs';
 import { BILLING_MONTH, isLegacyUpstreamInstance } from './refunds.mjs';
 import { hasLegacyDdosCharge } from './pricing.mjs';
+import { enqueueEmail } from './email-outbox.mjs';
 
 // 自动续费沿用 POST /instances/:id/renew 的计价、状态与账期语义：
 // startAt = max(当前时间, 原到期时间)，每期固定 BILLING_MONTH（30 天）。
@@ -10,6 +11,14 @@ const RENEWABLE_STATUSES = new Set(['active', 'running', 'stopped', 'expired', '
 export function autoRenewEnabled(env = process.env) {
   return env.AUTO_RENEW_ENABLED !== '0';
 }
+
+export function autoRenewNotifyEnabled(env = process.env) {
+  return env.AUTO_RENEW_NOTIFY_ENABLED !== '0';
+}
+
+// 同一实例在同一个到期时间点上只通知一次；事件号形如「实例编号@原到期时间戳」，
+// 发件箱不保存实例字段，发信时用它反查实例。
+const renewalEvent = (instance, expires) => `${instance.id}@${expires}`;
 
 // 续费窗口必须短于一个账期，否则同一实例会在同一账期内被重复扣款。
 export function autoRenewDaysBefore(env = process.env) {
@@ -36,6 +45,7 @@ export function runAutoRenew(store, opts = {}) {
   const currentTime = opts.currentTime ?? Date.now();
   const daysBefore = Math.min(29, Math.max(0, opts.daysBefore ?? autoRenewDaysBefore(opts.env ?? process.env)));
   const windowEnd = currentTime + daysBefore * DAY;
+  const email = opts.notify ?? autoRenewNotifyEnabled(opts.env ?? process.env) ? opts.email : null;
   const summary = { renewed: 0, skipped: 0, insufficient: 0, blocked: 0 };
   return store.write((db) => {
     for (const instance of db.instances || []) {
@@ -46,10 +56,13 @@ export function runAutoRenew(store, opts = {}) {
       if (!Number.isFinite(expires) || expires > windowEnd) { summary.skipped += 1; continue; }
       const owner = (db.users || []).find((row) => row.id === instance.userId);
       if (!owner) { summary.blocked += 1; continue; }
+      const eventId = renewalEvent(instance, expires);
+      const notify = (type, extra = {}) => email ? enqueueEmail(db, email, { type, eventId, userId: owner.id, ...extra }) : null;
       const originalOrder = (db.orders || []).find((row) => Number(row.id) === Number(instance.orderId));
       if (hasLegacyDdosCharge(originalOrder) || isLegacyUpstreamInstance(instance)) {
         instance.autoRenewError = '历史账单需人工核对，自动续费已跳过';
         instance.autoRenewErrorAt = now();
+        notify('auto_renew_skipped');
         summary.blocked += 1;
         continue;
       }
@@ -57,6 +70,7 @@ export function runAutoRenew(store, opts = {}) {
       if (!Number.isSafeInteger(total) || total < 0) {
         instance.autoRenewError = '实例缺少有效续费单价';
         instance.autoRenewErrorAt = now();
+        notify('auto_renew_skipped');
         summary.blocked += 1;
         continue;
       }
@@ -66,6 +80,7 @@ export function runAutoRenew(store, opts = {}) {
       if (owner.balance - total < 0) {
         instance.autoRenewError = '钱包余额不足，自动续费未执行';
         instance.autoRenewErrorAt = createdAt;
+        notify('auto_renew_skipped');
         summary.insufficient += 1;
         continue;
       }
@@ -78,6 +93,7 @@ export function runAutoRenew(store, opts = {}) {
         db.orders.splice(db.orders.indexOf(order), 1);
         instance.autoRenewError = '钱包余额不足，自动续费未执行';
         instance.autoRenewErrorAt = createdAt;
+        notify('auto_renew_skipped');
         summary.insufficient += 1;
         continue;
       }
@@ -92,6 +108,7 @@ export function runAutoRenew(store, opts = {}) {
       instance.autoRenewErrorAt = '';
       instance.updatedAt = createdAt;
       log(db, owner, `自动续费实例 #${instance.id}`, { instanceId: instance.id, orderId: order.id, source: 'auto-renew' });
+      notify('auto_renewed', { orderId: order.id });
       summary.renewed += 1;
     }
     return summary;

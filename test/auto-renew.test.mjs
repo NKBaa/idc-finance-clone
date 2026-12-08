@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createApp } from '../server.mjs';
 import { createEpay } from '../src/epay.mjs';
+import { createEmailWorker } from '../src/email-outbox.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { autoRenewDaysBefore, autoRenewEnabled, runAutoRenew } from '../src/auto-renew.mjs';
 import { BILLING_MONTH } from '../src/refunds.mjs';
@@ -175,4 +176,35 @@ test('public branding exposes the effective auto-renew policy', async () => {
     }
     server.close();
   }
+});
+
+test('renewal and skipped-renewal emails are queued once per expiry', async () => {
+  const sent = [];
+  const email = { enabled: true, configured: true, operatorAddresses: [], async send(message) { sent.push(message); } };
+  const verify = store => store.write(db => { db.users.find(row => row.username === 'renewuser').emailVerifiedAt = new Date().toISOString(); });
+
+  const renewed = await seed();
+  verify(renewed.store);
+  assert.equal(runAutoRenew(renewed.store, { currentTime: renewed.currentTime, daysBefore: 3, email }).renewed, 1);
+  runAutoRenew(renewed.store, { currentTime: renewed.currentTime + 1000, daysBefore: 3, email });
+  assert.deepEqual(renewed.store.read().emailOutbox.map(row => row.type), ['auto_renewed']);
+  await createEmailWorker(renewed.store, email).drain();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /自动续费成功/);
+  assert.match(sent[0].text, /实例 #\d+（Demo）已自动续费：已从钱包扣除人民币 20\.00 元/);
+
+  const quiet = await seed();
+  verify(quiet.store);
+  assert.equal(runAutoRenew(quiet.store, { currentTime: quiet.currentTime, daysBefore: 3, email, notify: false }).renewed, 1);
+  assert.equal(quiet.store.read().emailOutbox.length, 0);
+
+  const broke = await seed({ balance: 0 });
+  verify(broke.store);
+  runAutoRenew(broke.store, { currentTime: broke.currentTime, daysBefore: 3, email });
+  runAutoRenew(broke.store, { currentTime: broke.currentTime + 1000, daysBefore: 3, email });
+  assert.deepEqual(broke.store.read().emailOutbox.map(row => row.type), ['auto_renew_skipped']);
+  await createEmailWorker(broke.store, email).drain();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].subject, /自动续费未执行/);
+  assert.match(sent[1].text, /将于 .*（北京时间）到期，但自动续费没有执行。原因：钱包余额不足/);
 });

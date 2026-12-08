@@ -157,7 +157,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   // 到期自动续费：仅在实例显式开启 autoRenew 且进入续费窗口时从钱包扣款展期。
   const autoRenewTick = singleFlight(async () => {
     if (!autoRenewEnabled()) return { skipped: true };
-    const summary = runAutoRenew(app.store);
+    const summary = runAutoRenew(app.store, { email: app.email });
     if (summary.renewed) await app.store.persist?.();
     return summary;
   });

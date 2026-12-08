@@ -398,7 +398,7 @@ type Withdrawal = Owned & { amount: number, destination: string, requestId: stri
   status: 'pending' | 'paid' | 'rejected' }
 type Wallet = { balance: number, transactions: Transaction[], withdrawals: Withdrawal[] }
 type Log = Owned & { description: string, instanceId?: number, orderId?: number, noticeId?: number, ipChangeId?: number, transactionId?: number, source?: 'epay' }
-type EmailJob = Record & { type: 'ticket_reply' | 'recharge_credited' | 'instance_opened' | 'deployment_failed' | 'smtp_test', to: string, userId?: number, orderId?: number, ticketId?: number, transactionId?: number, status: 'queued' | 'sending' | 'sent' | 'failed' | 'uncertain' | 'skipped', attempts: number, updatedAt: string, sentAt: string | null, errorCode: string | null }
+type EmailJob = Record & { type: 'ticket_reply' | 'recharge_credited' | 'instance_opened' | 'deployment_failed' | 'smtp_test' | 'auto_renewed' | 'auto_renew_skipped', to: string, userId?: number, orderId?: number, ticketId?: number, transactionId?: number, status: 'queued' | 'sending' | 'sent' | 'failed' | 'uncertain' | 'skipped', attempts: number, updatedAt: string, sentAt: string | null, errorCode: string | null }
 type AuditLog = Log & { actorId?: number, ticketId?: number, emailJobId?: number }
 type Ticket = Owned & { instanceId: number | null, title: string, category: TicketCategory,
   status: 'open' | 'closed', updatedAt: string,

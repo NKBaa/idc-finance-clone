@@ -57,6 +57,7 @@ test('config center encrypts secrets, masks reads and applies values to env', as
       ['UNPAID_ORDER_LOCK_MINUTES', '20', 'config-center'],
       ['AUTO_RENEW_ENABLED', '1', 'default'],
       ['AUTO_RENEW_DAYS_BEFORE', '', 'default'],
+      ['AUTO_RENEW_NOTIFY_ENABLED', '1', 'default'],
     ]);
     await center.applyToEnv();
     assert.equal(process.env.AUTO_PROVISION_ON_PAYMENT, '1');
