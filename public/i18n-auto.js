@@ -1686,7 +1686,7 @@ export const auto = {
   "暂无生命周期记录": "No life cycle record yet",
   "暂无用户": "No users yet",
   "暂无虚拟机": "No virtual machines yet",
-  "暂无计算节点": "No computing node yet",
+  "暂无计算节点": "No compute nodes yet",
   "暂无订单": "No orders yet",
   "暂无转移记录": "No transfer record yet",
   "暂无运维通知": "No operation and maintenance notice yet",

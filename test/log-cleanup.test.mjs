@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
+import { appSource } from './app-source.mjs';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
 import { SqliteAdapter } from '../src/db/sqlite.mjs';
@@ -133,7 +133,7 @@ test('log cleanup verifies permissions and exact preview, and preserves active r
 });
 
 test('admin navigation exposes only the central task history cleanup controls', async () => {
-  const app = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  const app = appSource;
   assert.match(app, /if \(section === 'log-cleanup'\) return adminLogCleanupPage\(section\)/);
   assert.match(app, /data-log-cleanup-category/);
   assert.doesNotMatch(app, /data-clear-node-jobs/);

@@ -32,7 +32,7 @@ const assets = new Map([
   ['/app.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
   ['/console.html', 'text/html'], ['/console.js', 'text/javascript'], ['/console.css', 'text/css'],
   ['/terminal.html', 'text/html'], ['/terminal.js', 'text/javascript'],
-  ['/i18n.js', 'text/javascript'], ['/i18n-core.js', 'text/javascript'], ['/i18n-en.js', 'text/javascript'], ['/i18n-auto.js', 'text/javascript'],
+  ['/ui.js', 'text/javascript'], ['/catalog.js', 'text/javascript'], ['/admin-nav.js', 'text/javascript'], ['/i18n.js', 'text/javascript'], ['/i18n-core.js', 'text/javascript'], ['/i18n-en.js', 'text/javascript'], ['/i18n-auto.js', 'text/javascript'],
 ]);
 for (const name of [
   'AlmaLinux', 'Alpine', 'Arch', 'CentOS', 'Debian', 'Deepin', 'Fedora', 'FreeBSD', 'Kali', 'Linux',

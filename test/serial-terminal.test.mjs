@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { appSource } from './app-source.mjs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -157,6 +158,6 @@ test('the terminal page and its components are served from the project itself', 
   assert.match(js, /\/serial'/);
   assert.match(js, /binaryType = 'arraybuffer'/);
   assert.doesNotMatch(js, /https?:\/\//, 'the page must not load anything from another origin');
-  const appJs = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  const appJs = appSource;
   assert.match(appJs, /openSerialTerminal\(\{ instance: id \}\)/);
 });

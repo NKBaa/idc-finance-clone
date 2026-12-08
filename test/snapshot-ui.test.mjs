@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { appSource } from './app-source.mjs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const source = appSource;
 const between = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
 const { snapshotSection, snapshotTable } = runInNewContext([
   between('const e =', 'function progressBar'),
   between('const btn =', 'const select ='),
   between('const zSettingRow =', 'const zPanel ='),
+  // 拆分后快照表单移到文件前部，单独截取。
+  between('function snapshotSection(', 'function listTrafficHtml'),
   between('const record =', 'const view ='),
   '({ snapshotSection, snapshotTable })',
 ].join('\n'), { icon: () => '<svg></svg>' });
