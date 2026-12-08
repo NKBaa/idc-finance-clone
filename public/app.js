@@ -232,6 +232,7 @@ const info = pairs => `<dl class="info-grid">${pairs.map(([key, value]) => `<dt>
 const tabs = (options, active) => `<nav class="tabs" aria-label="栏目">${options.map(([key, label, href]) => `<a href="${e(href)}" ${key === active ? 'aria-current="page"' : ''}>${e(label)}</a>`).join('')}</nav>`;
 const aId = (href, id) => link(href, `#${id}`);
 const openVncConsole = (target) => window.open('/console.html?' + new URLSearchParams(target), '_blank', 'noopener');
+const openSerialTerminal = (target) => window.open('/terminal.html?' + new URLSearchParams(target), '_blank', 'noopener');
 const requestId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
 const resourceFields = [['cpu','CPU','核'],['memory','内存','GB'],['disk','系统盘','GB'],['bandwidth','带宽上限','Mbps'],['traffic','流量配额','GB']];
 const OS_FAMILIES = [
@@ -1227,6 +1228,7 @@ async function unboundVmDetail(nodeId, vmid) {
       ${isRunning ? btn('关机', 'danger-solid', 'data-vm-op-power="stop"', 'power') : btn('开机', 'primary', 'data-vm-op-power="start"', 'power')}
       ${btn('重启', 'secondary', 'data-vm-op-power="reboot"', 'refresh')}
       ${btn('VNC', 'secondary', 'data-vm-op-vnc', 'desktop')}
+      ${btn('串口终端', 'secondary', 'data-vm-op-serial', 'monitor')}
       ${btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
       <details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
@@ -1317,6 +1319,7 @@ async function unboundVmDetail(nodeId, vmid) {
 
   return view(`#${vmid} · ${vmName}`, body, async () => {
     document.querySelectorAll('[data-vm-op-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ node: nodeId, vmid })));
+    document.querySelectorAll('[data-vm-op-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ node: nodeId, vmid })));
     document.querySelectorAll('[data-vm-op-power]').forEach(button => button.addEventListener('click', () => {
       const act = button.dataset.vmOpPower;
       const execPower = () => runAction(button, async () => {
@@ -2764,6 +2767,7 @@ async function serviceDetail(id) {
         </div>
         <div class="z-setting-panel">
           ${cap.console ? zSettingRow('VNC 控制台', btn('打开 VNC 控制台', 'primary', 'data-vnc', 'desktop')) : ''}
+          ${cap.serial && !/^windows/i.test(item.image || '') ? zSettingRow('串口终端', btn('打开串口终端', 'secondary', 'data-serial', 'monitor'), '命令行连接，需要系统已在串口上启用登录') : ''}
           ${zSettingRow('系统登录用户', `<code>${e(loginUser || '未同步')}</code>`)}
           ${zSettingRow('登录密码', `<div class="action-row" style="margin-top:0">${item.hasInitialPassword ? btn('查看初始密码', 'secondary', 'data-show-credentials') : ''}${cap.password ? btn('重置登录密码', 'primary', 'data-password', 'key') : '<span class="muted">当前实例不支持重置密码</span>'}</div>`)}
           ${zSettingRow('SSH 连接入口', `<div class="z-kv-inline"><span class="z-ip-pill">${e(item.sshEndpoint || item.ip || '待分配')}</span>${(item.sshEndpoint || item.ip) ? `<button type="button" class="z-inline-icon-btn" data-copy-text="${e(item.sshEndpoint || item.ip)}" aria-label="复制 SSH 入口">${icon('copy')}</button>` : ''}</div>`)}
@@ -2938,6 +2942,7 @@ async function serviceDetail(id) {
       dialog.close(); flash('实例设置已保存'); await render();
     })));
     document.querySelectorAll('[data-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ instance: id })));
+    document.querySelectorAll('[data-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ instance: id })));
     document.querySelectorAll('[data-power]').forEach(button => button.addEventListener('click', () => {
       const act = button.dataset.power;
       const execPower = () => runAction(button, async () => {

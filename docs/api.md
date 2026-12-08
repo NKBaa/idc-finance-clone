@@ -281,6 +281,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/email-logs/:id/retry` | `{ confirmUncertain? }` | 重新排队的 `EmailJob` |
 | GET | `/admin/reconcile-reports` | 无 | `{ reports }`：每日资金对账报告，按对账日倒序，最多保留 60 天 |
 | POST | `/admin/reconcile-reports/run` | `{ day? }` | 立即对账并保存 `ReconcileReport`，`day` 为北京时间日期（默认昨天）；同时给管理员和运营收件人发邮件 |
+| POST | `/instances/:id/serial` | `{}` | 串口终端的一次性票据 `{ token, wsUrl, expiresIn }`，连接方式同 VNC 控制台；实例未配置串口时返回 409 `INSTANCE_SERIAL_UNAVAILABLE` |
+| POST | `/admin/pve/vms/:nodeId/:vmid/serial` | 路径 nodeId, vmid | 管理端串口终端的一次性票据 |
 | GET | `/admin/withdrawals` | 无 | 全平台提现 |
 | POST | `/admin/withdrawals/:id/decision` | `{ action: record_paid\|reject }` | 提现 |
 | GET | `/admin/tickets` | 无 | 全平台工单 |

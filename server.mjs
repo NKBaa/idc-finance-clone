@@ -31,6 +31,7 @@ const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const assets = new Map([
   ['/app.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
   ['/console.html', 'text/html'], ['/console.js', 'text/javascript'], ['/console.css', 'text/css'],
+  ['/terminal.html', 'text/html'], ['/terminal.js', 'text/javascript'],
 ]);
 for (const name of [
   'AlmaLinux', 'Alpine', 'Arch', 'CentOS', 'Debian', 'Deepin', 'Fedora', 'FreeBSD', 'Kali', 'Linux',
@@ -39,6 +40,12 @@ for (const name of [
   assets.set(`/cvm-os/${name}.png`, 'image/png');
 }
 const novncRoot = fileURLToPath(new URL('./node_modules/@novnc/novnc/', import.meta.url));
+// 串口终端组件随项目依赖一起提供，不从外部网络加载。
+const xtermAssets = new Map([
+  ['/vendor/xterm/xterm.js', ['@xterm/xterm/lib/xterm.js', 'text/javascript']],
+  ['/vendor/xterm/xterm.css', ['@xterm/xterm/css/xterm.css', 'text/css']],
+  ['/vendor/xterm/addon-fit.js', ['@xterm/addon-fit/lib/addon-fit.js', 'text/javascript']],
+]);
 const apiDocs = fileURLToPath(new URL('./docs/api.md', import.meta.url));
 const indexPath = resolve(publicRoot, 'index.html');
 const escapeMeta = value => JSON.stringify(value).replace(/[&"<]/g, char => ({ '&': '&amp;', '"': '&quot;', '<': '&lt;' })[char]);
@@ -76,6 +83,13 @@ export function createApp({
     catch { res.writeHead(400).end(); return; }
     if (url.pathname.startsWith('/api/')) return api(req, res, url);
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+    if (xtermAssets.has(url.pathname)) {
+      const [relative, type] = xtermAssets.get(url.pathname);
+      try {
+        await staticAssets.send(req, res, fileURLToPath(new URL('./node_modules/' + relative, import.meta.url)), type);
+      } catch { res.writeHead(404).end(); }
+      return;
+    }
     if (url.pathname.startsWith('/vendor/novnc/')) {
       const path = url.pathname.slice('/vendor/novnc/'.length);
       if (!/^(?:core|vendor)\/(?:[\w-]+\/)*[\w.-]+\.js$/.test(path)) { res.writeHead(404).end(); return; }

@@ -237,7 +237,7 @@ const isOperator = user => ['admin', 'super_admin'].includes(user?.role);
 const canManageUserVmOwner = (actor, owner) => owner.role !== 'super_admin' || actor.role === 'super_admin';
 const instanceForActor = (db, id, user) => get(db, 'instances', id, isOperator(user) ? undefined : user.id);
 const backupAndSnapshotRoute = /^\/instances\/:id\/(?:snapshots|backups|tasks)(?:\/|$)/;
-const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|upgrade|reinstall|security-group|firewall)(?:\/|$)/;
+const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|upgrade|reinstall|security-group|firewall)(?:\/|$)/;
 const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
 const customerTicket = ticket => ({ ...ticket, messages: (ticket.messages || []).filter(message => !message.internal) });
 const visibleInstance = (c, instance) => {
@@ -253,6 +253,7 @@ const visibleInstance = (c, instance) => {
       power: canOperate && Boolean(driver || instance.provisionMode === 'mock'),
       password: canOperate && typeof driver?.agentSetPassword === 'function',
       console: canOperate && Boolean(c.vncBroker) && typeof driver?.vnc === 'function',
+      serial: canOperate && Boolean(c.vncBroker) && typeof driver?.serial === 'function',
       nodeControls: canOperate && Boolean(driver),
       resize: canOperate && typeof driver?.resizeSystemDisk === 'function',
       dataDisk: canOperate && instance.userId === user.id && typeof driver?.resizeOrAttachDataDisk === 'function',
@@ -1388,6 +1389,28 @@ addRoute('POST', '/instances/:id/vnc', 'customer', '{} → { token, wsUrl, passw
   const token = c.vncBroker.issue({ userId: c.user.id, instanceId: instance.id, driver, proxy });
   const password = proxy?.password || proxy?.ticket || '';
   return { token, wsUrl: '/api/pve/ws?token=' + encodeURIComponent(token), ...(password ? { password } : {}), expiresIn: 60 };
+});
+// 串口终端与 VNC 控制台共用同一个 WebSocket 代理通道，票据同样一次性且绑定用户。
+async function serialTicket(c, driver, vmid, instanceId) {
+  let proxy;
+  try {
+    proxy = await driver.serial(vmid);
+  } catch (error) {
+    if (/serial/i.test(String(error?.message || ''))) {
+      throw fail(409, 'INSTANCE_SERIAL_UNAVAILABLE', '该实例没有配置串行端口或系统未在串口上启用登录');
+    }
+    throw error;
+  }
+  const token = c.vncBroker.issue({ userId: c.user.id, instanceId, driver, proxy });
+  return { token, wsUrl: '/api/pve/ws?token=' + encodeURIComponent(token), expiresIn: 60 };
+}
+addRoute('POST', '/instances/:id/serial', 'customer', '{} → { token, wsUrl, expiresIn }', async c => {
+  const instance = instanceForActor(c.db, c.params.id, c.user);
+  if (!instance.pve?.vmid) throw fail(409, 'INSTANCE_SERIAL_UNAVAILABLE', '当前实例没有可用的串口终端');
+  const driver = instanceDriverFor(c, instance);
+  if (!driver) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属 PVE 驱动未配置');
+  if (!c.vncBroker) throw fail(503, 'VNC_BROKER_NOT_CONFIGURED', '控制台代理未启用');
+  return serialTicket(c, driver, instance.pve.vmid, instance.id);
 });
 addRoute('POST', '/instances/:id/password', 'customer', '{ password } → Instance', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -3504,6 +3527,11 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/vnc', 'admin', '路径 nodeId, vm
   const token = c.vncBroker.issue({ userId: c.user.id, instanceId: c.linkedInstanceId, driver, proxy });
   const password = proxy?.password || proxy?.ticket || '';
   return { token, wsUrl: '/api/pve/ws?token=' + encodeURIComponent(token), ...(password ? { password } : {}), expiresIn: 60 };
+});
+addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/serial', 'admin', '路径 nodeId, vmid → { token, wsUrl, expiresIn }', async c => {
+  const { vmid, driver } = resolveAdminPveVm(c);
+  if (!c.vncBroker) throw fail(503, 'VNC_BROKER_NOT_CONFIGURED', '控制台代理未启用');
+  return serialTicket(c, driver, vmid, c.linkedInstanceId);
 });
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/password', 'admin', '{ password, username? } → { vmid, method }', async c => {
   const { nodeId, vmid, node, driver } = resolveAdminPveVm(c);

@@ -238,6 +238,11 @@ export class PveClient {
     return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu/${safeVmid(vmid)}/agent/exec-status?pid=${encodeURIComponent(pid)}`);
   }
 
+  // 串口终端代理：与 VNC 共用 vncwebsocket 端点，返回的 port/ticket 用法相同。
+  createTermProxy(node, vmid) {
+    return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu/${safeVmid(vmid)}/termproxy`, { method: 'POST', body: {} });
+  }
+
   createVncProxy(node, vmid) {
     return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu/${safeVmid(vmid)}/vncproxy`, { method: 'POST', body: { websocket: 1 } });
   }
