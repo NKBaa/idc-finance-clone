@@ -2,7 +2,7 @@ import { addRow, log, now } from './store.mjs';
 import { enqueueEmail } from './email-outbox.mjs';
 import { parseEpayMoney } from './epay.mjs';
 
-function paidInfo(payload) {
+export function paidInfo(payload) {
   if (!payload || typeof payload !== 'object') return null;
   const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
   const status = String(data.trade_status || data.status || data.state || '').toUpperCase();

@@ -357,6 +357,7 @@ const adminSections = [
   ['recharges', '充值记录', '/admin/recharges'],
   ['withdrawals', '提现审核', '/admin/withdrawals'],
   ['billing-settings', '货币与支付网关', '/admin/billing-settings'],
+  ['reconcile', '资金对账', '/admin/reconcile'],
   ['coupons', '优惠码', '/admin/coupons'],
   ['branding', '站点与品牌', '/admin/branding'],
   ['notices', '公告管理', '/admin/notices'],
@@ -378,10 +379,10 @@ const adminGroups = [
   ['users', '用户管理', 'user', ['users', 'realname']],
   ['instances', '实例管理', 'server', ['instances', 'vms', 'nodes', 'ipam', 'ipv6-pool', 'nat', 'ip-changes', 'backups', 'config:templates']],
   ['support', '工单处理', 'tickets', ['tickets']],
-  ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings']],
+  ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings', 'reconcile']],
   ['marketing', '营销推广', 'notice', ['coupons']],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:monitoring', 'config:epay', 'email', 'assistant']],
+  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:monitoring', 'config:finance', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
 const adminEntryMeta = {
@@ -394,6 +395,7 @@ const adminEntryMeta = {
   'config:quotas': ['config:quotas', '带宽与上限设置', '/admin/system-config?group=quotas'],
   'config:lifecycle': ['config:lifecycle', '生命周期与冷却', '/admin/system-config?group=lifecycle'],
   'config:monitoring': ['config:monitoring', '节点监控告警', '/admin/system-config?group=monitoring'],
+  'config:finance': ['config:finance', '资金对账设置', '/admin/system-config?group=reconcile'],
   'config:templates': ['config:templates', '模板下载设置', '/admin/system-config?group=templates'],
 };
 const adminSectionMap = new Map(adminSections.map(item => [item[0], item]));
@@ -3846,6 +3848,7 @@ async function adminPage(section = 'overview') {
   if (section === 'help-docs') return adminHelpDocsPage(section);
   if (section === 'assistant') return adminAssistantPage(section);
   if (section === 'billing-settings') return adminBillingSettingsPage(section);
+  if (section === 'reconcile') return adminReconcilePage(section);
   if (section === 'auth-settings') return adminAuthSettingsPage(section);
   if (section === 'branding') return adminBrandingPage(section);
   if (section === 'config') return adminConfigPage(section);
@@ -4168,7 +4171,7 @@ async function adminPage(section = 'overview') {
   </div>`;
   return view('平台管理', `${pageHead('平台管理')}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${summaryGrid}${''}`, null);
 }
-const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定', node_offline: '节点掉线', node_recovery: '节点恢复' };
+const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定', node_offline: '节点掉线', node_recovery: '节点恢复', daily_reconcile: '每日对账' };
 async function adminLogCleanupPage(section) {
   const path = '/admin/log-cleanup';
   let preview = await api(path);
@@ -7319,6 +7322,52 @@ function monitorBadge(node) {
   }
   return `<span class="badge info" title="${e(`最近探测：${checked}`)}">在线 · ${Number(node.monitorLatencyMs) || 0} ms</span>`;
 }
+// 与服务端 daily-reconcile 的摘要保持一致，金额单位为分。
+function reconcileSummaryText(report) {
+  const money = cents => `¥${Math.trunc(cents / 100)}.${String(Math.abs(cents % 100)).padStart(2, '0')}`;
+  const parts = [`当日订单 ${report.orders.count} 笔，合计 ${money(report.orders.total)}`,
+    `钱包收入 ${money(report.wallet.inflow.total)}、支出 ${money(Math.abs(report.wallet.outflow.total))}`,
+    `待处理提现 ${report.withdrawals.pendingCount} 笔，合计 ${money(report.withdrawals.pendingTotal)}`];
+  parts.push(report.channelEnabled ? `已向支付网关核对 ${report.checks.channelChecked} 笔在线充值，其中 ${report.checks.channelMatched} 笔一致` : '未启用支付网关查单，在线充值未与网关核对');
+  return parts;
+}
+
+// 每日资金对账报告列表；可手动对账昨天或指定日期。
+async function adminReconcilePage(section) {
+  const run = async (day) => {
+    await api('/admin/reconcile-reports/run', 'POST', day ? { day } : {});
+    flash(`已完成 ${day || '昨天'} 的资金对账`);
+    await render();
+  };
+  const cell = (report) => {
+    const pending = report.attention.length;
+    return `<div class="reconcile-cell">
+      <strong>${e(report.day)}</strong>
+      <small class="muted">${e(new Date(report.generatedAt).toLocaleString())} 生成</small>
+      <small>${pending ? `<span class="badge danger">${pending} 项需要关注</span>` : '<span class="badge success">核对一致</span>'}</small>
+      ${report.attention.map((item) => `<small class="form-error">${e(item)}</small>`).join('')}
+      <small class="muted">${e(reconcileSummaryText(report).join('；'))}</small>
+      <button class="btn bare text-btn" type="button" data-reconcile-day="${e(report.day)}">重新对账该日</button>
+    </div>`;
+  };
+  const data = await api('/admin/reconcile-reports');
+  return list({
+    title: '资金对账',
+    action: btn('立即对账昨天', 'primary', 'data-reconcile-now', 'check'),
+    columns: ['对账日', '核对结果与汇总'],
+    rows: (data.reports || []).map(report => [e(report.day), cell(report)]),
+    emptyMarkup: empty('暂无对账报告', '每天会自动生成前一天的报告，也可以点击右上角按钮立即对账。', '', 'wallet'),
+    navigation: adminNav(section),
+    afterMount(root) {
+      root.addEventListener('click', event => {
+        if (event.target.closest('[data-reconcile-now]')) void runAction(event.target.closest('[data-reconcile-now]'), () => run());
+        const again = event.target.closest('[data-reconcile-day]');
+        if (again) void runAction(again, () => run(again.dataset.reconcileDay));
+      });
+    },
+  });
+}
+
 async function adminAuthSettingsPage(section) {
   const data = await api('/admin/auth-settings');
   const providers = data.providers || [

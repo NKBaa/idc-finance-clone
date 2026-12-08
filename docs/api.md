@@ -279,6 +279,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/smtp/test` | `{ to }` | 排队中的 `EmailJob` |
 | GET | `/admin/email-logs` | 无 | 最近 200 条 `EmailJob[]` |
 | POST | `/admin/email-logs/:id/retry` | `{ confirmUncertain? }` | 重新排队的 `EmailJob` |
+| GET | `/admin/reconcile-reports` | 无 | `{ reports }`：每日资金对账报告，按对账日倒序，最多保留 60 天 |
+| POST | `/admin/reconcile-reports/run` | `{ day? }` | 立即对账并保存 `ReconcileReport`，`day` 为北京时间日期（默认昨天）；同时给管理员和运营收件人发邮件 |
 | GET | `/admin/withdrawals` | 无 | 全平台提现 |
 | POST | `/admin/withdrawals/:id/decision` | `{ action: record_paid\|reject }` | 提现 |
 | GET | `/admin/tickets` | 无 | 全平台工单 |
@@ -398,7 +400,7 @@ type Withdrawal = Owned & { amount: number, destination: string, requestId: stri
   status: 'pending' | 'paid' | 'rejected' }
 type Wallet = { balance: number, transactions: Transaction[], withdrawals: Withdrawal[] }
 type Log = Owned & { description: string, instanceId?: number, orderId?: number, noticeId?: number, ipChangeId?: number, transactionId?: number, source?: 'epay' }
-type EmailJob = Record & { type: 'ticket_reply' | 'recharge_credited' | 'instance_opened' | 'deployment_failed' | 'smtp_test' | 'auto_renewed' | 'auto_renew_skipped' | 'login_locked' | 'node_offline' | 'node_recovery', to: string, userId?: number, orderId?: number, ticketId?: number, transactionId?: number, status: 'queued' | 'sending' | 'sent' | 'failed' | 'uncertain' | 'skipped', attempts: number, updatedAt: string, sentAt: string | null, errorCode: string | null }
+type EmailJob = Record & { type: 'ticket_reply' | 'recharge_credited' | 'instance_opened' | 'deployment_failed' | 'smtp_test' | 'auto_renewed' | 'auto_renew_skipped' | 'login_locked' | 'node_offline' | 'node_recovery' | 'daily_reconcile', to: string, userId?: number, orderId?: number, ticketId?: number, transactionId?: number, status: 'queued' | 'sending' | 'sent' | 'failed' | 'uncertain' | 'skipped', attempts: number, updatedAt: string, sentAt: string | null, errorCode: string | null }
 type AuditLog = Log & { actorId?: number, ticketId?: number, emailJobId?: number }
 type Ticket = Owned & { instanceId: number | null, title: string, category: TicketCategory,
   status: 'open' | 'closed', updatedAt: string,

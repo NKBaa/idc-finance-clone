@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { addRow, now } from './store.mjs';
 import { mailbox } from './email.mjs';
+import { reconcileSummary } from './daily-reconcile.mjs';
 
 const titles = {
-  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录已临时锁定', node_offline: '计算节点掉线', node_recovery: '计算节点已恢复'
+  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录已临时锁定', node_offline: '计算节点掉线', node_recovery: '计算节点已恢复', daily_reconcile: '每日资金对账'
 };
 
 function userRecipient(user) {
@@ -127,7 +128,12 @@ function messageFor(db, row) {
       body = `${label}已恢复在线，最近一次探测耗时 ${node.monitorLatencyMs} 毫秒，恢复时间 ${changedTime}（北京时间）。`;
     }
   }
-  const html = `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,'Microsoft YaHei',sans-serif;color:#1f2937"><div style="max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden"><div style="padding:20px 24px;background:#111827;color:#fff;font-weight:700">IDC 控制台</div><div style="padding:24px"><h2 style="margin:0 0 12px;font-size:20px">${escapeHtml(title)}</h2><p style="line-height:1.7;margin:0 0 18px">${escapeHtml(body)}</p><p style="line-height:1.7;color:#6b7280;font-size:13px;margin:0">此邮件由系统自动发送，请勿直接回复。如非本人操作，请登录控制台检查账户。</p></div></div></body></html>`;
+  if (row.type === 'daily_reconcile') {
+    const report = (db.reconcileReports || []).find((item) => item.day === String(row.eventKey).split(':')[1]);
+    if (!report) return null;
+    body = `${report.day} 资金对账报告（北京时间）\n${reconcileSummary(report).join('\n')}\n${report.attention.length ? `需要关注：\n${report.attention.map((item) => `- ${item}`).join('\n')}` : '各项核对均一致。'}`;
+  }
+  const html = `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,'Microsoft YaHei',sans-serif;color:#1f2937"><div style="max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden"><div style="padding:20px 24px;background:#111827;color:#fff;font-weight:700">IDC 控制台</div><div style="padding:24px"><h2 style="margin:0 0 12px;font-size:20px">${escapeHtml(title)}</h2><p style="line-height:1.7;margin:0 0 18px">${escapeHtml(body).replace(/\n/g, '<br>')}</p><p style="line-height:1.7;color:#6b7280;font-size:13px;margin:0">此邮件由系统自动发送，请勿直接回复。如非本人操作，请登录控制台检查账户。</p></div></div></body></html>`;
   return { to: row.to, subject: `IDC 控制台 · ${title}`, text: body, html };
 }
 

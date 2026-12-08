@@ -37,6 +37,7 @@ import { directPveEnabled } from './pve-direct.mjs';
 import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, normalizeDiskIoLimits, pveDiskParts, UNLIMITED_DISK_IO } from './disk-io.mjs';
 import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
 import { createLoginGuard, loginPolicy } from './login-guard.mjs';
+import { buildReconcileReport, beijingDay, beijingDayStart, saveReconcileReport } from './daily-reconcile.mjs';
 
 const DAY = 86400000;
 const MONTH = BILLING_MONTH;
@@ -4568,6 +4569,16 @@ addRoute('POST', '/admin/email-logs/:id/retry', 'admin', '{ confirmUncertain? } 
     log(db, c.user, `重试邮件 #${row.id}`, { emailJobId: row.id });
     return emailSummary(row);
   });
+});
+addRoute('GET', '/admin/reconcile-reports', 'admin', '无 → { reports }', c => ({
+  reports: [...(c.db.reconcileReports || [])].sort((a, b) => b.day.localeCompare(a.day)),
+}));
+addRoute('POST', '/admin/reconcile-reports/run', 'admin', '{ day? } → ReconcileReport（默认对账昨天）', async c => {
+  const day = c.body.day === undefined ? beijingDay(Date.now() - 86400000) : c.body.day;
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(beijingDayStart(day)) || beijingDayStart(day) >= Date.now() || beijingDay(beijingDayStart(day)) !== day) invalid('day');
+  const report = await buildReconcileReport(c.db, { day, epay: c.epay });
+  c.write(db => { saveReconcileReport(db, report, c.email); log(db, c.user, `手动执行资金对账 ${day}`); });
+  return report;
 });
 addRoute('GET', '/admin/withdrawals', 'admin', '无 → Withdrawal[]', c => c.db.withdrawals);
 addRoute('POST', '/admin/withdrawals/:id/decision', 'admin', '{ action: record_paid|reject } → Withdrawal', c => c.write(db => {

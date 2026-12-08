@@ -85,6 +85,10 @@ export const CONFIG_FIELDS = [
   { key: 'NODE_MONITOR_ALERT_ENABLED', label: '掉线与恢复时邮件通知', group: 'monitoring', type: 'boolean', defaultValue: '1', hotReload: true },
   { key: 'NODE_MONITOR_ALERT_COOLDOWN_SECONDS', label: '同一节点告警最小间隔（秒）', group: 'monitoring', type: 'number', min: 0, max: 86400, placeholder: '600', hotReload: true },
 
+  // 资金对账
+  { key: 'DAILY_RECONCILE_ENABLED', label: '启用每日资金对账', group: 'reconcile', type: 'boolean', defaultValue: '1', hotReload: true },
+  { key: 'DAILY_RECONCILE_HOUR', label: '生成前一天报告的时间（北京时间 0-23 点）', group: 'reconcile', type: 'number', min: 0, max: 23, placeholder: '8', hotReload: true },
+
   // 生命周期全局策略
   { key: 'LIFECYCLE_WARNING_DAYS', label: '实例到期提醒提前天数', group: 'lifecycle', type: 'number', ...dayRange, placeholder: '7', hotReload: true },
   { key: 'LIFECYCLE_GRACE_DAYS', label: '实例到期宽限天数', group: 'lifecycle', type: 'number', ...dayRange, placeholder: '7', hotReload: true },
@@ -182,6 +186,7 @@ export function createConfigCenter(db, vault) {
         { id: 'quotas', name: '带宽、计数与上限（全局）', description: 'CPU 和内存规格由商品定义；安全上限仅限制新购买和升配，不改动已有实例，也不替代节点容量校验。快照、备份和 NAT 上限可单独覆盖；带宽仍受节点上限约束。' },
         { id: 'delivery', name: '全局交付设置', description: '自动开通按商品、节点、全局的优先级生效。关闭自动开通的订单可在「订单交付」手动开通。' },
         { id: 'monitoring', name: '节点监控告警', description: '定时探测已启用的计算节点；节点连续探测失败判定为离线，以及恢复在线时，邮件通知管理员和 SMTP 中配置的运营收件人。' },
+        { id: 'reconcile', name: '资金对账', description: '每天按北京时间汇总前一天的订单、钱包流水和在线充值，核对流水连续性、订单扣款与支付网关，并把报告发给管理员和运营收件人。' },
         { id: 'lifecycle', name: '生命周期与冷却', description: '全局管理到期提醒、宽限期、流量告警、IP 回收冷却及实例销毁时的备份清理。节点可覆盖 IP 冷却和备份清理。' },
         { id: 'templates', name: '模板下载设置', description: '用于所有节点的 GitHub Release 目录查询，保存后使用令牌对应的 API 配额。' },
         { id: 'runtime', name: '服务运行参数', description: 'HTTP 监听与启动参数（数据库默认使用 SQLite，若需切换 MySQL 请直接通过服务端环境变量配置）。' },
