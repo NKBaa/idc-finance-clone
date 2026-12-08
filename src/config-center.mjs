@@ -62,11 +62,11 @@ export const CONFIG_FIELDS = [
   { key: 'GLOBAL_MIN_BANDWIDTH_MBPS', label: '升降级最小带宽（Mbps）', group: 'quotas', type: 'number', ...bandwidthRange, placeholder: '10', hotReload: true },
   { key: 'GLOBAL_MAX_BANDWIDTH_MBPS', label: '升降级最大带宽（Mbps，0 不限）', group: 'quotas', type: 'number', ...bandwidthRange, min: 0, placeholder: '1000', hotReload: true },
   { key: 'GLOBAL_BANDWIDTH_STEP_MBPS', label: '带宽调整步长（Mbps）', group: 'quotas', type: 'number', ...bandwidthRange, placeholder: '10', hotReload: true },
-  { key: 'GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS', label: '带宽升降级单价（元 / Mbps / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '0.2', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS', label: 'CPU 升降级单价（元 / 核 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '5', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_CENTS', label: '内存升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '3', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_CENTS', label: '流量升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '0.01', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_CENTS', label: '升级无限流量月附加费（元 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '50', hotReload: true },
+  { key: 'GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN', label: '带宽升降级单价（元 / Mbps / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '0.2', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN', label: 'CPU 升降级单价（元 / 核 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '5', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_YUAN', label: '内存升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '3', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_YUAN', label: '流量升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '0.01', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_YUAN', label: '升级无限流量月附加费（元 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '50', hotReload: true },
   { key: 'GLOBAL_MAX_SNAPSHOTS_PER_INSTANCE', label: '快照默认上限（个 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '5', hotReload: true },
   { key: 'GLOBAL_MAX_BACKUPS_PER_INSTANCE', label: '备份默认上限（个 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '3', hotReload: true },
   { key: 'GLOBAL_MAX_NAT_RULES_PER_INSTANCE', label: 'NAT 端口映射默认上限（条 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '10', hotReload: true },
@@ -117,16 +117,41 @@ function secretEnvInfo() {
   };
 }
 
+// 旧版价格键以「分」保存；读取时换算为「元」并归到新键，新键已有值时以新键为准。
+const LEGACY_PRICE_KEYS = {
+  GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS: 'GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_CENTS: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_YUAN',
+};
+
 export function createConfigCenter(db, vault) {
   if (!vault) throw new Error('配置中心需要 VAULT_KEY');
-  async function load() {
+  // values 为已保存的值；cleared 为被管理员清空的键。
+  async function storedValues() {
     const rows = await db.all('SELECT config_key, encrypted_value FROM system_configs');
     const values = {};
+    const cleared = new Set();
     for (const row of rows) {
-      if (!FIELD_MAP.has(row.config_key) || !row.encrypted_value) continue;
-      try { values[row.config_key] = vault.decrypt(row.encrypted_value); } catch { /* ignore corrupted entry */ }
+      const key = FIELD_MAP.has(row.config_key) ? row.config_key : LEGACY_PRICE_KEYS[row.config_key];
+      if (!key) continue;
+      if (!row.encrypted_value) {
+        cleared.add(key);
+        continue;
+      }
+      try {
+        const value = vault.decrypt(row.encrypted_value);
+        if (key !== row.config_key) {
+          if (values[key] !== undefined) continue;
+          values[key] = String(Number(value) / 100);
+        } else values[key] = value;
+      } catch { /* ignore corrupted entry */ }
     }
-    return values;
+    return { values, cleared };
+  }
+  async function load() {
+    return (await storedValues()).values;
   }
   async function save(input = {}) {
     const changes = [];
@@ -212,20 +237,11 @@ export function createConfigCenter(db, vault) {
     return lines.join('\n') + '\n';
   }
   async function applyToEnv() {
-    const rows = await db.all('SELECT config_key, encrypted_value FROM system_configs');
-    const values = {};
-    for (const row of rows) {
-      const field = FIELD_MAP.get(row.config_key);
-      if (!field) continue;
-      if (!row.encrypted_value) {
-        if (!field.requiresRestart) delete process.env[field.key];
-        continue;
-      }
-      try {
-        const value = vault.decrypt(row.encrypted_value);
-        values[row.config_key] = value;
-        if (!field.requiresRestart) process.env[row.config_key] = value;
-      } catch { /* ignore corrupted entry */ }
+    const { values, cleared } = await storedValues();
+    for (const field of CONFIG_FIELDS) {
+      if (field.requiresRestart) continue;
+      if (Object.hasOwn(values, field.key)) process.env[field.key] = values[field.key];
+      else if (cleared.has(field.key)) delete process.env[field.key];
     }
     return values;
   }
