@@ -2,6 +2,7 @@ import { isIP } from 'node:net';
 import { configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError } from './pricing.mjs';
 import { createHash } from 'node:crypto';
 import { createEpay, notifyPath, parseEpayMoney } from './epay.mjs';
+import { autoRenewDaysBefore, autoRenewEnabled } from './auto-renew.mjs';
 import { createEmailService, mailbox } from './email.mjs';
 import { emailSummary, enqueueEmail } from './email-outbox.mjs';
 import { createEmailVerifier } from './email-verification.mjs';
@@ -307,7 +308,9 @@ function sessionUser(user) {
 
 const publicBranding = db => normalizeBranding(db?.branding || DEFAULT_BRANDING);
 addRoute('GET', '/session', 'public', '无 → Session', c => ({ user: sessionUser(c.user), csrf: c.session?.csrf ?? null }));
-addRoute('GET', '/branding', 'public', '无 → Branding', c => ({ ...publicBranding(c.db), displayCurrency: 'CNY', billingConfig: publicRechargeOptions(c.epay, c.db.billingSettings) }));
+addRoute('GET', '/branding', 'public', '无 → Branding', c => ({ ...publicBranding(c.db), displayCurrency: 'CNY', billingConfig: publicRechargeOptions(c.epay, c.db.billingSettings),
+  // 用户端据此展示自动续费开关的真实行为：全局关闭时开关只记录偏好、不扣款。
+  autoRenew: { enabled: autoRenewEnabled(), daysBefore: autoRenewDaysBefore() } }));
 addRoute('GET', '/auth/options', 'public', '无 → PublicAuthOptions', c => publicAuthOptions(c.db.authSettings));
 addRoute('GET', '/admin/auth-settings', 'admin', '无 → AuthSettingsView', c => ({
   ...adminAuthSettingsView(c.db.authSettings),

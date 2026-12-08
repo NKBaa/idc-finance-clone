@@ -35,7 +35,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | 方法 | 路径 | 请求 | 返回 |
 | --- | --- | --- | --- |
 | GET | `/session` | 无 | `Session` |
-| GET | `/branding` | 无 | `Branding`（公开站点与品牌配置） |
+| GET | `/branding` | 无 | `Branding`（公开站点与品牌配置；含充值展示配置 `billingConfig` 与自动续费策略 `autoRenew: { enabled, daysBefore }`） |
 | GET | `/availability-status` | 无 | `AvailabilityStatus`（可用性监控实时状态与开关结果） |
 | POST | `/register` | `{ email, name, password, username? }` | 关闭登录邮箱验证时返回 `Session`，开启时返回 `{ requiresLogin: true }` |
 | POST | `/login` | `{ account, password }`，`account` 为用户名或邮箱，也可使用兼容字段 `email` | `Session` 或 `LoginEmailChallenge` |
@@ -75,7 +75,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/instances?kind=cloud\|dedicated` | 可选筛选 | 当前用户实例 |
 | GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含本人活动及购买订单链接权限） |
 | GET | `/instances/:id/metrics` | `?timeframe=hour|day|week|month|year` | `{ timeframe, source, live, points }`（PVE RRD 监控曲线与实时资源状态） |
-| PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase? }` | 更新后的实例，续费与购流开关仅保存偏好 |
+| PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase? }` | 更新后的实例；`autoRenew` 开启后到期前自动从钱包扣款续费（受全局自动续费开关控制），购流开关仅保存偏好 |
 | POST | `/instances/:id/renew` | `{ months, requestId }` | `{ order, instance }`。已停用的历史供应商实例须人工处理 |
 | POST | `/instances/:id/power` | `{ action: start\|stop\|reboot }` | `Instance` |
 | POST | `/instances/:id/vnc` | `{}` | `{ token, wsUrl, expiresIn }` |
@@ -383,7 +383,8 @@ type Order = Owned & { type: '新订单' | '续费订单', status: 'pending' | '
   refundedAmount?: number, refundedAt?: string, refundUnavailableReason?: string, refundDelayed?: boolean }
 type Instance = Owned & { orderId: number, productId: number, product: Product, name: string,
   kind: 'cloud' | 'dedicated', region: string, image: string, monthlyPrice: number, options?: CloudOptions,
-  expiresAt: string, autoRenew: boolean, status: 'active', ip: string, deliveryMode?: 'pve' }
+  expiresAt: string, autoRenew: boolean, status: 'active', ip: string, deliveryMode?: 'pve',
+  autoRenewedAt?: string, autoRenewError?: string, autoRenewErrorAt?: string }
 type PveVm = { node: string, vmid: string, name: string, status: 'running' | 'stopped',
   cpus: number, maxmem: number, maxdisk: number }
 type PveAsset = PveVm & { instanceId: number | null, orderId: number | null }
@@ -423,7 +424,7 @@ type Dashboard = { user: User, instances: Instance[], tickets: Ticket[], notices
 ## 字段约束
 
 - 邮箱去首尾空格并转小写，3–254 字符。密码原样校验，长度为 12–128 字符。姓名为 1–60 字符，组织、国家或地区、地址可传空字符串，长度上限分别为 120、60、250。
-- `months` 为 1–36，按每月 30 天计算。`quantity` 为 1–20。`image` 必须是该商品保存的镜像之一。`hostname` 最多 63 字符。`autoRenew` 仅记录布尔偏好。
+- `months` 为 1–36，按每月 30 天计算。`quantity` 为 1–20。`image` 必须是该商品保存的镜像之一。`hostname` 最多 63 字符。`autoRenew` 默认关闭；开启后，实例到期前在续费窗口内自动从钱包扣款并延长一个账期，余额不足则跳过，受全局自动续费开关控制。
 - 自选规格允许 `config` 省略部分资源，缺省采用商品默认值；固定规格不接受自定义值。`resourceReservation` 是扣减的资源合计（单台配置 × 数量），只列受库存约束的资源。报价及下单金额为安全整数分，服务端限制价格上限以避免溢出。
 - `options` 用于云服务器附加配置：`dataDisk` 为 0–4096GB 且按 100GB 递增；`ipv4` 为 1–6；`ipv6` 为 0、1、2、3、4、5、8 或 16；`securityGroup` 为布尔值；`discountCode` 仅接受 `SAVE10` 或 `SAVE20`。服务端重新校验并写入订单和实例快照。
 - `amount` 为 1–100000000 整数分。`destination` 为 1–120 字符。充值备注 `note` 为 1–200 字符。`requestId` 为 12–100 字符，可用 UUID。
