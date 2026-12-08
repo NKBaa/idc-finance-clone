@@ -6,7 +6,21 @@ import { en, patterns } from './i18n-en.js';
 const STORAGE_KEY = 'idc-language';
 const ATTRIBUTES = ['placeholder', 'title', 'aria-label', 'alt'];
 const SKIP_SELECTOR = 'script,style,code,pre,textarea,[contenteditable="true"],[data-i18n-skip]';
-const translateEn = createTranslator({ dict: en, patterns });
+// 多行输入框的内容不翻译，但它的 placeholder、title 仍然要翻译。
+const ATTRIBUTE_SKIP = 'script,style,code,pre,[contenteditable="true"],[data-i18n-skip]';
+// 手工维护的词条在 i18n-en.js；自动翻译的补充词条按需加载，避免中文界面也下载它。
+const dictionary = { ...en };
+// 通用兜底：形如「动作 #123」的记录行，先翻译动作名再拼回编号。
+// 放在所有具体模式之后，具体规则优先。
+const numberPattern = [/^(.+?) #(\d+)(.*)$/, (match, label, id, rest) => `${translateEn(label)} #${id}${rest ? translateEn(rest) : ''}`];
+const translateEn = createTranslator({ dict: dictionary, patterns: [...patterns, numberPattern] });
+let autoLoaded = false;
+async function loadAuto() {
+  if (autoLoaded) return;
+  autoLoaded = true;
+  const { auto } = await import('./i18n-auto.js');
+  for (const [key, value] of Object.entries(auto)) if (!(key in en)) dictionary[key] = value;
+}
 
 let current = 'zh';
 try { current = localStorage.getItem(STORAGE_KEY) === 'en' ? 'en' : 'zh'; } catch { /* 无法访问本地存储时使用中文 */ }
@@ -36,7 +50,7 @@ function translateTextNode(node) {
 }
 
 function translateElement(element) {
-  if (element.matches?.(SKIP_SELECTOR)) return;
+  if (element.matches?.(ATTRIBUTE_SKIP)) return;
   const names = [...ATTRIBUTES];
   if (element.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(element.type)) names.push('value');
   for (const name of names) {
@@ -105,9 +119,10 @@ function updateToggles() {
   document.documentElement.lang = current === 'en' ? 'en' : 'zh-CN';
 }
 
-export function setLanguage(next) {
+export async function setLanguage(next) {
   current = next === 'en' ? 'en' : 'zh';
   try { localStorage.setItem(STORAGE_KEY, current); } catch { /* 无法访问本地存储时仅本次有效 */ }
+  if (current === 'en') await loadAuto();
   updateToggles();
   if (current === 'en') walk(document.body);
   else restore();
@@ -127,5 +142,5 @@ if (typeof MutationObserver !== 'undefined' && document.body) {
   }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRIBUTES });
 }
 
-if (current === 'en' && document.body) walk(document.body);
+if (current === 'en' && document.body) { await loadAuto(); walk(document.body); }
 updateToggles();

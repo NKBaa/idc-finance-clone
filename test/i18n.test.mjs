@@ -18,7 +18,8 @@ test('every English entry replaces Chinese with text that contains no Chinese', 
   }
   // 对象字面量里重复的键不会报错、只会悄悄覆盖，所以要检查源码。
   const source = await readFile(new URL('../public/i18n-en.js', import.meta.url), 'utf8');
-  const literals = [...source.slice(source.indexOf('export const en = {'), source.indexOf('export const patterns')).matchAll(/(?:^|[,{]\s*|\n\s*)'((?:[^'\\]|\\.)*)'\s*:\s*'/g)].map((match) => match[1]);
+  const body = source.slice(source.indexOf('export const en = {'), source.indexOf('export const patterns'));
+  const literals = [...body.matchAll(/(?:^|[,{]\s*|\n\s*)(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*:\s*(?:'|")/g)].map((match) => match[1] ?? match[2]);
   assert.equal(new Set(literals).size, literals.length, 'dictionary source must not repeat a key');
   assert.equal(literals.length, Object.keys(en).length, 'every dictionary entry must be parsed');
 });
