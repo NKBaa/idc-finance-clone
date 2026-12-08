@@ -12,6 +12,7 @@ import { createDatabaseSessionStore } from './src/db/session-store.mjs';
 import { createDirectPveDriver } from './src/pve-direct.mjs';
 import { createRuntimeVault } from './src/vault-key.mjs';
 import { runLifecycle, collectPveTraffic, processLifecycleActions } from './src/lifecycle.mjs';
+import { runAutoRenew, autoRenewEnabled } from './src/auto-renew.mjs';
 import { VncSessionBroker, attachVncWebSocket } from './src/vnc-proxy.mjs';
 import { createConfigCenter } from './src/config-center.mjs';
 import { startJobWorker } from './src/jobs.mjs';
@@ -153,6 +154,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       revokeConsole: instanceId => app.vncBroker.revokeInstance(instanceId),
     });
   });
+  // 到期自动续费：仅在实例显式开启 autoRenew 且进入续费窗口时从钱包扣款展期。
+  const autoRenewTick = singleFlight(async () => {
+    if (!autoRenewEnabled()) return { skipped: true };
+    const summary = runAutoRenew(app.store);
+    if (summary.renewed) await app.store.persist?.();
+    return summary;
+  });
   const running = new Map();
   let closing = false;
   const runInBackground = (fn, label) => {
@@ -172,6 +180,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const syncTemplates = () => runInBackground(refreshTemplates, '[template catalog]');
   const timer = setInterval(drain, 3000).unref();
   const lifecycleTimer = setInterval(() => runInBackground(lifecycleTick, '[lifecycle]'), 60000).unref();
+  const autoRenewTimer = setInterval(() => runInBackground(autoRenewTick, '[auto-renew]'),
+    Math.max(60000, Number(process.env.AUTO_RENEW_INTERVAL_MS) || 21600000)).unref();
   const trafficTimer = setInterval(() => runInBackground(collectTraffic, '[traffic]'), 300000).unref();
   const jobWorker = startJobWorker(app.store, {
     ...app.jobHandlers,
@@ -194,6 +204,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const templateCatalogTimer = setInterval(syncTemplates, 15 * 60000).unref();
   syncTemplates();
   runInBackground(lifecycleTick, '[lifecycle]');
+  runInBackground(autoRenewTick, '[auto-renew]');
   const server = createServer(app);
   const vncServer = attachVncWebSocket(server, { broker: app.vncBroker, sessionStore: app.sessionStore });
   server.listen(port, host, () => {
@@ -211,6 +222,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     clearInterval(trafficTimer);
     clearInterval(epayTimer);
     clearInterval(templateCatalogTimer);
+    clearInterval(autoRenewTimer);
     const httpClosed = new Promise((resolveClose) => server.close(resolveClose));
     vncServer.close();
     for (const client of vncServer.clients) client.terminate();

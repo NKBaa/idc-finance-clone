@@ -55,6 +55,8 @@ test('config center encrypts secrets, masks reads and applies values to env', as
     assert.deepEqual(moved.map(field => [field.key, field.value, field.source]), [
       ['AUTO_PROVISION_ON_PAYMENT', '1', 'config-center'],
       ['UNPAID_ORDER_LOCK_MINUTES', '20', 'config-center'],
+      ['AUTO_RENEW_ENABLED', '1', 'default'],
+      ['AUTO_RENEW_DAYS_BEFORE', '', 'default'],
     ]);
     await center.applyToEnv();
     assert.equal(process.env.AUTO_PROVISION_ON_PAYMENT, '1');
