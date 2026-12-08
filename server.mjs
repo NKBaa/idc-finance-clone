@@ -5,6 +5,7 @@ import { createApi } from './src/api.mjs';
 import { publicAuthOptions } from './src/auth-settings.mjs';
 import { createEpay } from './src/epay.mjs';
 import { createEmailService } from './src/email.mjs';
+import { runNodeMonitor } from './src/node-monitor.mjs';
 import { createEmailWorker } from './src/email-outbox.mjs';
 import { initializeAdmin } from './src/store.mjs';
 import { openApplicationStore } from './src/db/state-store.mjs';
@@ -180,6 +181,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const syncTemplates = () => runInBackground(refreshTemplates, '[template catalog]');
   const timer = setInterval(drain, 3000).unref();
   const lifecycleTimer = setInterval(() => runInBackground(lifecycleTick, '[lifecycle]'), 60000).unref();
+  // 节点监控：固定每 30 秒检查一次，各节点按自己的探测间隔决定是否到期。
+  const nodeMonitorTick = singleFlight(() => runNodeMonitor(app.store, { email: app.email, vault: app.vault }));
+  const nodeMonitorTimer = setInterval(() => runInBackground(nodeMonitorTick, '[node-monitor]'), 30000).unref();
   const autoRenewTimer = setInterval(() => runInBackground(autoRenewTick, '[auto-renew]'),
     Math.max(60000, Number(process.env.AUTO_RENEW_INTERVAL_MS) || 21600000)).unref();
   const trafficTimer = setInterval(() => runInBackground(collectTraffic, '[traffic]'), 300000).unref();
@@ -205,6 +209,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   syncTemplates();
   runInBackground(lifecycleTick, '[lifecycle]');
   runInBackground(autoRenewTick, '[auto-renew]');
+  runInBackground(nodeMonitorTick, '[node-monitor]');
   const server = createServer(app);
   const vncServer = attachVncWebSocket(server, { broker: app.vncBroker, sessionStore: app.sessionStore });
   server.listen(port, host, () => {
@@ -223,6 +228,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     clearInterval(epayTimer);
     clearInterval(templateCatalogTimer);
     clearInterval(autoRenewTimer);
+    clearInterval(nodeMonitorTimer);
     const httpClosed = new Promise((resolveClose) => server.close(resolveClose));
     vncServer.close();
     for (const client of vncServer.clients) client.terminate();

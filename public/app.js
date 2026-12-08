@@ -381,7 +381,7 @@ const adminGroups = [
   ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings']],
   ['marketing', '营销推广', 'notice', ['coupons']],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:epay', 'email', 'assistant']],
+  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:monitoring', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
 const adminEntryMeta = {
@@ -393,6 +393,7 @@ const adminEntryMeta = {
   'config:delivery': ['config:delivery', '全局交付设置', '/admin/system-config?group=delivery'],
   'config:quotas': ['config:quotas', '带宽与上限设置', '/admin/system-config?group=quotas'],
   'config:lifecycle': ['config:lifecycle', '生命周期与冷却', '/admin/system-config?group=lifecycle'],
+  'config:monitoring': ['config:monitoring', '节点监控告警', '/admin/system-config?group=monitoring'],
   'config:templates': ['config:templates', '模板下载设置', '/admin/system-config?group=templates'],
 };
 const adminSectionMap = new Map(adminSections.map(item => [item[0], item]));
@@ -3763,7 +3764,7 @@ async function adminPage(section = 'overview') {
         e(node.pve?.nodeName || '—'), e(node.ikuai?.publicHost || '—'),
         cap ? (cap.available.cpu + '/' + cap.capacity.cpu + ' vCPU · ' + Math.floor(cap.available.memoryMB / 1024) + '/' + Math.floor(cap.capacity.memoryMB / 1024) + ' GB') : '未配置',
         `<div class="node-tpl-summary"><small>模板: <code>${e(node.pve?.templateVmid ? '#' + node.pve.templateVmid : '未设')}</code> · 映射 ${Object.keys(node.pve?.imageSources || {}).length} 项</small><small>救援: ${node.pve?.rescueIso ? `<code>${e(String(node.pve.rescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'} / ${node.pve?.winRescueIso ? `<code>${e(String(node.pve.winRescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'}</small></div>`,
-        statusBadge(node.enabled ? 'active' : 'pending', node.enabled ? '已启用' : '已停用'),
+        `<div class="node-monitor-cell">${statusBadge(node.enabled ? 'active' : 'pending', node.enabled ? '已启用' : '已停用')}${monitorBadge(node)}</div>`,
         btn('编辑', 'text-btn', `data-edit-node="${node.id}"`) + btn('网卡绑定', 'text-btn', `data-binding-node="${node.id}"`) + btn('节点控制', 'text-btn', `data-control-node="${node.id}"`) + btn('模板与组件', 'text-btn', `data-components-node="${node.id}"`) + btn('连通性测试', 'text-btn', `data-test-all="${node.id}"`) + (['pbs','nfs','cifs'].includes(node.backup?.cloudProtocol) ? btn('同步存储', 'text-btn', `data-sync-storage="${node.id}"`) : '') + btn('探测', 'text-btn', `data-discover-node="${node.id}"`) + btn('删除', 'text-btn danger', `data-delete-node="${node.id}"`)
       ]);
     });
@@ -4167,7 +4168,7 @@ async function adminPage(section = 'overview') {
   </div>`;
   return view('平台管理', `${pageHead('平台管理')}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${summaryGrid}${''}`, null);
 }
-const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定' };
+const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定', node_offline: '节点掉线', node_recovery: '节点恢复' };
 async function adminLogCleanupPage(section) {
   const path = '/admin/log-cleanup';
   let preview = await api(path);
@@ -7307,6 +7308,16 @@ async function adminBillingSettingsPage(section) {
       await render();
     });
   });
+}
+// 节点定时监控的结果；未探测过的节点不显示标签。
+function monitorBadge(node) {
+  if (!node.monitorCheckedAt) return '';
+  const checked = new Date(node.monitorCheckedAt).toLocaleString();
+  if (node.monitorStatus === 'offline') {
+    const since = node.monitorSince ? new Date(node.monitorSince).toLocaleString() : '';
+    return `<span class="badge danger" title="${e(`自 ${since} 起离线，已连续失败 ${node.monitorFailures || 0} 次：${node.monitorError || '未知错误'}`)}">监控离线</span>`;
+  }
+  return `<span class="badge info" title="${e(`最近探测：${checked}`)}">在线 · ${Number(node.monitorLatencyMs) || 0} ms</span>`;
 }
 async function adminAuthSettingsPage(section) {
   const data = await api('/admin/auth-settings');

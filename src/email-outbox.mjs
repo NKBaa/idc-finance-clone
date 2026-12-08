@@ -3,7 +3,7 @@ import { addRow, now } from './store.mjs';
 import { mailbox } from './email.mjs';
 
 const titles = {
-  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录已临时锁定'
+  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录已临时锁定', node_offline: '计算节点掉线', node_recovery: '计算节点已恢复'
 };
 
 function userRecipient(user) {
@@ -107,6 +107,24 @@ function messageFor(db, row) {
     } else {
       if (Date.parse(instance.expiresAt) !== expires || !instance.autoRenewError) return null;
       body = `${label}将于 ${beijing(expires)}（北京时间）到期，但自动续费没有执行。原因：${instance.autoRenewError}。请及时处理，余额不足请先为钱包充值；否则实例到期后将停机，宽限期结束后会被销毁。`;
+    }
+  }
+  if (row.type === 'node_offline' || row.type === 'node_recovery') {
+    // 事件号形如「节点编号@状态切换时间」，发信时反查节点。
+    const [id, changedAt] = String(row.eventKey).split(':')[1].split('@');
+    const node = (db.computeNodes || []).find(node => node.id === id);
+    if (!node) return null;
+    const label = `计算节点「${node.name}」（${node.id}，${node.driverType === 'pve' ? 'PVE 直连' : node.driverType}）`;
+    // 面向国内用户，邮件中的时间统一按北京时间显示。
+    const beijing = value => new Date(Date.parse(value) + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
+    const changedTime = beijing(new Date(Number(changedAt)).toISOString());
+    if (row.type === 'node_offline' && node.monitorStatus !== 'offline') {
+      // 发信前节点已恢复：按历史事件描述，不引用已经失效的失败次数和错误。
+      body = `${label}曾于 ${changedTime}（北京时间）因连续探测失败被判定为离线，目前状态为${node.monitorStatus === 'online' ? '已恢复在线' : '未知'}。如该节点频繁掉线，请检查节点与网络。`;
+    } else if (row.type === 'node_offline') {
+      body = `${label}自 ${changedTime}（北京时间）起探测失败，目前已连续失败 ${node.monitorFailures} 次，判定为离线。最近一次错误：${node.monitorError || '未知错误'}。离线期间该节点无法开通或管理实例，请尽快检查节点与网络。`;
+    } else {
+      body = `${label}已恢复在线，最近一次探测耗时 ${node.monitorLatencyMs} 毫秒，恢复时间 ${changedTime}（北京时间）。`;
     }
   }
   const html = `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,'Microsoft YaHei',sans-serif;color:#1f2937"><div style="max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden"><div style="padding:20px 24px;background:#111827;color:#fff;font-weight:700">IDC 控制台</div><div style="padding:24px"><h2 style="margin:0 0 12px;font-size:20px">${escapeHtml(title)}</h2><p style="line-height:1.7;margin:0 0 18px">${escapeHtml(body)}</p><p style="line-height:1.7;color:#6b7280;font-size:13px;margin:0">此邮件由系统自动发送，请勿直接回复。如非本人操作，请登录控制台检查账户。</p></div></div></body></html>`;
