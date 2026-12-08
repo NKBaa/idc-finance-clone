@@ -36,6 +36,7 @@ import { appendVmIdentity, matchesVmIdentity, requireLiveInstance, verifyVmBindi
 import { directPveEnabled } from './pve-direct.mjs';
 import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, normalizeDiskIoLimits, pveDiskParts, UNLIMITED_DISK_IO } from './disk-io.mjs';
 import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
+import { createLoginGuard, loginPolicy } from './login-guard.mjs';
 
 const DAY = 86400000;
 const MONTH = BILLING_MONTH;
@@ -535,7 +536,15 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
   const byEmail = value.includes('@');
   const identifier = byEmail ? address(value) : normalizeUsername(value);
   if (!identifier) invalid(field);
+  // 已存在的账号按账号计数，用户名和邮箱两种登录方式共用同一把锁；
+  // 不存在的账号按输入的标识计数，锁定与失败提示保持一致，避免被用来探测账号。
   const candidate = c.db.users.find(row => byEmail ? row.email === identifier : row.username === identifier);
+  const loginKey = candidate ? `id:${candidate.id}` : (byEmail ? 'email:' : 'user:') + identifier;
+  const policy = loginPolicy(c.db.authSettings);
+  const lockedSeconds = c.loginGuard.lockedFor(loginKey, policy);
+  if (lockedSeconds) {
+    throw fail(423, 'LOGIN_LOCKED', `密码错误次数过多，登录已临时锁定，请约 ${Math.max(1, Math.ceil(lockedSeconds / 60))} 分钟后再试`);
+  }
   const usingInitialPassword = !byEmail && identifier === INITIAL_ADMIN_USERNAME && c.body.password === INITIAL_ADMIN_PASSWORD;
   const pass = usingInitialPassword ? c.body.password : password(c.body.password);
   const verified = verifyPassword(pass, candidate?.passwordHash || c.dummyHash);
@@ -544,8 +553,13 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
     throw fail(403, 'PASSWORD_LOGIN_DISABLED', '平台已关闭密码登录，请使用 OAuth 第三方登录');
   }
   if (!verified || !candidate || (usingInitialPassword && (candidate.role !== 'admin' || !candidate.mustChangePassword))) {
+    const lockedUntil = c.loginGuard.recordFailure(loginKey, policy);
+    if (lockedUntil && candidate) {
+      c.write(db => enqueueEmail(db, c.email, { type: 'login_locked', eventId: `${candidate.id}:${lockedUntil}`, userId: candidate.id }));
+    }
     throw fail(401, 'INVALID_CREDENTIALS', '账号或密码不正确');
   }
+  c.loginGuard.reset(loginKey);
   const totpChallenge = c.issueTotpChallenge(candidate);
   if (totpChallenge) return totpChallenge;
   if (loginEmailEnabled(c.db)) return c.loginEmailVerifier.issue(candidate, c.ip, c.read);
@@ -4735,6 +4749,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
   const resolveDirectPve = () => typeof directPve === 'function' ? directPve() : directPve;
   const emailVerifier = createEmailVerifier(email);
   const loginEmailVerifier = createLoginEmailVerifier(email);
+  const loginGuard = createLoginGuard();
   const sessions = new Map(), attempts = new Map(), totpChallenges = new Map(), oauthStates = new Map(), availabilityCache = {}, dummyHash = hashPassword(secret());
   const cookie = (token, age) => `idc_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secureCookie ? '; Secure' : ''}`;
   return async (req, res, url) => {
@@ -4797,7 +4812,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         if (writing && req.headers['x-csrf-token'] !== session.csrf) throw fail(403, 'CSRF_REQUIRED', '请求令牌无效');
       }
       const ctx = {
-        req, secureCookie, body, db, params, url, user, session, dummyHash, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
+        req, secureCookie, body, db, params, url, user, session, dummyHash, loginGuard, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
         setOAuthCookie(token) {
           res.setHeader('Set-Cookie', 'idc_oauth=' + token + '; Path=/api/v1/oauth; HttpOnly; SameSite=Lax; Max-Age=600' + (secureCookie ? '; Secure' : ''));
         },

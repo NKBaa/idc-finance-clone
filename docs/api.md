@@ -241,7 +241,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/branding` | 无 | `Branding`（读取站点与品牌配置） |
 | PUT | `/admin/branding` | `BrandingInput`（站点名称、地址、徽标、页脚、首页内容、协议与隐私政策） | `Branding` |
 | GET | `/auth/options` | 无 | `PublicAuthOptions`（是否允许密码登录/注册、Turnstile 站点密钥与已启用 OAuth 列表） |
-| GET | `/admin/auth-settings` | 无 | `AuthSettingsView`（基本身份验证、6 家 OAuth 与 Turnstile 配置，密钥脱敏） |
+| GET | `/admin/auth-settings` | 无 | `AuthSettingsView`（基本身份验证、密码登录防爆破策略、6 家 OAuth 与 Turnstile 配置，密钥脱敏） |
 | PUT | `/admin/auth-settings` | `AuthSettingsInput` | `AuthSettingsView`（保存并加密存储 OAuth / Turnstile 密钥） |
 | GET | `/oauth/:provider/start` | `?returnTo=` | `{ provider, url }` 或 Telegram Widget 参数（发起第三方登录） |
 | POST | `/oauth/:provider/callback` | `{ code?, state?, ... }` | `Session`（校验 OAuth 回调并签发登录会话） |
@@ -398,7 +398,7 @@ type Withdrawal = Owned & { amount: number, destination: string, requestId: stri
   status: 'pending' | 'paid' | 'rejected' }
 type Wallet = { balance: number, transactions: Transaction[], withdrawals: Withdrawal[] }
 type Log = Owned & { description: string, instanceId?: number, orderId?: number, noticeId?: number, ipChangeId?: number, transactionId?: number, source?: 'epay' }
-type EmailJob = Record & { type: 'ticket_reply' | 'recharge_credited' | 'instance_opened' | 'deployment_failed' | 'smtp_test' | 'auto_renewed' | 'auto_renew_skipped', to: string, userId?: number, orderId?: number, ticketId?: number, transactionId?: number, status: 'queued' | 'sending' | 'sent' | 'failed' | 'uncertain' | 'skipped', attempts: number, updatedAt: string, sentAt: string | null, errorCode: string | null }
+type EmailJob = Record & { type: 'ticket_reply' | 'recharge_credited' | 'instance_opened' | 'deployment_failed' | 'smtp_test' | 'auto_renewed' | 'auto_renew_skipped' | 'login_locked', to: string, userId?: number, orderId?: number, ticketId?: number, transactionId?: number, status: 'queued' | 'sending' | 'sent' | 'failed' | 'uncertain' | 'skipped', attempts: number, updatedAt: string, sentAt: string | null, errorCode: string | null }
 type AuditLog = Log & { actorId?: number, ticketId?: number, emailJobId?: number }
 type Ticket = Owned & { instanceId: number | null, title: string, category: TicketCategory,
   status: 'open' | 'closed', updatedAt: string,

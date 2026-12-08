@@ -31,6 +31,10 @@ export const DEFAULT_AUTH_SETTINGS = Object.freeze({
   registrationEnabled: true,
   passwordRegistrationEnabled: true,
   ipRegistrationLimit24h: 0,
+  // 密码登录防爆破：同一账号在窗口内错误达到次数后临时锁定
+  loginMaxFailures: 5,
+  loginWindowMinutes: 15,
+  loginLockMinutes: 10,
   requireEmailVerificationOnRegister: false,
   emailDomainRestrictionEnabled: false,
   emailAliasRestrictionEnabled: false,
@@ -77,6 +81,17 @@ export function normalizeAuthSettings(input = {}, existing = null, { vault = nul
   const ipLimitNum = Number(src.ipRegistrationLimit24h ?? base.ipRegistrationLimit24h ?? 0);
   const ipRegistrationLimit24h = Number.isFinite(ipLimitNum) && ipLimitNum >= 0 ? Math.min(10000, Math.floor(ipLimitNum)) : 0;
 
+  const boundedInt = (value, fallback, min, max) => {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= min ? Math.min(max, Math.trunc(num)) : fallback;
+  };
+  const loginMaxFailures = Number(src.loginMaxFailures ?? base.loginMaxFailures ?? 5);
+  const loginPolicy = {
+    loginMaxFailures: Number.isFinite(loginMaxFailures) && loginMaxFailures >= 0 ? Math.min(1000, Math.trunc(loginMaxFailures)) : 5,
+    loginWindowMinutes: boundedInt(src.loginWindowMinutes ?? base.loginWindowMinutes, 15, 1, 1440),
+    loginLockMinutes: boundedInt(src.loginLockMinutes ?? base.loginLockMinutes, 10, 1, 10080),
+  };
+
   const prevOauth = base.oauth || DEFAULT_AUTH_SETTINGS.oauth;
   const inOauth = src.oauth && typeof src.oauth === 'object' ? src.oauth : {};
   const normProvider = (id, builder) => builder(inOauth[id] || {}, prevOauth[id] || {});
@@ -86,6 +101,7 @@ export function normalizeAuthSettings(input = {}, existing = null, { vault = nul
     registrationEnabled: bool(src.registrationEnabled, base.registrationEnabled ?? true),
     passwordRegistrationEnabled: bool(src.passwordRegistrationEnabled, base.passwordRegistrationEnabled ?? true),
     ipRegistrationLimit24h,
+    ...loginPolicy,
     requireEmailVerificationOnRegister: bool(src.requireEmailVerificationOnRegister, base.requireEmailVerificationOnRegister ?? false),
     emailDomainRestrictionEnabled: bool(src.emailDomainRestrictionEnabled, base.emailDomainRestrictionEnabled ?? false),
     emailAliasRestrictionEnabled: bool(src.emailAliasRestrictionEnabled, base.emailAliasRestrictionEnabled ?? false),
@@ -141,6 +157,9 @@ export function adminAuthSettingsView(raw) {
     registrationEnabled: s.registrationEnabled,
     passwordRegistrationEnabled: s.passwordRegistrationEnabled,
     ipRegistrationLimit24h: s.ipRegistrationLimit24h,
+    loginMaxFailures: s.loginMaxFailures,
+    loginWindowMinutes: s.loginWindowMinutes,
+    loginLockMinutes: s.loginLockMinutes,
     requireEmailVerificationOnRegister: s.requireEmailVerificationOnRegister,
     emailDomainRestrictionEnabled: s.emailDomainRestrictionEnabled,
     emailAliasRestrictionEnabled: s.emailAliasRestrictionEnabled,

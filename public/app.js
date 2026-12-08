@@ -4167,7 +4167,7 @@ async function adminPage(section = 'overview') {
   </div>`;
   return view('平台管理', `${pageHead('平台管理')}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${summaryGrid}${''}`, null);
 }
-const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行' };
+const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定' };
 async function adminLogCleanupPage(section) {
   const path = '/admin/log-cleanup';
   let preview = await api(path);
@@ -7348,6 +7348,18 @@ async function adminAuthSettingsPage(section) {
       ${field('单 IP 注册上限（24小时）', input('ipRegistrationLimit24h', { type: 'number', min: 0, max: 10000, value: data.ipRegistrationLimit24h ?? 0 }))}
       <small class="muted">单个客户端 IP 在 24 小时内最多允许注册的账号数，设为 0 为不限制</small>
     </div>
+    <div class="brand-field-cell" style="max-width:460px">
+      ${field('登录失败锁定次数', input('loginMaxFailures', { type: 'number', min: 0, max: 1000, value: data.loginMaxFailures ?? 5 }))}
+      <small class="muted">同一账号在统计窗口内密码错误达到该次数后临时锁定，设为 0 为不锁定</small>
+    </div>
+    <div class="brand-field-cell" style="max-width:460px">
+      ${field('失败次数统计窗口（分钟）', input('loginWindowMinutes', { type: 'number', min: 1, max: 1440, value: data.loginWindowMinutes ?? 15 }))}
+      <small class="muted">密码错误次数在该时间范围内累计</small>
+    </div>
+    <div class="brand-field-cell" style="max-width:460px">
+      ${field('锁定时长（分钟）', input('loginLockMinutes', { type: 'number', min: 1, max: 10080, value: data.loginLockMinutes ?? 10 }))}
+      <small class="muted">锁定期间该账号无法用密码登录，并邮件通知账号已验证的邮箱；服务重启会清除锁定状态</small>
+    </div>
     <div class="setting-switch-list">
       ${switchRow('requireEmailVerificationOnRegister', '电子邮件验证', '要求新注册账户先绑定/验证有效邮箱后再登录', data.requireEmailVerificationOnRegister)}
       ${switchRow('emailDomainRestrictionEnabled', '电子邮件域限制', '仅允许下表白名单中的特定电子邮件域名注册', data.emailDomainRestrictionEnabled)}
@@ -7453,6 +7465,9 @@ async function adminAuthSettingsPage(section) {
         registrationEnabled: form.elements.registrationEnabled.checked,
         passwordRegistrationEnabled: form.elements.passwordRegistrationEnabled.checked,
         ipRegistrationLimit24h: Number(values.ipRegistrationLimit24h || 0),
+        loginMaxFailures: Number(values.loginMaxFailures || 0),
+        loginWindowMinutes: Number(values.loginWindowMinutes || 15),
+        loginLockMinutes: Number(values.loginLockMinutes || 10),
         requireEmailVerificationOnRegister: form.elements.requireEmailVerificationOnRegister.checked,
         emailDomainRestrictionEnabled: form.elements.emailDomainRestrictionEnabled.checked,
         emailAliasRestrictionEnabled: form.elements.emailAliasRestrictionEnabled.checked,

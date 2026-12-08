@@ -3,7 +3,7 @@ import { addRow, now } from './store.mjs';
 import { mailbox } from './email.mjs';
 
 const titles = {
-  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行'
+  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录已临时锁定'
 };
 
 function userRecipient(user) {
@@ -80,7 +80,8 @@ function messageFor(db, row) {
     ticket_reply: `工单 #${row.ticketId} 收到管理员回复。请打开控制台的工单详情查看。`,
     instance_opened: `订单 #${row.orderId} 的实例已登记开通。请打开控制台的订单或服务列表查看。`,
     deployment_failed: `订单 #${row.orderId} 的部署失败。请登录控制台查看订单的当前处理状态。`,
-    smtp_test: 'SMTP 测试邮件。收到此邮件表示邮件服务已接收测试通知。'
+    smtp_test: 'SMTP 测试邮件。收到此邮件表示邮件服务已接收测试通知。',
+    login_locked: '由于连续多次输入错误密码，该账号的密码登录已被临时锁定，并会在设定的时间后自动解除。如非本人操作，说明有人正在尝试登录该账号；建议确认密码足够复杂，并开启两步验证。'
   };
   let body = lines[row.type];
   if (row.type === 'recharge_credited') {
