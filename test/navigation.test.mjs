@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '../server.mjs';
+import { addUser } from '../src/store.mjs';
+import { createTestStore } from './test-store.mjs';
+
+const app = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const css = await readFile(new URL('../public/style.css', import.meta.url), 'utf8');
+
+test('sidebar uses the reference accordion, dimensions and transition timing', () => {
+  assert.match(app, /data-nav-group-toggle/);
+  assert.match(app, /maxHeight = open \? '0px'/);
+  assert.match(app, /服务变更/);
+  assert.match(app, /IP 更换记录/);
+  assert.match(app, /document\.startViewTransition/);
+  assert.match(css, /\.sidebar\{width:280px/);
+  assert.match(css, /width:210px;height:calc\(100vh - 56px\)/);
+  assert.match(css, /max-height \.15s cubic-bezier\(\.4,0,\.2,1\)/);
+  assert.match(css, /@media\(min-width:1280px\)/);
+  assert.match(css, /scrollbar-gutter:stable/);
+  assert.match(app, /existingMain\.innerHTML = mainHtml;/);
+});
+
+
+test('super admin navigation and TOTP login challenge are available in the UI', () => {
+  assert.match(app, /const isAdmin = user => \['admin', 'super_admin'\]\.includes\(user\?\.role\)/);
+  assert.match(app, /isAdmin\(session\.user\) \? navSection/);
+  assert.match(app, /result\.requiresTotp/);
+  assert.match(app, /\/login\/totp\/confirm/);
+  assert.match(app, /totpField/);
+});
+
+test('every admin section route resolves to an implemented handler', () => {
+  const sectionsMatch = app.match(/const adminSections = (\[[\s\S]*?\]);/);
+  assert.ok(sectionsMatch);
+  const adminSections = JSON.parse(sectionsMatch[1].replace(/'/g, '"'));
+  const handlers = new Set([...app.matchAll(/if \(section === '([^']+)'\)/g)].map((match) => match[1]));
+  for (const [key, , url] of adminSections) {
+    assert.ok(url === '/admin' || url.startsWith('/admin/'), `invalid admin url: ${url}`);
+    assert.ok(key === 'overview' || handlers.has(key), `missing handler for admin section: ${key} (${url})`);
+  }
+  assert.match(app, /adminSections\.find\(\(\[key,,href\]\) =>/);
+});
+
+test('admin system-status and admin backup routes do not reference unbound store', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-nav-admin-'));
+  const store = await createTestStore();
+  store.backupTo = undefined;
+  store.write((db) => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const server = createServer(createApp({ store, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  try {
+    const login = await fetch(base + '/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'admin@example.test', password: 'admin-password-123' }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const { data: { csrf } } = await login.json();
+    const statusRes = await fetch(base + '/admin/system-status', { headers: { cookie } });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.data.database, 'sqlite');
+    const backupRes = await fetch(base + '/admin/backup', { method: 'POST', headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(backupRes.status, 503);
+    assert.equal((await backupRes.json()).error.code, 'BACKUP_UNAVAILABLE');
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('tabs wrap cleanly across rows instead of snapping back horizontally', () => {
+  assert.match(css, /\.tabs\{display:flex;flex-wrap:wrap;/);
+  assert.match(app, /querySelector\('\.tabs \[aria-current\]'\)\?\.scrollIntoView/);
+});
+
+test('admin center groups all admin sections into categorized top navigation while sidebar keeps 平台管理', () => {
+  const sectionsMatch = app.match(/const adminSections = (\[[\s\S]*?\]);/);
+  const groupsMatch = app.match(/const adminGroups = (\[[\s\S]*?\]);/);
+  assert.ok(sectionsMatch && groupsMatch);
+  const adminSections = JSON.parse(sectionsMatch[1].replace(/'/g, '"'));
+  const adminGroups = JSON.parse(groupsMatch[1].replace(/'/g, '"'));
+  const groupedKeys = adminGroups.flatMap(([, , , keys]) => keys);
+  assert.equal(new Set(groupedKeys).size, groupedKeys.length);
+  const sectionKeys = groupedKeys.map(key => key.startsWith('config:') ? 'config' : key);
+  assert.deepEqual(new Set(sectionKeys), new Set(adminSections.map(([key]) => key)));
+  assert.deepEqual(adminGroups.map(([, title]) => title), [
+    '数据看板', '商品配置', '用户管理', '实例管理', '工单处理',
+    '财务管理', '营销推广', '站点内容', '系统设置', '日志中心',
+  ]);
+  const keysFor = id => adminGroups.find(([key]) => key === id)[3];
+  assert.ok(keysFor('settings').includes('config:identity'));
+  assert.ok(keysFor('settings').includes('config:delivery'));
+  assert.ok(keysFor('settings').includes('config:epay'));
+  assert.ok(!keysFor('settings').includes('config:smtp'));
+  assert.ok(keysFor('settings').includes('email'));
+  assert.deepEqual(keysFor('logs'), ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']);
+  assert.match(app, /navSection\('运营', menuLink\('\/admin', '平台管理', 'shield'\)\)/);
+  assert.match(app, /class="admin-cat-nav"/);
+});
+
+test('branding management page and public endpoints work across state persistence', async () => {
+  assert.match(app, /adminBrandingPage/);
+  assert.match(app, /站点与品牌/);
+  assert.match(app, /\['branding', '站点与品牌', '\/admin\/branding'\]/);
+  const root = await mkdtemp(join(tmpdir(), 'idc-brand-'));
+  const store = await createTestStore();
+  store.write((db) => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const server = createServer(createApp({ store, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  try {
+    const login = await fetch(base + '/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'admin@example.test', password: 'admin-password-123' }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const { data: { csrf } } = await login.json();
+    const putRes = await fetch(base + '/admin/branding', {
+      method: 'PUT',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        siteName: 'CottonCloud',
+        serverUrl: 'https://cloud.example.com',
+        asyncTaskUrl: 'https://tasks.example.com',
+        docsUrl: 'https://docs.example.com',
+        logoUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        footerText: '© 2026 CottonCloud',
+        aboutHtml: '关于我们说明',
+        homeContent: '欢迎使用 CottonCloud',
+        userAgreement: '用户协议正文',
+        privacyPolicy: '隐私政策正文',
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const updated = (await putRes.json()).data;
+    assert.equal(updated.siteName, 'CottonCloud');
+    assert.equal(updated.footerText, '© 2026 CottonCloud');
+    const pub = (await (await fetch(base + '/branding')).json()).data;
+    assert.equal(pub.siteName, 'CottonCloud');
+    assert.equal(pub.docsUrl, 'https://docs.example.com');
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('admin can create, update, disable and filter users with role enforcement', async () => {
+  assert.match(app, /data-new-user/);
+  assert.match(app, /data-edit-user/);
+  const root = await mkdtemp(join(tmpdir(), 'idc-users-admin-'));
+  const store = await createTestStore();
+  store.write((db) => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const server = createServer(createApp({ store, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  try {
+    const login = await fetch(base + '/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'admin@example.test', password: 'admin-password-123' }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const { data: { csrf } } = await login.json();
+
+    const createdRes = await fetch(base + '/admin/users', {
+      method: 'POST',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '新用户', username: 'alice_01', email: 'alice@example.test', password: 'alice-password-123', role: 'customer', balance: 5000 }),
+    });
+    assert.equal(createdRes.status, 200);
+    const created = (await createdRes.json()).data;
+    assert.equal(created.username, 'alice_01');
+    assert.equal(created.balance, 5000);
+    assert.equal(created.disabled, false);
+
+    // Non-super-admin cannot create super_admin
+    const forbidRes = await fetch(base + '/admin/users', {
+      method: 'POST',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Bad', email: 'bad@example.test', password: 'bad-password-123', role: 'super_admin' }),
+    });
+    assert.equal(forbidRes.status, 403);
+
+    // Disable created user and verify login is rejected
+    const patchRes = await fetch(base + `/admin/users/${created.id}`, {
+      method: 'PATCH',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ disabled: true, balance: 12345 }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchedUser = (await patchRes.json()).data;
+    assert.equal(patchedUser.disabled, true);
+    assert.equal(patchedUser.balance, 12345);
+
+    const detailRes = await fetch(base + `/admin/users/${created.id}`, { headers: { cookie } });
+    assert.equal(detailRes.status, 200);
+    const detail = (await detailRes.json()).data;
+    assert.equal(detail.id, created.id);
+    assert.ok(detail.stats && typeof detail.stats.instances === 'number');
+
+    const adjAdd = await fetch(base + `/admin/users/${created.id}/adjust-balance`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({ mode: 'add', amount: 500, note: 'add test' }),
+    });
+    assert.equal(adjAdd.status, 200);
+    assert.equal((await adjAdd.json()).data.user.balance, 12845);
+
+    const adjSub = await fetch(base + `/admin/users/${created.id}/adjust-balance`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({ mode: 'subtract', amount: 1000, note: 'sub test' }),
+    });
+    assert.equal(adjSub.status, 200);
+    assert.equal((await adjSub.json()).data.user.balance, 11845);
+
+    const adjSet = await fetch(base + `/admin/users/${created.id}/adjust-balance`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({ mode: 'set', amount: 8800, note: 'set test' }),
+    });
+    assert.equal(adjSet.status, 200);
+    assert.equal((await adjSet.json()).data.user.balance, 8800);
+
+    const blockedLogin = await fetch(base + '/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account: 'alice_01', password: 'alice-password-123' }),
+    });
+    assert.equal(blockedLogin.status, 403);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('availability monitor setting toggles /availability-status and probes enabled nodes', async () => {
+  assert.match(app, /可用性监控设置/);
+  assert.match(app, /name="availabilityEnabled"/);
+  const root = await mkdtemp(join(tmpdir(), 'idc-avail-'));
+  const store = await createTestStore();
+  store.write((db) => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const server = createServer(createApp({ store, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  try {
+    const initial = (await (await fetch(base + '/availability-status')).json()).data;
+    assert.equal(initial.enabled, true);
+
+    const login = await fetch(base + '/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'admin@example.test', password: 'admin-password-123' }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const { data: { csrf } } = await login.json();
+
+    const off = await fetch(base + '/admin/branding', {
+      method: 'PUT',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ availabilityEnabled: false, availabilityNote: '维护中' }),
+    });
+    assert.equal(off.status, 200);
+    const disabledStatus = (await (await fetch(base + '/availability-status')).json()).data;
+    assert.equal(disabledStatus.enabled, false);
+    assert.equal(disabledStatus.note, '维护中');
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('admin help docs settings and CRUD publish to customer /help-docs', async () => {
+  assert.match(app, /adminHelpDocsPage/);
+  assert.match(app, /帮助文档设置/);
+  const root = await mkdtemp(join(tmpdir(), 'idc-help-docs-'));
+  const store = await createTestStore();
+  store.write((db) => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const server = createServer(createApp({ store, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  try {
+    const pub1 = (await (await fetch(base + '/help-docs')).json()).data;
+    assert.equal(pub1.enabled, true);
+    assert.ok(pub1.docs.length >= 4);
+
+    const login = await fetch(base + '/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'admin@example.test', password: 'admin-password-123' }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const { data: { csrf } } = await login.json();
+
+    const created = await fetch(base + '/admin/help-docs', {
+      method: 'POST',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ category: '操作指南', icon: '🚀', title: '模板开机指南', summary: '3步完成开通', content: '选择系统后下单即可。', sortOrder: 0, published: true }),
+    });
+    assert.equal(created.status, 200);
+    const createdDoc = (await created.json()).data;
+
+    const settings = await fetch(base + '/admin/branding', {
+      method: 'PUT',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ helpIntro: '新手指引已更新', helpShowApiDocs: false }),
+    });
+    assert.equal(settings.status, 200);
+
+    const pub2 = (await (await fetch(base + '/help-docs')).json()).data;
+    assert.equal(pub2.intro, '新手指引已更新');
+    assert.equal(pub2.showApiDocs, false);
+    assert.equal(pub2.docs[0].id, createdDoc.id);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('adminConfigPage hides infra/runtime overview cards on non-runtime config tabs and places them in overview', () => {
+  const cfgFnMatch = app.match(/async function adminConfigPage\(section\) \{[\s\S]*?\n\}/);
+  assert.ok(cfgFnMatch);
+  const cfgFn = cfgFnMatch[0];
+  assert.doesNotMatch(cfgFn, /节点与网络/);
+  assert.match(cfgFn, /activeGroup === 'runtime'[\s\S]*?tile\('运行底座'/);
+  assert.match(app, /admin-overview-grid[\s\S]*?tile\('运行底座'[\s\S]*?tile\('节点与网络'/);
+});

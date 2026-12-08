@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS state_documents (
+  id BIGINT PRIMARY KEY,
+  payload LONGTEXT NOT NULL,
+  updated_at VARCHAR(40) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -1,0 +1,185 @@
+import { createHash } from 'node:crypto';
+import { buildNodeTransferScript } from './node-transfer-script.mjs';
+import { nodeBackupCredentials, nodeSshCredentials } from './node-management.mjs';
+
+const DEFAULT_TIMEOUT = 30 * 60 * 1000;
+
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
+}
+
+function normalizedFingerprint(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('SHA256:')) return raw.replace(/=+$/, '');
+  return raw.toLowerCase().replace(/^md5:/, '');
+}
+
+function keyFingerprints(key) {
+  const buffer = Buffer.isBuffer(key) ? key : Buffer.from(key || []);
+  const sha = createHash('sha256').update(buffer).digest();
+  return {
+    sha256: 'SHA256:' + sha.toString('base64').replace(/=+$/, ''),
+    md5: createHash('md5').update(buffer).digest('hex').match(/.{2}/g).join(':'),
+  };
+}
+
+function connectOptions(credentials, { timeoutMs = 30000 } = {}) {
+  const config = credentials.config || {};
+  const auth = credentials.auth || {};
+  const expected = normalizedFingerprint(config.hostKeyFingerprint);
+  if (!expected) throw transferError('请先在计算节点设置可信的 SSH 主机指纹', 'SSH_HOST_KEY_REQUIRED');
+  const options = {
+    host: config.host,
+    port: Number(config.port || 22),
+    username: config.username,
+    readyTimeout: timeoutMs,
+    keepaliveInterval: 10000,
+    keepaliveCountMax: 3,
+    tryKeyboard: true,
+    hostVerifier: (key) => {
+      const actual = keyFingerprints(key);
+      return expected === actual.sha256 || expected === actual.md5;
+    },
+  };
+  if (config.authType === 'key') {
+    if (!auth.privateKey) throw Object.assign(new Error('SSH 私钥未配置'), { code: 'SSH_KEY_MISSING' });
+    options.privateKey = auth.privateKey;
+    if (auth.passphrase) options.passphrase = auth.passphrase;
+  } else {
+    if (!auth.password) throw Object.assign(new Error('SSH 密码未配置'), { code: 'SSH_PASSWORD_MISSING' });
+    options.password = auth.password;
+  }
+  return { options, expected };
+}
+
+function transferError(message, code = 'SSH_ERROR', details = {}) {
+  return Object.assign(new Error(message), { code, ...details });
+}
+
+export function runSshCommand(credentials, command, options = {}) {
+  return runSshCommandWithInput(credentials, command, options.input || '', options);
+}
+async function runSshCommandWithInput(credentials, command, input, options = {}) {
+  const prepared = connectOptions(credentials, { timeoutMs: Math.min(options.timeoutMs || DEFAULT_TIMEOUT, 30000) });
+  const { default: { Client } } = await import('ssh2');
+  return new Promise((resolve, reject) => {
+      const connection = new Client();
+      let settled = false;
+      let stdout = '';
+      let stderr = '';
+      let buffer = '';
+      let lastError = null;
+      let deadline = null;
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        if (deadline) clearTimeout(deadline);
+        try { if (error && options.deadlineMs) connection.destroy(); else connection.end(); } catch { /* already closed */ }
+        if (error) reject(error); else resolve(result);
+      };
+      deadline = options.deadlineMs ? setTimeout(() => finish(transferError('SSH 命令超时', 'SSH_COMMAND_TIMEOUT')), options.deadlineMs) : null;
+      connection.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finishPrompt) => finishPrompt(prompts.map(() => credentials.auth?.password || '')));
+      connection.on('ready', () => {
+        connection.exec(command, { env: { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } }, (error, stream) => {
+          if (error) return finish(transferError(error.message, 'SSH_EXEC_FAILED'));
+          stream.on('data', (chunk) => {
+            const text = chunk.toString('utf8');
+            stdout += text;
+            buffer += text;
+            let newline;
+            while ((newline = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, newline).replace(/\r$/, '');
+              buffer = buffer.slice(newline + 1);
+              if (!line) continue;
+              try {
+                const event = JSON.parse(line);
+                if (event?.type === 'error') lastError = event;
+                options.onLine?.(event, line);
+              } catch { /* diagnostics */ }
+            }
+          });
+          stream.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+          stream.on('close', (code) => {
+            if (buffer.trim()) {
+              try {
+                const event = JSON.parse(buffer.trim());
+                if (event?.type === 'error') lastError = event;
+                options.onLine?.(event, buffer.trim());
+              } catch { /* ignore */ }
+            }
+            if (code !== 0 || lastError) finish(transferError(lastError?.message || stderr.trim() || `SSH 命令失败（退出码 ${code}）`, lastError?.code || 'SSH_COMMAND_FAILED', { state: lastError?.state || null, stdout, stderr, exitCode: code }));
+            else finish(null, { stdout, stderr, exitCode: code });
+          });
+          stream.end(input);
+        });
+      });
+      connection.on('error', (error) => finish(transferError(error.message || 'SSH 连接失败', error.code || 'SSH_CONNECT_FAILED')));
+      connection.on('close', () => { if (!settled) finish(transferError('SSH 连接已关闭', 'SSH_CLOSED')); });
+      try { connection.connect(prepared.options); } catch (error) { finish(error); }
+  });
+}
+
+export async function testSshConnection(node, vault, { timeoutMs = 30000 } = {}) {
+  const credentials = nodeSshCredentials(node, vault);
+  const result = await runSshCommand(credentials, "printf 'IDC_SSH_OK\\n'; command -v python3 >/dev/null && printf 'PYTHON_OK\\n'; command -v pvesm >/dev/null && printf 'PVESM_OK\\n'; uname -s", { timeoutMs });
+  return { ok: result.stdout.includes('IDC_SSH_OK'), host: credentials.config.host, port: credentials.config.port, username: credentials.config.username, python: result.stdout.includes('PYTHON_OK'), pvesm: result.stdout.includes('PVESM_OK'), platform: result.stdout.trim().split(/\r?\n/).pop() || '' };
+}
+
+export async function resolveStorageVolumePath(node, vault, storage, volid, { timeoutMs = 60000 } = {}) {
+  const safeStorage = String(storage || '').trim();
+  const safeVolume = String(volid || '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(safeStorage)) throw transferError('存储 ID 不合法', 'STORAGE_INVALID');
+  if (!safeVolume || safeVolume.length > 500 || /[\r\n\0]/.test(safeVolume)) throw transferError('存储卷 ID 不合法', 'VOLUME_INVALID');
+  const target = safeVolume.includes(':') ? safeVolume : `${safeStorage}:${safeVolume}`;
+  const credentials = nodeSshCredentials(node, vault);
+  const result = await runSshCommand(credentials, `pvesm path ${shellQuote(target)}`, { timeoutMs });
+  const path = result.stdout.trim().split(/\r?\n/).pop() || '';
+  if (!path || !path.startsWith('/')) throw transferError('pvesm 未返回可访问路径', 'PVESM_PATH_INVALID');
+  return path;
+}
+
+export async function removeNodeFile(node, vault, targetPath, { timeoutMs = 60000 } = {}) {
+  const path = String(targetPath || '').trim();
+  if (!path.startsWith('/') || /[\r\n\0]/.test(path)) throw transferError('节点文件路径不合法', 'NODE_PATH_INVALID');
+  const credentials = nodeSshCredentials(node, vault);
+  return runSshCommand(credentials, `rm -f -- ${shellQuote(path)}`, { timeoutMs });
+}
+export async function runNodeTransfer(node, vault, payload, { timeoutMs = DEFAULT_TIMEOUT, onEvent = null } = {}) {
+  const credentials = nodeSshCredentials(node, vault);
+  const script = buildNodeTransferScript();
+  const encoded = Buffer.from(script, 'utf8').toString('base64');
+  const command = `python3 -u -c ${shellQuote(`import base64;exec(base64.b64decode('${encoded}'))`)}`;
+  const result = await runSshCommandWithInput(credentials, command, JSON.stringify(payload), { timeoutMs, onLine: onEvent });
+  let final = null;
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line);
+      if (event.type === 'result') final = event.result;
+    } catch { /* ignore diagnostics */ }
+  }
+  if (!final) throw transferError('节点传输未返回结果', 'TRANSFER_RESULT_MISSING');
+  return final;
+}
+
+export function createNodeTransfer(node, vault, { onEvent = null, timeoutMs = DEFAULT_TIMEOUT } = {}) {
+  const { config, auth } = nodeBackupCredentials(node, vault);
+  const protocol = config.cloudProtocol;
+  if (!['s3', 'webdav', 'sftp', 'ftp'].includes(protocol)) throw transferError('当前节点未配置通用云存储协议', 'BACKUP_PROTOCOL_INVALID');
+  const request = (op, values = {}) => runNodeTransfer(node, vault, {
+    op, protocol, config: config.cloudConfig || {}, auth, chunkSizeMB: config.chunkSizeMB || 16, ...values,
+  }, { timeoutMs, onEvent });
+  return {
+    protocol,
+    config,
+    test: () => request('test', { target: '/' }),
+    upload: ({ source, target, state = {} }) => request('upload', { source, target, state }),
+    download: ({ source, target, state = {} }) => request('download', { source, target, state }),
+    remove: ({ target, state = {} }) => request('remove', { target, state }),
+    stat: ({ source }) => request('stat', { source }),
+  };
+}
+
+
+

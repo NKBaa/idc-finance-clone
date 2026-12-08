@@ -1,0 +1,40 @@
+:root { color-scheme: dark; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #0b1020; color: #e6edf7; overflow: hidden; }
+.console-shell { height: 100%; display: flex; flex-direction: column; }
+.console-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px; background: #11182c; border-bottom: 1px solid #25304b; flex-wrap: wrap; }
+.console-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.console-brand strong { font-size: 14px; white-space: nowrap; }
+.console-status { color: #93a4c3; font-size: 12px; white-space: nowrap; }
+.console-status.is-ok { color: #4ade80; }
+.console-status.is-err { color: #f87171; }
+.console-meta { font-size: 11px; color: #7e91b4; padding: 2px 7px; border: 1px solid #25304b; border-radius: 999px; font-variant-numeric: tabular-nums; }
+.console-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-group { display: flex; align-items: center; gap: 6px; }
+.tool-btn { height: 30px; padding: 0 10px; border-radius: 6px; border: 1px solid #2c3a5b; background: #18223d; color: #dbe5f6; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.tool-btn:hover { background: #213055; border-color: #3b4f7d; }
+.tool-btn.is-active, .tool-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+.tool-btn.primary:hover { background: #1d4ed8; }
+.tool-select-wrap { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; border-radius: 6px; border: 1px solid #2c3a5b; background: #18223d; font-size: 12px; color: #9fb0cf; }
+.tool-select-wrap select { background: transparent; color: #e6edf7; border: 0; outline: 0; font-size: 12px; cursor: pointer; }
+.tool-select-wrap option { background: #11182c; color: #e6edf7; }
+.console-drawer { padding: 10px 14px; background: #0f1629; border-bottom: 1px solid #25304b; display: grid; gap: 8px; }
+.console-drawer[hidden] { display: none; }
+.drawer-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.drawer-head strong { font-size: 13px; }
+.drawer-tip { font-size: 12px; color: #93a4c3; }
+#clip-text { width: 100%; resize: vertical; min-height: 64px; max-height: 200px; padding: 8px 10px; border-radius: 6px; border: 1px solid #2c3a5b; background: #080d1a; color: #e6edf7; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.drawer-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.key-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.sticky-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid #1d2742; }
+.screen { flex: 1; min-height: 0; background: #000; position: relative; overflow: auto; }
+.screen.is-1to1 > div { overflow: auto !important; }
+
+select option, select optgroup { background-color: #11182c; color: #e6edf7; }
+@supports (appearance: base-select) {
+  .tool-select-wrap select, .tool-select-wrap ::picker(select) { appearance: base-select; }
+  .tool-select-wrap ::picker(select) { margin-top: 4px; padding: 4px; border: 1px solid #2c3a5b; border-radius: 8px; background: #11182c; color: #e6edf7; box-shadow: 0 12px 28px rgba(0,0,0,.55); font-size: 12px; }
+  .tool-select-wrap select option { padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  .tool-select-wrap select option:hover { background: #1e293b; color: #fff; }
+  .tool-select-wrap select option:checked { background: #2563eb; color: #fff; }
+}

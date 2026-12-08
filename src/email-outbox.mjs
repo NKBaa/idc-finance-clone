@@ -1,0 +1,142 @@
+import { createHash } from 'node:crypto';
+import { addRow, now } from './store.mjs';
+import { mailbox } from './email.mjs';
+
+const titles = {
+  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试'
+};
+
+function userRecipient(user) {
+  const email = mailbox(user?.email);
+  return email && user.emailVerifiedAt && user.emailNotifications !== false ? email : '';
+}
+
+const eventDigest = key => createHash('sha256').update(key).digest('hex');
+
+export function rememberCleanedEmail(db, row) {
+  // Keep event deduplication intact when old delivery details are removed.
+  if (row.type === 'smtp_test' || !row.eventKey) return;
+  db.emailDeliveryKeys ||= {};
+  db.emailDeliveryKeys[eventDigest(row.eventKey)] = true;
+}
+
+export function enqueueEmail(db, email, { type, eventId, userId, orderId, ticketId, transactionId, operatorCopy = false, testRecipient }) {
+  if (!email.enabled) return;
+  const targets = new Map();
+  const owner = db.users.find(user => user.id === userId);
+  const address = userRecipient(owner);
+  if (address) targets.set(address, { recipientSource: 'account', recipientUserId: userId });
+  if (operatorCopy) {
+    for (const user of db.users) {
+      const adminAddress = user.role === 'admin' && userRecipient(user);
+      if (adminAddress && !targets.has(adminAddress)) targets.set(adminAddress, { recipientSource: 'admin', recipientUserId: user.id });
+    }
+    for (const address of email.operatorAddresses ?? []) if (address) targets.set(address, { recipientSource: 'operator' });
+  }
+  if (testRecipient) targets.set(testRecipient.address, testRecipient.adminId
+    ? { recipientSource: 'test-admin', recipientUserId: testRecipient.adminId }
+    : { recipientSource: 'operator' });
+  let first;
+  for (const [to, target] of targets) {
+    const eventKey = `${type}:${eventId}:${to}`;
+    if (db.emailDeliveryKeys?.[eventDigest(eventKey)]) continue;
+    const existing = db.emailOutbox.find(row => row.eventKey === eventKey);
+    const row = existing ?? addRow(db, 'emailOutbox', {
+      eventKey, type, to, ...target, ...(userId && { userId }), ...(orderId && { orderId }), ...(ticketId && { ticketId }),
+      ...(transactionId && { transactionId }), status: 'queued', attempts: 0, updatedAt: now(), sentAt: null, errorCode: null
+    });
+    first ??= row;
+  }
+  return first;
+}
+
+export function emailSummary(row) {
+  const { eventKey, recipientSource, recipientUserId, ...result } = row;
+  return result;
+}
+
+function skipReason(db, service, row) {
+  if (row.recipientSource === 'account' || row.recipientSource === 'admin') {
+    const user = db.users.find(user => user.id === row.recipientUserId);
+    if (userRecipient(user) !== row.to || (row.recipientSource === 'admin' && user?.role !== 'admin')) return 'RECIPIENT_CHANGED';
+  }
+  if (row.recipientSource === 'operator' && !service.operatorAddresses?.includes(row.to)) return 'RECIPIENT_CHANGED';
+  if (row.recipientSource === 'test-admin') {
+    const admin = db.users.find(user => user.id === row.recipientUserId);
+    if (admin?.role !== 'admin' || !admin.emailVerifiedAt || mailbox(admin.email) !== row.to) return 'RECIPIENT_CHANGED';
+  }
+  if (row.type === 'deployment_failed' && !db.orders.some(order => order.id === row.orderId && order.status === 'pending' && order.deploymentFailedAt)) return 'ORDER_RESOLVED';
+  if (row.type === 'instance_opened' && !db.instances.some(instance => instance.orderId === row.orderId && instance.userId === row.userId)) return 'ORDER_RESOLVED';
+  return null;
+}
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+}
+
+function messageFor(db, row) {
+  const title = titles[row.type];
+  const lines = {
+    ticket_reply: `工单 #${row.ticketId} 收到管理员回复。请打开控制台的工单详情查看。`,
+    instance_opened: `订单 #${row.orderId} 的实例已登记开通。请打开控制台的订单或服务列表查看。`,
+    deployment_failed: `订单 #${row.orderId} 的部署失败。请登录控制台查看订单的当前处理状态。`,
+    smtp_test: 'SMTP 测试邮件。收到此邮件表示邮件服务已接收测试通知。'
+  };
+  let body = lines[row.type];
+  if (row.type === 'recharge_credited') {
+    const transaction = db.transactions.find(transaction => transaction.id === row.transactionId);
+    if (!transaction) return null;
+    const amount = `${Math.trunc(transaction.amount / 100)}.${String(transaction.amount % 100).padStart(2, '0')}`;
+    body = `人民币 ${amount} 元已记入钱包。钱包流水 #${row.transactionId}${row.orderId ? `，充值订单 #${row.orderId}` : ''}。`;
+  }
+  const html = `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,'Microsoft YaHei',sans-serif;color:#1f2937"><div style="max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden"><div style="padding:20px 24px;background:#111827;color:#fff;font-weight:700">IDC 控制台</div><div style="padding:24px"><h2 style="margin:0 0 12px;font-size:20px">${escapeHtml(title)}</h2><p style="line-height:1.7;margin:0 0 18px">${escapeHtml(body)}</p><p style="line-height:1.7;color:#6b7280;font-size:13px;margin:0">此邮件由系统自动发送，请勿直接回复。如非本人操作，请登录控制台检查账户。</p></div></div></body></html>`;
+  return { to: row.to, subject: `IDC 控制台 · ${title}`, text: body, html };
+}
+
+function failureCode(error) {
+  const response = Number(error?.responseCode);
+  if (response >= 400 && response < 600) return 'SMTP_REJECTED';
+  if (['EAUTH', 'ECONNECTION', 'EDNS', 'ESOCKET'].includes(error?.code) && (!error.command || ['CONN','EHLO','STARTTLS','AUTH','API'].includes(error.command))) return 'SMTP_CONNECTION_FAILED';
+  return 'SMTP_DELIVERY_UNKNOWN';
+}
+
+export function createEmailWorker(store, service) {
+  let running = false;
+  function update(id, fields) {
+    store.write(db => Object.assign(db.emailOutbox.find(row => row.id === id), fields, { updatedAt: now() }));
+  }
+  function recover() {
+    if (running || !store.read().emailOutbox.some(row => row.status === 'sending')) return;
+    store.write(db => {
+      for (const row of db.emailOutbox) if (row.status === 'sending') {
+        Object.assign(row, { status: 'uncertain', errorCode: 'SMTP_DELIVERY_UNKNOWN', updatedAt: now() });
+      }
+    });
+  }
+  async function drain() {
+    if (!service.configured || running) return;
+    running = true;
+    try {
+      for (let count = 0; count < 20; count++) {
+        const db = store.read();
+        const row = db.emailOutbox.findLast(row => row.status === 'queued');
+        if (!row) break;
+        const reason = skipReason(db, service, row);
+        const message = reason ? null : messageFor(db, row);
+        if (!message) {
+          update(row.id, { status: 'skipped', errorCode: reason || 'EVENT_MISSING' });
+          continue;
+        }
+        update(row.id, { status: 'sending', attempts: row.attempts + 1, errorCode: null });
+        await store.persist?.();
+        let errorCode = null;
+        try { await service.send(message); }
+        catch (error) { errorCode = failureCode(error); }
+        const status = errorCode === 'SMTP_DELIVERY_UNKNOWN' ? 'uncertain' : errorCode ? 'failed' : 'sent';
+        update(row.id, { status, errorCode, sentAt: errorCode ? null : now() });
+        await store.persist?.();
+      }
+    } finally { running = false; }
+  }
+  return { recover, drain };
+}

@@ -1,0 +1,1 @@
+ALTER TABLE instances MODIFY COLUMN product_id BIGINT NULL;

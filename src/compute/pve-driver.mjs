@@ -1,0 +1,824 @@
+import { PveClient, PveError } from './pve-client.mjs';
+import { guestFamily, guestUsername } from '../windows-release-templates.mjs';
+import { matchesVmIdentity, vmIdentityDescription } from '../instance-guard.mjs';
+import { normalizeVmPreferences } from '../vm-preferences.mjs';
+import { diskIoConfigMatches, matchesPveDiskIo, pveDataDisks, pveDiskIoOptions, pveDiskParts, replacePveDiskIo } from '../disk-io.mjs';
+
+const supportsIoThread = (diskKey, scsihw) => /^virtio\d+$/.test(diskKey) || (/^scsi\d+$/.test(diskKey) && scsihw === 'virtio-scsi-single');
+const supportsSsdEmulation = diskKey => /^(scsi|sata|ide)\d+$/.test(diskKey);
+const deviceType = (value, key) => {
+  const [first, ...rest] = String(value || '').split(',');
+  if (first && !first.includes('=')) return first;
+  return [first, ...rest].find(item => item.startsWith(key + '='))?.slice(key.length + 1) || '';
+};
+const isSerialDisplay = value => /^serial[0-3]$/.test(deviceType(value, 'type'));
+const hasGraphicalDisplay = value => !isSerialDisplay(value) && deviceType(value, 'type') !== 'none';
+const hardwareOverride = value => ['auto', 'inherit', undefined, null, ''].includes(value) ? undefined : value;
+const diskTopology = row => JSON.stringify(pveDataDisks(row).map(([slot, value]) => [slot, pveDiskParts(value).volume]).sort());
+function diskIoState(desired, active, limits) {
+  const disks = pveDataDisks(desired).map(([slot]) => slot);
+  const status = !limits ? 'unmanaged' : !diskIoConfigMatches(desired, limits) || !active ? 'unconfirmed'
+    : diskTopology(desired) === diskTopology(active) && diskIoConfigMatches(active, limits) ? 'applied' : 'pending';
+  return { status, disks };
+}
+
+function startupOverride(prefs, existing) {
+  const overrides = { order: prefs.startupOrder, up: prefs.startupUpDelay, down: prefs.startupDownDelay };
+  if (Object.values(overrides).every(value => value == null)) return undefined;
+  const inherited = {};
+  for (const option of String(existing || '').split(',')) {
+    const match = /^(?:(order|up|down)=)?(\d+)$/.exec(option.trim());
+    if (match) inherited[match[1] || 'order'] = match[2];
+  }
+  return Object.entries(overrides).map(([key, value]) => [key, value ?? inherited[key]])
+    .filter(([, value]) => value != null).map(([key, value]) => `${key}=${value}`).join(',');
+}
+
+function asInt(value, fallback, min, max) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number) || number < min || number > max) return fallback;
+  return number;
+}
+
+function encodeSshKeys(value) {
+  if (!value) return '';
+  const text = Array.isArray(value) ? value.join('\n') : String(value);
+  return encodeURIComponent(text).replace(/%0A/g, '%0A');
+}
+
+function net0({ bridge, vlanTag, rate, model = 'virtio', mac, queues, firewall = true }) {
+  const parts = [model];
+  if (mac) parts.push(`macaddr=${mac}`);
+  if (bridge) parts.push(`bridge=${bridge}`);
+  if (vlanTag) parts.push(`tag=${Number(vlanTag)}`);
+  if (firewall) parts.push('firewall=1');
+  if (queues > 1 && model === 'virtio') parts.push(`queues=${queues}`);
+  // PVE netX rate 参数单位为 MB/s（1 MB/s = 8 Mbps）
+  if (rate && Number(rate) > 0) {
+    const rateMBs = Number((Number(rate) / 8).toFixed(2));
+    if (rateMBs > 0) parts.push(`rate=${rateMBs}`);
+  }
+  return parts.join(',');
+}
+
+export function extractPveVmSpecs(config = {}, summary = {}) {
+  const cpus = Math.max(1, Number(config.cores || summary.cpus || 1)) * Math.max(1, Number(config.sockets || 1));
+  const memoryGB = Math.max(1, Math.round((Number(config.memory || 0) * 1024 ** 2 || Number(summary.maxmem || 0)) / 1024 ** 3));
+
+  const diskKeys = Object.keys(config).filter((k) => /^(scsi|virtio|sata|ide)\d+$/.test(k) && !String(config[k]).includes('media=cdrom') && !String(config[k]).includes(':cloudinit'));
+  let diskGB = 0;
+  let dataDiskGB = 0;
+  diskKeys.sort();
+  diskKeys.forEach((k, idx) => {
+    const m = String(config[k] || '').match(/(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)/i);
+    if (!m) return;
+    const exp = ['', 'K', 'M', 'G', 'T'].indexOf(m[2].toUpperCase()) - 3;
+    const gb = Math.max(1, Math.round(Number(m[1]) * 1024 ** exp));
+    if (idx === 0) diskGB = gb;
+    else dataDiskGB += gb;
+  });
+  if (!diskGB && summary.maxdisk) diskGB = Math.max(1, Math.round(Number(summary.maxdisk) / 1024 ** 3));
+
+  // Parse net0 / net1: bridge, tag, rate (MB/s -> Mbps = rate * 8)
+  const net0Str = String(config.net0 || '');
+  const net1Str = String(config.net1 || '');
+  const bridgeMatch = net0Str.match(/(?:^|,)bridge=([^,]+)/);
+  const tagMatch = net0Str.match(/(?:^|,)tag=(\d+)/);
+  const rateMatch = net0Str.match(/(?:^|,)rate=(\d+(?:\.\d+)?)/) || net1Str.match(/(?:^|,)rate=(\d+(?:\.\d+)?)/);
+  const bridge = bridgeMatch ? bridgeMatch[1] : '';
+  const vlanTag = tagMatch ? Number(tagMatch[1]) : null;
+  const bandwidthMbps = rateMatch ? Math.max(1, Math.round(Number(rateMatch[1]) * 8)) : null;
+
+  // Parse ipconfig0 / ipconfig1
+  const ip0 = String(config.ipconfig0 || '');
+  const ip1 = String(config.ipconfig1 || '');
+  const v4Match = ip0.match(/(?:^|,)ip=([0-9.]+)\/(\d+)/);
+  const gw4Match = ip0.match(/(?:^|,)gw=([0-9.]+)/);
+  const v6Match = (ip0 + ',' + ip1).match(/(?:^|,)ip6=([0-9a-fA-F:]+)\/(\d+)/);
+  const gw6Match = (ip0 + ',' + ip1).match(/(?:^|,)gw6=([0-9a-fA-F:]+)/);
+
+  const bridge1Match = net1Str.match(/(?:^|,)bridge=([^,]+)/);
+
+  return {
+    name: String(config.name || summary.name || ''),
+    cpus,
+    memoryGB,
+    diskGB: diskGB || 10,
+    dataDiskGB,
+    bandwidthMbps,
+    bridge,
+    bridge1: bridge1Match ? bridge1Match[1] : '',
+    vlanTag,
+    ip: v4Match ? v4Match[1] : '',
+    prefix: v4Match ? Number(v4Match[2]) : 24,
+    gateway: gw4Match ? gw4Match[1] : '',
+    ipv6: v6Match ? v6Match[1] : '',
+    ipv6Prefix: v6Match ? Number(v6Match[2]) : 64,
+    ipv6Gateway: gw6Match ? gw6Match[1] : '',
+    cloudUser: guestFamily(config) === 'windows' ? 'Administrator' : String(config.ciuser || 'root'),
+    ostype: String(config.ostype || ''),
+  };
+}
+
+export class PveDriver {
+  constructor(options = {}) {
+    this.nodeId = options.nodeId || options.id || 'pve';
+    this.nodeName = options.nodeName || options.pveNodeName || 'pve';
+    this.storage = options.storage || 'local-lvm';
+    this.bridge = options.defaultBridge || options.bridge || 'vmbr0';
+    this.vmPreferences = options.vmPreferences && typeof options.vmPreferences === 'object' ? { ...options.vmPreferences } : {};
+    this.client = options.client instanceof PveClient ? options.client : new PveClient(options);
+  }
+
+  static capabilities = Object.freeze({
+    provision: true,
+    power: true,
+    console: true,
+    snapshot: true,
+    firewall: true,
+    resetPassword: true,
+    resizeDisk: true,
+    rescue: true,
+    reinstall: false,
+    metrics: true,
+    traffic: true,
+    backup: true,
+    snapshotManage: true,
+  });
+
+  safeInfo() {
+    return { nodeId: this.nodeId, nodeName: this.nodeName, storage: this.storage, bridge: this.bridge, ...this.client.safeInfo() };
+  }
+
+  async testConnection() {
+    const nodes = await this.client.nodes();
+    if (!Array.isArray(nodes)) throw new PveError('节点列表响应无效', { status: 502, code: 'PVE_NODE_LIST_INVALID' });
+    const found = nodes.find(node => node.node === this.nodeName);
+    if (!found) return { ok: false, code: 'PVE_NODE_NOT_FOUND', message: '接口可连接，但未找到指定节点', node: null, nodeCount: nodes.length };
+    if (found.status && found.status !== 'online') {
+      return { ok: false, code: 'PVE_NODE_OFFLINE', message: '接口可连接，但指定节点当前不在线', node: found, nodeCount: nodes.length };
+    }
+    return { ok: true, node: found, nodeCount: nodes.length, ...this.safeInfo() };
+  }
+
+  async discover() {
+    const [status, networks, storage] = await Promise.all([
+      this.client.nodeStatus(this.nodeName), this.client.nodeNetwork(this.nodeName), this.client.storage(this.nodeName),
+    ]);
+    return {
+      node: this.nodeName, status,
+      networks: (Array.isArray(networks) ? networks : []).map((row) => ({
+        iface: row.iface,
+        type: row.type,
+        active: Boolean(row.active),
+        address: row.address || '',
+        cidr: row.cidr || '',
+        gateway: row.gateway || '',
+        bridge: row.bridge || '',
+        bridgePorts: row.bridge_ports || '',
+        comments: String(row.comments || '').trim(),
+        vlanAware: Boolean(row['vlan-aware']),
+      })),
+      storage: (Array.isArray(storage) ? storage : []).map((row) => ({
+        storage: row.storage,
+        type: row.type,
+        content: row.content || '',
+        active: Boolean(row.active),
+        total: Number(row.total || 0),
+        used: Number(row.used || 0),
+        avail: Number(row.avail || 0),
+      })),
+    };
+  }
+
+  async listVms() {
+    const vms = await this.client.qemu(this.nodeName);
+    return vms.map((vm) => ({
+      node: this.nodeName,
+      vmid: String(vm.vmid),
+      name: vm.name || `VM ${vm.vmid}`,
+      status: vm.status || 'unknown',
+      cpus: Number(vm.cpus || 0),
+      maxmem: Number(vm.maxmem || 0),
+      maxdisk: Number(vm.maxdisk || 0),
+      template: [true, 1, '1'].includes(vm.template),
+      uptime: Number(vm.uptime || 0),
+    }));
+  }
+
+  async nextVmId() {
+    return String(await this.client.nextVmId());
+  }
+
+  #prefs(options = {}) {
+    return normalizeVmPreferences({ ...this.vmPreferences, ...options.vmPreferences }, undefined, { partial: true });
+  }
+
+  #diskOpts(prefs, { diskKey = 'scsi0', scsihw, isDataDisk = false }) {
+    const parts = [];
+    if (prefs.discard !== false) parts.push('discard=on');
+    if (supportsSsdEmulation(diskKey) && (isDataDisk ? prefs.ssd === true : prefs.ssd !== false)) parts.push('ssd=1');
+    if (supportsIoThread(diskKey, scsihw) && (isDataDisk ? prefs.iothread === true : prefs.iothread !== false)) parts.push('iothread=1');
+    if (prefs.cache && prefs.cache !== 'none') parts.push(`cache=${prefs.cache}`);
+    if (prefs.diskAio && !['inherit', 'auto'].includes(prefs.diskAio)) parts.push(`aio=${prefs.diskAio}`);
+    if (prefs.backupOnCreate === false) parts.push('backup=0');
+    return parts.join(',');
+  }
+
+  #applyDiskPrefs(existingVal, prefs, diskKey, scsihw) {
+    const raw = String(existingVal || '');
+    if (!raw || raw.includes('media=cdrom') || raw.includes(':cloudinit')) return raw;
+    const segments = raw.split(',').filter(Boolean);
+    const base = segments[0];
+    const attrs = new Map();
+    for (const seg of segments.slice(1)) {
+      const idx = seg.indexOf('=');
+      if (idx > 0) attrs.set(seg.slice(0, idx), seg.slice(idx + 1));
+    }
+    if (prefs.discard === false) attrs.delete('discard'); else attrs.set('discard', 'on');
+    if (!supportsSsdEmulation(diskKey) || prefs.ssd === false) attrs.delete('ssd'); else attrs.set('ssd', '1');
+    if (!supportsIoThread(diskKey, scsihw) || prefs.iothread === false) attrs.delete('iothread'); else attrs.set('iothread', '1');
+    if (prefs.cache && prefs.cache !== 'none') attrs.set('cache', prefs.cache);
+    else if (prefs.cache === 'none') attrs.delete('cache');
+    if (prefs.diskAio === 'auto') attrs.delete('aio');
+    else if (prefs.diskAio && prefs.diskAio !== 'inherit') attrs.set('aio', prefs.diskAio);
+    if (attrs.get('aio') === 'native' && ![undefined, 'none', 'directsync'].includes(attrs.get('cache'))) attrs.delete('aio');
+    if (prefs.backupOnCreate === false) attrs.set('backup', '0');
+    else attrs.delete('backup');
+    return [base, ...Array.from(attrs.entries()).map(([k, v]) => `${k}=${v}`)].join(',');
+  }
+
+  async create(options = {}) {
+    const vmid = String(options.vmid || await this.nextVmId());
+    const name = String(options.name || `idc-${vmid}`).slice(0, 63);
+    const description = options.vmIdentity ? vmIdentityDescription(options.vmIdentity) : undefined;
+    const cores = asInt(options.cores, 1, 1, 128);
+    const memory = asInt(options.memoryMB, 1024, 256, 1048576);
+    const diskGB = asInt(options.diskGB, 10, 1, 4096);
+    const storage = options.storage || this.storage;
+    const bridge = options.bridge || this.bridge;
+    const prefs = this.#prefs(options);
+    const templateConfig = options.templateVmid && options.guestOsFamily === 'windows'
+      ? await this.client.vmConfig(this.nodeName, options.templateVmid) : null;
+    if (templateConfig && (guestFamily(templateConfig) !== 'windows' || templateConfig.citype !== 'configdrive2')) {
+      throw new PveError('Windows 模板必须使用 ConfigDrive2', { status: 409, code: 'PVE_WINDOWS_TEMPLATE_INVALID' });
+    }
+    const netModel = (templateConfig?.net0 ? templateConfig.net0.split('=')[0] : prefs.netModel) || 'virtio';
+    const queues = prefs.netQueues === 0 ? Math.min(cores, 8) : Math.min(prefs.netQueues ?? 1, cores);
+    const network = net0({ bridge, vlanTag: options.vlanTag, rate: options.bandwidthMbps, model: netModel, mac: options.mac, queues });
+    const network1 = options.bridge1 ? net0({ bridge: options.bridge1, vlanTag: options.vlanTag1, rate: options.bandwidthMbps, model: netModel, mac: options.mac1, queues }) : undefined;
+    if (options.templateVmid) {
+      const task = await this.client.cloneVm(this.nodeName, options.templateVmid, {
+        vmid, name, full: options.full !== false, storage, target: this.nodeName, description,
+      });
+      // Full clones materialize every disk and can take far longer than a standard PVE action.
+      await this.client.waitForTask(this.nodeName, task, options.full === false ? undefined : { timeoutMs: 21600000, intervalMs: 3000 });
+      const dataDiskSlot = await this.#configure(vmid, { ...options, cores, memoryMB: memory, network, network1, diskGB, storage, prefs });
+      return { vmid, name, status: 'stopped', source: 'template', dataDiskSlot };
+    }
+    if (!options.importFrom) throw new PveError('创建 PVE 虚拟机需要 templateVmid 或 importFrom', { status: 400, code: 'PVE_CREATE_SOURCE_REQUIRED' });
+    const bios = hardwareOverride(prefs.bios) || (prefs.bios === 'auto' ? 'ovmf' : undefined);
+    const machine = hardwareOverride(prefs.machine) || (prefs.machine === 'auto' ? 'q35' : undefined);
+    const cpuType = hardwareOverride(prefs.cpuType);
+    const scsihw = hardwareOverride(prefs.scsihw) || 'virtio-scsi-single';
+    const vga = hardwareOverride(prefs.vga) || (prefs.vga === 'auto' ? 'std' : 'serial0');
+    const diskAttr = [this.#diskOpts(prefs, { scsihw }), ...pveDiskIoOptions(options.diskIoLimits)].filter(Boolean).join(',');
+    const ostype = options.ostype || (prefs.osType && prefs.osType !== 'inherit' ? prefs.osType : 'l26');
+    const createBody = {
+      vmid, name, cores, memory, ostype, scsihw, description,
+      scsi0: `${storage}:0,import-from=${options.importFrom}${diskAttr ? ',' + diskAttr : ''}`,
+      ide2: `${storage}:cloudinit`,
+      boot: 'order=scsi0',
+      agent: 'enabled=1,fstrim_cloned_disks=1',
+      net0: network,
+      serial0: 'socket',
+      vga,
+      onboot: prefs.onboot ? 1 : 0,
+      ...(machine ? { machine } : {}),
+      ...(bios ? { bios } : {}),
+      ...(cpuType ? { cpu: cpuType } : {}),
+      ...(prefs.balloon === false ? { balloon: 0 } : {}),
+      ...(prefs.numa ? { numa: 1 } : {}),
+      ...(prefs.kvm === false ? { kvm: 0 } : {}),
+      ...(prefs.tablet === false || !hasGraphicalDisplay(vga) ? { tablet: 0 } : {}),
+      ...(bios === 'ovmf' ? { efidisk0: `${storage}:1,efitype=4m,pre-enrolled-keys=${prefs.secureBoot ? 1 : 0}` } : {}),
+      ...(prefs.tpm ? { tpmstate0: `${storage}:1,version=v2.0` } : {}),
+      cicustom: options.cloudInitCustom || undefined,
+    };
+    const createTask = await this.client.request(`/nodes/${encodeURIComponent(this.nodeName)}/qemu`, { method: 'POST', body: createBody });
+    if (typeof createTask === 'string' && createTask.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, createTask);
+    const dataDiskSlot = await this.#configure(vmid, { ...options, cores, memoryMB: memory, network, network1, diskGB, storage, prefs });
+    return { vmid, name, status: 'stopped', source: 'import', dataDiskSlot };
+  }
+
+  #primaryDisk(config = {}) {
+    const order = String(config.boot || '').match(/(?:^|,)order=([^,]+)/)?.[1].split(';') || [];
+    const candidates = [...order, config.bootdisk, 'scsi0', 'virtio0', 'sata0', 'ide0', ...Object.keys(config).filter((k) => /^(scsi|virtio|sata|ide)\d+$/.test(k))].filter(Boolean);
+    for (const key of candidates) {
+      if (!/^(scsi|virtio|sata|ide)\d+$/.test(key)) continue;
+      const val = String(config[key] || '');
+      if (val && !val.includes('media=cdrom') && !val.includes(':cloudinit')) return { key, value: val };
+    }
+    return { key: 'scsi0', value: '' };
+  }
+
+  async #configure(vmid, options) {
+    let prefs = options.prefs || this.#prefs(options);
+    const config = await this.client.vmConfig(this.nodeName, vmid);
+    const windows = guestFamily(config, options.guestOsFamily === 'windows' ? 'win11' : undefined) === 'windows';
+    if (options.guestOsFamily === 'windows' && !windows) throw new PveError('克隆虚拟机的系统类型与 Windows 模板不符', { status: 409, code: 'PVE_WINDOWS_TEMPLATE_INVALID' });
+    if (windows) {
+      // Windows drivers, UEFI variables and TPM belong to the original template.
+      // Keep node policy for onboot and I/O limits, but inherit the guest hardware.
+      if (!options.templateVmid || !config.ostype || config.citype !== 'configdrive2') throw new PveError('Windows 模板必须使用 ConfigDrive2', { status: 409, code: 'PVE_WINDOWS_TEMPLATE_INVALID' });
+      prefs = { onboot: prefs.onboot };
+    }
+    if (options.vmIdentity && !matchesVmIdentity(config, options.vmIdentity)) {
+      throw new PveError('创建后无法核对虚拟机身份', { status: 409, code: 'PVE_VM_IDENTITY_MISMATCH' });
+    }
+    const disk = this.#primaryDisk(config);
+    const effectiveScsihw = hardwareOverride(prefs.scsihw) || config.scsihw || (options.importFrom ? 'virtio-scsi-single' : 'lsi');
+    let dataDisk = {};
+    if (options.dataDiskGB) {
+      const size = Number(options.dataDiskGB);
+      if (!Number.isInteger(size) || size < 1 || size > 4096) throw new PveError('数据盘容量无效', { status: 400, code: 'PVE_DATA_DISK_INVALID' });
+      const slot = Array.from({ length: 30 }, (_, i) => `scsi${i + 1}`).find(key => !config[key] && !config[`pending_${key}`]);
+      if (!slot) throw new PveError('模板没有可用的数据盘槽位', { status: 409, code: 'PVE_DATA_DISK_SLOT_UNAVAILABLE' });
+      const ddAttr = this.#diskOpts(prefs, { diskKey: slot, scsihw: effectiveScsihw, isDataDisk: true });
+      dataDisk = { [slot]: `${options.storage}:${size}${ddAttr ? ',' + ddAttr : ''}` };
+    }
+    const updatedPrimaryDisk = disk.value && !options.importFrom && !windows ? this.#applyDiskPrefs(disk.value, prefs, disk.key, effectiveScsihw) : '';
+    const effectiveBios = hardwareOverride(prefs.bios) || config.bios;
+    const effectiveVga = hardwareOverride(prefs.vga) || config.vga || (options.importFrom ? 'serial0' : '');
+    const effectiveCpu = hardwareOverride(prefs.cpuType) || config.cpu;
+    const kvmOff = prefs.kvm === false || (prefs.kvm === undefined && [0, '0', false].includes(config.kvm));
+    const extraHw = {};
+    if (hardwareOverride(prefs.machine)) extraHw.machine = prefs.machine;
+    if (hardwareOverride(prefs.bios)) extraHw.bios = prefs.bios;
+    if (kvmOff && deviceType(effectiveCpu, 'cputype') === 'host') extraHw.cpu = 'qemu64';
+    else if (prefs.cpuType && prefs.cpuType !== 'inherit') extraHw.cpu = prefs.cpuType;
+    if (hardwareOverride(prefs.scsihw)) extraHw.scsihw = prefs.scsihw;
+    if (hardwareOverride(prefs.vga)) {
+      extraHw.vga = prefs.vga;
+      if (prefs.vga === 'serial0' && !config.serial0 && !options.importFrom) extraHw.serial0 = 'socket';
+    }
+    if (prefs.osType && prefs.osType !== 'inherit') extraHw.ostype = prefs.osType;
+    if (prefs.balloon === false) extraHw.balloon = 0;
+    else if (prefs.balloon === true || prefs.balloonMinMB != null) extraHw.balloon = Math.min(prefs.balloonMinMB ?? options.memoryMB, options.memoryMB);
+    if (prefs.numa !== undefined) extraHw.numa = prefs.numa ? 1 : 0;
+    if (prefs.kvm !== undefined) extraHw.kvm = prefs.kvm ? 1 : 0;
+    if (prefs.tablet === false || !hasGraphicalDisplay(effectiveVga)) extraHw.tablet = 0;
+    else if (prefs.tablet !== undefined) extraHw.tablet = 1;
+    if (prefs.cpuUnits != null) extraHw.cpuunits = prefs.cpuUnits;
+    if (prefs.acpi === 'on' || prefs.acpi === 'off') extraHw.acpi = prefs.acpi === 'on' ? 1 : 0;
+    if (prefs.rtc === 'local' || prefs.rtc === 'utc') extraHw.localtime = prefs.rtc === 'local' ? 1 : 0;
+    const startup = prefs.onboot && startupOverride(prefs, config.startup);
+    if (startup) extraHw.startup = startup;
+    const inheritedNuma = [true, 1, '1'].includes(config.numa);
+    const incompatibleMemoryDevice = Object.keys(config).some(key => /^(numa|virtiofs)\d+$/.test(key));
+    const memoryHotplug = (prefs.numa ?? inheritedNuma) && !incompatibleMemoryDevice;
+    const inheritedHotplug = String(config.hotplug || '');
+    const hotplug = prefs.hotplug && prefs.hotplug !== 'inherit' ? prefs.hotplug : undefined;
+    if (hotplug || (inheritedHotplug.split(',').includes('memory') && !memoryHotplug)) {
+      extraHw.hotplug = (hotplug || inheritedHotplug).split(',').filter(device => device !== 'memory' || memoryHotplug).join(',') || '0';
+    }
+    // Enrollment initializes a new variable disk; changing its metadata won't change existing keys.
+    if (effectiveBios === 'ovmf' && !config.efidisk0 && options.storage) {
+      extraHw.efidisk0 = `${options.storage}:1,efitype=4m,pre-enrolled-keys=${prefs.secureBoot ? 1 : 0}`;
+    }
+    if (prefs.tpm && !config.tpmstate0 && options.storage) {
+      extraHw.tpmstate0 = `${options.storage}:1,version=v2.0`;
+    }
+    const body = {
+      ...(windows ? {} : extraHw),
+      ...(updatedPrimaryDisk && updatedPrimaryDisk !== disk.value ? { [disk.key]: updatedPrimaryDisk } : {}),
+      ...dataDisk,
+      cores: options.cores,
+      memory: options.memoryMB,
+      net0: options.network,
+      ...(options.network1 ? { net1: options.network1 } : {}),
+      ciuser: guestUsername(windows ? 'windows' : 'linux'),
+      ...(windows ? { citype: 'configdrive2', ostype: config.ostype, ...(config.cicustom ? { delete: 'cicustom' } : {}) } : {}),
+      cipassword: options.password || undefined,
+      sshkeys: windows ? undefined : encodeSshKeys(options.sshPublicKey) || undefined,
+      ipconfig0: options.ipconfig0 || undefined,
+      ...(options.ipconfig1 ? { ipconfig1: options.ipconfig1 } : {}),
+      cicustom: windows ? undefined : options.cloudInitCustom || undefined,
+      nameserver: options.nameserver || undefined,
+      searchdomain: options.searchdomain || undefined,
+      agent: 'enabled=1,fstrim_cloned_disks=1',
+      onboot: prefs.onboot ? 1 : 0,
+    };
+    if (options.diskIoLimits) {
+      for (const [slot, value] of pveDataDisks(config)) {
+        if (body[slot] || !matchesPveDiskIo(value, options.diskIoLimits)) body[slot] = replacePveDiskIo(body[slot] || value, options.diskIoLimits);
+      }
+      for (const [slot, value] of Object.entries(dataDisk)) body[slot] = replacePveDiskIo(value, options.diskIoLimits);
+      if (config.digest) body.digest = config.digest;
+    }
+    const configureTask = await this.client.configureVm(this.nodeName, vmid, body);
+    if (typeof configureTask === 'string' && configureTask.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, configureTask);
+    const size = disk.value.match(/(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)/i);
+    if (size) {
+      const exponent = ['', 'K', 'M', 'G', 'T'].indexOf(size[2].toUpperCase()) - 3;
+      if (options.diskGB > Number(size[1]) * 1024 ** exponent) {
+        const task = await this.client.resizeDisk(this.nodeName, vmid, disk.key, `${options.diskGB}G`);
+        if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
+      }
+    }
+    if (options.diskIoLimits) {
+      const [desired, active] = await Promise.all([this.config(vmid), this.currentConfig(vmid)]);
+      const state = diskIoState(desired, active, options.diskIoLimits);
+      if (state.status !== 'applied' || ![...pveDataDisks(config).map(([slot]) => slot), ...Object.keys(dataDisk)].every(slot => state.disks.includes(slot))) {
+        throw new PveError('开通前未能确认全部磁盘的 I/O 限制，虚拟机未启动', { status: 502, code: 'PVE_DISK_IO_UNCONFIRMED' });
+      }
+    }
+    return Object.keys(dataDisk)[0] || '';
+  }
+
+  async configure(vmid, body) {
+    const result = await this.client.configureVm(this.nodeName, vmid, body);
+    if (typeof result === 'string' && result.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, result);
+    return result;
+  }
+  async diskIoStatus(vmid, limits, config) {
+    const desired = config || await this.config(vmid);
+    const current = limits ? await this.currentConfig(vmid).catch(() => null) : null;
+    return diskIoState(desired, current, limits);
+  }
+  async setDiskIoLimits(vmid, limits, { vmIdentity, verifiedConfig } = {}) {
+    const [config, current] = await Promise.all([verifiedConfig || this.config(vmid), this.currentConfig(vmid)]);
+    if (!config || !current || Number(config.template) || Number(current.template) ||
+        (vmIdentity && (!matchesVmIdentity(config, vmIdentity) || !matchesVmIdentity(current, vmIdentity)))) {
+      throw new PveError('无法核对虚拟机身份或状态，未修改磁盘 I/O 限制', { status: 409, code: 'PVE_VM_IDENTITY_MISMATCH' });
+    }
+    const disks = pveDataDisks(config);
+    if (!disks.length) throw new PveError('未找到可限速的虚拟机磁盘', { status: 409, code: 'PVE_VM_DISKS_NOT_FOUND' });
+    if (diskTopology(config) !== diskTopology(current)) {
+      if (diskIoConfigMatches(config, limits)) return { vmid: String(vmid), ...diskIoState(config, current, limits), changed: false };
+      throw new PveError('磁盘挂载配置还有待生效的变更，请先核对节点或完整关机再开机', { status: 409, code: 'PVE_DISK_CHANGES_PENDING' });
+    }
+    const patch = Object.fromEntries(disks.filter(([, value]) => !matchesPveDiskIo(value, limits))
+      .map(([slot, value]) => [slot, replacePveDiskIo(value, limits)]));
+    const changed = Object.keys(patch).length > 0;
+    if (changed) await this.configure(vmid, { ...(config.digest ? { digest: config.digest } : {}), ...patch });
+    const [desired, active] = changed ? await Promise.all([this.config(vmid).catch(() => null), this.currentConfig(vmid).catch(() => null)])
+      : [config, current];
+    const state = diskIoState(desired, active, limits);
+    return { vmid: String(vmid), ...state, changed };
+  }
+  async ensureNicFirewall(vmid) {
+    const config = await this.config(vmid);
+    const nics = Object.entries(config).filter(([key]) => /^net\d+$/.test(key));
+    if (!nics.length) throw new PveError('虚拟机没有可应用防火墙的网卡', { status: 409, code: 'PVE_FIREWALL_NO_NICS' });
+    const patch = Object.fromEntries(nics.filter(([, value]) => !String(value).split(',').includes('firewall=1')).map(([key, value]) => {
+      const settings = String(value).split(',').filter(part => !part.startsWith('firewall='));
+      return [key, [...settings, 'firewall=1'].join(',')];
+    }));
+    if (Object.keys(patch).length) await this.configure(vmid, { ...patch, ...(config.digest && { digest: config.digest }) });
+  }
+  async agentSetPassword(vmid, username, password) { return this.client.agentSetPassword(this.nodeName, vmid, username, password); }
+  async resizeSystemDisk(vmid, sizeGB) {
+    const config = await this.client.vmConfig(this.nodeName, vmid).catch(() => ({}));
+    const disk = this.#primaryDisk(config);
+    const task = await this.client.resizeDisk(this.nodeName, vmid, disk.key, `${sizeGB}G`);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
+    return { vmid, sizeGB, disk: disk.key };
+  }
+  async resizeOrAttachDataDisk(vmid, { targetSizeGB, storage, dataDiskSlot = '', existingSizeGB = 0, diskIoLimits = null, onPrepared } = {}) {
+    const sizeGB = Number(targetSizeGB);
+    if (!Number.isInteger(sizeGB) || sizeGB < 1 || sizeGB > 4096) {
+      throw new PveError('数据盘容量无效', { status: 400, code: 'PVE_DATA_DISK_INVALID' });
+    }
+    const config = await this.config(vmid);
+    const primary = this.#primaryDisk(config);
+    const occupied = key => Boolean(config[key] || config['pending_' + key]);
+    if (dataDiskSlot || existingSizeGB > 0) {
+      const disk = String(config[dataDiskSlot] || '');
+      if (!/^scsi\d+$/.test(dataDiskSlot) || dataDiskSlot === primary.key || !pveDataDisks({ [dataDiskSlot]: disk }).length) {
+        throw new PveError('无法确认现有数据盘对应的槽位，请联系管理员核对', { status: 409, code: 'PVE_DATA_DISK_UNVERIFIED' });
+      }
+      if (diskIoLimits && !matchesPveDiskIo(disk, diskIoLimits)) {
+        const restricted = replacePveDiskIo(disk, diskIoLimits);
+        await this.configure(vmid, { ...(config.digest ? { digest: config.digest } : {}), [dataDiskSlot]: restricted });
+      }
+      await onPrepared?.({ disk: dataDiskSlot, volume: pveDiskParts(disk).volume, action: 'resized' });
+      const task = await this.client.resizeDisk(this.nodeName, vmid, dataDiskSlot, sizeGB + 'G');
+      if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
+      const diskIoStatus = diskIoLimits ? await this.#checkDataDiskIo(vmid, dataDiskSlot, diskIoLimits) : undefined;
+      return { vmid: String(vmid), sizeGB, disk: dataDiskSlot, action: 'resized', ...(diskIoStatus ? { diskIoStatus } : {}) };
+    }
+    const slot = Array.from({ length: 30 }, (_, index) => 'scsi' + (index + 1)).find(key => !occupied(key));
+    if (!slot) throw new PveError('没有可用的数据盘槽位', { status: 409, code: 'PVE_DATA_DISK_SLOT_UNAVAILABLE' });
+    const targetStorage = storage || this.storage;
+    const ddAttr = [this.#diskOpts(this.#prefs(), { diskKey: slot, scsihw: config.scsihw, isDataDisk: true }),
+      ...pveDiskIoOptions(diskIoLimits)].filter(Boolean).join(',');
+    await onPrepared?.({ disk: slot, storage: targetStorage, action: 'attached' });
+    const task = await this.client.configureVm(this.nodeName, vmid, { ...(config.digest ? { digest: config.digest } : {}), [slot]: `${targetStorage}:${sizeGB}${ddAttr ? ',' + ddAttr : ''}` });
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
+    const diskIoStatus = diskIoLimits ? await this.#checkDataDiskIo(vmid, slot, diskIoLimits) : undefined;
+    return { vmid: String(vmid), sizeGB, disk: slot, action: 'attached', ...(diskIoStatus ? { diskIoStatus } : {}) };
+  }
+  async #checkDataDiskIo(vmid, slot, limits) {
+    const [desired, current] = await Promise.all([this.config(vmid), this.currentConfig(vmid)]);
+    if (!diskIoConfigMatches({ [slot]: desired[slot] }, limits)) {
+      throw new PveError('数据盘变更已提交，但磁盘 I/O 限制未确认；请核对节点', { status: 502, code: 'PVE_DISK_IO_UNCONFIRMED' });
+    }
+    return pveDiskParts(desired[slot]).volume === pveDiskParts(current[slot]).volume
+      && diskIoConfigMatches({ [slot]: current[slot] }, limits) ? 'applied' : 'pending';
+  }
+  async reinstall() {
+    // Deleting the source before a full clone is verified can leave the customer
+    // without their original system even when the new template cannot boot.
+    throw new PveError('节点暂不支持安全重装；未对原虚拟机执行任何操作', { status: 409, code: 'PVE_SAFE_REINSTALL_UNAVAILABLE' });
+  }
+
+  async rescue(vmid, { mode = 'enter', iso = '', boot = '', cdSlot = '', previousSlotValue = '', plan, requireIdentity = false, autoRestart = true, onPrepared } = {}) {
+    const unsafe = message => new PveError(message, { status: 409, code: 'PVE_RESCUE_CONFIG_UNSAFE' });
+    const readConfig = async () => {
+      const config = await this.config(vmid);
+      if (!config || Number(config.template) || config.lock) throw unsafe('当前无法核对虚拟机配置，未修改救援引导');
+      return config;
+    };
+    const config = await readConfig();
+    const primary = this.#primaryDisk(config);
+    if (!primary.value) throw unsafe('无法确认原系统盘，未修改救援引导');
+    const uuid = String(config.smbios1 || '').match(/(?:^|,)uuid=([0-9a-f-]{36})(?:,|$)/i)?.[1] || '';
+    if (requireIdentity && !uuid) throw unsafe('无法确认虚拟机身份，请在节点检查 SMBIOS UUID');
+    const diskVolume = primary.value.split(',')[0];
+    const currentBoot = String(config.boot || '');
+    const allowedSlot = /^(?:ide[0-3]|sata[0-5])$/;
+    const emptyCd = /^(?:none|cdrom),media=cdrom$/;
+    const state = await this.status(vmid);
+    if (!['running', 'stopped'].includes(state?.status) || (state.status === 'running' && !autoRestart)) throw unsafe('虚拟机状态不允许切换救援引导');
+    let target;
+    if (mode === 'enter') {
+      const isoVolume = /^([a-z0-9][a-z0-9_.-]*):iso\/[^,\/]+\.iso$/i.exec(iso);
+      if (!isoVolume || !(await this.backupContent(isoVolume[1], 'iso')).some(row => row.volid === iso)) {
+        throw new PveError('节点存储中没有找到已配置的救援 ISO', { status: 503, code: 'PVE_RESCUE_ISO_MISSING' });
+      }
+      const slot = ['ide0', 'ide1', 'ide3', 'ide2', 'sata1', 'sata2', 'sata3', 'sata4', 'sata5', 'sata0'].find(key =>
+        !config[key] || emptyCd.test(String(config[key])));
+      if (!slot) throw unsafe('没有空闲或空载的光驱槽位，未修改虚拟机');
+      target = { cdSlot: slot, iso, previousSlotValue: String(config[slot] || ''), previousBoot: currentBoot,
+        rescueBoot: `order=${slot};${primary.key}`, uuid, diskVolume };
+    } else if (mode === 'exit') {
+      // Older records may only restore a tracked slot on which the configured rescue ISO is still mounted.
+      target = plan || (cdSlot && boot && iso ? { cdSlot, iso, previousSlotValue, previousBoot: boot,
+        rescueBoot: `order=${cdSlot};${primary.key}`, uuid, diskVolume } : null);
+      if (!target || !allowedSlot.test(target.cdSlot) || target.uuid !== uuid || target.diskVolume !== diskVolume) {
+        throw unsafe('找不到这台虚拟机的救援恢复记录，请在节点手动核对');
+      }
+      const value = String(config[target.cdSlot] || '');
+      const mounted = value.split(',')[0] === target.iso && value.split(',').includes('media=cdrom');
+      if (!(mounted || (plan && value === target.previousSlotValue))
+        || (!plan && currentBoot !== target.rescueBoot)
+        || (target.phase === 'active' && !mounted)
+        || (value && !value.split(',').includes('media=cdrom'))) {
+        throw unsafe('救援光驱已变化，请在节点核对后恢复原引导');
+      }
+      if (target.phase === 'active' && currentBoot !== target.rescueBoot) throw unsafe('救援引导已变化，请在节点核对后恢复原引导');
+      if (plan && ![target.rescueBoot, target.previousBoot, '', 'order=' + primary.key].includes(currentBoot)) {
+        throw unsafe('救援引导已变化，请在节点核对后恢复原引导');
+      }
+    } else {
+      throw unsafe('不支持的救援操作');
+    }
+    const slot = target.cdSlot;
+    const entering = mode === 'enter';
+    const slotChange = entering ? { [slot]: `${target.iso},media=cdrom` }
+      : target.previousSlotValue ? { [slot]: target.previousSlotValue } : { delete: slot };
+    const bootValue = entering ? target.rescueBoot : target.previousBoot;
+    await onPrepared?.({ ...target, phase: entering ? 'entering' : 'exiting' });
+    if (state.status === 'running') await this.stop(vmid);
+    const unchanged = await readConfig();
+    if ((config.digest && unchanged.digest !== config.digest)
+      || String(unchanged[slot] || '') !== String(config[slot] || '')
+      || String(unchanged.boot || '') !== currentBoot) throw unsafe('虚拟机配置已变化，未修改救援引导');
+    const apply = async (before, data) => {
+      const task = await this.client.configureVm(this.nodeName, vmid, { ...data, ...(before.digest ? { digest: before.digest } : {}) });
+      if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
+    };
+    // PVE can adjust boot order when a drive is changed; write the final boot order last.
+    const expectedSlot = entering ? slotChange[slot] : target.previousSlotValue;
+    let afterSlot = unchanged;
+    if (String(config[slot] || '') !== expectedSlot) {
+      await apply(unchanged, slotChange);
+      afterSlot = await readConfig();
+    }
+    if (String(afterSlot[slot] || '').split(',')[0] !== expectedSlot.split(',')[0]
+      || (expectedSlot && !String(afterSlot[slot]).split(',').includes('media=cdrom'))) throw unsafe('节点未确认光驱已按计划变更');
+    if (String(afterSlot.boot || '') !== bootValue) {
+      await apply(afterSlot, bootValue ? { boot: bootValue } : { delete: 'boot' });
+      const verified = await readConfig();
+      if (String(verified.boot || '') !== bootValue) throw unsafe('节点未确认引导顺序已按计划变更');
+    }
+    if (autoRestart) await this.start(vmid);
+    return { vmid: String(vmid), mode, ...target, boot: bootValue, restarted: Boolean(autoRestart) };
+  }
+
+  async status(vmid) { return this.client.vmStatus(this.nodeName, vmid); }
+  async config(vmid) { return this.client.vmConfig(this.nodeName, vmid); }
+  async currentConfig(vmid) { return this.client.vmConfig(this.nodeName, vmid, { current: true }); }
+  async start(vmid) { const task = await this.client.startVm(this.nodeName, vmid); await this.client.waitForTask(this.nodeName, task); return this.status(vmid); }
+  async stop(vmid) { const task = await this.client.stopVm(this.nodeName, vmid); await this.client.waitForTask(this.nodeName, task); return this.status(vmid); }
+  async shutdown(vmid) { const task = await this.client.shutdownVm(this.nodeName, vmid); await this.client.waitForTask(this.nodeName, task); return this.status(vmid); }
+  async reboot(vmid) {
+    try {
+      const task = await this.client.rebootVm(this.nodeName, vmid);
+      await this.client.waitForTask(this.nodeName, task);
+      return this.status(vmid);
+    } catch (error) {
+      if (error.code !== 'PVE_TASK_FAILED' || !/powerdown failed.*timeout/i.test(error.message)) throw error;
+      // Only recover if PVE has already stopped the guest; never force a
+      // running guest off in response to a graceful restart request.
+      const current = await this.status(vmid).catch(() => null);
+      if (current?.status !== 'stopped') {
+        throw new PveError('虚拟机未在时限内响应正常重启，未执行强制关机。若刚开机，请等系统启动完成后重试。', { status: 504, code: 'PVE_VM_REBOOT_TIMEOUT' });
+      }
+      const restarted = await this.start(vmid);
+      if (restarted?.status !== 'running') throw error;
+      return restarted;
+    }
+  }
+  async confirmVmAbsent(vmid) {
+    const available = await this.client.nextVmId(vmid);
+    if (String(available) !== String(vmid)) {
+      throw new PveError('节点未确认虚拟机编号已释放', { status: 502, code: 'PVE_VM_ABSENCE_UNCONFIRMED' });
+    }
+  }
+  async destroy(vmid) {
+    const task = await this.client.deleteVm(this.nodeName, vmid);
+    if (typeof task !== 'string' || !task.startsWith('UPID:')) {
+      throw new PveError('PVE 删除虚拟机响应无效，未确认删除任务', { status: 502, code: 'PVE_INVALID_RESPONSE' });
+    }
+    await this.client.waitForTask(this.nodeName, task);
+    return { vmid, deleted: true };
+  }
+  async vnc(vmid) {
+    const proxy = await this.client.createVncProxy(this.nodeName, vmid);
+    return { ...proxy, node: proxy?.node || this.nodeName, vmid: String(proxy?.vmid || vmid) };
+  }
+  websocketInfo(proxy) { return this.client.websocketInfo(proxy); }
+  async metrics(vmid, timeframe = 'hour') { return this.client.rrdData(this.nodeName, vmid, timeframe); }
+  async firewallRules(vmid) { return this.client.firewallRules(this.nodeName, vmid); }
+  async setFirewallOptions(vmid, options) { return this.client.updateFirewallOptions(this.nodeName, vmid, options); }
+  async addFirewallRule(vmid, rule) { return this.client.addFirewallRule(this.nodeName, vmid, rule); }
+  async deleteFirewallRule(vmid, position) { return this.client.deleteFirewallRule(this.nodeName, vmid, position); }
+  async listSnapshots(vmid) {
+    const rows = await this.client.listSnapshots(this.nodeName, vmid);
+    return (Array.isArray(rows) ? rows : []).filter((row) => row.name && row.name !== 'current').map((row) => ({
+      name: row.name, description: row.description || '', vmstate: Boolean(row.vmstate), parent: row.parent || '',
+      createdAt: row.snaptime ? new Date(Number(row.snaptime) * 1000).toISOString() : '',
+    }));
+  }
+
+  async createSnapshot(vmid, options = {}) {
+    const task = await this.client.createSnapshot(this.nodeName, vmid, options);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, { timeoutMs: 600000 });
+    return { vmid: String(vmid), name: options.name, created: true };
+  }
+
+  async rollbackSnapshot(vmid, name, { diskIoLimits = null, vmIdentity } = {}) {
+    if (diskIoLimits) {
+      const snap = await this.client.snapshotConfig(this.nodeName, vmid, name);
+      if (!snap || (vmIdentity && !matchesVmIdentity(snap, vmIdentity))) {
+        throw new PveError('快照中的虚拟机身份无法核对，未执行回滚', { status: 409, code: 'PVE_SNAPSHOT_IDENTITY_MISMATCH' });
+      }
+      if (snap.vmstate && !diskIoConfigMatches(snap, diskIoLimits)) {
+        throw new PveError('该内存快照会自动恢复运行，且磁盘限速与当前策略不一致。请选择不含内存状态的快照。', { status: 409, code: 'PVE_SNAPSHOT_DISK_IO_CONFLICT' });
+      }
+    }
+    const previous = await this.status(vmid);
+    const task = await this.client.rollbackSnapshot(this.nodeName, vmid, name);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, { timeoutMs: 600000 });
+    let current = await this.status(vmid);
+    if (diskIoLimits) {
+      const io = await this.setDiskIoLimits(vmid, diskIoLimits, { vmIdentity });
+      if (io.status === 'unconfirmed' || (io.status === 'pending' && current?.status !== 'stopped')) {
+        throw new PveError('快照已回滚，但磁盘限速未确认，请核对节点配置', { status: 409, code: 'PVE_DISK_IO_UNCONFIRMED' });
+      }
+    }
+    if (previous?.status === 'running' && current?.status === 'stopped') {
+      current = await this.start(vmid);
+      if (diskIoLimits && (await this.diskIoStatus(vmid, diskIoLimits)).status !== 'applied') {
+        throw new PveError('快照已回滚且实例已启动，但磁盘限速未确认，请核对节点配置', { status: 409, code: 'PVE_DISK_IO_UNCONFIRMED' });
+      }
+    }
+    if (previous?.status === 'running' && current?.status !== 'running') {
+      throw new PveError('快照已回滚，但实例未恢复运行，请检查 PVE 状态。', { code: 'PVE_SNAPSHOT_START_FAILED' });
+    }
+    return { vmid: String(vmid), name, rolledBack: true, status: current?.status };
+  }
+
+  async deleteSnapshot(vmid, name) {
+    const task = await this.client.deleteSnapshot(this.nodeName, vmid, name);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, { timeoutMs: 600000 });
+    return { vmid: String(vmid), name, deleted: true };
+  }
+
+  async createBackup(vmid, options = {}) {
+    const body = {
+      vmid: String(vmid), storage: options.storage || this.storage,
+      mode: ['snapshot', 'suspend', 'stop'].includes(options.mode) ? options.mode : 'snapshot',
+      compress: ['zstd', 'lzo', 'gzip', '0'].includes(String(options.compression || 'zstd')) ? String(options.compression || 'zstd') : 'zstd',
+      'notes-template': options.notesTemplate || 'IDC {{guestname}} {{node}}', remove: 0,
+    };
+    const task = await this.client.vzdump(this.nodeName, body);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, { timeoutMs: Number(options.timeoutMs || 21600000), intervalMs: 3000 });
+    return { vmid: String(vmid), storage: body.storage, upid: task, task: body };
+  }
+
+  async backupContent(storage, content = 'backup') {
+    const rows = await this.client.storageContent(this.nodeName, storage, content);
+    return (Array.isArray(rows) ? rows : []).map((row) => ({
+      volid: row.volid || row.volume || '', content: row.content || content, format: row.format || '',
+      size: Number(row.size || 0), ctime: Number(row.ctime || 0), vmid: String(row.vmid || ''),
+      notes: row.notes || '', verification: row.verification || null,
+    }));
+  }
+
+  async listIsoStorages() {
+    const [rows, configs] = await Promise.all([
+      this.client.storage(this.nodeName),
+      this.client.storageConfigs().catch(() => []),
+    ]);
+    const configById = new Map((configs || []).map(row => [row.storage, row]));
+    return rows.filter(row => String(row.content || '').split(',').includes('iso')).map(row => {
+      const config = configById.get(row.storage);
+      const flags = [row.shared, config?.shared];
+      const inherentlyShared = ['nfs', 'cifs', 'cephfs', 'glusterfs'].includes(config?.type || row.type);
+      const shared = inherentlyShared || flags.some(flag => [1, '1', true].includes(flag))
+        ? true
+        : flags.some(flag => [0, '0', false].includes(flag)) || config?.type === 'dir' ? false : null;
+      return { ...row, shared };
+    });
+  }
+
+  async deleteIsoVolume(storage, volid) {
+    return this.deleteBackupVolume(storage, volid);
+  }
+
+  async deleteBackupVolume(storage, volid) {
+    const task = await this.client.deleteStorageVolume(this.nodeName, storage, volid);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, { timeoutMs: 600000 });
+    return { storage, volid, deleted: true };
+  }
+
+  async restoreBackup(options = {}) {
+    if (!options.archive) throw new PveError('恢复备份需要 archive 存储卷', { status: 400, code: 'PVE_ARCHIVE_REQUIRED' });
+    const body = {
+      vmid: String(options.vmid || await this.nextVmId()), archive: options.archive, storage: options.storage || this.storage,
+      force: options.force === false ? 0 : 1, unique: options.unique ? 1 : 0, name: options.name || undefined, start: options.start ? 1 : 0,
+    };
+    const task = await this.client.restoreVm(this.nodeName, body);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, { timeoutMs: Number(options.timeoutMs || 21600000), intervalMs: 3000 });
+    return { vmid: body.vmid, archive: body.archive, restored: true };
+  }
+
+  async nodeHostStatus({ live = false } = {}) {
+    const [status, version, updates, services, storage] = await Promise.all([
+      this.client.nodeStatus(this.nodeName),
+      live ? Promise.resolve(null) : this.client.nodeVersion(this.nodeName).catch(() => null),
+      live ? Promise.resolve([]) : this.client.aptUpdates(this.nodeName).catch(() => []),
+      live ? Promise.resolve([]) : this.client.nodeServices(this.nodeName).catch(() => []),
+      this.client.storage(this.nodeName).catch(() => []),
+    ]);
+    const storageList = (Array.isArray(storage) ? storage : []).map((row) => ({
+      storage: row.storage,
+      type: row.type,
+      content: row.content || '',
+      active: Boolean(row.active),
+      total: Number(row.total || 0),
+      used: Number(row.used || 0),
+      avail: Number(row.avail || 0),
+    }));
+    return {
+      node: this.nodeName,
+      status,
+      version,
+      updates: Array.isArray(updates) ? updates : [],
+      services: Array.isArray(services) ? services : [],
+      storage: storageList,
+    };
+  }
+  async nodePower(command) {
+    if (!['reboot', 'shutdown'].includes(command)) throw new PveError('不支持的节点电源命令', { status: 400, code: 'NODE_POWER_INVALID' });
+    return this.client.nodePower(this.nodeName, command);
+  }
+  async refreshAptUpdates() {
+    const task = await this.client.aptUpdate(this.nodeName);
+    if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, { timeoutMs: 180000 });
+    return this.client.aptUpdates(this.nodeName).catch(() => []);
+  }
+  async listNodeStorages() {
+    const rows = await this.client.storage(this.nodeName);
+    if (!Array.isArray(rows)) throw new PveError('节点存储状态响应无效', { status: 502, code: 'PVE_STORAGE_RESPONSE_INVALID' });
+    return rows;
+  }
+  async listStorageConfigs() { return this.client.storageConfigs(); }
+  async registerStorage(config = {}) { return this.client.createStorage(config); }
+  async updateStorageConfig(storage, config = {}) { return this.client.updateStorage(storage, config); }}
+
+
+

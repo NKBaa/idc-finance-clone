@@ -1,0 +1,14 @@
+node_modules
+runtime
+.git
+.github
+.env
+.env.*
+**/__pycache__
+**/*.py[cod]
+*.log
+coverage
+preview-shots
+test
+docs/*
+!docs/api.md

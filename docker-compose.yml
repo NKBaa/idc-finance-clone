@@ -1,0 +1,26 @@
+services:
+  idc:
+    build: .
+    container_name: idc-finance
+    restart: unless-stopped
+    stop_grace_period: 60s
+    user: ${IDC_RUNTIME_UID:-1000}:${IDC_RUNTIME_GID:-1000}
+    cpus: ${IDC_CPU_LIMIT:-2}
+    mem_limit: ${IDC_MEMORY_LIMIT:-1g}
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4180
+      DB_DRIVER: sqlite
+      DB_FILE: /app/runtime/db.sqlite
+      IDC_SECURE_COOKIE: ${IDC_SECURE_COOKIE:-1}
+      MYSQL_PASSWORD: ""
+      MYSQL_ROOT_PASSWORD: ""
+    ports:
+      - "127.0.0.1:4180:4180"
+    volumes:
+      - ./runtime:/app/runtime
+    security_opt:
+      - no-new-privileges:true
+

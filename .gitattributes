@@ -1,0 +1,3 @@
+# Raw Release manifest bytes have pinned SHA-256 values.
+/test/fixtures/windows-release/*.parts.json -text
+/.github/workflows/*.yml text eol=lf

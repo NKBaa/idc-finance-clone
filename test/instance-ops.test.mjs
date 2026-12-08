@@ -1,0 +1,523 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import test from 'node:test';
+import { createApp } from '../server.mjs';
+import { addRow, addUser } from '../src/store.mjs';
+import { createTestStore } from './test-store.mjs';
+import { runJobs } from '../src/jobs.mjs';
+import { SecretVault } from '../src/vault.mjs';
+
+async function call(base, path, options = {}, state = {}) {
+  const headers = { ...options.headers, ...(options.body === undefined ? {} : { 'content-type': 'application/json' }), ...(state.cookie ? { cookie: state.cookie } : {}), ...(state.csrf ? { 'x-csrf-token': state.csrf } : {}) };
+  const response = await fetch(base + '/api/v1' + path, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  const data = await response.json();
+  const cookie = response.headers.get('set-cookie');
+  if (cookie) state.cookie = cookie.split(';')[0];
+  if (data.data?.csrf) state.csrf = data.data.csrf;
+  return { response, data };
+}
+
+test('customers can power, reset password, resize and rescue their cloud instance', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-instance-ops-'));
+  const store = await createTestStore();
+  store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
+  const calls = [];
+  const directPve = {
+    nodeName: 'pve',
+    nextVmId: async () => '200',
+    create: async (options) => ({ vmid: options.vmid, name: options.name }),
+    setDiskIoLimits: async () => ({ status: 'applied' }),
+    start: async (vmid) => { calls.push(['start', vmid]); },
+    stop: async (vmid) => { calls.push(['stop', vmid]); },
+    reboot: async (vmid) => { calls.push(['reboot', vmid]); },
+    agentSetPassword: async (vmid, user, password) => { calls.push(['password', vmid, user, password]); },
+    configure: async (vmid, body) => { calls.push(['configure', vmid, body]); },
+    resizeSystemDisk: async (vmid, size) => { calls.push(['resize', vmid, size]); },
+    rescue: async (vmid, options) => { calls.push(['rescue', vmid, options.mode]); },
+    destroy: async () => ({}),
+  };
+  const app = createApp({ store, directPve, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {}, customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Ops VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
+    const users = await call(base, '/admin/users', {}, admin);
+    const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;
+    await call(base, `/admin/users/${customerId}/credit`, { method: 'POST', body: { amount: 1000, note: 'test', requestId: 'ops-credit-1234' } }, admin);
+    const order = await call(base, '/orders', { method: 'POST', body: { productId: product.data.data.id, months: 1, quantity: 1, image: 'Ubuntu', requestId: 'ops-order-1234' } }, customer);
+    await call(base, `/admin/orders/${order.data.data.id}/pve-provision`, { method: 'POST', body: { importFrom: '/tmp/ubuntu.img' } }, admin);
+    await runJobs(store, app.jobHandlers);
+    const instances = await call(base, '/instances', {}, customer);
+    const id = instances.data.data[0].id;
+    const started = await call(base, `/instances/${id}/power`, { method: 'POST', body: { action: 'start' } }, customer);
+    assert.equal(started.response.status, 200);
+    const password = await call(base, `/instances/${id}/password`, { method: 'POST', body: { password: 'new-root-password-123' } }, customer);
+    assert.equal(password.response.status, 200);
+    assert.equal(password.data.data.passwordMethod, 'guest-agent');
+    assert.equal(password.data.data.rootPasswordSet, true);
+    assert.equal(JSON.stringify(password.data).includes('new-root-password-123'), false);
+    store.write(db => Object.assign(db.instances.find(row => row.id === id), { initialUser: 'Administrator', guestOsFamily: 'windows' }));
+    const weakWindowsPassword = await call(base, `/instances/${id}/password`, { method: 'POST', body: { password: 'alllowercasepassword' } }, customer);
+    assert.equal(weakWindowsPassword.data.error.code, 'INVALID_WINDOWS_PASSWORD');
+    const windowsPassword = await call(base, `/instances/${id}/password`, { method: 'POST', body: { password: 'Windows#Pass55' } }, customer);
+    assert.equal(windowsPassword.response.status, 200);
+    assert.ok(calls.some(call => call[0] === 'password' && call[2] === 'Administrator' && call[3] === 'Windows#Pass55'));
+    const credentials = await call(base, `/instances/${id}/credentials`, {}, customer);
+    assert.equal(credentials.data.data.username, 'Administrator');
+    await call(base, `/instances/${id}/resize-disk`, { method: 'POST', body: { sizeGB: 20 } }, customer);
+    await call(base, `/instances/${id}/rescue`, { method: 'POST', body: { mode: 'enter' } }, customer);
+    assert.ok(calls.some((call) => call[0] === 'start'));
+    assert.ok(calls.some((call) => call[0] === 'password'));
+    assert.ok(calls.some((call) => call[0] === 'resize' && call[2] === 20));
+    assert.ok(calls.some((call) => call[0] === 'rescue' && call[2] === 'enter'));
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('customer reinstall uses the mapped template and keeps the real VM network, shape and root password', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-reinstall-'));
+  const store = await createTestStore();
+  const vault = new SecretVault('customer-reinstall-test-vault-key-32');
+  const user = store.write(db => addUser(db, { email: 'reinstall@example.test', name: 'Reinstall', password: 'reinstall-password-123' }));
+  const calls = [];
+  const liveConfig = {
+    name: 'cloud-test-401', cores: 2, memory: 4096,
+    scsi0: 'local-lvm:vm-401-disk-0,size=20G',
+    net0: 'virtio=BC:24:11:AA:BB:01,bridge=vmbr0,rate=125',
+    net1: 'virtio=BC:24:11:AA:BB:02,bridge=vmbr1',
+    ipconfig0: 'ip=192.0.2.41/24,gw=192.0.2.1',
+    ipconfig1: 'ip6=2001:db8::41/64,gw6=2001:db8::1',
+    sshkeys: encodeURIComponent('ssh-ed25519 AAAATEST customer@example.test'),
+    nameserver: '192.0.2.53',
+  };
+  const directPve = {
+    config: async vmid => { calls.push(['config', String(vmid)]); return liveConfig; },
+    reinstall: async (vmid, options) => { calls.push(['reinstall', String(vmid), options]); },
+  };
+  const instance = store.write(db => {
+    const product = { name: 'Ubuntu test', kind: 'cloud', images: ['Ubuntu-24.04'], pveImageSources: { 'Ubuntu-24.04': 'template:9000' }, cpu: 2, memory: 4, disk: 20, bandwidth: 1000 };
+    return addRow(db, 'instances', {
+      userId: user.id, kind: 'cloud', name: 'cloud-test-401', status: 'active', node: 'direct',
+      product, image: 'Ubuntu-24.04', ip: '192.0.2.41', ipv6: '2001:db8::41',
+      initialUser: 'root', initialPasswordEnc: vault.encrypt('OldRoot-Password123!'),
+      dualNic: true, bridge1: 'vmbr1', networkProfile: { bridge: 'vmbr0', bridge1: 'vmbr1', gateway: '192.0.2.1', prefix: 24, ipv6Gateway: '2001:db8::1', ipv6Prefix: 64 },
+      pve: { nodeId: 'direct', node: 'pve', vmid: '401', name: 'cloud-test-401' },
+    });
+  });
+  const app = createApp({ store, vault, directPve, bootstrapAdmin: false, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'reinstall@example.test', password: 'reinstall-password-123' } }, customer);
+    const response = await call(base, `/instances/${instance.id}/reinstall`, { method: 'POST', body: {} }, customer);
+    assert.equal(response.response.status, 200, JSON.stringify(response.data));
+    assert.equal(response.data.data.image, 'Ubuntu-24.04');
+    assert.equal(calls[0][0], 'config');
+    const [, vmid, options] = calls[1];
+    assert.equal(vmid, '401');
+    assert.equal(options.templateVmid, '9000');
+    assert.equal(options.cloudUser, 'root');
+    assert.match(options.password, /^OldRoot-Password123!$/);
+    assert.equal(options.cores, 2);
+    assert.equal(options.memoryMB, 4096);
+    assert.equal(options.diskGB, 20);
+    assert.equal(options.bridge, 'vmbr0');
+    assert.equal(options.bridge1, 'vmbr1');
+    assert.equal(options.vlanTag, undefined);
+    assert.equal(options.bandwidthMbps, 1000);
+    assert.equal(options.ipconfig0, liveConfig.ipconfig0);
+    assert.equal(options.ipconfig1, liveConfig.ipconfig1);
+    assert.equal(options.mac, 'BC:24:11:AA:BB:01');
+    assert.equal(options.mac1, 'BC:24:11:AA:BB:02');
+    assert.equal(vault.decrypt(store.read().instances.find(row => row.id === instance.id).initialPasswordEnc), 'OldRoot-Password123!');
+    const changedImage = await call(base, `/instances/${instance.id}/reinstall`, { method: 'POST', body: { image: 'Not-Mapped' } }, customer);
+    assert.equal(changedImage.response.status, 400);
+    assert.equal(calls.filter(([name]) => name === 'reinstall').length, 1);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Zouter detail UI', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-metrics-'));
+  const store = await createTestStore();
+  store.write((db) => {
+    addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    const cust = addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-1234', role: 'customer' });
+    cust.balance = 50000;
+  });
+  const directPve = {
+    nodeName: 'pve',
+    nextVmId: async () => '401',
+    create: async (opts) => ({ vmid: opts.vmid, name: opts.name }),
+    start: async () => ({}),
+    status: async () => ({ status: 'running', cpu: 0.12, mem: 512 * 1024 ** 2, maxmem: 1024 ** 3, uptime: 3600 }),
+    metrics: async () => ([
+      { time: 1700000000, cpu: 0.1, mem: 400 * 1024 ** 2, maxmem: 1024 ** 3, netin: 100000, netout: 200000, diskread: 1024, diskwrite: 2048 },
+      { time: 1700000060, cpu: 0.12, mem: 512 * 1024 ** 2, maxmem: 1024 ** 3, netin: 150000, netout: 250000, diskread: 2048, diskwrite: 4096 },
+    ]),
+  };
+  const app = createApp({ store, directPve, bootstrapAdmin: false });
+  const server = createServer(app);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  try {
+    const admin = {};
+    const cust = {};
+    const login = async (email, password, s) => {
+      const r = await fetch(base + '/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: email, password }) });
+      s.cookie = r.headers.get('set-cookie').split(';')[0];
+      s.csrf = (await r.json()).data.csrf;
+    };
+    await login('admin@example.test', 'admin-password-123', admin);
+    await login('user@example.test', 'user-password-1234', cust);
+    const prod = await (await fetch(base + '/admin/products', {
+      method: 'POST', headers: { cookie: admin.cookie, 'x-csrf-token': admin.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'HK BGP', kind: 'cloud', region: '香港', family: 'BGP', monthlyPrice: 1980, stock: 5, cpu: 1, memory: 1, disk: 15, bandwidth: 1000, traffic: 2048, images: ['Ubuntu-22.04'], active: true }),
+    })).json();
+    const order = await (await fetch(base + '/orders', {
+      method: 'POST', headers: { cookie: cust.cookie, 'x-csrf-token': cust.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ productId: prod.data.id, months: 1, quantity: 1, image: 'Ubuntu-22.04', requestId: 'zouter-ui-order-1' }),
+    })).json();
+    await fetch(base + `/admin/orders/${order.data.id}/pve-provision`, {
+      method: 'POST', headers: { cookie: admin.cookie, 'x-csrf-token': admin.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ importFrom: '/tmp/u.img' }),
+    });
+    await runJobs(store, app.jobHandlers);
+    const inst = (await (await fetch(base + '/instances', { headers: { cookie: cust.cookie } })).json()).data[0];
+
+    const mRes = await fetch(base + `/instances/${inst.id}/metrics?timeframe=hour`, { headers: { cookie: cust.cookie } });
+    assert.equal(mRes.status, 200);
+    const m = (await mRes.json()).data;
+    assert.equal(m.source, 'pve');
+    assert.equal(m.live.status, 'running');
+    assert.equal(m.points.length, 2);
+    assert.equal(m.points[1].cpu, 12);
+
+    const pRes = await fetch(base + `/instances/${inst.id}`, {
+      method: 'PATCH', headers: { cookie: cust.cookie, 'x-csrf-token': cust.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ remark: '主力节点', autoTrafficPurchase: true }),
+    });
+    assert.equal(pRes.status, 200);
+    const patched = (await pRes.json()).data;
+    assert.equal(patched.remark, '主力节点');
+    assert.equal(patched.autoTrafficPurchase, true);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s) and traffic automatically', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-upgrade-auto-'));
+  const store = await createTestStore();
+  store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-1234' }));
+  const calls = [];
+  let vmDescription;
+  let failConfigure = false;
+  const liveConfig = { cores: 1, memory: 1024, net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0,rate=12.5' };
+  const directPve = {
+    nodeName: 'pve',
+    nextVmId: async () => '250',
+    create: async (options) => { vmDescription = 'idc-instance:' + options.vmIdentity; return { vmid: options.vmid, name: options.name }; },
+    start: async () => ({ status: 'running' }),
+    config: async () => ({ description: vmDescription, ...liveConfig }),
+    configure: async (vmid, body) => {
+      calls.push({ vmid, body });
+      if (failConfigure) throw Object.assign(new Error('node acknowledgement timed out'), { code: 'PVE_TIMEOUT' });
+      Object.assign(liveConfig, body);
+      return {};
+    },
+    destroy: async () => ({}),
+  };
+  const app = createApp({ store, directPve, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {}, customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+    const product = await call(base, '/admin/products', {
+      method: 'POST',
+      body: { name: 'Upgrade VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 2, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true },
+    }, admin);
+    await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-1234' } }, customer);
+    const users = await call(base, '/admin/users', {}, admin);
+    const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;
+    await call(base, `/admin/users/${customerId}/credit`, { method: 'POST', body: { amount: 20000, note: 'topup', requestId: 'upg-credit-12345' } }, admin);
+
+    const order = await call(base, '/orders', {
+      method: 'POST',
+      body: { productId: product.data.data.id, months: 1, quantity: 1, image: 'Ubuntu', requestId: 'upg-order-12345' },
+    }, customer);
+    await call(base, `/admin/orders/${order.data.data.id}/pve-provision`, { method: 'POST', body: { importFrom: '/tmp/u.img' } }, admin);
+    await runJobs(store, app.jobHandlers);
+    const inst = (await call(base, '/instances', {}, customer)).data.data[0];
+
+    const optsRes = await call(base, `/instances/${inst.id}/upgrade-options`, {}, customer);
+    assert.equal(optsRes.response.status, 200);
+    assert.equal(optsRes.data.data.current.bandwidth, 100);
+    const oldCpuCap = process.env.GLOBAL_MAX_CPU_CORES;
+    const oldMemoryCap = process.env.GLOBAL_MAX_MEMORY_GB;
+    try {
+      process.env.GLOBAL_MAX_CPU_CORES = '2';
+      process.env.GLOBAL_MAX_MEMORY_GB = '2';
+      const cappedOptions = await call(base, `/instances/${inst.id}/upgrade-options`, {}, customer);
+      assert.ok(cappedOptions.data.data.options.cpu.includes(2));
+      assert.ok(!cappedOptions.data.data.options.cpu.includes(4));
+      assert.ok(!cappedOptions.data.data.options.memory.includes(4));
+      const cappedQuote = await call(base, `/instances/${inst.id}/upgrade/quote`, { method: 'POST', body: { cpu: 4 } }, customer);
+      assert.equal(cappedQuote.response.status, 409);
+      const cappedProduct = await call(base, '/admin/products', { method: 'POST', body: {
+        name: '超过安全上限', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1,
+        cpu: 4, memory: 4, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true,
+      } }, admin);
+      assert.equal(cappedProduct.response.status, 409);
+      const unrelatedEdit = await call(base, `/admin/products/${product.data.data.id}`, { method: 'PATCH', body: { stock: 3 } }, admin);
+      assert.equal(unrelatedEdit.response.status, 200, 'lowering the cap must not block unrelated edits to existing products');
+    } finally {
+      if (oldCpuCap === undefined) delete process.env.GLOBAL_MAX_CPU_CORES;
+      else process.env.GLOBAL_MAX_CPU_CORES = oldCpuCap;
+      if (oldMemoryCap === undefined) delete process.env.GLOBAL_MAX_MEMORY_GB;
+      else process.env.GLOBAL_MAX_MEMORY_GB = oldMemoryCap;
+    }
+    const stepMismatch = await call(base, `/instances/${inst.id}/upgrade/quote`, {
+      method: 'POST', body: { bandwidth: 105 },
+    }, customer);
+    assert.equal(stepMismatch.response.status, 400);
+    await call(base, `/admin/products/${product.data.data.id}`, {
+      method: 'PATCH', body: { upgradeUnitPrices: { bandwidth: 0 } },
+    }, admin);
+    const freeBandwidth = await call(base, `/instances/${inst.id}/upgrade/quote`, {
+      method: 'POST', body: { bandwidth: 200 },
+    }, customer);
+    assert.equal(freeBandwidth.data.data.monthlyDelta, 0);
+
+    const beforeUnsupported = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    const unsupported = await call(base, `/instances/${inst.id}/upgrade`, {
+      method: 'POST', body: { ddos: 20, requestId: 'unsupported-ddos-123456' },
+    }, customer);
+    assert.equal(unsupported.response.status, 409);
+    assert.equal(unsupported.data.data, undefined);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, beforeUnsupported);
+
+    const quoteRes = await call(base, `/instances/${inst.id}/upgrade/quote`, {
+      method: 'POST',
+      body: { cpu: 4, memory: 4, bandwidth: 200, traffic: 2048 },
+    }, customer);
+    assert.equal(quoteRes.response.status, 200);
+    assert.equal(quoteRes.data.data.changed, true);
+    assert.ok(quoteRes.data.data.proratedCents > 0);
+
+    // Execute Upgrade
+    const upgRes = await call(base, `/instances/${inst.id}/upgrade`, {
+      method: 'POST',
+      body: { cpu: 4, memory: 4, bandwidth: 200, traffic: 2048, requestId: 'upg-exec-123456' },
+    }, customer);
+    assert.equal(upgRes.response.status, 200, JSON.stringify(upgRes.data));
+    assert.equal(upgRes.data.data.instance.product.cpu, 4);
+    assert.equal(upgRes.data.data.instance.product.memory, 4);
+    assert.equal(upgRes.data.data.instance.product.bandwidth, 200);
+    assert.equal(upgRes.data.data.instance.product.traffic, 2048);
+    assert.equal(upgRes.data.data.order.type, '升降级订单');
+    assert.equal(calls.at(-1).body.cores, 4);
+    assert.equal(calls.at(-1).body.memory, 4096);
+    assert.match(calls.at(-1).body.net0, /rate=25/);
+
+    try {
+      process.env.GLOBAL_MAX_CPU_CORES = '1';
+      process.env.GLOBAL_MAX_MEMORY_GB = '2';
+      const grandfathered = await call(base, `/instances/${inst.id}/upgrade-options`, {}, customer);
+      assert.equal(grandfathered.data.data.current.cpu, 4);
+      assert.ok(grandfathered.data.data.options.cpu.includes(4));
+      assert.ok(!grandfathered.data.data.options.cpu.includes(8));
+      const partialDowngrade = await call(base, `/instances/${inst.id}/upgrade/quote`, { method: 'POST', body: { cpu: 2 } }, customer);
+      assert.equal(partialDowngrade.response.status, 200);
+      assert.equal(partialDowngrade.data.data.target.memory, 4);
+    } finally {
+      if (oldCpuCap === undefined) delete process.env.GLOBAL_MAX_CPU_CORES;
+      else process.env.GLOBAL_MAX_CPU_CORES = oldCpuCap;
+      if (oldMemoryCap === undefined) delete process.env.GLOBAL_MAX_MEMORY_GB;
+      else process.env.GLOBAL_MAX_MEMORY_GB = oldMemoryCap;
+    }
+
+    // Execute Downgrade & verify wallet refund + PVE net0 rate update
+    const beforeWallet = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    const downRes = await call(base, `/instances/${inst.id}/upgrade`, {
+      method: 'POST',
+      body: { cpu: 2, memory: 2, bandwidth: 100, traffic: 1000, ddos: 10, requestId: 'down-exec-123456' },
+    }, customer);
+    assert.equal(downRes.response.status, 200, JSON.stringify(downRes.data));
+    assert.equal(downRes.data.data.instance.product.cpu, 2);
+    assert.equal(downRes.data.data.instance.product.bandwidth, 100);
+    assert.match(calls.at(-1).body.net0, /rate=12.5/);
+    const afterWallet = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    assert.ok(afterWallet > beforeWallet, 'downgrade should refund prorated difference to wallet');
+
+    // Unlimited traffic option (0 at end) uses separate upgradeUnitPrices.unlimitedTraffic pricing
+    assert.equal(optsRes.data.data.options.traffic.at(-1), 0);
+    assert.ok(optsRes.data.data.options.traffic.slice(0, -1).every((v) => v > 0));
+    await call(base, `/admin/products/${product.data.data.id}`, {
+      method: 'PATCH', body: { upgradeUnitPrices: { traffic: 1, unlimitedTraffic: 8000 } },
+    }, admin);
+    const unlimitedQuote = await call(base, `/instances/${inst.id}/upgrade/quote`, {
+      method: 'POST', body: { traffic: 0 },
+    }, customer);
+    assert.equal(unlimitedQuote.response.status, 200);
+    assert.equal(unlimitedQuote.data.data.monthlyDelta, 8000 - 1000);
+
+    const beforeTimeout = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    const attempts = calls.length;
+    failConfigure = true;
+    const timed = { cpu: 4, requestId: 'upgrade-timeout-123' };
+    const target = '/instances/' + inst.id + '/upgrade';
+    assert.equal((await call(base, target, { method: 'POST', body: timed }, customer)).response.status, 502);
+    const pendingBalance = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    assert.ok(pendingBalance < beforeTimeout);
+    const row = store.read().orders.find(r => r.provisionStatus === 'reconciliation_required');
+    assert.equal(store.read().instances.find(r => r.id === inst.id).product.cpu, 2);
+    assert.equal((await call(base, target, { method: 'POST', body: timed }, customer)).response.status, 409);
+    assert.equal((await call(base, target, { method: 'POST', body: { ...timed, requestId: 'other-attempt-123' } }, customer)).response.status, 409);
+    assert.equal(calls.length, attempts + 1);
+    const orderView = await call(base, '/orders/' + row.id, {}, customer);
+    assert.equal(orderView.data.data.hardwareVerification, undefined);
+    const review = '/admin/orders/' + row.id + '/reconcile-hardware';
+    assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, customer)).response.status, 403);
+    assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).response.status, 409);
+    liveConfig.cores = 4;
+    assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).data.data.status, 'fulfilled');
+    assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).data.data.status, 'fulfilled');
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, pendingBalance);
+    assert.equal(store.read().instances.find(r => r.id === inst.id).product.cpu, 4);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('customer can attach and upgrade data disk with prorated wallet billing and node capacity check', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-data-disk-'));
+  const store = await createTestStore();
+  const adminUser = store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const custUser = store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
+  const calls = [];
+  const vmConfig = { scsi0: 'local-lvm:vm-501-disk-0,size=20G' };
+  let failResize = false;
+  const directPve = {
+    nodeName: 'pve',
+    config: async () => ({ ...vmConfig }),
+    resizeOrAttachDataDisk: async (vmid, opts) => {
+      calls.push([String(vmid), opts.targetSizeGB]);
+      const hasData = Boolean(vmConfig.scsi1);
+      await opts.onPrepared({ disk: 'scsi1', ...(hasData ? { volume: vmConfig.scsi1.split(',')[0] } : { storage: 'local-lvm' }), action: hasData ? 'resized' : 'attached' });
+      if (failResize) throw new Error('timeout');
+      vmConfig.scsi1 = `local-lvm:vm-501-disk-1,size=${opts.targetSizeGB}G`;
+      return { vmid: String(vmid), sizeGB: opts.targetSizeGB, disk: 'scsi1', action: hasData ? 'resized' : 'attached' };
+    },
+  };
+  const app = createApp({ store, directPve, bootstrapAdmin: false, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {}, customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+    await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
+    await call(base, `/admin/users/${custUser.id}/credit`, { method: 'POST', body: { amount: 5000, note: 'topup', requestId: 'dd-credit-1234' } }, admin);
+    const prodRes = await call(base, '/admin/products', {
+      method: 'POST',
+      body: {
+        name: 'Disk VM', kind: 'cloud', region: 'HK', family: 'General',
+        monthlyPrice: 1000, stock: 5, cpu: 2, memory: 2, disk: 20, bandwidth: 100, traffic: 1000,
+        images: ['Ubuntu-24.04'], active: true,
+        addonPrices: { dataDisk: 800, ipv4: 0, ipv6: 0, ddos: 0 },
+      },
+    }, admin);
+    const prod = prodRes.data.data;
+    const inst = store.write(db => addRow(db, 'instances', {
+      userId: custUser.id, productId: prod.id, product: structuredClone(prod), name: 'disk-test-501',
+      kind: 'cloud', region: 'HK', image: 'Ubuntu-24.04', status: 'active', node: 'direct',
+      monthlyPrice: 1000, expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      options: { dataDisk: 0, ipv4: 1, ipv6: 0, ddos: 10, securityGroup: false, discountCode: '' },
+      pve: { nodeId: 'direct', node: 'pve', vmid: '501', name: 'disk-test-501' },
+    }));
+
+    // 1. Invalid non-multiple of 100 rejected
+    const badStep = await call(base, `/instances/${inst.id}/data-disk`, { method: 'POST', body: { sizeGB: 150 } }, customer);
+    assert.equal(badStep.response.status, 400);
+
+    // 2. Attach first 100GB data disk
+    const attachRes = await call(base, `/instances/${inst.id}/data-disk`, {
+      method: 'POST',
+      body: { sizeGB: 100, requestId: 'dd-attach-100gb' },
+    }, customer);
+    assert.equal(attachRes.response.status, 200, JSON.stringify(attachRes.data));
+    assert.equal(attachRes.data.data.action, 'attached');
+    assert.equal(attachRes.data.data.disk, 'scsi1');
+    assert.equal(attachRes.data.data.monthlyDelta, 800);
+    assert.equal(attachRes.data.data.instance.options.dataDisk, 100);
+    assert.equal(attachRes.data.data.instance.monthlyPrice, 1800);
+    assert.ok(attachRes.data.data.chargedCents >= 750 && attachRes.data.data.chargedCents <= 800);
+
+    // 3. Idempotent replay returns same order without double-charging
+    const walletAfterAttach = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    const replayRes = await call(base, `/instances/${inst.id}/data-disk`, {
+      method: 'POST',
+      body: { sizeGB: 100, requestId: 'dd-attach-100gb' },
+    }, customer);
+    assert.equal(replayRes.response.status, 200);
+    assert.equal(replayRes.data.data.order.id, attachRes.data.data.order.id);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, walletAfterAttach);
+
+    // 4. Upgrade from 100GB to 300GB (+200GB -> +1600 cents/month)
+    const resizeRes = await call(base, `/instances/${inst.id}/data-disk`, {
+      method: 'POST',
+      body: { sizeGB: 300, requestId: 'dd-resize-300gb' },
+    }, customer);
+    assert.equal(resizeRes.response.status, 200, JSON.stringify(resizeRes.data));
+    assert.equal(resizeRes.data.data.action, 'resized');
+    assert.equal(resizeRes.data.data.monthlyDelta, 1600);
+    assert.equal(resizeRes.data.data.instance.options.dataDisk, 300);
+    assert.equal(resizeRes.data.data.instance.monthlyPrice, 3400);
+    assert.deepEqual(calls, [['501', 100], ['501', 300]]);
+
+    // 5. Shrinking to 200GB is rejected
+    const shrinkRes = await call(base, `/instances/${inst.id}/data-disk`, {
+      method: 'POST', body: { sizeGB: 200 },
+    }, customer);
+    assert.equal(shrinkRes.response.status, 409);
+
+    failResize = true;
+    const diskPath = '/instances/' + inst.id + '/data-disk';
+    const timed = { method: 'POST', body: { sizeGB: 400, requestId: 'disk-timeout-400' } };
+    assert.equal((await call(base, diskPath, timed, customer)).response.status, 502);
+    const reservedBalance = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    assert.equal((await call(base, diskPath, timed, customer)).response.status, 409);
+    assert.deepEqual(calls, [['501', 100], ['501', 300], ['501', 400]]);
+    const pending = store.read().orders.find(row => row.provisionStatus === 'reconciliation_required');
+    const review = '/admin/orders/' + pending.id + '/reconcile-hardware';
+    const confirm = { method: 'POST', body: { confirmed: true } };
+    vmConfig.scsi1 = 'local-lvm:vm-501-foreign,size=400G';
+    assert.equal((await call(base, review, confirm, admin)).response.status, 409);
+    vmConfig.scsi1 = 'local-lvm:vm-501-disk-1,size=400G';
+    assert.equal((await call(base, review, confirm, admin)).data.data.status, 'fulfilled');
+    assert.equal(store.read().instances.find(row => row.id === inst.id).options.dataDisk, 400);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, reservedBalance);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

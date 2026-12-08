@@ -1,0 +1,542 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const guest = { user: null, csrf: null };
+const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin', role: 'admin', mustChangePassword: true }, csrf: 'initial-csrf' };
+const admin = { user: { ...restricted.user, mustChangePassword: false }, csrf: 'changed-csrf' };
+
+test('PVE template bindings suggest a canonical OS and release name', () => {
+  const start = source.indexOf('const OS_FAMILIES = [');
+  const end = source.indexOf('\nconst osIconImage =', start);
+  assert.ok(start >= 0 && end > start, 'OS mapping helpers must remain grouped in app.js');
+  const helpers = vm.runInNewContext(`${source.slice(start, end)}; ({ templateMappingSuggestion })`);
+  for (const [template, expected] of [
+    [{ name: 'tpl-idc-ubuntu-2404' }, 'Ubuntu 24.04 LTS'],
+    [{ name: 'tpl-idc-ubuntu-24-04-lts-102' }, 'Ubuntu 24.04 LTS'],
+    [{ name: 'Ubuntu 24.04 LTS' }, 'Ubuntu 24.04 LTS'],
+    [{ name: 'tpl-idc-ubuntu-2204-amd64' }, 'Ubuntu 22.04 LTS'],
+    [{ name: 'tpl-idc-ubuntu-2004-cloud' }, 'Ubuntu 20.04 LTS'],
+    [{ name: 'tpl-idc-debian-13' }, 'Debian 13'],
+    [{ name: 'tpl-idc-debian-12-bookworm' }, 'Debian 12'],
+    [{ name: 'tpl-idc-rocky-9' }, 'Rocky Linux 9'],
+    [{ name: 'tpl-idc-windows-server-2022-standard' }, 'Windows Server 2022 Standard'],
+    [{ name: 'tpl-idc-windows-server-2022-standard-core' }, 'Windows Server 2022 Standard Core'],
+    [{ name: 'tpl-idc-windows-server-2022-standard-desktop' }, 'Windows Server 2022 Standard Desktop Experience'],
+    [{ name: 'tpl-idc-windows-11-pro' }, 'Windows 11 Pro'],
+  ]) assert.equal(helpers.templateMappingSuggestion(template), expected, template.name);
+  assert.equal(helpers.templateMappingSuggestion({ name: 'custom', cachedAlias: 'Ubuntu 24.04 LTS' }), 'Ubuntu 24.04 LTS');
+  assert.equal(helpers.templateMappingSuggestion({ name: 'Ubuntu 22.04 LTS', aliases: ['Ubuntu 22.04', 'Ubuntu'] }), 'Ubuntu 22.04');
+  assert.equal(helpers.templateMappingSuggestion({ name: 'custom-template-v2' }), 'custom-template-v2');
+});
+
+test('multipart tasks expose queue, live download bytes, import state, failure and cleanup', () => {
+  const helpers = vm.runInNewContext(source.slice(source.indexOf('const templateJobPhases'), source.indexOf('const categories ='))
+    + '; ({ jobProgressHtml, multipartJobActions })', { progressBar: value => value, btn: (label, style, attrs) => label + attrs });
+  const job = { id: 1, status: 'pending', payload: { archiveKind: 'multipart', manual: true, sizeBytes: 400 } };
+  assert.equal(helpers.jobProgressHtml(job).stage, '排队等待执行');
+  assert.match(helpers.multipartJobActions(job), /取消/);
+  job.status = 'running';
+  job.progress = { phase: 'downloading', bytes: 120, total: 400, percent: 30, part: 1, parts: 3 };
+  const state = helpers.jobProgressHtml(job);
+  assert.equal(state.stage, '下载分卷（1/3）');
+  assert.equal(state.bytes, 120);
+  assert.equal(state.total, 400);
+  assert.equal(state.indeterminate, false);
+  job.progress.phase = 'importing';
+  assert.equal(helpers.jobProgressHtml(job).indeterminate, true);
+  assert.equal(helpers.multipartJobActions(job), '');
+  job.status = 'failed';
+  job.progress.phase = 'verifying';
+  assert.equal(helpers.jobProgressHtml(job).stage, '校验模板失败');
+  assert.match(helpers.multipartJobActions(job), /重试.*清理暂存/);
+});
+
+test('the template bind prompt opens with the standard name and confirms replacing an existing mapping', async () => {
+  const templates = [
+    { vmid: '102', name: 'tpl-ubuntu-24-04-lts-102', aliases: ['Ubuntu 24.04 LTS'] },
+    { vmid: '9301', name: 'tpl-idc-ubuntu-2404', aliases: [] },
+  ];
+  const submissions = [];
+  let content;
+  let answer = null;
+  let allowReplacement = false;
+  let shownPrompt;
+  let shownConfirmation;
+  const dialog = {
+    open: true, classList: { add() {} }, addEventListener() {},
+    querySelector: selector => selector === '.modal-content' ? content : null,
+  };
+  const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
+  const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
+  const mappingHelpers = source.slice(source.indexOf('const OS_FAMILIES = ['), source.indexOf('\nconst osIconImage ='));
+  await vm.runInNewContext(helpers + mappingHelpers + modalSource + 'nodeComponentsModal("pve-test")', {
+    dialog, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
+    alertBox: message => message, flash() {}, templateOsLabel: label => label, pveGiB: () => '1',
+    modal(_title, html) {
+      const buttons = Array.from(html.matchAll(/data-bind-template="([^"]+)" data-bind-name="([^"]*)"/g), ([, bindTemplate, bindName]) => ({
+        dataset: { bindTemplate, bindName },
+        addEventListener(_type, callback) { this.click = callback; },
+      }));
+      content = {
+        querySelector: () => null,
+        querySelectorAll: selector => selector === '[data-bind-template]' ? buttons : [],
+      };
+    },
+    prompt(message, suggested) { shownPrompt = { message, suggested }; return answer; },
+    confirm(message) { shownConfirmation = message; return allowReplacement; },
+    async api(path, method, body) {
+      if (path.endsWith('/components')) return { templates };
+      if (path.includes('/github-templates?')) return { templates: [] };
+      if (path.endsWith('/templates/bind')) { submissions.push([method, body.vmid, body.alias]); return {}; }
+      assert.fail(path);
+    },
+  });
+  const bind = () => content.querySelectorAll('[data-bind-template]').find(button => button.dataset.bindTemplate === '9301').click();
+  await bind();
+  assert.match(shownPrompt.message, /#9301/);
+  assert.equal(shownPrompt.suggested, 'Ubuntu 24.04 LTS');
+  assert.equal(shownConfirmation, undefined);
+  assert.deepEqual(submissions, []);
+  answer = shownPrompt.suggested;
+  await bind();
+  assert.match(shownConfirmation, /#102.*#9301/);
+  assert.deepEqual(submissions, []);
+  allowReplacement = true;
+  await bind();
+  assert.deepEqual(submissions, [['POST', '9301', 'Ubuntu 24.04 LTS']]);
+});
+
+async function boot(path, currentSession = guest, { emailVerification = false, fixtures = {}, elements = {} } = {}) {
+  const location = new URL(path, 'http://localhost');
+  const requests = [];
+  const windowEvents = new Map();
+  const documentEvents = new Map();
+  const status = {};
+  const app = { innerHTML: '' };
+  const tableEvents = new Map();
+  const tableForm = { values: {}, contains: target => target === tableForm, addEventListener() {} };
+  const tableBody = {};
+  const pager = {};
+  const table = {
+    querySelector: selector => ({ tbody: tableBody, '.pager': pager, '.filters': tableForm })[selector] ?? null,
+    querySelectorAll: () => [],
+    addEventListener(type, listener) { tableEvents.set(type, listener); },
+  };
+  const dialog = { addEventListener() {} };
+  const submit = {};
+  const back = { addEventListener(_type, listener) { this.click = listener; } };
+  const logout = {};
+  const formError = {};
+  const form = {
+    addEventListener(type, listener) { assert.equal(type, 'submit'); this.submit = listener; },
+    querySelector: selector => ({ '[type="submit"]': submit, '[data-logout]': logout, '.form-error': formError })[selector],
+  };
+  const document = {
+    documentElement: { dataset: {} },
+    querySelector(selector) {
+      if (selector === '#auth-form' || selector === '#change-password-form') return form;
+      if (selector === '[data-login-back]') return back;
+      if (selector === '#auth-form [type="submit"]') return submit;
+      return elements[selector] ?? ({ '#app': app, '#dialog': dialog, '#status': status, '#list': table })[selector] ?? null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener(type, listener) { documentEvents.set(type, listener); }
+  };
+  await vm.runInNewContext(source, {
+    AbortController, URLSearchParams, document, location, matchMedia: () => ({ matches: false }),
+    window: { addEventListener: (type, listener) => windowEvents.set(type, listener) },
+    localStorage: { getItem: () => null }, sessionStorage: new MapWithStorage(),
+    history: { replaceState: go, pushState: go },
+    FormData: class {
+      constructor(target) { this.values = target.values; }
+      [Symbol.iterator]() { return Object.entries(this.values)[Symbol.iterator](); }
+    },
+    async fetch(path, options) {
+      requests.push(path);
+      let data;
+      if (path === '/api/v1/session') data = currentSession;
+      else if (path === '/api/v1/login') {
+        const credentials = JSON.parse(options.body);
+        if (credentials.password !== 'admin') return { ok: false, status: 401, json: async () => ({ error: { code: 'INVALID_CREDENTIALS', message: '账号或密码不正确' } }) };
+        assert.deepEqual(credentials, { account: 'admin', password: 'admin' });
+        data = emailVerification ? { requiresEmailVerification: true, challengeId: 'challenge', maskedEmail: 'a***@example.test', expiresIn: 600 } : restricted;
+      } else if (path === '/api/v1/login/verification/confirm') {
+        assert.equal(options.headers['X-CSRF-Token'], undefined);
+        const { challengeId, code } = JSON.parse(options.body);
+        assert.equal(challengeId, 'challenge');
+        if (code === '123456') data = admin;
+        else return { ok: false, status: 400, json: async () => ({ error: code === '000000' ? { code: 'LOGIN_EMAIL_CODE_EXPIRED', message: '验证码已失效' } : { code: 'LOGIN_EMAIL_CODE_INVALID', message: '验证码错误' } }) };
+      } else if (path === '/api/v1/account/password') {
+        assert.equal(options.headers['X-CSRF-Token'], restricted.csrf);
+        assert.deepEqual(JSON.parse(options.body), { currentPassword: 'admin', password: 'updated-password' });
+        data = admin;
+      } else if (path === '/api/v1/logout') {
+        assert.equal(options.headers['X-CSRF-Token'], restricted.csrf);
+        data = { ok: true };
+      } else if (Object.hasOwn(fixtures, path)) data = fixtures[path];
+      else if (path.startsWith('/api/v1/admin/')) {
+        assert.equal(options.headers['X-CSRF-Token'], admin.csrf);
+        data = [];
+      } else assert.fail(`Unexpected request ${path}`);
+      return { ok: true, json: async () => ({ data }) };
+    }
+  });
+  function go(_state, _title, path) { location.href = new URL(path, location).href; }
+  return {
+    location, requests, back,
+    get html() { return app.innerHTML; },
+    get tableMarkup() { return table.innerHTML; },
+    get tableRows() { return tableBody.innerHTML; },
+    get error() { return formError.textContent; },
+    filterTable(values) { tableForm.values = values; tableEvents.get('input')({ target: tableForm }); },
+    async submit(values) { form.values = values; await form.submit({ preventDefault() {} }); },
+    async visit(path) { go(null, null, path); await windowEvents.get('popstate')(); },
+    async logout() { await documentEvents.get('click')({ target: { closest: selector => selector === 'button[data-logout]' ? logout : null } }); },
+  };
+}
+
+class MapWithStorage extends Map {
+  getItem(key) { return this.get(key); }
+  setItem(key, value) { this.set(key, value); }
+  removeItem(key) { this.delete(key); }
+}
+
+test('global delivery settings display the saved switch and lock time outside the orders page', async () => {
+  const ui = await boot('/admin/system-config?group=delivery', admin, { fixtures: {
+    '/api/v1/admin/system-status': {},
+    '/api/v1/admin/config-center': {
+      groups: [{ id: 'runtime', name: '服务运行参数' }, { id: 'delivery', name: '全局交付设置' }],
+      fields: [
+        { group: 'delivery', key: 'AUTO_PROVISION_ON_PAYMENT', type: 'boolean', value: '1', label: '支付后自动开通' },
+        { group: 'delivery', key: 'UNPAID_ORDER_LOCK_MINUTES', type: 'number', value: '20', label: '未支付订单占用库存时间（分钟）' },
+      ],
+    },
+    '/api/v1/admin/orders': [],
+  } });
+  assert.match(ui.html, /<h1>全局交付设置<\/h1>/);
+  assert.match(ui.html, /name="AUTO_PROVISION_ON_PAYMENT"[^>]*checked/);
+  assert.match(ui.html, /name="UNPAID_ORDER_LOCK_MINUTES"[^>]*value="20"/);
+  assert.match(ui.html, /data-delivery-overrides/);
+  await ui.visit('/admin/orders');
+  assert.doesNotMatch(ui.html + ui.tableMarkup, /支付后自动开通|data-delivery-overrides/);
+  assert.equal(ui.requests.filter(path => path === '/api/v1/admin/config-center').length, 1);
+});
+
+test('purchase page mounts with or without a DDoS grade and with an empty catalog', async () => {
+  const baseProduct = { id: 1, name: 'Cloud VM', kind: 'cloud', billingMode: 'fixed', region: 'HK', family: 'General',
+    cpu: 2, memory: 4, disk: 40, bandwidth: 100, traffic: 500, monthlyPrice: 1200, stock: 1, images: ['Debian-13'] };
+  for (const products of [[], [baseProduct], [{ ...baseProduct, ddosProtectionLevel: 20 }]]) {
+    const elements = new Map();
+    const root = {
+      set innerHTML(html) {
+        this.markup = html;
+        elements.clear();
+        for (const [, selector] of html.matchAll(/\s(data-summary-[\w-]+|data-mobile-total|data-coupon-feedback|data-quantity-step="-?1")(?=[\s=>])/g)) {
+          const dt = { tagName: 'DT' };
+          const dd = { previousElementSibling: dt };
+          elements.set(`[${selector}]`, { dataset: {}, closest: tag => tag === 'dd' ? dd : null });
+        }
+        elements.set('#buy-total', {});
+      },
+      querySelector: selector => elements.get(selector) ?? null,
+      addEventListener() {},
+    };
+    const ui = await boot('/products/cvm', guest, { fixtures: { '/api/v1/products?kind=cloud': products }, elements: { '#product-config': root } });
+    assert.doesNotMatch(ui.html, /加载失败/);
+    assert.equal(elements.get('#buy-total').textContent, products.length ? '￥12.00' : '—');
+    assert.equal(elements.get('[data-summary-data-disk]').closest('dd').hidden, true);
+    assert.equal(elements.get('[data-summary-security]').closest('dd').previousElementSibling.hidden, true);
+    if (products[0]?.ddosProtectionLevel) assert.match(root.markup, /DDoS 防护等级<\/dt><dd>20 Gbps<\/dd>/);
+    else assert.doesNotMatch(root.markup, /DDoS 防护等级/);
+  }
+});
+
+test('claim form omits blank bandwidth, submits explicit values and only syncs limits on request', async () => {
+  let submit, markup;
+  const requests = [];
+  const fixtures = {
+    '/admin/users': [{ id: 1, name: 'Admin', role: 'admin' }],
+    '/admin/products': [{ id: 2, name: 'Cloud VM', kind: 'cloud', bandwidth: 100 }],
+    '/admin/compute-nodes': { nodes: [] },
+    '/admin/pve/claim-options?nodeId=direct&vmid=108': {},
+  };
+  const claimSource = source.slice(source.indexOf('async function pveClaimModal('), source.indexOf('const nodeWizardDraftKey'));
+  await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
+    api(path, method, body) {
+      if (path === '/admin/pve/claim') {
+        requests.push({ method, ...body });
+        return { instance: { id: 3 } };
+      }
+      assert.ok(Object.hasOwn(fixtures, path), path);
+      return Promise.resolve(fixtures[path]);
+    },
+    modal(_title, fields, _label, handler) { markup = fields; submit = handler; },
+    dialog: { classList: { add() {} }, querySelector: () => null, close() {} },
+    e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
+    select: () => '', input: () => '', info: () => '', flash() {}, render() {}, periods: [],
+  });
+  assert.match(markup, /<input type="checkbox" name="applyPveBandwidth">/);
+  const values = { claimType: 'instance', userId: '1', productId: '2', months: '1', cpu: '1', memory: '1', disk: '10',
+    maxNatRules: '', maxSnapshots: '', maxBackups: '', ikuaiAction: 'none' };
+  await submit({ ...values, bandwidth: '' });
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(Object.hasOwn(requests[0], 'bandwidth'), false);
+  assert.equal(requests[0].applyPveBandwidth, false);
+  await submit({ ...values, bandwidth: '200', applyPveBandwidth: 'on' });
+  assert.equal(requests[1].bandwidth, 200);
+  assert.equal(requests[1].applyPveBandwidth, true);
+});
+
+test('image download progress and inventory update without rebuilding the focused form', async () => {
+  const job = { id: 32, type: 'node_image_download', status: 'running', payload: { filename: 'rescue.iso' },
+    progress: { phase: 'downloading', bytes: 10, total: 100 } };
+  const document = { activeElement: null };
+  let content;
+  let rendered = 0;
+  let tick;
+  let inventory = [];
+  const dialog = { open: true, classList: { add() {} }, addEventListener() {}, querySelector: x => x === '.modal-content' ? content : null };
+  const makeElement = (dataset = {}) => ({ dataset, events: {}, addEventListener(type, listener) { this.events[type] = listener; } });
+  const btn = (label, _style, attrs) => `<button type="button" ${attrs}>${label}</button>`;
+  const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
+  const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
+  await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("pve-test")', {
+    dialog, document, URL, btn, icon: () => '', alertBox: message => message, field: (label, body) => label + body,
+    input: () => '', select: () => '',
+    runAction: (_el, action) => action(), setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
+    modal() {
+      rendered += 1;
+      if (content) content.isConnected = false;
+      const tab = makeElement({ ncTab: 'images' });
+      const nodes = new Map([
+        ['.nc-modal-body', {}], ['[data-nc-tab="images"]', tab], ['[data-nc-tab="jobs"]', {}],
+        ['[data-node-image-jobs]', {}], ['[data-node-image-list]', makeElement()], ['[data-node-image-count]', {}],
+        ['[data-node-image-notices]', {}], ['[name="node-image-url"]', makeElement()],
+      ]);
+      content = {
+        isConnected: true,
+        querySelector: selector => nodes.get(selector), querySelectorAll: selector => selector === '[data-nc-tab]' ? [tab] : [],
+        contains: element => [...nodes.values()].includes(element),
+      };
+    },
+    async api(path) {
+      if (path.endsWith('/components')) return { jobs: [structuredClone(job)] };
+      if (path.endsWith('/jobs')) return { jobs: [structuredClone(job)] };
+      if (path.endsWith('/images')) return { images: inventory, sshEnabled: true };
+      if (path.includes('/github-templates?')) return { templates: [], repo: '', repoUrl: '' };
+      assert.fail(path);
+    },
+  });
+  await content.querySelector('[data-nc-tab="images"]').events.click();
+  const count = rendered;
+  const field = content.querySelector('[name="node-image-url"]');
+  field.value = 'https://example.org/next.iso';
+  field.events.input();
+  document.activeElement = field;
+  Object.assign(job.progress, { bytes: 50 });
+  await tick();
+  assert.match(content.querySelector('[data-node-image-jobs]').innerHTML, /aria-valuenow="50"/);
+  job.status = 'completed';
+  Object.assign(job.progress, { bytes: 100 });
+  inventory = [{ filename: 'rescue.iso', group: 'iso', storage: 'local', size: 100 }];
+  await tick();
+  assert.match(content.querySelector('[data-node-image-jobs]').innerHTML, /aria-valuenow="100"/);
+  assert.match(content.querySelector('[data-node-image-list]').innerHTML, /rescue[.]iso/);
+  assert.equal(content.querySelector('[data-node-image-count]').textContent, '节点镜像（1）');
+  assert.equal(rendered, count);
+  assert.equal(content.querySelector('[name="node-image-url"]'), document.activeElement);
+  assert.equal(field.value, 'https://example.org/next.iso');
+});
+
+function assertLocked(ui) {
+  assert.equal(ui.location.pathname, '/change-password');
+  assert.match(ui.html, /<h1>修改初始密码<\/h1>/);
+  assert.match(ui.html, /data-toggle-password/);
+  assert.match(ui.html, /data-logout/);
+  assert.doesNotMatch(ui.html, /id="sidebar"|class="user-menu"|data-notifications|href="\/admin"/);
+}
+
+test('login accepts the initial password and blocks direct navigation until it is changed', async () => {
+  const ui = await boot('/login');
+  assert.match(ui.html, /name="account" type="text"/);
+  assert.doesNotMatch(ui.html, /name="password"[^>]*minlength/);
+  assert.match(ui.html, /type="submit">登录<\/button>\s*<p class="form-error auth-form-error" role="alert"><\/p>/);
+  await ui.submit({ account: 'admin', password: 'incorrect-password' });
+  assert.equal(ui.error, '账号或密码不正确');
+  await ui.submit({ account: 'admin', password: 'admin' });
+  assert.equal(ui.error, '');
+  assertLocked(ui);
+  await ui.visit('/admin/products');
+  assertLocked(ui);
+  await ui.visit('/products');
+  assertLocked(ui);
+  assert.deepEqual(ui.requests, ['/api/v1/session', '/api/v1/login', '/api/v1/login']);
+  await ui.submit({ currentPassword: 'admin', password: 'updated-password', confirm: 'wrong-confirmation' });
+  assert.match(ui.error, /输入的新密码不一致/);
+  assert.equal(ui.requests.length, 3);
+  await ui.submit({ currentPassword: 'admin', password: 'updated-password', confirm: 'updated-password' });
+  assert.equal(ui.location.pathname, '/admin');
+  assert.match(ui.html, /<h1>平台管理<\/h1>/);
+  assert.ok(ui.requests.includes('/api/v1/admin/products'));
+});
+
+test('reloading with a restricted session keeps the user locked and allows logout', async () => {
+  const ui = await boot('/admin', restricted);
+  assertLocked(ui);
+  assert.deepEqual(ui.requests, ['/api/v1/session']);
+  await ui.logout();
+  assert.equal(ui.location.pathname, '/login');
+  assert.match(ui.html, /<h1>欢迎回来<\/h1>/);
+});
+
+test('login email prompts for a code, recovers from errors, and resumes the original destination', async () => {
+  const ui = await boot('/admin', guest, { emailVerification: true });
+  const signIn = () => ui.submit({ account: 'admin', password: 'admin' });
+  await signIn();
+  assert.equal(ui.location.pathname, '/login');
+  assert.match(ui.html, /<h1>验证登录<\/h1>/);
+  assert.match(ui.html, /a\*\*\*@example\.test/);
+  assert.match(ui.html, /inputmode="numeric".*autocomplete="one-time-code"/);
+  assert.doesNotMatch(ui.html, /name="password"/);
+  await ui.back.click();
+  assert.match(ui.html, /name="account"[^>]+value="admin"/);
+  await signIn();
+  await ui.submit({ code: '999999' });
+  assert.match(ui.error, /验证码错误/);
+  await ui.submit({ code: '000000' });
+  assert.match(ui.html, /验证码已失效/);
+  assert.match(ui.html, /name="password"/);
+  await signIn();
+  await ui.submit({ code: '123456' });
+  assert.equal(ui.location.pathname, '/admin');
+  assert.match(ui.html, /<h1>平台管理<\/h1>/);
+});
+
+test('the old VM claim page redirects to the inventory and the claim filter separates bindings', async () => {
+  const vmRow = { nodeId: 'pve-main', nodeName: '测试节点', status: 'stopped', cpus: 1, maxmem: 2 ** 30, maxdisk: 20 * 2 ** 30 };
+  const ui = await boot('/admin/pve-direct', admin, { fixtures: {
+    '/api/v1/admin/pve/inventory': {
+      nodes: [{ nodeName: '测试节点', ok: true }],
+      vms: [
+        { ...vmRow, vmid: 100, name: '客户主机', instanceId: 1 },
+        { ...vmRow, vmid: 101, name: '网关主机', infraId: 2, infraRole: 'gateway' },
+        { ...vmRow, vmid: 102, name: '待认领主机' },
+        { ...vmRow, vmid: 103, name: '模板主机', template: true },
+      ],
+    },
+  } });
+  assert.equal(ui.location.pathname, '/admin/vms');
+  assert.doesNotMatch(ui.html, /href="\/admin\/pve-direct"/);
+  assert.match(ui.html, /模板主机/);
+  assert.match(ui.tableMarkup, /name="claimStatus"[\s\S]*>全部认领状态<.*>已认领<.*>未认领</);
+  assert.match(ui.tableRows, /客户主机.*网关主机.*待认领主机/);
+  assert.doesNotMatch(ui.tableRows, /模板主机/);
+  ui.filterTable({ claimStatus: 'claimed' });
+  assert.match(ui.tableRows, /客户主机.*网关主机/);
+  assert.doesNotMatch(ui.tableRows, /待认领主机|data-claim-node/);
+  ui.filterTable({ claimStatus: 'unclaimed' });
+  assert.match(ui.tableRows, /data-claim-node="pve-main" data-claim-vmid="102"/);
+  assert.doesNotMatch(ui.tableRows, /客户主机|网关主机|模板主机/);
+});
+
+test('administrator can open an unclaimed VM and navigate its detail tabs', async () => {
+  const path = '/cloud-servers/server?nodeId=pve-main&vmid=100&from=vms';
+  const ui = await boot(path, admin, { fixtures: {
+    '/api/v1/admin/pve/vms/pve-main/100': {
+      nodeName: '测试节点', summary: { name: '待认领主机' }, status: { status: 'running' },
+    },
+  } });
+  assert.match(ui.html, /<h1>待认领主机<\/h1>/);
+  assert.match(ui.html, /返回虚拟机列表/);
+  assert.doesNotMatch(ui.html, /z-rescue-banner|加载失败/);
+  await ui.visit(path + '&tab=access');
+  assert.match(ui.html, /访问信息/);
+  assert.match(ui.html, /进入救援模式/);
+});
+
+test('claimed VM shows the rescue banner only in rescue mode', async () => {
+  const instance = {
+    id: 1002, name: '已认领主机', kind: 'cloud', status: 'active', expiresAt: '2099-01-01T00:00:00.000Z',
+    product: { name: '测试规格', cpu: 2, memory: 4, disk: 40, bandwidth: 100 },
+  };
+  const path = '/cloud-servers/server?id=1002&from=vms';
+  const ui = await boot(path, admin, { fixtures: {
+    '/api/v1/instances/1002': instance,
+    '/api/v1/instances/1002/metrics?timeframe=hour': { source: 'none', points: [] },
+    '/api/v1/security/groups': [],
+  } });
+  assert.match(ui.html, /<h1>已认领主机<\/h1>/);
+  assert.doesNotMatch(ui.html, /z-rescue-banner|加载失败/);
+  Object.assign(instance, { rescueMode: true, rescueOs: 'windows' });
+  await ui.visit(path + '&tab=access');
+  assert.match(ui.html, /class="z-rescue-banner" role="status"/);
+  assert.match(ui.html, /当前处于救援模式中（Windows PE）/);
+  assert.match(ui.html, /data-rescue/);
+  assert.match(ui.html, /退出救援模式/);
+});
+
+test('template inventory resolves logos from mapped aliases and versioned names', async () => {
+  const namedTemplate = { nodeName: '测试节点', nodeId: 'test', template: true, cpus: 2, maxmem: 1024 ** 3, maxdisk: 1024 ** 3 };
+  const templates = [
+    { ...namedTemplate, vmid: '200', name: 'template-200', templateAliases: ['w2k22'] },
+    { ...namedTemplate, vmid: '201', name: 'mirror_AlmaLinux9' },
+    { ...namedTemplate, vmid: '202', name: 'Rocky-Linux-9' },
+    { ...namedTemplate, vmid: '203', name: 'private-appliance' },
+  ];
+  const ui = await boot('/admin/vms', admin, { fixtures: {
+    '/api/v1/admin/pve/inventory': { nodes: [], vms: templates },
+  } });
+  assert.match(ui.html, /\/cvm-os\/Windows\.png[^]*?<strong>template-200<\/strong>/);
+  assert.match(ui.html, /\/cvm-os\/AlmaLinux\.png[^]*?<strong>mirror_AlmaLinux9<\/strong>/);
+  assert.match(ui.html, /\/cvm-os\/Rocky\.png[^]*?<strong>Rocky-Linux-9<\/strong>/);
+  assert.match(ui.html, /list-os-fallback[^]*?<strong>private-appliance<\/strong>/);
+  assert.doesNotMatch(ui.html, /加载失败/);
+});
+
+test('IPv4 and IPv6 pools count addresses per node and restore or clear the node filter', async () => {
+  const location = new URL('/admin/ip-addresses?node=sg-1', 'http://localhost');
+  const nodes = [{ id: 'hk-1', name: '香港' }, { id: 'sg-1', name: '新加坡' }, { id: 'empty-1', name: '空池' }];
+  const addresses = [
+    { id: 'a', nodeId: 'hk-1', poolType: 'nat', ip: '192.0.2.10', status: 'available' },
+    { id: 'b', nodeId: 'sg-1', poolType: 'public', ip: '203.0.113.10', status: 'allocated' },
+    { id: 'c', nodeId: 'sg-1', poolType: 'ipv6', ip: '2001:db8::10', status: 'available' },
+  ];
+  const nodeSelect = Object.assign(new EventTarget(), { value: '', form: new EventTarget() });
+  let filterApplied = false;
+  nodeSelect.addEventListener('input', () => { filterApplied = true; });
+  const section = source.slice(source.indexOf('const ipPoolStatuses ='), source.indexOf('const userVmsPath ='));
+  const requests = [];
+  const getPool = vm.runInNewContext(section + '\nadminIpPoolPage', {
+    Event, URL, URLSearchParams, location,
+    history: { replaceState(_state, _title, url) { location.href = new URL(url, location).href; } },
+    document: { querySelector: () => nodeSelect },
+    api: path => { requests.push(path); return { addresses, nodes }; },
+    adminTab: (_section, spec) => spec,
+    filters: (name, label, options) => ({ name, label, options }),
+    record: (row, cells) => ({ ...row, cells }),
+    btn: String, e: String, empty: String, statusBadge: String, alertBox: String,
+  });
+  const ipv4 = await getPool('ipam');
+  const ipv6 = await getPool('ipv6-pool');
+  assert.deepEqual(requests, ['/admin/ip-addresses', '/admin/ip-addresses?pool=ipv6']);
+  assert.deepEqual(Array.from(ipv4.rows, row => row.id), ['a', 'b']);
+  assert.deepEqual(Array.from(ipv6.rows, row => row.id), ['c']);
+  assert.equal(ipv4.filters[0].label, '全部节点（2）');
+  assert.deepEqual(Array.from(ipv4.filters[0].options, ([, label]) => label), ['香港 · hk-1（1）', '新加坡 · sg-1（1）', '空池 · empty-1（0）']);
+  assert.deepEqual(Array.from(ipv6.filters[0].options, ([, label]) => label), ['香港 · hk-1（0）', '新加坡 · sg-1（1）', '空池 · empty-1（0）']);
+  const root = Object.assign(new EventTarget(), {
+    isConnected: true,
+    querySelector: selector => selector === '.filters select[name="nodeId"]' ? nodeSelect : null,
+  });
+  ipv4.afterMount(root, () => {});
+  assert.equal(nodeSelect.value, 'sg-1');
+  assert.equal(filterApplied, true);
+  nodeSelect.value = 'empty-1';
+  nodeSelect.dispatchEvent(new Event('change'));
+  assert.equal(location.search, '?node=empty-1');
+  nodeSelect.form.dispatchEvent(new Event('reset'));
+  assert.equal(location.search, '');
+});

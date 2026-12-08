@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>实例控制台</title>
+<link rel="stylesheet" href="/console.css">
+</head>
+<body>
+<div class="console-shell">
+  <header class="console-bar">
+    <div class="console-brand">
+      <strong>实例控制台</strong>
+      <span id="console-status" class="console-status" role="status">正在连接…</span>
+      <span id="console-res" class="console-meta" hidden></span>
+    </div>
+    <div class="console-tools" role="toolbar" aria-label="控制台工具栏">
+      <div class="tool-group">
+        <button type="button" class="tool-btn" id="btn-reconnect" hidden>重新连接</button>
+        <button type="button" class="tool-btn" id="btn-clipboard" title="粘贴到远程 / 剪贴板">剪贴板</button>
+        <button type="button" class="tool-btn" id="btn-keys" title="发送 Windows / 系统快捷键">快捷键</button>
+        <button type="button" class="tool-btn" id="btn-cad" title="发送 Ctrl + Alt + Delete">Ctrl+Alt+Del</button>
+      </div>
+      <div class="tool-group">
+        <label class="tool-select-wrap" title="画面缩放与分辨率模式">
+          <span>显示</span>
+          <select id="sel-display" aria-label="显示与分辨率模式">
+            <option value="scale" selected>自适应缩放</option>
+            <option value="remote">跟随窗口分辨率</option>
+            <option value="1:1">原始 1:1 像素</option>
+            <option value="1280x720">1280×720 (HD)</option>
+            <option value="1366x768">1366×768</option>
+            <option value="1600x900">1600×900</option>
+            <option value="1920x1080">1920×1080 (FHD)</option>
+          </select>
+        </label>
+        <button type="button" class="tool-btn" id="btn-fullscreen" title="全屏显示">全屏</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="console-drawer" id="drawer-clipboard" hidden>
+    <div class="drawer-head">
+      <strong>剪贴板</strong>
+      <span id="clip-feedback" class="drawer-tip" role="status"></span>
+    </div>
+    <textarea id="clip-text" rows="3" placeholder="输入或粘贴要发送的文本"></textarea>
+    <div class="drawer-actions">
+      <button type="button" class="tool-btn primary" id="btn-clip-send">发送到远程</button>
+      <button type="button" class="tool-btn" id="btn-clip-type">键入文本</button>
+      <button type="button" class="tool-btn" id="btn-clip-copy">复制</button>
+      <button type="button" class="tool-btn" id="btn-clip-clear">清空</button>
+    </div>
+  </div>
+
+  <div class="console-drawer" id="drawer-keys" hidden>
+    <div class="drawer-head">
+      <strong>快捷键</strong>
+    </div>
+    <div class="key-grid">
+      <button type="button" class="tool-btn" data-combo="cad">Ctrl + Alt + Del</button>
+      <button type="button" class="tool-btn" data-combo="ctrl-shift-esc">Ctrl + Shift + Esc (任务管理器)</button>
+      <button type="button" class="tool-btn" data-combo="alt-tab">Alt + Tab (切换窗口)</button>
+      <button type="button" class="tool-btn" data-combo="alt-f4">Alt + F4 (关闭窗口)</button>
+      <button type="button" class="tool-btn" data-combo="win">Win (开始菜单)</button>
+      <button type="button" class="tool-btn" data-combo="win-r">Win + R (运行)</button>
+      <button type="button" class="tool-btn" data-combo="win-e">Win + E (资源管理器)</button>
+      <button type="button" class="tool-btn" data-combo="win-d">Win + D (显示桌面)</button>
+      <button type="button" class="tool-btn" data-combo="win-l">Win + L (锁屏)</button>
+      <button type="button" class="tool-btn" data-combo="win-x">Win + X (系统菜单)</button>
+      <button type="button" class="tool-btn" data-combo="ctrl-c">Ctrl + C</button>
+      <button type="button" class="tool-btn" data-combo="ctrl-v">Ctrl + V</button>
+      <button type="button" class="tool-btn" data-combo="ctrl-a">Ctrl + A</button>
+      <button type="button" class="tool-btn" data-combo="ctrl-alt-f1">Ctrl + Alt + F1 (TTY1)</button>
+      <button type="button" class="tool-btn" data-combo="ctrl-alt-f2">Ctrl + Alt + F2 (TTY2)</button>
+      <button type="button" class="tool-btn" data-combo="printscreen">PrtScn</button>
+      <button type="button" class="tool-btn" data-combo="f11">F11</button>
+      <button type="button" class="tool-btn" data-combo="esc">Esc</button>
+    </div>
+    <div class="sticky-row">
+      <span class="drawer-tip">组合修饰键：</span>
+      <button type="button" class="tool-btn sticky-mod" data-mod="ControlLeft">Ctrl</button>
+      <button type="button" class="tool-btn sticky-mod" data-mod="AltLeft">Alt</button>
+      <button type="button" class="tool-btn sticky-mod" data-mod="ShiftLeft">Shift</button>
+      <button type="button" class="tool-btn sticky-mod" data-mod="MetaLeft">Win</button>
+      <button type="button" class="tool-btn" id="btn-release-mods">全部释放</button>
+    </div>
+  </div>
+
+  <div id="screen" class="screen"></div>
+</div>
+<script type="module" src="/console.js"></script>
+</body>
+</html>

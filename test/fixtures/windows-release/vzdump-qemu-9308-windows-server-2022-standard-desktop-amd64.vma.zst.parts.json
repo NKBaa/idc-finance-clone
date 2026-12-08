@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "archive": {
+    "name": "vzdump-qemu-9308-windows-server-2022-standard-desktop-amd64.vma.zst",
+    "size": 6240378160,
+    "sha256": "f08344a2dc9cd12633b61e9d42fd8c7261a778dd03d9ac55de5aa218b33bf411"
+  },
+  "parts": [
+    {
+      "name": "vzdump-qemu-9308-windows-server-2022-standard-desktop-amd64.vma.zst.part-001",
+      "size": 1992294400,
+      "sha256": "6e6829b6e853e92bfc2f63c64e64197d7e1ce8b6abec7173da9f04e45e463f86"
+    },
+    {
+      "name": "vzdump-qemu-9308-windows-server-2022-standard-desktop-amd64.vma.zst.part-002",
+      "size": 1992294400,
+      "sha256": "38c5220689f02143e48ae7a0851a4d15d2967d7f828eada84d8f9d261d0b80e5"
+    },
+    {
+      "name": "vzdump-qemu-9308-windows-server-2022-standard-desktop-amd64.vma.zst.part-003",
+      "size": 1992294400,
+      "sha256": "02ced01aca912ed4b70952998a39609fe926e055a5ebc2b10aa500ae63809895"
+    },
+    {
+      "name": "vzdump-qemu-9308-windows-server-2022-standard-desktop-amd64.vma.zst.part-004",
+      "size": 263494960,
+      "sha256": "a27a95e9fe6012f0f349cd2f8038b2d0bc29f1e0dc91ba24d1a350a1ed76288e"
+    }
+  ]
+}

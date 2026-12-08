@@ -1,0 +1,19 @@
+/runtime/
+*.log
+/node_modules/
+/.env
+/.env.*
+!/.env.example
+/coverage/
+/preview-shots/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite3
+*.db
+
+# Local acceptance reports with deployment-specific details
+/docs/acceptance-*.md
+/docs/completion-status-2026-12-05.md
+/docs/test-admin-validation.md
+/docs/deployment-validation-*.md

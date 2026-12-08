@@ -1,0 +1,122 @@
+export const RESOURCE_FIELDS = Object.freeze({ cpu: 1024, memory: 1048576, disk: 1048576, bandwidth: 1000000, traffic: 100000000 });
+const resourceKeys = Object.keys(RESOURCE_FIELDS);
+const record = value => value && typeof value === 'object' && !Array.isArray(value);
+
+export function normalizePricing(value, mode, integer, invalid) {
+  if (mode === 'fixed') return null;
+  if (!record(value) || Object.keys(value).length !== resourceKeys.length) invalid('resources');
+  return Object.fromEntries(resourceKeys.map(key => {
+    const rule = value[key];
+    if (!record(rule)) invalid(`resources.${key}`);
+    const min = integer(rule.min, `${key}.min`, key === 'traffic' ? 0 : 1, RESOURCE_FIELDS[key]);
+    const max = integer(rule.max, `${key}.max`, min, RESOURCE_FIELDS[key]);
+    const step = integer(rule.step, `${key}.step`, 1, RESOURCE_FIELDS[key]);
+    let choices;
+    if (rule.choices != null) {
+      if (!Array.isArray(rule.choices) || !rule.choices.length || rule.choices.length > 8) invalid(`${key}.choices`);
+      choices = [...new Set(rule.choices.map(choice => integer(choice, `${key}.choices`, min, max)))].sort((a, b) => a - b);
+      if (choices[0] !== min || choices.at(-1) !== max) invalid(`${key}.choices`);
+    } else if ((max - min) % step) invalid(`${key}.step`);
+    return [key, {
+      min, max, step, unitPrice: integer(rule.unitPrice, `${key}.unitPrice`, 0, 100000000),
+      stock: rule.stock == null ? null : integer(rule.stock, `${key}.stock`, 0, Number.MAX_SAFE_INTEGER),
+      ...(choices ? { choices } : {})
+    }];
+  }));
+}
+
+export function configuration(product, input, integer, invalid) {
+  if (input != null && (!record(input) || Object.keys(input).some(key => !Object.hasOwn(RESOURCE_FIELDS, key)))) invalid('config');
+  if (product.billingMode !== 'dynamic' && input && Object.keys(input).length) invalid('config');
+  let monthlyPrice = product.monthlyPrice;
+  const reservedResources = {};
+  const config = Object.fromEntries(resourceKeys.map(key => {
+    if (product.billingMode !== 'dynamic') return [key, product[key]];
+    const rule = product.resources[key];
+    const supplied = input && Object.hasOwn(input, key) ? input[key] : product[key];
+    const amount = integer(supplied, `config.${key}`, rule.min, rule.max);
+    if (rule.choices ? !rule.choices.includes(amount) : (amount - rule.min) % rule.step) invalid(`config.${key}`);
+    monthlyPrice += amount * rule.unitPrice;
+    if (rule.stock !== null) reservedResources[key] = amount;
+    return [key, amount];
+  }));
+  if (!Number.isSafeInteger(monthlyPrice) || monthlyPrice > Math.floor(Number.MAX_SAFE_INTEGER / (36 * 20))) invalid('monthlyPrice');
+  return { config, monthlyPrice, reservedResources };
+}
+
+const CLOUD_OPTION_DEFAULTS = Object.freeze({
+  dataDisk: 0,
+  ipv4: 1,
+  ipv6: 0,
+  securityGroup: false,
+  discountCode: ''
+});
+const IPV6_CHOICES = new Set([0, 1, 2, 3, 4, 5, 8, 16]);
+const DDOS_PROTECTION_LEVELS = new Set([10, 20, 50, 100]);
+
+export function normalizeDdosProtectionLevel(value, integer, invalid) {
+  if (value == null || value === '') return null;
+  const level = integer(value, 'ddosProtectionLevel', 10, 100);
+  if (!DDOS_PROTECTION_LEVELS.has(level)) invalid('ddosProtectionLevel');
+  return level;
+}
+// Ignore the retired selector so older checkouts can still submit their payloads.
+const CLOUD_OPTION_KEYS = new Set([...Object.keys(CLOUD_OPTION_DEFAULTS), 'securityGroupId', 'ddos']);
+
+// Historical snapshots retain the per-Gbps add-on for accounting review only.
+export function hasLegacyDdosCharge(order) {
+  if (order?.ddosPricingMode === 'label-only') return false;
+  const rawLevel = order?.options?.ddos;
+  if (rawLevel == null) return false;
+  const level = Number(rawLevel);
+  if (!Number.isSafeInteger(level)) return true;
+  if (level <= 10) return false;
+  const rawUnitPrice = order?.product?.addonPrices?.ddos;
+  if (rawUnitPrice == null) return true;
+  const unitPrice = Number(rawUnitPrice);
+  if (!Number.isSafeInteger(unitPrice) || unitPrice < 0) return true;
+  if (unitPrice === 0) return false;
+  return unitPrice > 0;
+}
+
+export function legacyDdosRefundError(order) {
+  if (!hasLegacyDdosCharge(order)) return null;
+  return Object.assign(new Error('此历史订单包含已计价的 DDoS 附加费，请由管理员手动退款；订单金额及记录未自动更改'), {
+    status: 409, code: 'LEGACY_DDOS_REFUND_REQUIRED', retryable: false,
+  });
+}
+
+export function normalizeOptions(value, integer, invalid, ddosProtectionLevel = null) {
+  const input = value == null ? {} : value;
+  if (!record(input)) invalid('options');
+  if (Object.keys(input).some(key => !CLOUD_OPTION_KEYS.has(key))) invalid('options');
+  const dataDisk = input.dataDisk == null ? CLOUD_OPTION_DEFAULTS.dataDisk : integer(input.dataDisk, 'options.dataDisk', 0, 4096);
+  if (dataDisk % 100) invalid('options.dataDisk');
+  const ipv4 = input.ipv4 == null ? CLOUD_OPTION_DEFAULTS.ipv4 : integer(input.ipv4, 'options.ipv4', 1, 6);
+  const ipv6 = input.ipv6 == null ? CLOUD_OPTION_DEFAULTS.ipv6 : integer(input.ipv6, 'options.ipv6', 0, 16);
+  if (!IPV6_CHOICES.has(ipv6)) invalid('options.ipv6');
+  if (input.securityGroup != null && typeof input.securityGroup !== 'boolean') invalid('options.securityGroup');
+  const hasGroupId = Object.hasOwn(input, 'securityGroupId') && input.securityGroupId != null && input.securityGroupId !== '';
+  const securityGroupId = hasGroupId ? integer(Number(input.securityGroupId), 'options.securityGroupId', 1, Number.MAX_SAFE_INTEGER) : null;
+  if (input.discountCode != null && typeof input.discountCode !== 'string') invalid('options.discountCode');
+  const discountCode = String(input.discountCode ?? '').trim().toUpperCase();
+  if (discountCode && !/^[A-Z0-9]{4,32}$/.test(discountCode)) invalid('options.discountCode');
+  return {
+    dataDisk, ipv4, ipv6,
+    ...(ddosProtectionLevel == null ? {} : { ddosProtectionLevel }),
+    securityGroup: input.securityGroup === true,
+    ...(securityGroupId != null ? { securityGroupId } : {}),
+    discountCode,
+  };
+}
+
+export function optionPrice(product, options, invalid) {
+  const addons = record(product.addonPrices) ? product.addonPrices : {};
+  const price = key => Number.isSafeInteger(addons[key]) && addons[key] >= 0 ? addons[key] : 0;
+  const monthly = Math.trunc(options.dataDisk / 100) * price('dataDisk') +
+    Math.max(0, options.ipv4 - 1) * price('ipv4') +
+    Math.max(0, options.ipv6) * price('ipv6');
+  if (!Number.isSafeInteger(monthly) || monthly < 0) invalid('options');
+  const discountRate = options.discountCode === 'SAVE20' ? 20 : options.discountCode === 'SAVE10' ? 10 : 0;
+  return { monthly, discountRate };
+}

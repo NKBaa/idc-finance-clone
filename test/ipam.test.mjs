@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import test from 'node:test';
+import { createApp } from '../server.mjs';
+import { addUser } from '../src/store.mjs';
+import { createTestStore } from './test-store.mjs';
+import { SecretVault } from '../src/vault.mjs';
+import { allocateAddress, normalizeIpEntry, releaseAddress } from '../src/ipam.mjs';
+
+test('IP release honors a node cooldown of zero and expired cooldowns can be allocated', () => {
+  const direct = { nodeId: 'immediate', poolType: 'nat', status: 'allocated', instanceId: 2, orderId: 3 };
+  const cooled = { nodeId: 'delayed', poolType: 'nat', status: 'cooldown', cooldownUntil: new Date(Date.now() - 1000).toISOString() };
+  const state = { computeNodes: [{ id: 'immediate', ipCooldownMinutes: 0 }], ipAddresses: [direct, cooled] };
+  releaseAddress(state, direct);
+  assert.equal(direct.status, 'available');
+  assert.equal(direct.instanceId, null);
+  assert.equal(allocateAddress(state, { nodeId: 'immediate' }), direct);
+  assert.equal(allocateAddress(state, { nodeId: 'delayed' }), cooled);
+  assert.equal(cooled.status, 'reserved');
+  assert.equal(cooled.cooldownUntil, '');
+});
+
+async function call(base, path, options = {}, state = {}) {
+  const headers = { ...options.headers, ...(options.body === undefined ? {} : { 'content-type': 'application/json' }), ...(state.cookie ? { cookie: state.cookie } : {}), ...(state.csrf ? { 'x-csrf-token': state.csrf } : {}) };
+  const response = await fetch(base + '/api/v1' + path, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  const data = await response.json();
+  const cookie = response.headers.get('set-cookie');
+  if (cookie) state.cookie = cookie.split(';')[0];
+  if (data.data?.csrf) state.csrf = data.data.csrf;
+  return { response, data };
+}
+
+test('IPAM imports node-scoped addresses and NAT rules enforce uniqueness', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-ipam-'));
+  const store = await createTestStore();
+  store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const app = createApp({ store, vault, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+    await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'hk-1', name: 'HK 1', driverType: 'mock' } }, admin);
+    const imported = await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'hk-1', poolType: 'nat', addresses: '192.168.9.200-192.168.9.202', gateway: '192.168.9.1', prefix: 24 } }, admin);
+    assert.equal(imported.data.data.length, 3);
+    const list = await call(base, '/admin/ip-addresses', {}, admin);
+    assert.equal(list.data.data.addresses.length, 3);
+    const rule = await call(base, '/admin/nat-rules', { method: 'POST', body: { nodeId: 'hk-1', wanInterface: 'wan1', publicIp: '203.0.113.1', publicPort: 30001, privateIp: '192.168.9.200', privatePort: 22, protocol: 'tcp' } }, admin);
+    assert.equal(rule.response.status, 200);
+    const duplicate = await call(base, '/admin/nat-rules', { method: 'POST', body: { nodeId: 'hk-1', wanInterface: 'wan1', publicIp: '203.0.113.1', publicPort: 30001, privateIp: '192.168.9.201', privatePort: 22, protocol: 'tcp' } }, admin);
+    assert.equal(duplicate.response.status, 409);
+    const rules = await call(base, '/admin/nat-rules', {}, admin);
+    assert.equal(rules.data.data.rules.length, 1);
+    const deleted = await call(base, '/admin/nat-rules/' + rule.data.data.id, { method: 'DELETE' }, admin);
+    assert.equal(deleted.data.data.id, rule.data.data.id);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('IP change registration loads node IP options and reallocates the selected address', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-ip-change-'));
+  const store = await createTestStore();
+  let adminUser;
+  let customerUser;
+  store.write(db => {
+    adminUser = addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    customerUser = addUser(db, { email: 'customer@example.test', name: 'Customer', password: 'customer-password-123' });
+    db.computeNodes.push({ id: 'node-ip-change', name: 'IP Change Node', driverType: 'mock', enabled: true, ipCooldownMinutes: 0 });
+    db.instances.push({ id: 10, userId: customerUser.id, orderId: null, kind: 'cloud', networkMode: 'dedicated', name: 'server-10', ip: '203.0.113.10', ipv4: '203.0.113.10', ipv4Addresses: ['203.0.113.10'], ipv6: '2001:db8::10', ipv6Addresses: ['2001:db8::10'], pve: { nodeId: 'node-ip-change', vmid: '110' } });
+    db.ipAddresses.push(
+      normalizeIpEntry({ nodeId: 'node-ip-change', poolType: 'public', ip: '203.0.113.10', status: 'allocated', instanceId: 10 }),
+      normalizeIpEntry({ nodeId: 'node-ip-change', poolType: 'public', ip: '203.0.113.11', status: 'available' }),
+      normalizeIpEntry({ nodeId: 'node-ip-change', poolType: 'public', ip: '203.0.113.13', status: 'allocated', instanceId: 99 }),
+      normalizeIpEntry({ nodeId: 'node-ip-change', poolType: 'nat', ip: '192.0.2.10', status: 'available' }),
+      normalizeIpEntry({ nodeId: 'node-ip-change', poolType: 'ipv6', ip: '2001:db8::10', status: 'allocated', instanceId: 10 }),
+      normalizeIpEntry({ nodeId: 'node-ip-change', poolType: 'ipv6', ip: '2001:db8::11', status: 'available' }),
+      normalizeIpEntry({ nodeId: 'other-node', poolType: 'public', ip: '203.0.113.12', status: 'available' }),
+    );
+    db.ipChanges.push({ id: 20, userId: customerUser.id, instanceId: 10, instanceName: 'server-10', orderId: null, requestId: 'ip-change-options', requestNumber: 'IP000020', status: 'pending', refundProgress: '—', amount: 0 });
+  });
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const app = createApp({ store, vault, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {}, customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: adminUser.email, password: 'admin-password-123' } }, admin);
+    await call(base, '/login', { method: 'POST', body: { email: customerUser.email, password: 'customer-password-123' } }, customer);
+    const options = await call(base, '/admin/ip-changes/20/addresses', {}, admin);
+    assert.deepEqual(options.data.data.addresses.map(row => row.ip), ['203.0.113.11', '2001:db8::11']);
+    assert.equal((await call(base, '/admin/ip-changes/20/addresses', {}, customer)).response.status, 403);
+    const otherNodeEntry = store.read().ipAddresses.find(row => row.ip === '203.0.113.12');
+    const usedEntry = store.read().ipAddresses.find(row => row.ip === '203.0.113.13');
+    assert.equal((await call(base, '/admin/ip-changes/20/decision', { method: 'POST', body: { action: 'approve', ipEntryId: otherNodeEntry.id } }, admin)).response.status, 409);
+    assert.equal((await call(base, '/admin/ip-changes/20/decision', { method: 'POST', body: { action: 'approve', ipEntryId: usedEntry.id } }, admin)).response.status, 409);
+    const approved = await call(base, '/admin/ip-changes/20/decision', { method: 'POST', body: { action: 'approve', ipEntryId: options.data.data.addresses[0].id } }, admin);
+    assert.equal(approved.data.data.ip, '203.0.113.11');
+    const saved = store.read();
+    assert.equal(saved.instances.find(row => row.id === 10).ip, '203.0.113.11');
+    assert.equal(saved.ipAddresses.find(row => row.ip === '203.0.113.11').status, 'allocated');
+    assert.equal(saved.ipAddresses.find(row => row.ip === '203.0.113.10').status, 'available');
+    await call(base, '/admin/ip-changes/20/decision', { method: 'POST', body: { action: 'approve', ipEntryId: options.data.data.addresses[0].id } }, admin);
+    const nextRequest = await call(base, '/ip-changes', { method: 'POST', body: { instanceId: 10, requestId: 'ip-change-options-v6' } }, customer);
+    const v6Options = await call(base, `/admin/ip-changes/${nextRequest.data.data.id}/addresses`, {}, admin);
+    const v6Entry = v6Options.data.data.addresses.find(row => row.ip === '2001:db8::11');
+    const v6Approval = await call(base, `/admin/ip-changes/${nextRequest.data.data.id}/decision`, { method: 'POST', body: { action: 'approve', ipEntryId: v6Entry.id } }, admin);
+    assert.equal(v6Approval.data.data.ip, '2001:db8::11');
+    const finalState = store.read();
+    const finalInstance = finalState.instances.find(row => row.id === 10);
+    assert.equal(finalInstance.ip, '203.0.113.11');
+    assert.equal(finalInstance.ipv6, '2001:db8::11');
+    assert.equal(finalState.ipAddresses.find(row => row.ip === '2001:db8::10').status, 'available');
+    assert.equal(finalState.ipAddresses.find(row => row.ip === '2001:db8::11').status, 'allocated');
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test('IPv6 pool CIDR import, NAT->dedicated mode switch, and automated IPv4/IPv6 addition work end-to-end', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-ipam-auto-'));
+  const store = await createTestStore();
+  store.write(db => {
+    addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    const cust = addUser(db, { email: 'cust@example.test', name: 'Cust', password: 'cust-password-1234', role: 'customer' });
+    cust.balance = 50000;
+  });
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const pveCalls = [];
+  const directPve = {
+    nodeName: 'pve',
+    nextVmId: async () => '210',
+    create: async (options) => { pveCalls.push(['create', options]); return { vmid: options.vmid, name: options.name }; },
+    configure: async (vmid, body) => { pveCalls.push(['configure', vmid, body]); return {}; },
+    start: async () => ({ status: 'running' }),
+    stop: async () => ({}),
+    destroy: async () => ({}),
+  };
+  const app = createApp({ store, vault, directPve, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {}, customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+    await call(base, '/login', { method: 'POST', body: { email: 'cust@example.test', password: 'cust-password-1234' } }, customer);
+
+    await call(base, '/admin/compute-nodes', {
+      method: 'POST',
+      body: { id: 'node-auto', name: 'Node Auto', driverType: 'mock', enabled: true, pve: { endpoint: 'https://192.0.2.10:8006', nodeName: 'pve', bridge: 'vmbr1', importFrom: '/tmp/u.img' }, pveToken: 'root@pam!t=sec', capacity: { cpuBase: 16, cpuOvercommit: 2, memMbBase: 32768, memOvercommit: 1.5, diskGbBase: 500 }, ikuai: { mode: 'mock', publicHost: '203.0.113.10', portRanges: '22000-22010' } },
+    }, admin);
+    await call(base, '/admin/network-bindings', {
+      method: 'PUT',
+      body: { nodeId: 'node-auto', natBridge: 'vmbr1', dedicatedBridge: 'vmbr0', ipv6Bridge: 'vmbr0', ipv6Mode: 'pool' },
+    }, admin);
+
+    // Import NAT, public IPv4 and IPv6 CIDR pool
+    await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'node-auto', poolType: 'nat', addresses: '10.10.0.10-10.10.0.12', gateway: '10.10.0.1', prefix: 24 } }, admin);
+    await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'node-auto', poolType: 'public', addresses: '203.0.113.20-203.0.113.22', gateway: '203.0.113.1', prefix: 24 } }, admin);
+    const v6Import = await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'node-auto', poolType: 'ipv6', addresses: '240e:100::/126', gateway: '240e:100::1', prefix: 64 } }, admin);
+    assert.equal(v6Import.response.status, 200);
+    assert.equal(v6Import.data.data.length, 3);
+
+    // Create NAT product that allows switching to dedicated IP
+    const prodRes = await call(base, '/admin/products', {
+      method: 'POST',
+      body: {
+        name: 'NAT Switchable', kind: 'cloud', region: 'HK', family: 'NAT', nodeId: 'node-auto',
+        networkMode: 'nat', allowDedicatedSwitch: true, monthlyPrice: 1000, stock: 5,
+        cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true,
+        addonPrices: { dataDisk: 0, ipv4: 500, ipv6: 100, ddos: 0 },
+      },
+    }, admin);
+    assert.equal(prodRes.data.data.allowDedicatedSwitch, true);
+
+    // Ordering extra IPv4 in NAT mode is rejected
+    const badOrder = await call(base, '/orders', {
+      method: 'POST',
+      body: { productId: prodRes.data.data.id, months: 1, quantity: 1, image: 'Ubuntu', options: { ipv4: 2 }, requestId: 'nat-bad-v4-1234' },
+    }, customer);
+    assert.equal(badOrder.response.status, 400);
+
+    // Place valid NAT order & provision
+    const okOrder = await call(base, '/orders', {
+      method: 'POST',
+      body: { productId: prodRes.data.data.id, months: 1, quantity: 1, image: 'Ubuntu', requestId: 'nat-ok-v4-123456' },
+    }, customer);
+    assert.equal(okOrder.response.status, 200);
+    const provRes = await call(base, `/admin/orders/${okOrder.data.data.id}/pve-provision`, { method: 'POST', body: { nodeId: 'node-auto' } }, admin);
+    assert.equal(provRes.response.status, 200, JSON.stringify(provRes.data));
+    const { runJobs } = await import('../src/jobs.mjs');
+    const jRes = await runJobs(store, app.jobHandlers);
+    assert.ok(jRes.length > 0, 'expected provision job, got ' + JSON.stringify(provRes.data));
+    assert.equal(jRes[0].status, 'completed', jRes[0].error || '');
+
+    const instId = (await call(base, '/instances', {}, customer)).data.data[0].id;
+
+    // Cannot add independent IPv4 while in NAT mode
+    const v4InNat = await call(base, `/instances/${instId}/ipv4`, { method: 'POST', body: { count: 1 } }, customer);
+    assert.equal(v4InNat.response.status, 409);
+
+    // Automated IPv6 addition works even in NAT mode (dual-NIC)
+    const addV6 = await call(base, `/instances/${instId}/ipv6`, { method: 'POST', body: { count: 1 } }, customer);
+    assert.equal(addV6.response.status, 200, JSON.stringify(addV6.data));
+    assert.equal(addV6.data.data.added.length, 1);
+    assert.equal(addV6.data.data.instance.dualNic, true);
+
+    // Switch NAT -> dedicated mode
+    const switched = await call(base, `/instances/${instId}/network-mode`, { method: 'POST', body: { networkMode: 'dedicated' } }, customer);
+    assert.equal(switched.response.status, 200, JSON.stringify(switched.data));
+    assert.equal(switched.data.data.instance.networkMode, 'dedicated');
+    assert.equal(switched.data.data.instance.ipv4, '203.0.113.20');
+
+    // Additional IPv4 addresses cannot be delivered through single-address cloud-init.
+    const addV4 = await call(base, `/instances/${instId}/ipv4`, { method: 'POST', body: { count: 1 } }, customer);
+    assert.equal(addV4.response.status, 409);
+    assert.equal(addV4.data.error.code, 'MULTIPLE_IPS_UNSUPPORTED');
+    assert.equal(store.read().ipAddresses.find(row => row.ip === '203.0.113.21').status, 'available');
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test('per-instance maxNatRules overrides product and global limit and blocks excess NAT mappings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-nat-limit-'));
+  const store = await createTestStore();
+  store.write(db => {
+    addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    const cust = addUser(db, { email: 'cust@example.test', name: 'Cust', password: 'cust-password-1234', role: 'customer' });
+    cust.balance = 50000;
+  });
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const directPve = {
+    nodeName: 'pve',
+    nextVmId: async () => '220',
+    create: async (options) => ({ vmid: options.vmid, name: options.name }),
+    start: async () => ({ status: 'running' }),
+    stop: async () => ({}),
+    destroy: async () => ({}),
+  };
+  const app = createApp({ store, vault, directPve, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {}, customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+    await call(base, '/login', { method: 'POST', body: { email: 'cust@example.test', password: 'cust-password-1234' } }, customer);
+    await call(base, '/admin/compute-nodes', {
+      method: 'POST',
+      body: { id: 'node-nat', name: 'Node NAT', driverType: 'mock', enabled: true, capacity: { cpuBase: 16, cpuOvercommit: 1, memMbBase: 32768, memOvercommit: 1, diskGbBase: 500 }, pve: { importFrom: '/tmp/u.img' }, ikuai: { mode: 'mock', publicHost: '203.0.113.10', portRanges: '22000-22010' } },
+    }, admin);
+    await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'node-nat', poolType: 'nat', addresses: '10.10.1.10-10.10.1.12', gateway: '10.10.1.1', prefix: 24 } }, admin);
+    const prodRes = await call(base, '/admin/products', {
+      method: 'POST',
+      body: { name: 'NAT Limit 2', kind: 'cloud', region: 'HK', family: 'NAT', nodeId: 'node-nat', networkMode: 'nat', maxNatRules: 2, monthlyPrice: 1000, stock: 5, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true },
+    }, admin);
+    assert.equal(prodRes.data.data.maxNatRules, 2);
+
+    const ordRes = await call(base, '/orders', { method: 'POST', body: { productId: prodRes.data.data.id, months: 1, quantity: 1, image: 'Ubuntu', requestId: 'nat-lim-ord-1234' } }, customer);
+    await call(base, `/admin/orders/${ordRes.data.data.id}/pve-provision`, { method: 'POST', body: { nodeId: 'node-nat' } }, admin);
+    const { runJobs } = await import('../src/jobs.mjs');
+    await runJobs(store, app.jobHandlers);
+    const instId = (await call(base, '/instances', {}, customer)).data.data[0].id;
+
+    // 1 rule already auto-created for SSH, limit is 2 -> 2nd succeeds, 3rd blocked with 409 NAT_LIMIT_REACHED
+    const r2 = await call(base, `/instances/${instId}/nat-rules`, { method: 'POST', body: { privatePort: 80, protocol: 'tcp' } }, customer);
+    assert.equal(r2.response.status, 200);
+    const r3 = await call(base, `/instances/${instId}/nat-rules`, { method: 'POST', body: { privatePort: 443, protocol: 'tcp' } }, customer);
+    assert.equal(r3.response.status, 409);
+    assert.equal(r3.data.error.code, 'NAT_LIMIT_REACHED');
+
+    // Admin increases per-VM limit to 3 -> now 3rd succeeds!
+    const patchRes = await call(base, `/admin/instances/${instId}`, { method: 'PATCH', body: { maxNatRules: 3 } }, admin);
+    assert.equal(patchRes.response.status, 200);
+    assert.equal(patchRes.data.data.maxNatRules, 3);
+    const listRes = await call(base, `/instances/${instId}/nat-rules`, {}, customer);
+    assert.equal(listRes.data.data.maxRules, 3);
+    const r3ok = await call(base, `/instances/${instId}/nat-rules`, { method: 'POST', body: { privatePort: 443, protocol: 'tcp' } }, customer);
+    assert.equal(r3ok.response.status, 200);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

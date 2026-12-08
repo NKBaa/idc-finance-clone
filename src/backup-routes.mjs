@@ -1,0 +1,244 @@
+import { templateJobInUse, templateNodeScope } from './template-delivery.mjs';
+import { runMultipartTemplate } from './multipart-template-import.mjs';
+import { createNodeTransfer, testSshConnection } from './node-ssh.mjs';
+import { createNodeDriver, nodeBackupCredentials } from './node-management.mjs';
+import {
+  cancelInstanceTask, createAndEnqueueBackup, createSnapshot, deleteSnapshot, enqueueBackup, enqueueSnapshotOperation,
+  instanceBusy, listInstanceTasks, listSnapshots, publicBackup,
+  recordInstanceTaskCancellation, resolveBackupLimit, resolveInstanceNode, resolveSnapshotLimit, rollbackSnapshot,
+} from './snapshot-backup.mjs';
+import { cancelJob } from './jobs.mjs';
+import { handleProvisionCancellation } from './provisioning.mjs';
+
+export function registerBackupRoutes(addRoute, helpers) {
+  const { get, notFound, fail, text, log, now } = helpers;
+
+  const isAdminActor = (user) => ['admin', 'super_admin'].includes(user?.role);
+  const ownedInstance = (c) => get(c.db, 'instances', c.params.id, isAdminActor(c.user) ? undefined : c.user.id);
+  const backupFor = (c) => {
+    const row = (c.db.instanceBackups || []).find((item) => item.id === c.params.backupId && (isAdminActor(c.user) || item.userId === c.user.id) && item.instanceId === c.params.id);
+    if (!row) notFound();
+    return row;
+  };
+  const backupContext = (c) => ({ store: c.store, vault: c.vault, directPve: c.directPve });
+  const backupAdmin = (c) => {
+    const row = (c.db.instanceBackups || []).find((item) => item.id === c.params.id);
+    if (!row) notFound();
+    return row;
+  };
+
+  addRoute('GET', '/instances/:id/snapshots', 'customer', '无 → { snapshots }', async (c) => {
+    const instance = ownedInstance(c);
+    const node = resolveInstanceNode(c.db, instance);
+    const maxSnapshots = resolveSnapshotLimit(node, process.env, instance, c.db);
+    return { maxSnapshots, snapshots: await listSnapshots(backupContext(c), instance) };
+  });
+  addRoute('POST', '/instances/:id/snapshots', 'customer', '{ name, description?, vmstate? } → Snapshot|{ queued, job }', async (c) => {
+    const instance = ownedInstance(c);
+    const payload = {
+      name: text(c.body.name, 'name', 1, 40),
+      description: text(c.body.description ?? '', 'description', 0, 300),
+      vmstate: c.body.vmstate === true,
+    };
+    if (instanceBusy(c.store, instance.id)) {
+      const job = enqueueSnapshotOperation(c.store, { type: 'snapshot_create', instance, user: c.user, payload });
+      c.write(db => log(db, c.user, `实例 #${instance.id} 快照创建已自动加入队列 (任务 #${job.id})`, { instanceId: instance.id }));
+      return { queued: true, job };
+    }
+    return createSnapshot({ ...backupContext(c), user: c.user }, instance, payload);
+  });
+  addRoute('POST', '/instances/:id/snapshots/:snapName/rollback', 'customer', '{} → { rolledBack }|{ queued, job }', async (c) => {
+    const instance = ownedInstance(c);
+    if (instanceBusy(c.store, instance.id)) {
+      const job = enqueueSnapshotOperation(c.store, { type: 'snapshot_rollback', instance, user: c.user, payload: { snapName: c.params.snapName } });
+      c.write(db => log(db, c.user, `实例 #${instance.id} 快照回滚已自动加入队列 (任务 #${job.id})`, { instanceId: instance.id }));
+      return { queued: true, job };
+    }
+    return rollbackSnapshot({ ...backupContext(c), user: c.user }, instance, c.params.snapName);
+  });
+  addRoute('DELETE', '/instances/:id/snapshots/:snapName', 'customer', '路径 snapName → { deleted }|{ queued, job }', async (c) => {
+    const instance = ownedInstance(c);
+    if (instanceBusy(c.store, instance.id)) {
+      const job = enqueueSnapshotOperation(c.store, { type: 'snapshot_delete', instance, user: c.user, payload: { snapName: c.params.snapName } });
+      c.write(db => log(db, c.user, `实例 #${instance.id} 快照删除已自动加入队列 (任务 #${job.id})`, { instanceId: instance.id }));
+      return { queued: true, job };
+    }
+    return deleteSnapshot({ ...backupContext(c), user: c.user }, instance, c.params.snapName);
+  });
+
+  addRoute('GET', '/instances/:id/tasks', 'customer', '无 → { tasks }', (c) => {
+    const instance = ownedInstance(c);
+    return { tasks: listInstanceTasks(c.store, instance.id) };
+  });
+  addRoute('POST', '/instances/:id/tasks/:jobId/cancel', 'customer', '{} → { task }', (c) => {
+    const instance = ownedInstance(c);
+    const task = cancelInstanceTask(c.store, instance.id, c.params.jobId, c.user);
+    return { task };
+  });
+
+  addRoute('GET', '/instances/:id/backups', 'customer', '无 → { backups }', (c) => {
+    const instance = ownedInstance(c);
+    const node = resolveInstanceNode(c.db, instance);
+    const maxBackups = resolveBackupLimit(node, process.env, instance, c.db);
+    const storageMode = node?.backup?.storageMode || 'local';
+    return { maxBackups, storageMode, backups: (c.db.instanceBackups || []).filter((row) => row.instanceId === instance.id && (isAdminActor(c.user) || row.userId === c.user.id)).map(publicBackup) };
+  });
+  addRoute('POST', '/instances/:id/backups', 'customer', '{ name? } → { backup, job }', async (c) => {
+    const instance = ownedInstance(c);
+    if (instance.status === 'deleted' || instance.lifecycleAction) throw fail(409, 'INSTANCE_NOT_OPERABLE', '实例正在销毁或已删除，不能创建备份');
+    if (!instance.pve?.vmid) throw fail(409, 'PVE_VM_REQUIRED', '实例没有可用的 PVE 虚拟机');
+    const node = resolveInstanceNode(c.db, instance);
+    if (!node) throw fail(503, 'COMPUTE_NODE_NOT_CONFIGURED', '实例所属计算节点未配置');
+    const { backup, job, queued } = await createAndEnqueueBackup(c.store, { instance, node, user: c.user, name: c.body.name });
+    c.write(db => log(db, c.user, `创建实例 #${instance.id} 备份任务 ${backup.name}${queued ? '（已自动排队）' : ''}`, { instanceId: instance.id }));
+    return { backup, job, queued };
+  });
+  addRoute('POST', '/instances/:id/backups/:backupId/retry', 'customer', '{} → { backup, job }', (c) => {
+    ownedInstance(c);
+    const backup = backupFor(c);
+    if (backup.status !== 'failed') throw fail(409, 'BACKUP_NOT_RETRYABLE', '仅失败状态可以重试');
+    const type = ['backup_restore', 'backup_delete'].includes(backup.lastOperation) ? backup.lastOperation
+      : backup.storageMode === 'local_staging_cloud' && backup.localVolid ? 'backup_upload' : 'backup_create';
+    const job = enqueueBackup(c.store, backup.id, type);
+    return { backup: publicBackup(backup), job };
+  });
+  addRoute('POST', '/instances/:id/backups/:backupId/restore', 'customer', '{} → { backup, job }', (c) => {
+    ownedInstance(c);
+    const backup = backupFor(c);
+    if (backup.status !== 'completed') throw fail(409, 'BACKUP_NOT_READY', '备份尚未完成，不能恢复');
+    const job = enqueueBackup(c.store, backup.id, 'backup_restore');
+    return { backup: publicBackup(backup), job };
+  });
+  addRoute('DELETE', '/instances/:id/backups/:backupId', 'customer', '路径 backupId → { backup, job }', (c) => {
+    ownedInstance(c);
+    const backup = backupFor(c);
+    if (backup.status === 'deleted') return { backup: publicBackup(backup), job: null };
+    const job = enqueueBackup(c.store, backup.id, 'backup_delete');
+    return { backup: publicBackup(backup), job };
+  });
+
+  addRoute('GET', '/admin/backups', 'admin', '无 → Backup[]', (c) => (c.db.instanceBackups || []).map((row) => ({
+    ...publicBackup(row),
+    ownerName: c.db.users.find((user) => user.id === row.userId)?.name || '',
+    instanceName: c.db.instances.find((instance) => instance.id === row.instanceId)?.name || '',
+  })));
+
+  addRoute('POST', '/admin/backups/:id/retry', 'admin', '{} → { backup, job }', (c) => {
+    const backup = backupAdmin(c);
+    if (backup.status !== 'failed') throw fail(409, 'BACKUP_NOT_RETRYABLE', '仅失败状态可以重试');
+    const type = ['backup_restore', 'backup_delete'].includes(backup.lastOperation) ? backup.lastOperation
+      : backup.storageMode === 'local_staging_cloud' && backup.localVolid ? 'backup_upload' : 'backup_create';
+    const job = enqueueBackup(c.store, backup.id, type);
+    return { backup: publicBackup(backup), job };
+  });
+  addRoute('DELETE', '/admin/backups/:id', 'admin', '路径 id → { backup, job }', (c) => {
+    const backup = backupAdmin(c);
+    if (backup.status === 'deleted') return { backup: publicBackup(backup), job: null };
+    const job = enqueueBackup(c.store, backup.id, 'backup_delete');
+    return { backup: publicBackup(backup), job };
+  });
+  addRoute('POST', '/admin/jobs/:id/cancel', 'admin', '{} → AsyncJob', async (c) => {
+    const current = c.db.asyncJobs.find(row => row.id === c.params.id);
+    if (current && (current.status === 'running' || (current.status === 'pending' && current.attempts > 0)) && current.type === 'node_template_import' && current.payload?.archiveKind === 'multipart') {
+      if (templateJobInUse(c.db, current.id)) throw fail(409, 'TEMPLATE_JOB_IN_USE', '请先取消等待此模板的开通任务');
+      const node = c.db.computeNodes.find(row => row.id === current.targetId);
+      if (!node || templateNodeScope(node) !== current.payload.nodeScope) throw fail(409, 'TEMPLATE_WRONG_NODE', '计算节点连接已变更');
+      await runMultipartTemplate(node, c.vault, current.payload, { op: 'cancel', runId: current.id });
+      return c.write(db => {
+        const row = db.asyncJobs.find(item => item.id === current.id);
+        if (!row) notFound();
+        if (row.status === 'pending') Object.assign(row, { status: 'cancelled', error: '管理员取消', updatedAt: now() });
+        if (row.status === 'running') row.cancelRequested = true;
+        log(db, c.user, `取消异步任务 #${row.id}（${row.type}）`);
+        return row;
+      });
+    }
+    const job = cancelJob(c.store, c.params.id, { reason: '管理员取消', onCancel: (db, row) => {
+      if (row.targetType === 'order_refund') throw fail(409, 'JOB_NOT_CANCELLABLE', '退款已受理，不能从任务列表取消');
+      if (row.type === 'node_template_import' && templateJobInUse(db, row.id)) {
+        throw fail(409, 'TEMPLATE_JOB_IN_USE', '有开通订单正在等待此模板，请先取消相关开通任务');
+      }
+      handleProvisionCancellation(db, row);
+      recordInstanceTaskCancellation(db, row, c.user);
+      log(db, c.user, `取消异步任务 #${row.id}（${row.type}）`);
+    } });
+    if (!job) notFound();
+    return job;
+  });
+  addRoute('POST', '/admin/compute-nodes/:id/ssh/test', 'admin', '{} → NodeSshTest', async (c) => {
+    const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
+    if (!node) notFound();
+    try {
+      return { ok: true, ...(await testSshConnection(node, c.vault)) };
+    } catch (error) {
+      return { ok: false, code: error.code || 'SSH_ERROR', message: error.message };
+    }
+  });
+
+  addRoute('POST', '/admin/compute-nodes/:id/backup-storage/test', 'admin', '{} → StorageTest', async (c) => {
+    const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
+    if (!node) notFound();
+    const config = node.backup || {};
+    const mode = config.storageMode || 'local';
+    const storageId = mode === 'cloud' ? config.cloudStorageId : config.localStorage || 'local';
+    try {
+      const driver = createNodeDriver(node, c.vault);
+      const rows = await driver.listNodeStorages();
+      const found = rows.find(row => row.storage === storageId);
+      if (!found || ![true, 1, '1'].includes(found.active) || [false, 0, '0'].includes(found.enabled) || [true, 1, '1'].includes(found.disable)) {
+        throw fail(409, 'BACKUP_STORAGE_INACTIVE', `节点存储 ${storageId || '（未配置）'} 不存在或未启用`);
+      }
+      if (!String(found.content || '').split(',').map(kind => kind.trim()).includes('backup')) {
+        throw fail(409, 'BACKUP_STORAGE_CONTENT_UNSUPPORTED', `节点存储 ${storageId} 未启用「备份」内容类型`);
+      }
+      const storage = { storage: found.storage, type: found.type, active: true };
+      const simulated = node.driverType === 'mock';
+      if (mode === 'cloud' && found.type !== config.cloudProtocol) throw fail(409, 'BACKUP_STORAGE_PROTOCOL_MISMATCH', `节点存储 ${storageId} 的类型与所选协议不一致`);
+      if (mode !== 'local_staging_cloud') return { ok: true, mode, ...(mode === 'cloud' && { protocol: config.cloudProtocol }), storage,
+        message: simulated ? '模拟节点：备份存储可用' : '节点已启用该备份存储' };
+      const transfer = createNodeTransfer(node, c.vault);
+      const result = await transfer.test();
+      return { ok: true, mode, storage, protocol: transfer.protocol, message: '节点暂存与直连云存储均可用', result };
+    } catch (error) {
+      return { ok: false, code: error.code || 'STORAGE_TEST_FAILED', message: error.message };
+    }
+  });
+
+  addRoute('POST', '/admin/compute-nodes/:id/backup-storage/sync', 'admin', '{} → { storage, updated }', async (c) => {
+    const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
+    if (!node) notFound();
+    const config = node.backup || {};
+    if (config.storageMode !== 'cloud' || !['pbs', 'nfs', 'cifs'].includes(config.cloudProtocol)) throw fail(409, 'PVE_STORAGE_SYNC_UNSUPPORTED', '仅云端直写支持同步 PBS / NFS / CIFS 存储');
+    const driver = createNodeDriver(node, c.vault);
+    const auth = nodeBackupCredentials(node, c.vault).auth;
+    const storage = config.cloudStorageId, type = config.cloudProtocol, server = config.cloudConfig?.server;
+    const targetKey = { pbs: 'datastore', nfs: 'export', cifs: 'share' }[type];
+    const target = config.cloudConfig?.[targetKey];
+    if (!storage || !server || !target || (type === 'pbs' && (!auth.username || !auth.password))) {
+      throw fail(400, 'PVE_STORAGE_CONFIG_INCOMPLETE', '请填写存储 ID、服务端地址、存储路径及协议要求的凭据');
+    }
+    const nodeName = node.pve.nodeName;
+    const creds = type === 'nfs' ? {} : { username: auth.username || undefined, password: auth.password || undefined,
+      ...(type === 'pbs' && config.cloudConfig?.fingerprint && { fingerprint: config.cloudConfig.fingerprint }) };
+    const configs = await driver.listStorageConfigs();
+    if (!Array.isArray(configs)) throw fail(502, 'PVE_STORAGE_RESPONSE_INVALID', '存储配置响应无效');
+    const found = configs.find(row => row.storage === storage);
+    if (!found) {
+      await driver.registerStorage({ storage, type, server, [targetKey]: target, nodes: nodeName, content: 'backup', ...creds });
+    } else {
+      const scope = String(found.nodes || '').split(',').map(value => value.trim()).filter(Boolean);
+      if (scope.length !== 1 || scope[0] !== nodeName) throw fail(409, 'PVE_STORAGE_SCOPE_CONFLICT', '该存储 ID 已用于其他节点或集群，请使用本节点独立的存储 ID');
+      if (found.type !== type || found.server !== server || found[targetKey] !== target) {
+        throw fail(409, 'PVE_STORAGE_TARGET_CONFLICT', '同名存储已指向另一处，请使用新的存储 ID');
+      }
+      const content = [...new Set([...String(found.content || '').split(',').map(kind => kind.trim()).filter(Boolean), 'backup'])].join(',');
+      await driver.updateStorageConfig(storage, { content, disable: 0, ...creds, ...(found.digest && { digest: found.digest }) });
+    }
+    c.write(db => log(db, c.user, `节点 ${node.id} ${found ? '更新' : '注册'}备份存储 ${storage}`));
+    return { storage: { storage, type }, updated: Boolean(found) };
+  });
+}
+
+
+
+

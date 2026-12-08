@@ -1,0 +1,64 @@
+services:
+  idc-mysql:
+    extends:
+      file: docker-compose.yml
+      service: idc
+    container_name: idc-finance-mysql
+    user: ${IDC_RUNTIME_UID:-1000}:${IDC_RUNTIME_GID:-1000}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_DRIVER: mysql
+      DATABASE_URL: ""
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: idc
+      DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      DB_NAME: idc
+      DB_ALLOW_PUBLIC_KEY_RETRIEVAL: "1"
+      MYSQL_PASSWORD: ""
+      MYSQL_ROOT_PASSWORD: ""
+    networks:
+      - default
+      - database
+
+  mysql:
+    image: mysql:8.0
+    container_name: idc-mysql
+    restart: unless-stopped
+    cpus: ${MYSQL_CPU_LIMIT:-2}
+    mem_limit: ${MYSQL_MEMORY_LIMIT:-1536m}
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: idc
+      MYSQL_USER: idc
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$${#MYSQL_PASSWORD}" -lt 16 ] || [ "$${#MYSQL_ROOT_PASSWORD}" -lt 16 ] ||
+           [ "$$MYSQL_ROOT_PASSWORD" = change-root-password ] || [ "$$MYSQL_PASSWORD" = "$$MYSQL_ROOT_PASSWORD" ]; then
+          echo 'Use distinct random MySQL passwords of at least 16 characters.' >&2
+          exit 1
+        fi
+        exec /usr/local/bin/docker-entrypoint.sh "$$@"
+      - mysql-entrypoint
+    command: ["mysqld", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    networks:
+      - database
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --protocol=tcp -h 127.0.0.1 -u \"$$MYSQL_USER\" \"$$MYSQL_DATABASE\" -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  mysql-data:
