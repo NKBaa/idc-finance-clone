@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+import { appSource, i18nStubs } from './app-source.mjs';
+const source = appSource;
 const order = { id: 1010, amount: 1001, channel: 'alipay', currency: 'CNY', status: 'awaiting_payment', outTradeNo: 'Rmock-order', createdAt: '2026-12-04T12:00:00Z' };
 const options = { enabled: true, channels: [{ id: 'alipay', label: '支付宝' }], minAmount: 100, maxAmount: 1000000 };
 
@@ -20,7 +20,7 @@ async function boot(path, load, role = 'customer') {
   const app = {}, status = {}, tbody = {}, pager = {};
   const list = { querySelector: selector => ({ tbody, '.pager': pager })[selector], querySelectorAll: () => [], addEventListener() {} };
   await vm.runInNewContext(source, {
-    AbortController, URL, URLSearchParams, location, matchMedia: () => ({ matches: false }),
+    ...i18nStubs, AbortController, URL, URLSearchParams, location, matchMedia: () => ({ matches: false }),
     history: { replaceState: go, pushState: go }, window: { addEventListener() {} }, localStorage: { getItem: () => null },
     crypto: { randomUUID: () => 'test-recharge-uuid' }, FormData: class { constructor(form) { return Object.entries(form.values); } },
     document: {

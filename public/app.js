@@ -1,3 +1,4 @@
+import { language, setLanguage, t } from './i18n.js';
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const status = document.querySelector('#status');
@@ -164,7 +165,10 @@ const autoRenewLabel = () => (autoRenewPolicy().enabled ? '自动续费（到期
 const autoRenewHint = () => {
   const { enabled, days } = autoRenewPolicy();
   if (!enabled) return '站点当前未启用自动续费，此开关仅作记录，不会扣款。';
-  return `开启即授权扣款：${days > 0 ? `到期前 ${days} 天内` : '到期时'}自动从钱包余额扣除续费费用并延长一个账期（30 天），余额不足则不续费。`;
+  // 用 {days} 占位，交给 t() 按当前语言替换，切换语言后重新渲染即可得到对应译文。
+  return t(days > 0
+    ? '开启即授权扣款：到期前 {days} 天内自动从钱包余额扣除续费费用并延长一个账期（30 天），余额不足则不续费。'
+    : '开启即授权扣款：到期时自动从钱包余额扣除续费费用并延长一个账期（30 天），余额不足则不续费。', { days });
 };
 const alertBox = (message, type = '') => `<div class="alert ${type}">${icon('info')}<div>${message}</div></div>`;
 const zNoticeCard = (title, items, tone = 'info', extraHtml = '') => `<div class="z-modal-notice is-${tone}"><div class="z-modal-notice-title">${tone === 'danger' ? icon('info') : ''}${e(title)}</div>${items.length ? `<ol class="z-modal-notice-list">${items.map(t => `<li>${e(t)}</li>`).join('')}</ol>` : ''}${extraHtml}</div>`;
@@ -468,7 +472,7 @@ const upstreamSystemLabel = '供应商默认系统（以实际交付为准）';
 const instancesLink = instance => `${instance.kind === 'cloud' ? '/cloud-servers' : '/dedicated-servers'}/server?id=${instance.id}`;
 function flash(message, err = false) {
   status.className = err ? 'toast error' : 'toast';
-  status.textContent = message;
+  status.textContent = t(message);
   clearTimeout(statusTimer);
   statusTimer = setTimeout(() => { status.textContent = ''; status.className = ''; }, 4200);
 }
@@ -637,13 +641,13 @@ function siteFooterHtml(b) {
 function shell(content, title, mode = 'console') {
   const b = brand();
   const siteTitle = b.siteName || 'IDC 控制台';
-  document.title = title + ' - ' + siteTitle;
+  document.title = t(title) + ' - ' + siteTitle;
   const activeUser = session.user && !session.user.mustChangePassword;
   const withNav = activeUser && mode === 'console';
   const topbarHtml = '<header class="topbar"><div class="topbar-inner"><a class="brand" href="/products" aria-label="' + e(siteTitle) + ' 首页">' + brandMarkHtml(b) + '<span>' + e(siteTitle) + '</span></a>'
   + (withNav ? btn('', 'bare nav-toggle', 'data-toggle-nav aria-label="切换导航" aria-controls="sidebar" aria-expanded="false"', 'menu') : '')
   + ((withNav && location.pathname !== '/') || mode === 'product' ? '<nav class="crumb" aria-label="面包屑"><a href="/" aria-label="首页">' + icon('home') + '</a>' + icon('next') + (location.pathname !== '/products' && (mode === 'product' || location.pathname.startsWith('/products')) ? link('/products', '产品与服务') + icon('next') : '') + '<span>' + e((mode === 'product' || location.pathname.startsWith('/products')) && title === '创建云服务器实例' ? '云服务器' : title === '订单' ? '订单列表' : title) + '</span></nav>' : '')
-  + '<div class="top-actions">' + (activeUser ? btn('', 'bare', 'data-notifications aria-label="打开事件通知"', 'bell') : '') + btn('', 'bare', 'data-theme-toggle aria-label="切换深色模式" aria-pressed="' + (theme() === 'dark') + '"', theme() === 'dark' ? 'sun' : 'moon')
+  + '<div class="top-actions">' + (activeUser ? btn('', 'bare', 'data-notifications aria-label="打开事件通知"', 'bell') : '') + '<button type="button" class="btn bare lang-toggle" data-lang-toggle aria-label="' + (language() === 'en' ? '切换到中文' : 'Switch to English') + '" aria-pressed="' + (language() === 'en') + '"><span>' + (language() === 'en' ? '中文' : 'EN') + '</span></button>' + btn('', 'bare', 'data-theme-toggle aria-label="切换深色模式" aria-pressed="' + (theme() === 'dark') + '"', theme() === 'dark' ? 'sun' : 'moon')
   + (activeUser ? '<details class="user-menu"><summary aria-label="用户菜单">' + icon('user') + '</summary><div class="menu-panel"><strong>' + e(session.user.name) + '</strong>' + link('/account', '账户') + link('/wallet', '钱包') + (isAdmin(session.user) ? link('/admin', '平台管理') : '') + btn('退出登录', 'secondary', 'data-logout') + '</div></details>' : mode !== 'auth' ? link('/login', '登录', 'secondary', 'user') : '')
   + (activeUser && mode === 'product' ? link('/', '控制台', 'primary console-shortcut', 'home') : '') + '</div></div></header>';
   const mainHtml = content + siteFooterHtml(b);
@@ -3513,7 +3517,7 @@ async function ticketDetail(id) {
     ['优先级', e(ticketPriorityLabel(item.priority))],
     ['SLA 截止', date(item.slaDueAt)],
     ...(item.instanceId ? [['关联产品', aId(`/cloud-servers/server?id=${item.instanceId}`, item.instanceId)]] : [])
-  ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p>${e(message.content)}</p></article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
+  ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
     setupForm('#reply-form',async values=>{await api(`/tickets/${id}/replies`,'POST',values); await render();});
     document.querySelector('[data-ticket-close]')?.addEventListener('click',()=>localAction('关闭工单','关闭后的工单将停止接收回复。', async()=>{await api(`/tickets/${id}/close`,'POST',{});dialog.close();await render();}));
   });
@@ -8130,6 +8134,13 @@ document.addEventListener('click', async event => {
     switchTheme(themeButton);
     return;
   }
+  const langButton = event.target.closest('[data-lang-toggle]');
+  if (langButton) {
+    // 切换语言后重新渲染，保证动态内容也按新语言显示。
+    setLanguage(language() === 'en' ? 'zh' : 'en');
+    void render();
+    return;
+  }
   const logout = event.target.closest('button[data-logout]');
   if (logout) {
     if (logout.disabled) return;
@@ -8179,7 +8190,7 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-admin-ticket]')) {
       const [ticket, users] = await Promise.all([api('/admin/tickets/' + el.dataset.adminTicket), api('/admin/users')]);
       const admins = users.filter(user => ['admin', 'super_admin'].includes(user.role)).map(user => [String(user.id), `${user.name} #${user.id}`]);
-      const thread = `<div class="thread">${ticket.messages.map(message=>`<article><strong>${message.author==='admin'?'平台运营':'客户'}${message.internal ? ' · 内部备注' : ''}</strong><small>${date(message.createdAt)}</small><p>${e(message.content)}</p></article>`).join('')}</div>`;
+      const thread = `<div class="thread">${ticket.messages.map(message=>`<article><strong>${message.author==='admin'?'平台运营':'客户'}${message.internal ? ' · 内部备注' : ''}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>`;
       const controls = info([['优先级', e(ticketPriorityLabel(ticket.priority))],['SLA 截止', date(ticket.slaDueAt)],['指派', ticket.assignedTo ? `#${ticket.assignedTo}` : '未指派']]) + field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], ticket.priority || 'normal')) + field('指派给', select('assignedTo', [['','未指派'], ...admins], ticket.assignedTo ? String(ticket.assignedTo) : '')) + (ticket.status==='open' ? field('回复 / 内部备注', area('content','输入回复内容')) + `<label class="check switch-check"><input type="checkbox" name="internal"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>仅管理员可见的内部备注</span></label>` : '');
       modal(ticket.title, thread + controls, '保存', async values => {
         const patch = { priority: values.priority, assignedTo: values.assignedTo ? Number(values.assignedTo) : null };

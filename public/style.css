@@ -1128,6 +1128,9 @@ dialog .form-error:not(:empty){margin:10px 0 0}
   .products-hero-stats .products-stat{min-width:0;padding:8px 10px}
 }
 
+/* 顶栏语言切换 */
+.lang-toggle{min-width:36px;padding:0 10px;justify-content:center;font-weight:700;font-size:13px}
+
 /* 可读性：导航与表格正文不小于 14px，辅助说明不小于 13px */
 .sidebar .nav-text,.table-wrap td,.table-wrap th{font-size:14px}
 .sidebar .nav-text small,.table-wrap small,.card small,.account-meta small,.z-setting-desc{font-size:13px}

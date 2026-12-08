@@ -1,4 +1,6 @@
 // 实例串口终端：向后端申请一次性票据，再经控制台代理连接 PVE 的串口 WebSocket。
+import { t } from './i18n.js';
+
 const statusEl = document.querySelector('#terminal-status');
 const hintEl = document.querySelector('#terminal-hint');
 const container = document.querySelector('#terminal');
@@ -53,21 +55,21 @@ function scheduleReconnect() {
   if (stopped) return;
   retryCount += 1;
   btnReconnect.hidden = false;
-  if (retryCount > 5) { setStatus('连接已断开', 'error'); return; }
+  if (retryCount > 5) { setStatus(t('连接已断开'), 'error'); return; }
   const delay = Math.min(15000, 1000 * 2 ** retryCount);
-  setStatus(`${Math.round(delay / 1000)} 秒后重连…`);
+  setStatus(t('{seconds} 秒后重连…', { seconds: Math.round(delay / 1000) }));
   retryTimer = setTimeout(() => void connect(), delay);
 }
 
 async function connect() {
-  if (!endpoint) { setStatus('缺少实例参数', 'error'); hintEl.textContent = '请从实例详情页打开串口终端。'; return; }
+  if (!endpoint) { setStatus(t('缺少实例参数'), 'error'); hintEl.textContent = t('请从实例详情页打开串口终端。'); return; }
   clearTimeout(retryTimer);
-  setStatus('正在连接…');
+  setStatus(t('正在连接…'));
   let ticket;
   try { ticket = await requestTicket(); }
   catch (error) {
-    setStatus('连接失败', 'error');
-    hintEl.textContent = error.message;
+    setStatus(t('连接失败'), 'error');
+    hintEl.textContent = t(error.message);
     if (!error.terminal) scheduleReconnect();
     return;
   }
@@ -80,7 +82,7 @@ async function connect() {
     clearTimeout(timeout);
     retryCount = 0;
     btnReconnect.hidden = true;
-    setStatus('已连接');
+    setStatus(t('已连接'));
     hintEl.hidden = true;
     fit.fit();
     term.focus();
@@ -88,13 +90,13 @@ async function connect() {
   socket.onmessage = (event) => {
     term.write(typeof event.data === 'string' ? event.data : decoder.decode(new Uint8Array(event.data), { stream: true }));
   };
-  socket.onclose = () => { clearTimeout(timeout); setStatus('连接已断开', 'error'); scheduleReconnect(); };
+  socket.onclose = () => { clearTimeout(timeout); setStatus(t('连接已断开'), 'error'); scheduleReconnect(); };
   socket.onerror = () => { try { socket?.close(); } catch { /* 由 onclose 统一处理 */ } };
 }
 
 const encoder = new TextEncoder();
 term.onData((data) => { if (socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data)); });
-term.writeln('\x1b[90m正在连接串口终端…\x1b[0m');
+term.writeln('\x1b[90m' + t('正在连接串口终端…') + '\x1b[0m');
 btnReconnect.addEventListener('click', () => { stopped = false; retryCount = 0; void connect(); });
 btnClear.addEventListener('click', () => term.clear());
 window.addEventListener('beforeunload', () => { stopped = true; clearTimeout(retryTimer); try { socket?.close(); } catch { /* 页面正在关闭 */ } });
