@@ -26,7 +26,7 @@ chown -R 1000:1000 runtime
 
 1. 在私有 `.env` 设置 `IDC_SECURE_COOKIE=1`、`TRUST_PROXY=1`；Compose 默认启用 Secure Cookie。
 2. 代理必须覆盖/规范化而不是盲目透传客户端提交的 `X-Forwarded-Proto`、`X-Forwarded-Host`、`X-Forwarded-For`，并分别写入实际 HTTPS 协议、公开域名和客户端地址。不要将应用的 4180 端口直接暴露到公网；默认 Compose 端口只绑定回环地址。
-3. 可在 `.env` 设置 `PUBLIC_ORIGIN=https://你的公开域名` 固定 Origin。OAuth 回调和站点地址仍需在「站点与品牌」中配置同一个 HTTPS 公网地址。
+3. 现代浏览器发送的同源请求可自动通过来源校验。可在 `.env` 设置 `PUBLIC_ORIGIN=https://你的公开域名` 固定允许的来源。OAuth 回调所用的站点地址仍需在「站点与品牌」中配置。
 4. TLS 证书、HTTPS 监听与续期全部由外部反向代理负责；应用容器内部保持 HTTP。不要把证书或私钥复制到应用目录。
 
 `IDC_SECURE_COOKIE` 在进程启动时读取，修改后需重启应用。仅在隔离的环回 HTTP 测试环境中设置 `IDC_SECURE_COOKIE=0`；不要将其用于公网登录。

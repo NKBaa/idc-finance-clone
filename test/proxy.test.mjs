@@ -19,10 +19,10 @@ async function call(base, path, options = {}, state = {}) {
   return { response, data };
 }
 
-async function startApp(options) {
+async function startApp(options, { seedCustomer = true } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'idc-proxy-'));
   const store = await createTestStore();
-  store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
+  if (seedCustomer) store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
   const app = createApp({ store, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] }, ...options });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   return { root, server, base: `http://127.0.0.1:${server.address().port}` };
@@ -49,4 +49,31 @@ test('untrusted proxy rejects mismatched HTTPS Origin', async () => {
     const rejected = await call(env.base, '/account', { method: 'PATCH', headers: { origin: 'https://idc.example.com', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'idc.example.com' }, body: { name: 'Rejected' } }, customer);
     assert.equal(rejected.response.status, 403);
   } finally { env.server.close(); await rm(env.root, { recursive: true, force: true }); }
+});
+
+test('browser same-origin login and initial password change work through a proxy without origin configuration', async t => {
+  const env = await startApp({ bootstrapAdmin: true, secureCookie: false, trustProxy: false, publicOrigin: '' }, { seedCustomer: false });
+  t.after(async () => { env.server.close(); await rm(env.root, { recursive: true, force: true }); });
+  const state = {};
+  const headers = { origin: 'https://idc.example.com', 'sec-fetch-site': 'same-origin' };
+  const login = await call(env.base, '/login', { method: 'POST', headers, body: { account: 'admin', password: 'admin' } }, state);
+  assert.equal(login.response.status, 200);
+  assert.equal(login.data.data.user.mustChangePassword, true);
+
+  const change = await call(env.base, '/account/password', { method: 'POST', headers, body: { currentPassword: 'admin', password: 'new-admin-password-123' } }, state);
+  assert.equal(change.response.status, 200);
+  assert.equal(change.data.data.user.mustChangePassword, false);
+});
+
+test('cross-site writes and same-origin requests outside the configured public origin are rejected', async t => {
+  const publicOrigin = 'https://idc.example.com';
+  const env = await startApp({ publicOrigin });
+  t.after(async () => { env.server.close(); await rm(env.root, { recursive: true, force: true }); });
+  for (const [origin, fetchSite] of [[publicOrigin, 'cross-site'], ['https://other.example.com', 'same-origin'], ['https://other.example.com', 'same-site']]) {
+    const rejected = await call(env.base, '/login', {
+      method: 'POST', headers: { origin, 'sec-fetch-site': fetchSite }, body: { email: 'user@example.test', password: 'user-password-123' }
+    });
+    assert.equal(rejected.response.status, 403);
+    assert.equal(rejected.data.error.code, 'FORBIDDEN');
+  }
 });

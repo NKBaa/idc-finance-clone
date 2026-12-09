@@ -4844,12 +4844,19 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
       const writing = req.method !== 'GET';
       if (writing) {
         const origin = req.headers.origin;
-        if (req.headers['sec-fetch-site'] === 'cross-site') forbidden();
+        const fetchSite = req.headers['sec-fetch-site'];
+        if (fetchSite === 'cross-site') forbidden();
         if (origin) {
           let actualOrigin;
           try { actualOrigin = new URL(origin).origin; } catch { forbidden(); }
-          const expectedOrigin = expectedRequestOrigin(req, { secureCookie, trustProxy: isTrustProxy(), publicOrigin: currentPublicOrigin() });
-          if (!expectedOrigin || actualOrigin !== expectedOrigin) forbidden();
+          const publicOrigin = currentPublicOrigin();
+          // The browser compares the real origins before a reverse proxy can rewrite them.
+          // A configured public origin still takes precedence.
+          const browserSameOrigin = !publicOrigin && fetchSite === 'same-origin' && /^https?:\/\//.test(actualOrigin);
+          if (!browserSameOrigin) {
+            const expectedOrigin = expectedRequestOrigin(req, { secureCookie, trustProxy: isTrustProxy(), publicOrigin });
+            if (!expectedOrigin || actualOrigin !== expectedOrigin) forbidden();
+          }
         }
       }
       if (item.access === 'guest') {
