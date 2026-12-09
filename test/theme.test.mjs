@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+import { appSource, i18nStubs } from './app-source.mjs';
+const source = appSource;
 
 async function boot({ saved, prefersDark = false, blocked = false } = {}) {
   let renders = 0;
@@ -24,7 +24,7 @@ async function boot({ saved, prefersDark = false, blocked = false } = {}) {
     setItem(key, value) { assert.equal(key, 'idc-theme'); if (blocked) throw new Error('Storage blocked'); saved = value; },
   };
   await vm.runInNewContext(source, {
-    document, localStorage, window: { addEventListener() {} }, location: new URL('http://localhost/register'), URLSearchParams,
+    ...i18nStubs, document, localStorage, window: { addEventListener() {} }, location: new URL('http://localhost/register'), URLSearchParams,
     matchMedia: () => ({ matches: prefersDark }), fetch: async () => { requests++; return { ok: true, json: async () => ({ data: { user: null, csrf: null } }) }; },
   });
   const click = isTheme => handlers.get('click')({ button: 0, target: { closest(selector) {

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { appSource } from './app-source.mjs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const source = appSource;
 const helpers = source.slice(source.indexOf('const tableListenerControllers'), source.indexOf('const record ='));
 
 function tableFixture() {

@@ -62,11 +62,11 @@ export const CONFIG_FIELDS = [
   { key: 'GLOBAL_MIN_BANDWIDTH_MBPS', label: '升降级最小带宽（Mbps）', group: 'quotas', type: 'number', ...bandwidthRange, placeholder: '10', hotReload: true },
   { key: 'GLOBAL_MAX_BANDWIDTH_MBPS', label: '升降级最大带宽（Mbps，0 不限）', group: 'quotas', type: 'number', ...bandwidthRange, min: 0, placeholder: '1000', hotReload: true },
   { key: 'GLOBAL_BANDWIDTH_STEP_MBPS', label: '带宽调整步长（Mbps）', group: 'quotas', type: 'number', ...bandwidthRange, placeholder: '10', hotReload: true },
-  { key: 'GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS', label: '带宽升降级单价（元 / Mbps / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '0.2', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS', label: 'CPU 升降级单价（元 / 核 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '5', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_CENTS', label: '内存升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '3', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_CENTS', label: '流量升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '0.01', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_CENTS', label: '升级无限流量月附加费（元 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, unit: 'yuan', placeholder: '50', hotReload: true },
+  { key: 'GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN', label: '带宽升降级单价（元 / Mbps / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '0.2', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN', label: 'CPU 升降级单价（元 / 核 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '5', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_YUAN', label: '内存升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '3', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_YUAN', label: '流量升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '0.01', hotReload: true },
+  { key: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_YUAN', label: '升级无限流量月附加费（元 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '50', hotReload: true },
   { key: 'GLOBAL_MAX_SNAPSHOTS_PER_INSTANCE', label: '快照默认上限（个 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '5', hotReload: true },
   { key: 'GLOBAL_MAX_BACKUPS_PER_INSTANCE', label: '备份默认上限（个 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '3', hotReload: true },
   { key: 'GLOBAL_MAX_NAT_RULES_PER_INSTANCE', label: 'NAT 端口映射默认上限（条 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '10', hotReload: true },
@@ -76,6 +76,18 @@ export const CONFIG_FIELDS = [
   { key: 'UNPAID_ORDER_LOCK_MINUTES', label: '未支付订单占用库存时间（分钟）', group: 'delivery', type: 'number', ...minuteRange, min: 1, placeholder: '15', hotReload: true },
   { key: 'AUTO_RENEW_ENABLED', label: '启用到期自动续费', group: 'delivery', type: 'boolean', defaultValue: '1', hotReload: true },
   { key: 'AUTO_RENEW_DAYS_BEFORE', label: '到期前自动续费天数（1-29）', group: 'delivery', type: 'number', ...dayRange, min: 1, max: 29, placeholder: '3', hotReload: true },
+  { key: 'AUTO_RENEW_NOTIFY_ENABLED', label: '自动续费结果邮件通知', group: 'delivery', type: 'boolean', defaultValue: '1', hotReload: true },
+
+  // 节点监控告警
+  { key: 'NODE_MONITOR_ENABLED', label: '启用节点监控', group: 'monitoring', type: 'boolean', defaultValue: '1', hotReload: true },
+  { key: 'NODE_MONITOR_INTERVAL_SECONDS', label: '探测间隔（秒，10-86400）', group: 'monitoring', type: 'number', min: 10, max: 86400, placeholder: '60', hotReload: true },
+  { key: 'NODE_MONITOR_FAILURES', label: '判定离线的连续失败次数（1-100）', group: 'monitoring', type: 'number', min: 1, max: 100, placeholder: '3', hotReload: true },
+  { key: 'NODE_MONITOR_ALERT_ENABLED', label: '掉线与恢复时邮件通知', group: 'monitoring', type: 'boolean', defaultValue: '1', hotReload: true },
+  { key: 'NODE_MONITOR_ALERT_COOLDOWN_SECONDS', label: '同一节点告警最小间隔（秒）', group: 'monitoring', type: 'number', min: 0, max: 86400, placeholder: '600', hotReload: true },
+
+  // 资金对账
+  { key: 'DAILY_RECONCILE_ENABLED', label: '启用每日资金对账', group: 'reconcile', type: 'boolean', defaultValue: '1', hotReload: true },
+  { key: 'DAILY_RECONCILE_HOUR', label: '生成前一天报告的时间（北京时间 0-23 点）', group: 'reconcile', type: 'number', min: 0, max: 23, placeholder: '8', hotReload: true },
 
   // 生命周期全局策略
   { key: 'LIFECYCLE_WARNING_DAYS', label: '实例到期提醒提前天数', group: 'lifecycle', type: 'number', ...dayRange, placeholder: '7', hotReload: true },
@@ -105,16 +117,41 @@ function secretEnvInfo() {
   };
 }
 
+// 旧版价格键以「分」保存；读取时换算为「元」并归到新键，新键已有值时以新键为准。
+const LEGACY_PRICE_KEYS = {
+  GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS: 'GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_YUAN',
+  GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_CENTS: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_YUAN',
+};
+
 export function createConfigCenter(db, vault) {
   if (!vault) throw new Error('配置中心需要 VAULT_KEY');
-  async function load() {
+  // values 为已保存的值；cleared 为被管理员清空的键。
+  async function storedValues() {
     const rows = await db.all('SELECT config_key, encrypted_value FROM system_configs');
     const values = {};
+    const cleared = new Set();
     for (const row of rows) {
-      if (!FIELD_MAP.has(row.config_key) || !row.encrypted_value) continue;
-      try { values[row.config_key] = vault.decrypt(row.encrypted_value); } catch { /* ignore corrupted entry */ }
+      const key = FIELD_MAP.has(row.config_key) ? row.config_key : LEGACY_PRICE_KEYS[row.config_key];
+      if (!key) continue;
+      if (!row.encrypted_value) {
+        cleared.add(key);
+        continue;
+      }
+      try {
+        const value = vault.decrypt(row.encrypted_value);
+        if (key !== row.config_key) {
+          if (values[key] !== undefined) continue;
+          values[key] = String(Number(value) / 100);
+        } else values[key] = value;
+      } catch { /* ignore corrupted entry */ }
     }
-    return values;
+    return { values, cleared };
+  }
+  async function load() {
+    return (await storedValues()).values;
   }
   async function save(input = {}) {
     const changes = [];
@@ -173,6 +210,8 @@ export function createConfigCenter(db, vault) {
         { id: 'social', name: '社交账户（可选）', description: '控制个人资料页是否允许关联 Telegram 等社交账户；保存后立即生效。' },
         { id: 'quotas', name: '带宽、计数与上限（全局）', description: 'CPU 和内存规格由商品定义；安全上限仅限制新购买和升配，不改动已有实例，也不替代节点容量校验。快照、备份和 NAT 上限可单独覆盖；带宽仍受节点上限约束。' },
         { id: 'delivery', name: '全局交付设置', description: '自动开通按商品、节点、全局的优先级生效。关闭自动开通的订单可在「订单交付」手动开通。' },
+        { id: 'monitoring', name: '节点监控告警', description: '定时探测已启用的计算节点；节点连续探测失败判定为离线，以及恢复在线时，邮件通知管理员和 SMTP 中配置的运营收件人。' },
+        { id: 'reconcile', name: '资金对账', description: '每天按北京时间汇总前一天的订单、钱包流水和在线充值，核对流水连续性、订单扣款与支付网关，并把报告发给管理员和运营收件人。' },
         { id: 'lifecycle', name: '生命周期与冷却', description: '全局管理到期提醒、宽限期、流量告警、IP 回收冷却及实例销毁时的备份清理。节点可覆盖 IP 冷却和备份清理。' },
         { id: 'templates', name: '模板下载设置', description: '用于所有节点的 GitHub Release 目录查询，保存后使用令牌对应的 API 配额。' },
         { id: 'runtime', name: '服务运行参数', description: 'HTTP 监听与启动参数（数据库默认使用 SQLite，若需切换 MySQL 请直接通过服务端环境变量配置）。' },
@@ -198,20 +237,11 @@ export function createConfigCenter(db, vault) {
     return lines.join('\n') + '\n';
   }
   async function applyToEnv() {
-    const rows = await db.all('SELECT config_key, encrypted_value FROM system_configs');
-    const values = {};
-    for (const row of rows) {
-      const field = FIELD_MAP.get(row.config_key);
-      if (!field) continue;
-      if (!row.encrypted_value) {
-        if (!field.requiresRestart) delete process.env[field.key];
-        continue;
-      }
-      try {
-        const value = vault.decrypt(row.encrypted_value);
-        values[row.config_key] = value;
-        if (!field.requiresRestart) process.env[row.config_key] = value;
-      } catch { /* ignore corrupted entry */ }
+    const { values, cleared } = await storedValues();
+    for (const field of CONFIG_FIELDS) {
+      if (field.requiresRestart) continue;
+      if (Object.hasOwn(values, field.key)) process.env[field.key] = values[field.key];
+      else if (cleared.has(field.key)) delete process.env[field.key];
     }
     return values;
   }

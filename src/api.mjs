@@ -1,5 +1,5 @@
 import { isIP } from 'node:net';
-import { configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError } from './pricing.mjs';
+import { priceEnv, configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError } from './pricing.mjs';
 import { createHash } from 'node:crypto';
 import { createEpay, notifyPath, parseEpayMoney } from './epay.mjs';
 import { autoRenewDaysBefore, autoRenewEnabled } from './auto-renew.mjs';
@@ -36,6 +36,8 @@ import { appendVmIdentity, matchesVmIdentity, requireLiveInstance, verifyVmBindi
 import { directPveEnabled } from './pve-direct.mjs';
 import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, normalizeDiskIoLimits, pveDiskParts, UNLIMITED_DISK_IO } from './disk-io.mjs';
 import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
+import { createLoginGuard, loginPolicy } from './login-guard.mjs';
+import { buildReconcileReport, beijingDay, beijingDayStart, saveReconcileReport } from './daily-reconcile.mjs';
 
 const DAY = 86400000;
 const MONTH = BILLING_MONTH;
@@ -235,7 +237,7 @@ const isOperator = user => ['admin', 'super_admin'].includes(user?.role);
 const canManageUserVmOwner = (actor, owner) => owner.role !== 'super_admin' || actor.role === 'super_admin';
 const instanceForActor = (db, id, user) => get(db, 'instances', id, isOperator(user) ? undefined : user.id);
 const backupAndSnapshotRoute = /^\/instances\/:id\/(?:snapshots|backups|tasks)(?:\/|$)/;
-const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|upgrade|reinstall|security-group|firewall)(?:\/|$)/;
+const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|upgrade|reinstall|security-group|firewall)(?:\/|$)/;
 const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
 const customerTicket = ticket => ({ ...ticket, messages: (ticket.messages || []).filter(message => !message.internal) });
 const visibleInstance = (c, instance) => {
@@ -251,6 +253,7 @@ const visibleInstance = (c, instance) => {
       power: canOperate && Boolean(driver || instance.provisionMode === 'mock'),
       password: canOperate && typeof driver?.agentSetPassword === 'function',
       console: canOperate && Boolean(c.vncBroker) && typeof driver?.vnc === 'function',
+      serial: canOperate && Boolean(c.vncBroker) && typeof driver?.serial === 'function',
       nodeControls: canOperate && Boolean(driver),
       resize: canOperate && typeof driver?.resizeSystemDisk === 'function',
       dataDisk: canOperate && instance.userId === user.id && typeof driver?.resizeOrAttachDataDisk === 'function',
@@ -535,7 +538,15 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
   const byEmail = value.includes('@');
   const identifier = byEmail ? address(value) : normalizeUsername(value);
   if (!identifier) invalid(field);
+  // 已存在的账号按账号计数，用户名和邮箱两种登录方式共用同一把锁；
+  // 不存在的账号按输入的标识计数，锁定与失败提示保持一致，避免被用来探测账号。
   const candidate = c.db.users.find(row => byEmail ? row.email === identifier : row.username === identifier);
+  const loginKey = candidate ? `id:${candidate.id}` : (byEmail ? 'email:' : 'user:') + identifier;
+  const policy = loginPolicy(c.db.authSettings);
+  const lockedSeconds = c.loginGuard.lockedFor(loginKey, policy);
+  if (lockedSeconds) {
+    throw fail(423, 'LOGIN_LOCKED', `密码错误次数过多，登录已临时锁定，请约 ${Math.max(1, Math.ceil(lockedSeconds / 60))} 分钟后再试`);
+  }
   const usingInitialPassword = !byEmail && identifier === INITIAL_ADMIN_USERNAME && c.body.password === INITIAL_ADMIN_PASSWORD;
   const pass = usingInitialPassword ? c.body.password : password(c.body.password);
   const verified = verifyPassword(pass, candidate?.passwordHash || c.dummyHash);
@@ -544,8 +555,13 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
     throw fail(403, 'PASSWORD_LOGIN_DISABLED', '平台已关闭密码登录，请使用 OAuth 第三方登录');
   }
   if (!verified || !candidate || (usingInitialPassword && (candidate.role !== 'admin' || !candidate.mustChangePassword))) {
+    const lockedUntil = c.loginGuard.recordFailure(loginKey, policy);
+    if (lockedUntil && candidate) {
+      c.write(db => enqueueEmail(db, c.email, { type: 'login_locked', eventId: `${candidate.id}:${lockedUntil}`, userId: candidate.id }));
+    }
     throw fail(401, 'INVALID_CREDENTIALS', '账号或密码不正确');
   }
+  c.loginGuard.reset(loginKey);
   const totpChallenge = c.issueTotpChallenge(candidate);
   if (totpChallenge) return totpChallenge;
   if (loginEmailEnabled(c.db)) return c.loginEmailVerifier.issue(candidate, c.ip, c.read);
@@ -793,7 +809,7 @@ export function resolveBandwidthPolicy(product = null, instance = null, env = pr
   const globalMin = Math.max(1, parseEnvNonNegInt(env.GLOBAL_MIN_BANDWIDTH_MBPS, 10));
   const globalMaxRaw = parseEnvNonNegInt(env.GLOBAL_MAX_BANDWIDTH_MBPS, 1000);
   const globalStep = Math.max(1, parseEnvNonNegInt(env.GLOBAL_BANDWIDTH_STEP_MBPS, 10));
-  const globalUnitPrice = parseEnvNonNegInt(env.GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS, 20);
+  const globalUnitPrice = priceEnv(env, 'GLOBAL_BANDWIDTH_UNIT_PRICE', 20);
   const nodeMax = nodeBandwidthLimit(node);
   const maxMbps = nodeMax ? (globalMaxRaw > 0 ? Math.min(globalMaxRaw, nodeMax) : nodeMax) : globalMaxRaw;
   const curBw = Number(instance?.product?.bandwidth ?? product?.bandwidth ?? defaultBw);
@@ -896,11 +912,11 @@ function computeUpgradePricing(db, instance, input = {}) {
   };
 
   // Default unit prices (cents per unit/month) if fixed product doesn't define dynamic pricing
-  const cpuUnit = unitPriceFor('cpu', parseEnvNonNegInt(process.env.GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS, 500));
-  const memUnit = unitPriceFor('memory', parseEnvNonNegInt(process.env.GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_CENTS, 300));
+  const cpuUnit = unitPriceFor('cpu', priceEnv(process.env, 'GLOBAL_UPGRADE_CPU_UNIT_PRICE', 500));
+  const memUnit = unitPriceFor('memory', priceEnv(process.env, 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE', 300));
   const bwUnit = unitPriceFor('bandwidth', resolveBandwidthPolicy().globalUnitPrice);
-  const trafficUnit = unitPriceFor('traffic', parseEnvNonNegInt(process.env.GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_CENTS, 1));
-  const unlimitedTrafficPrice = unitPriceFor('unlimitedTraffic', parseEnvNonNegInt(process.env.GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_CENTS, 5000));
+  const trafficUnit = unitPriceFor('traffic', priceEnv(process.env, 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1));
+  const unlimitedTrafficPrice = unitPriceFor('unlimitedTraffic', priceEnv(process.env, 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE', 5000));
 
   const trafficMonthlyCost = (gb) => (Number(gb) === 0 ? unlimitedTrafficPrice : Number(gb) * trafficUnit);
   const curMonthly = Number(instance.monthlyPrice ?? latestProduct.monthlyPrice ?? 0);
@@ -1373,6 +1389,28 @@ addRoute('POST', '/instances/:id/vnc', 'customer', '{} → { token, wsUrl, passw
   const token = c.vncBroker.issue({ userId: c.user.id, instanceId: instance.id, driver, proxy });
   const password = proxy?.password || proxy?.ticket || '';
   return { token, wsUrl: '/api/pve/ws?token=' + encodeURIComponent(token), ...(password ? { password } : {}), expiresIn: 60 };
+});
+// 串口终端与 VNC 控制台共用同一个 WebSocket 代理通道，票据同样一次性且绑定用户。
+async function serialTicket(c, driver, vmid, instanceId) {
+  let proxy;
+  try {
+    proxy = await driver.serial(vmid);
+  } catch (error) {
+    if (/serial/i.test(String(error?.message || ''))) {
+      throw fail(409, 'INSTANCE_SERIAL_UNAVAILABLE', '该实例没有配置串行端口或系统未在串口上启用登录');
+    }
+    throw error;
+  }
+  const token = c.vncBroker.issue({ userId: c.user.id, instanceId, driver, proxy });
+  return { token, wsUrl: '/api/pve/ws?token=' + encodeURIComponent(token), expiresIn: 60 };
+}
+addRoute('POST', '/instances/:id/serial', 'customer', '{} → { token, wsUrl, expiresIn }', async c => {
+  const instance = instanceForActor(c.db, c.params.id, c.user);
+  if (!instance.pve?.vmid) throw fail(409, 'INSTANCE_SERIAL_UNAVAILABLE', '当前实例没有可用的串口终端');
+  const driver = instanceDriverFor(c, instance);
+  if (!driver) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属 PVE 驱动未配置');
+  if (!c.vncBroker) throw fail(503, 'VNC_BROKER_NOT_CONFIGURED', '控制台代理未启用');
+  return serialTicket(c, driver, instance.pve.vmid, instance.id);
 });
 addRoute('POST', '/instances/:id/password', 'customer', '{ password } → Instance', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -3490,6 +3528,11 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/vnc', 'admin', '路径 nodeId, vm
   const password = proxy?.password || proxy?.ticket || '';
   return { token, wsUrl: '/api/pve/ws?token=' + encodeURIComponent(token), ...(password ? { password } : {}), expiresIn: 60 };
 });
+addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/serial', 'admin', '路径 nodeId, vmid → { token, wsUrl, expiresIn }', async c => {
+  const { vmid, driver } = resolveAdminPveVm(c);
+  if (!c.vncBroker) throw fail(503, 'VNC_BROKER_NOT_CONFIGURED', '控制台代理未启用');
+  return serialTicket(c, driver, vmid, c.linkedInstanceId);
+});
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/password', 'admin', '{ password, username? } → { vmid, method }', async c => {
   const { nodeId, vmid, node, driver } = resolveAdminPveVm(c);
   const pass = String(c.body.password || '');
@@ -4555,6 +4598,16 @@ addRoute('POST', '/admin/email-logs/:id/retry', 'admin', '{ confirmUncertain? } 
     return emailSummary(row);
   });
 });
+addRoute('GET', '/admin/reconcile-reports', 'admin', '无 → { reports }', c => ({
+  reports: [...(c.db.reconcileReports || [])].sort((a, b) => b.day.localeCompare(a.day)),
+}));
+addRoute('POST', '/admin/reconcile-reports/run', 'admin', '{ day? } → ReconcileReport（默认对账昨天）', async c => {
+  const day = c.body.day === undefined ? beijingDay(Date.now() - 86400000) : c.body.day;
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(beijingDayStart(day)) || beijingDayStart(day) >= Date.now() || beijingDay(beijingDayStart(day)) !== day) invalid('day');
+  const report = await buildReconcileReport(c.db, { day, epay: c.epay });
+  c.write(db => { saveReconcileReport(db, report, c.email); log(db, c.user, `手动执行资金对账 ${day}`); });
+  return report;
+});
 addRoute('GET', '/admin/withdrawals', 'admin', '无 → Withdrawal[]', c => c.db.withdrawals);
 addRoute('POST', '/admin/withdrawals/:id/decision', 'admin', '{ action: record_paid|reject } → Withdrawal', c => c.write(db => {
   const row = get(db, 'withdrawals', c.params.id), action = choose(c.body.action, 'action', ['record_paid', 'reject']);
@@ -4735,6 +4788,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
   const resolveDirectPve = () => typeof directPve === 'function' ? directPve() : directPve;
   const emailVerifier = createEmailVerifier(email);
   const loginEmailVerifier = createLoginEmailVerifier(email);
+  const loginGuard = createLoginGuard();
   const sessions = new Map(), attempts = new Map(), totpChallenges = new Map(), oauthStates = new Map(), availabilityCache = {}, dummyHash = hashPassword(secret());
   const cookie = (token, age) => `idc_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secureCookie ? '; Secure' : ''}`;
   return async (req, res, url) => {
@@ -4797,7 +4851,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         if (writing && req.headers['x-csrf-token'] !== session.csrf) throw fail(403, 'CSRF_REQUIRED', '请求令牌无效');
       }
       const ctx = {
-        req, secureCookie, body, db, params, url, user, session, dummyHash, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
+        req, secureCookie, body, db, params, url, user, session, dummyHash, loginGuard, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
         setOAuthCookie(token) {
           res.setHeader('Set-Cookie', 'idc_oauth=' + token + '; Path=/api/v1/oauth; HttpOnly; SameSite=Lax; Max-Age=600' + (secureCookie ? '; Secure' : ''));
         },

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { addRow, now } from './store.mjs';
 import { mailbox } from './email.mjs';
+import { reconcileSummary } from './daily-reconcile.mjs';
 
 const titles = {
-  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试'
+  ticket_reply: '工单有新回复', recharge_credited: '钱包充值已到账', instance_opened: '实例已开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录已临时锁定', node_offline: '计算节点掉线', node_recovery: '计算节点已恢复', daily_reconcile: '每日资金对账'
 };
 
 function userRecipient(user) {
@@ -80,7 +81,8 @@ function messageFor(db, row) {
     ticket_reply: `工单 #${row.ticketId} 收到管理员回复。请打开控制台的工单详情查看。`,
     instance_opened: `订单 #${row.orderId} 的实例已登记开通。请打开控制台的订单或服务列表查看。`,
     deployment_failed: `订单 #${row.orderId} 的部署失败。请登录控制台查看订单的当前处理状态。`,
-    smtp_test: 'SMTP 测试邮件。收到此邮件表示邮件服务已接收测试通知。'
+    smtp_test: 'SMTP 测试邮件。收到此邮件表示邮件服务已接收测试通知。',
+    login_locked: '由于连续多次输入错误密码，该账号的密码登录已被临时锁定，并会在设定的时间后自动解除。如非本人操作，说明有人正在尝试登录该账号；建议确认密码足够复杂，并开启两步验证。'
   };
   let body = lines[row.type];
   if (row.type === 'recharge_credited') {
@@ -89,7 +91,49 @@ function messageFor(db, row) {
     const amount = `${Math.trunc(transaction.amount / 100)}.${String(transaction.amount % 100).padStart(2, '0')}`;
     body = `人民币 ${amount} 元已记入钱包。钱包流水 #${row.transactionId}${row.orderId ? `，充值订单 #${row.orderId}` : ''}。`;
   }
-  const html = `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,'Microsoft YaHei',sans-serif;color:#1f2937"><div style="max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden"><div style="padding:20px 24px;background:#111827;color:#fff;font-weight:700">IDC 控制台</div><div style="padding:24px"><h2 style="margin:0 0 12px;font-size:20px">${escapeHtml(title)}</h2><p style="line-height:1.7;margin:0 0 18px">${escapeHtml(body)}</p><p style="line-height:1.7;color:#6b7280;font-size:13px;margin:0">此邮件由系统自动发送，请勿直接回复。如非本人操作，请登录控制台检查账户。</p></div></div></body></html>`;
+  if (row.type === 'auto_renewed' || row.type === 'auto_renew_skipped') {
+    // 事件号形如「<实例编号>@<原到期时间戳>」；实例已不存在或到期时间已变化时不再补发旧通知。
+    const [id, expires] = String(row.eventKey).split(':')[1].split('@').map(Number);
+    const instance = db.instances.find(instance => instance.id === id);
+    if (!instance) return null;
+    const product = typeof instance.product === 'object' ? instance.product?.name : instance.product;
+    const label = `实例 #${id}${product ? `（${product}）` : ''}`;
+    // 面向国内用户，邮件中的时间统一按北京时间显示。
+    const beijing = value => new Date(value + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
+    if (row.type === 'auto_renewed') {
+      const order = db.orders.find(order => order.id === row.orderId);
+      if (!order) return null;
+      const amount = `${Math.trunc(order.total / 100)}.${String(Math.abs(order.total % 100)).padStart(2, '0')}`;
+      body = `${label}已自动续费：已从钱包扣除人民币 ${amount} 元，服务期延长至 ${beijing(Date.parse(instance.expiresAt))}（北京时间）。如不希望继续自动续费，请在实例的「计费与续费」中关闭自动续费开关。`;
+    } else {
+      if (Date.parse(instance.expiresAt) !== expires || !instance.autoRenewError) return null;
+      body = `${label}将于 ${beijing(expires)}（北京时间）到期，但自动续费没有执行。原因：${instance.autoRenewError}。请及时处理，余额不足请先为钱包充值；否则实例到期后将停机，宽限期结束后会被销毁。`;
+    }
+  }
+  if (row.type === 'node_offline' || row.type === 'node_recovery') {
+    // 事件号形如「节点编号@状态切换时间」，发信时反查节点。
+    const [id, changedAt] = String(row.eventKey).split(':')[1].split('@');
+    const node = (db.computeNodes || []).find(node => node.id === id);
+    if (!node) return null;
+    const label = `计算节点「${node.name}」（${node.id}，${node.driverType === 'pve' ? 'PVE 直连' : node.driverType}）`;
+    // 面向国内用户，邮件中的时间统一按北京时间显示。
+    const beijing = value => new Date(Date.parse(value) + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
+    const changedTime = beijing(new Date(Number(changedAt)).toISOString());
+    if (row.type === 'node_offline' && node.monitorStatus !== 'offline') {
+      // 发信前节点已恢复：按历史事件描述，不引用已经失效的失败次数和错误。
+      body = `${label}曾于 ${changedTime}（北京时间）因连续探测失败被判定为离线，目前状态为${node.monitorStatus === 'online' ? '已恢复在线' : '未知'}。如该节点频繁掉线，请检查节点与网络。`;
+    } else if (row.type === 'node_offline') {
+      body = `${label}自 ${changedTime}（北京时间）起探测失败，目前已连续失败 ${node.monitorFailures} 次，判定为离线。最近一次错误：${node.monitorError || '未知错误'}。离线期间该节点无法开通或管理实例，请尽快检查节点与网络。`;
+    } else {
+      body = `${label}已恢复在线，最近一次探测耗时 ${node.monitorLatencyMs} 毫秒，恢复时间 ${changedTime}（北京时间）。`;
+    }
+  }
+  if (row.type === 'daily_reconcile') {
+    const report = (db.reconcileReports || []).find((item) => item.day === String(row.eventKey).split(':')[1]);
+    if (!report) return null;
+    body = `${report.day} 资金对账报告（北京时间）\n${reconcileSummary(report).join('\n')}\n${report.attention.length ? `需要关注：\n${report.attention.map((item) => `- ${item}`).join('\n')}` : '各项核对均一致。'}`;
+  }
+  const html = `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,'Microsoft YaHei',sans-serif;color:#1f2937"><div style="max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden"><div style="padding:20px 24px;background:#111827;color:#fff;font-weight:700">IDC 控制台</div><div style="padding:24px"><h2 style="margin:0 0 12px;font-size:20px">${escapeHtml(title)}</h2><p style="line-height:1.7;margin:0 0 18px">${escapeHtml(body).replace(/\n/g, '<br>')}</p><p style="line-height:1.7;color:#6b7280;font-size:13px;margin:0">此邮件由系统自动发送，请勿直接回复。如非本人操作，请登录控制台检查账户。</p></div></div></body></html>`;
   return { to: row.to, subject: `IDC 控制台 · ${title}`, text: body, html };
 }
 

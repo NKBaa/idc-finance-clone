@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { appSource } from './app-source.mjs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { DEFAULT_VM_PREFERENCES, MODERN_VM_PREFERENCES } from '../src/vm-preferences.mjs';
 
-const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const source = appSource;
 const helper = source.slice(source.indexOf('const VM_PREFERENCE_FIELDS'), source.indexOf('function nodeModal('));
 const { fields, hotplugFields, modernPreset, sync, set, read } = runInNewContext(helper + `\n({
   fields: VM_PREFERENCE_FIELDS, hotplugFields: VM_HOTPLUG_FIELDS, modernPreset: MODERN_VM_PREFERENCES, sync: syncNodeVmPreferenceFields,

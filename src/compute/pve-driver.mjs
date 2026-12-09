@@ -659,6 +659,10 @@ export class PveDriver {
     const proxy = await this.client.createVncProxy(this.nodeName, vmid);
     return { ...proxy, node: proxy?.node || this.nodeName, vmid: String(proxy?.vmid || vmid) };
   }
+  async serial(vmid) {
+    const proxy = await this.client.createTermProxy(this.nodeName, vmid);
+    return { ...proxy, node: this.nodeName, vmid: String(proxy?.vmid || vmid) };
+  }
   websocketInfo(proxy) { return this.client.websocketInfo(proxy); }
   async metrics(vmid, timeframe = 'hour') { return this.client.rrdData(this.nodeName, vmid, timeframe); }
   async firewallRules(vmid) { return this.client.firewallRules(this.nodeName, vmid); }

@@ -212,6 +212,10 @@ function validateBackup(ssh, sshAuthEnc, backup, backupAuthEnc) {
   }
 }
 
+// 定时监控写入的探测结果；节点被编辑时原样保留。
+const MONITOR_FIELDS = ['monitorStatus', 'monitorSince', 'monitorCheckedAt', 'monitorLatencyMs', 'monitorFailures', 'monitorError', 'monitorAlertedAt'];
+const monitorState = existing => Object.fromEntries(MONITOR_FIELDS.filter(key => existing?.[key] !== undefined).map(key => [key, existing[key]]));
+
 export function normalizeComputeNode(input = {}, existing = null, { vault = null } = {}) {
   const id = text(input.id ?? existing?.id).toLowerCase();
   if (!NODE_ID.test(id)) throw new Error('节点编号需为小写字母、数字或短横线，1-64 位');
@@ -284,6 +288,7 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
 
   return {
     id,
+    ...monitorState(existing),
     name: text(input.name ?? existing?.name, id).slice(0, 80),
     driverType,
     enabled: input.enabled === undefined ? existing?.enabled !== false : input.enabled === true,

@@ -6,6 +6,7 @@ import test from 'node:test';
 import { openDatabase } from '../src/db/index.mjs';
 import { migrate } from '../src/db/migrate.mjs';
 import { SecretVault } from '../src/vault.mjs';
+import { priceEnv } from '../src/pricing.mjs';
 import { createConfigCenter } from '../src/config-center.mjs';
 
 test('config center encrypts secrets, masks reads and applies values to env', async (t) => {
@@ -33,8 +34,8 @@ test('config center encrypts secrets, masks reads and applies values to env', as
     assert.ok(identity);
     assert.equal(described.groups.some((group) => group.id === 'identity'), true);
     assert.equal(described.groups.some((group) => group.id === 'social'), true);
-    const bwPrice = described.fields.find((field) => field.key === 'GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS');
-    assert.equal(bwPrice.unit, 'yuan');
+    const bwPrice = described.fields.find((field) => field.key === 'GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN');
+    assert.equal(bwPrice.unit, undefined, 'the value is already in yuan');
     assert.match(bwPrice.label, /元 \/ Mbps \/ 月/);
     assert.equal(bwPrice.placeholder, '0.2');
     assert.ok(described.fields.find((field) => field.key === 'SOCIAL_TELEGRAM_ENABLED'));
@@ -57,6 +58,7 @@ test('config center encrypts secrets, masks reads and applies values to env', as
       ['UNPAID_ORDER_LOCK_MINUTES', '20', 'config-center'],
       ['AUTO_RENEW_ENABLED', '1', 'default'],
       ['AUTO_RENEW_DAYS_BEFORE', '', 'default'],
+      ['AUTO_RENEW_NOTIFY_ENABLED', '1', 'default'],
     ]);
     await center.applyToEnv();
     assert.equal(process.env.AUTO_PROVISION_ON_PAYMENT, '1');
@@ -158,7 +160,7 @@ test('global bandwidth and quota settings follow instance > node/product > globa
     GLOBAL_MIN_BANDWIDTH_MBPS: '20',
     GLOBAL_MAX_BANDWIDTH_MBPS: '500',
     GLOBAL_BANDWIDTH_STEP_MBPS: '20',
-    GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS: '35',
+    GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN: '0.35',
   });
   assert.equal(bw.defaultBw, 200);
   assert.equal(bw.globalMin, 20);
@@ -167,4 +169,45 @@ test('global bandwidth and quota settings follow instance > node/product > globa
   assert.equal(bw.globalUnitPrice, 35);
   assert.equal(resolveBandwidthPolicy(null, null, { GLOBAL_MAX_BANDWIDTH_MBPS: '500' }, { bandwidth: { maxMbps: 250 } }).maxMbps, 250);
   assert.equal(resolveBandwidthPolicy(null, null, { GLOBAL_MAX_BANDWIDTH_MBPS: '0' }, { bandwidth: { maxMbps: 250 } }).maxMbps, 250);
+});
+
+test('price settings are stored in yuan and legacy cent values are converted when read', async () => {
+  for (const [raw, expected] of [[0.2, 20], ['5', 500], ['0.01', 1], [' 3 ', 300], ['', 7], ['abc', 7], [-1, 7], ['1.005', 101]]) {
+    assert.equal(priceEnv({ P_YUAN: raw }, 'P', 7), expected, `yuan value ${JSON.stringify(raw)}`);
+  }
+  // 旧版以分为单位的变量仍可读取；新变量有值时以新变量为准。
+  assert.equal(priceEnv({ P_CENTS: '35' }, 'P', 7), 35);
+  assert.equal(priceEnv({ P_CENTS: '35', P_YUAN: '0.4' }, 'P', 7), 40);
+  assert.equal(priceEnv({ P_CENTS: '-5' }, 'P', 7), 7);
+  assert.equal(priceEnv({}, 'P', 7), 7);
+  // 默认单价（分）：带宽 0.2 元/Mbps，CPU 5 元/核，内存 3 元/GB，流量 0.01 元/GB，无限流量 50 元/月。
+  const defaults = { GLOBAL_BANDWIDTH_UNIT_PRICE: 20, GLOBAL_UPGRADE_CPU_UNIT_PRICE: 500, GLOBAL_UPGRADE_MEMORY_UNIT_PRICE: 300, GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE: 1, GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE: 5000 };
+  for (const [name, cents] of Object.entries(defaults)) assert.equal(priceEnv({}, name, cents), cents);
+
+  const root = await mkdtemp(join(tmpdir(), 'idc-config-price-'));
+  const db = await openDatabase({ driver: 'sqlite', file: join(root, 'db.sqlite') });
+  try {
+    await migrate(db, { directory: join(process.cwd(), 'src/db/migrations/sqlite'), driver: 'sqlite' });
+    const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+    const center = createConfigCenter(db, vault);
+    await db.run('INSERT INTO system_configs (config_key, group_name, encrypted_value, is_secret, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ['GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS', 'quotas', vault.encrypt('500'), 0, new Date().toISOString()]);
+    const field = async (key) => (await center.describe()).fields.find((item) => item.key === key);
+    assert.equal((await field('GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN')).value, '5');
+    assert.equal((await field('GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN')).source, 'config-center');
+    assert.equal(await field('GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS'), undefined, 'the legacy key is no longer offered');
+    await center.applyToEnv();
+    assert.equal(process.env.GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN, '5');
+    assert.equal(priceEnv(process.env, 'GLOBAL_UPGRADE_CPU_UNIT_PRICE', 1), 500);
+
+    // 管理员保存新键后以新值为准。
+    await center.save({ GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN: '6.5' });
+    assert.equal((await field('GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN')).value, '6.5');
+    await center.applyToEnv();
+    assert.equal(priceEnv(process.env, 'GLOBAL_UPGRADE_CPU_UNIT_PRICE', 1), 650);
+    delete process.env.GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN;
+  } finally {
+    await db.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
 });

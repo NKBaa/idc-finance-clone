@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
+import { appSource, i18nStubs } from './app-source.mjs';
 
-const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const source = appSource;
 const guest = { user: null, csrf: null };
 const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin', role: 'admin', mustChangePassword: true }, csrf: 'initial-csrf' };
 const admin = { user: { ...restricted.user, mustChangePassword: false }, csrf: 'changed-csrf' };
@@ -146,7 +146,7 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
     addEventListener(type, listener) { documentEvents.set(type, listener); }
   };
   await vm.runInNewContext(source, {
-    AbortController, URLSearchParams, document, location, matchMedia: () => ({ matches: false }),
+    ...i18nStubs, AbortController, URLSearchParams, document, location, matchMedia: () => ({ matches: false }),
     window: { addEventListener: (type, listener) => windowEvents.set(type, listener) },
     localStorage: { getItem: () => null }, sessionStorage: new MapWithStorage(),
     history: { replaceState: go, pushState: go },

@@ -5,6 +5,8 @@ import { createApi } from './src/api.mjs';
 import { publicAuthOptions } from './src/auth-settings.mjs';
 import { createEpay } from './src/epay.mjs';
 import { createEmailService } from './src/email.mjs';
+import { runNodeMonitor } from './src/node-monitor.mjs';
+import { runDailyReconcile } from './src/daily-reconcile.mjs';
 import { createEmailWorker } from './src/email-outbox.mjs';
 import { initializeAdmin } from './src/store.mjs';
 import { openApplicationStore } from './src/db/state-store.mjs';
@@ -29,6 +31,8 @@ const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const assets = new Map([
   ['/app.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
   ['/console.html', 'text/html'], ['/console.js', 'text/javascript'], ['/console.css', 'text/css'],
+  ['/terminal.html', 'text/html'], ['/terminal.js', 'text/javascript'],
+  ['/ui.js', 'text/javascript'], ['/catalog.js', 'text/javascript'], ['/admin-nav.js', 'text/javascript'], ['/i18n.js', 'text/javascript'], ['/i18n-core.js', 'text/javascript'], ['/i18n-en.js', 'text/javascript'], ['/i18n-auto.js', 'text/javascript'],
 ]);
 for (const name of [
   'AlmaLinux', 'Alpine', 'Arch', 'CentOS', 'Debian', 'Deepin', 'Fedora', 'FreeBSD', 'Kali', 'Linux',
@@ -37,6 +41,12 @@ for (const name of [
   assets.set(`/cvm-os/${name}.png`, 'image/png');
 }
 const novncRoot = fileURLToPath(new URL('./node_modules/@novnc/novnc/', import.meta.url));
+// 串口终端组件随项目依赖一起提供，不从外部网络加载。
+const xtermAssets = new Map([
+  ['/vendor/xterm/xterm.js', ['@xterm/xterm/lib/xterm.js', 'text/javascript']],
+  ['/vendor/xterm/xterm.css', ['@xterm/xterm/css/xterm.css', 'text/css']],
+  ['/vendor/xterm/addon-fit.js', ['@xterm/addon-fit/lib/addon-fit.js', 'text/javascript']],
+]);
 const apiDocs = fileURLToPath(new URL('./docs/api.md', import.meta.url));
 const indexPath = resolve(publicRoot, 'index.html');
 const escapeMeta = value => JSON.stringify(value).replace(/[&"<]/g, char => ({ '&': '&amp;', '"': '&quot;', '<': '&lt;' })[char]);
@@ -74,6 +84,13 @@ export function createApp({
     catch { res.writeHead(400).end(); return; }
     if (url.pathname.startsWith('/api/')) return api(req, res, url);
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+    if (xtermAssets.has(url.pathname)) {
+      const [relative, type] = xtermAssets.get(url.pathname);
+      try {
+        await staticAssets.send(req, res, fileURLToPath(new URL('./node_modules/' + relative, import.meta.url)), type);
+      } catch { res.writeHead(404).end(); }
+      return;
+    }
     if (url.pathname.startsWith('/vendor/novnc/')) {
       const path = url.pathname.slice('/vendor/novnc/'.length);
       if (!/^(?:core|vendor)\/(?:[\w-]+\/)*[\w.-]+\.js$/.test(path)) { res.writeHead(404).end(); return; }
@@ -157,7 +174,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   // 到期自动续费：仅在实例显式开启 autoRenew 且进入续费窗口时从钱包扣款展期。
   const autoRenewTick = singleFlight(async () => {
     if (!autoRenewEnabled()) return { skipped: true };
-    const summary = runAutoRenew(app.store);
+    const summary = runAutoRenew(app.store, { email: app.email });
     if (summary.renewed) await app.store.persist?.();
     return summary;
   });
@@ -180,6 +197,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const syncTemplates = () => runInBackground(refreshTemplates, '[template catalog]');
   const timer = setInterval(drain, 3000).unref();
   const lifecycleTimer = setInterval(() => runInBackground(lifecycleTick, '[lifecycle]'), 60000).unref();
+  // 节点监控：固定每 30 秒检查一次，各节点按自己的探测间隔决定是否到期。
+  const nodeMonitorTick = singleFlight(() => runNodeMonitor(app.store, { email: app.email, vault: app.vault }));
+  const nodeMonitorTimer = setInterval(() => runInBackground(nodeMonitorTick, '[node-monitor]'), 30000).unref();
+  const dailyReconcileTick = singleFlight(() => runDailyReconcile(app.store, { email: app.email, epay: app.epay }));
+  const dailyReconcileTimer = setInterval(() => runInBackground(dailyReconcileTick, '[daily-reconcile]'), 300000).unref();
   const autoRenewTimer = setInterval(() => runInBackground(autoRenewTick, '[auto-renew]'),
     Math.max(60000, Number(process.env.AUTO_RENEW_INTERVAL_MS) || 21600000)).unref();
   const trafficTimer = setInterval(() => runInBackground(collectTraffic, '[traffic]'), 300000).unref();
@@ -205,6 +227,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   syncTemplates();
   runInBackground(lifecycleTick, '[lifecycle]');
   runInBackground(autoRenewTick, '[auto-renew]');
+  runInBackground(nodeMonitorTick, '[node-monitor]');
+  runInBackground(dailyReconcileTick, '[daily-reconcile]');
   const server = createServer(app);
   const vncServer = attachVncWebSocket(server, { broker: app.vncBroker, sessionStore: app.sessionStore });
   server.listen(port, host, () => {
@@ -223,6 +247,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     clearInterval(epayTimer);
     clearInterval(templateCatalogTimer);
     clearInterval(autoRenewTimer);
+    clearInterval(nodeMonitorTimer);
+    clearInterval(dailyReconcileTimer);
     const httpClosed = new Promise((resolveClose) => server.close(resolveClose));
     vncServer.close();
     for (const client of vncServer.clients) client.terminate();

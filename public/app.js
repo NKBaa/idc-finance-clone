@@ -1,3 +1,7 @@
+import { resourceFields, OS_FAMILIES, osName, osFamily, imageGroup, matchOsIcon, templateMappingSuggestion, osIconImage, osLogoHtml, templateOsLabel, osSelectHtml } from './catalog.js';
+import { periods, adminSections, adminGroups, adminEntryMeta, adminSectionMap, resolveAdminEntry, activeAdminEntry, adminNav } from './admin-nav.js';
+import { e, formatMoney, ddosGradeFromSnapshot, ddosGradeRow, date, formatBytes, labels, statusBadge, progressBar, backupProgressHtml, templateJobPhases, jobStateLabel, multipartJobActions, jobProgressHtml, categories, iconPaths, icon, link, feedLink, btn, pillToggle, field, fieldGroup, overrideSelect, optionalBoolean, input, select, area, tile, pageHead, alertBox, zNoticeCard, zTipIcon, zGenPassword, zPwdInputGroup, empty, zSettingRow, zPanel, info, tabs, aId, openVncConsole, openSerialTerminal, requestId } from './ui.js';
+import { language, setLanguage, t } from './i18n.js';
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const status = document.querySelector('#status');
@@ -10,151 +14,6 @@ let loginStep = {};
 let routeVersion = 0;
 let statusTimer;
 let formHandler;
-const e = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
-const formatMoney = (value = 0) => `￥${value < 0 ? '-' : ''}${Math.trunc(Math.abs(value) / 100)}.${String(Math.abs(value) % 100).padStart(2, '0')}`;
-const ddosGradeFromSnapshot = row => row.options?.ddosProtectionLevel ?? row.product?.ddosProtectionLevel ?? (row.ddosPricingMode === 'label-only' ? null : row.options?.ddos);
-const ddosGradeRow = (level, historical = false) => Number.isInteger(level) && level > 0 ? [['DDoS 防护等级', `${level} Gbps${historical ? '（历史收费）' : ''}`]] : [];
-const date = value => value ? new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Hong_Kong', dateStyle: 'short', timeStyle: 'medium' }).format(new Date(value)) : '—';
-const formatBytes = value => { const size=Number(value||0); if (!size) return '0 B'; const units=['B','KiB','MiB','GiB','TiB']; const index=Math.min(units.length-1,Math.floor(Math.log(size)/Math.log(1024))); return `${(size/1024**index).toFixed(index ? 1 : 0)} ${units[index]}`; };
-const labels = { pending: '待处理', unpaid: '待支付', provisioning: '开通中', cancelled: '已取消', fulfilled: '已开通', refunded: '已退款', active: '已开通', expired: '已逾期', open: '待回复', closed: '已关闭', accepted: '已接收', rejected: '已拒绝', paid: '已登记付款', awaiting_payment: '待支付', credited: '已到账', queued: '排队中', running: '执行中', uploading: '上传中', restoring: '恢复中', deleting: '删除中', deleted: '已删除', completed: '已完成', failed: '失败', creating: '创建中' };
-const statusBadge = (value, custom) => `<span class="badge ${['active','fulfilled','paid','accepted','credited'].includes(value) ? 'success' : ['pending','open','awaiting_payment'].includes(value) ? 'warning' : ''}">${e(custom || labels[value] || value)}</span>`;
-function progressBar({ bytes = 0, total = 0, percent = null, stage = '', tone = '', indeterminate = false, note = '', showTransfer = true } = {}) {
-  const safeBytes = Math.max(0, Number(bytes || 0));
-  const safeTotal = Math.max(0, Number(total || 0));
-  const computedPct = percent != null ? Math.max(0, Math.min(100, Number(percent))) : (safeTotal > 0 ? Math.min(100, Math.round((safeBytes / safeTotal) * 100)) : null);
-  const pct = indeterminate ? 42 : (computedPct ?? 0);
-  const statText = !showTransfer ? '' : safeTotal > 0
-    ? `${formatBytes(safeBytes)} / ${formatBytes(safeTotal)}${computedPct != null ? ` · ${computedPct}%` : ''}`
-    : ([safeBytes > 0 ? formatBytes(safeBytes) : '', computedPct != null ? `${computedPct}%` : ''].filter(Boolean).join(' · ') || (indeterminate ? '处理中…' : '等待中'));
-  const fillCls = ['progress-fill', tone ? `is-${tone}` : '', indeterminate ? 'is-indeterminate' : ''].filter(Boolean).join(' ');
-  return `<div class="progress-box"><div class="progress-meta"><span class="progress-stage">${e(stage || '传输中')}</span>${statText ? `<span class="progress-stat">${e(statText)}</span>` : ''}</div><div class="progress-track" role="progressbar" aria-label="${e(stage || '传输中')}" aria-valuemin="0" aria-valuemax="100"${computedPct != null && !indeterminate ? ` aria-valuenow="${computedPct}"` : ''}><div class="${fillCls}" style="width:${pct}%"></div></div>${note ? `<small class="muted">${e(note)}</small>` : ''}</div>`;
-}
-function backupProgressHtml(backup) {
-  const parts = backup.transferState?.completedParts ?? backup.transferState?.completedChunks;
-  const note = parts != null ? `已完成分片 ${parts}` : '';
-  const st = backup.status;
-  if (st === 'deleted') return `<span class="muted">已删除</span>`;
-  if (st === 'completed') {
-    const total = Number(backup.sizeBytes || backup.progressBytes || 0);
-    return progressBar({ bytes: total, total, percent: 100, stage: '已完成', tone: 'done', note });
-  }
-  const active = ['queued', 'running', 'uploading', 'restoring', 'deleting'].includes(st);
-  const stageMap = {
-    queued: '排队中',
-    running: backup.localVolid ? '准备传输' : '备份卷生成中',
-    uploading: '上传至云端',
-    restoring: Number(backup.progressBytes || 0) > 0 && Number(backup.progressBytes) >= Number(backup.sizeBytes || 0) ? '正在恢复虚拟机' : '从云端下载归档',
-    deleting: '清理备份中',
-    failed: '已中断',
-  };
-  const total = Number(backup.sizeBytes || 0);
-  const bytes = Number(backup.progressBytes || 0);
-  const indeterminate = active && (st === 'queued' || st === 'deleting' || (st === 'running' && !backup.localVolid) || (st === 'restoring' && bytes === 0) || (total === 0 && bytes === 0));
-  return progressBar({
-    bytes,
-    total,
-    stage: stageMap[st] || (labels[st] || st),
-    tone: st === 'failed' ? 'failed' : '',
-    indeterminate,
-    note,
-  });
-}
-const templateJobPhases = {
-  manifest: '校验分卷清单', downloading: '下载分卷', verifying: '校验模板',
-  merging: '合并分卷', importing: '恢复到 PVE', confirming: '确认模板',
-};
-const jobStateLabel = status => ({ pending: '排队中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消' })[status] || status;
-function multipartJobActions(job) {
-  if (job.payload?.archiveKind !== 'multipart') return '';
-  if (job.cancelRequested && ['pending', 'running'].includes(job.status)) return '<span class="muted">正在取消</span>';
-  if (['failed', 'cancelled'].includes(job.status)) return (job.payload.manual ? btn('重试', 'text-btn', `data-retry-template="${job.id}"`) : '')
-    + btn('清理暂存', 'text-btn', `data-clean-template="${job.id}"`);
-  if (job.status === 'pending' || (job.status === 'running' && !['importing', 'confirming', 'completed'].includes(job.progress?.phase))) {
-    return btn('取消', 'text-btn danger', `data-cancel-template="${job.id}"`);
-  }
-  return '';
-}
-function jobProgressHtml(job) {
-  const p = job.progress;
-  if (!p && !['pending', 'running'].includes(job.status)) return '';
-  if (job.status === 'completed') {
-    const size = Number(p?.total || p?.bytes || job.result?.sizeBytes || 0);
-    return size ? progressBar({ bytes: size, total: size, percent: 100, stage: '已完成', tone: 'done' }) : '';
-  }
-  const phaseMap = {
-    downloading: '正在下载',
-    uploading: '正在上传云端',
-    restoring: '正在恢复虚拟机',
-    downloaded: '下载完成',
-    importing: '正在导入为 PVE 模板',
-    completed: '已完成',
-  };
-  const phase = p?.phase || 'downloading';
-  const failureMap = { downloading: '下载失败', uploading: '上传失败', restoring: '恢复失败', importing: '导入失败' };
-  const multipart = job.payload?.archiveKind === 'multipart';
-  const part = p?.part ? `（${p.part}/${p.parts}）` : '';
-  const stage = job.status === 'cancelled' ? '已取消' : job.cancelRequested ? '正在取消'
-    : job.status === 'failed' ? (multipart ? `${templateJobPhases[phase] || '模板任务'}失败` : failureMap[phase] || '任务失败')
-    : job.status === 'pending' ? '排队等待执行'
-    : multipart ? `${templateJobPhases[phase] || '执行中'}${part}` : phaseMap[phase] || '执行中';
-  const bytes = Number(p?.bytes || 0);
-  const total = Number(p?.total || job.payload?.sizeBytes || 0);
-  const indeterminate = ['pending', 'running'].includes(job.status) && (job.status === 'pending' || phase === 'importing' || (multipart && phase !== 'downloading') || total === 0);
-  return progressBar({
-    bytes,
-    total,
-    percent: p?.percent ?? null,
-    stage,
-    tone: job.status === 'failed' ? 'failed' : '',
-    indeterminate,
-  });
-}
-const categories = ['售前咨询', '技术支持', '订单财务', '服务投诉'];
-const iconPaths = {
-  home: '<path d="m3 10 9-7 9 7M5 9v11h5v-6h4v6h5V9"/>', menu: '<path d="M4 6h16M4 12h16M4 18h16"/>', tickets: '<path d="M4 13v-1a8 8 0 0 1 16 0v1M4 12h3v6H4zM17 12h3v6h-3z"/>', cart: '<path d="M3 4h2l3 11h10l3-8H6m3 12h.01m8 0h.01"/>', server: '<rect x="3" y="4" width="18" height="7" rx="1"/><rect x="3" y="13" width="18" height="7" rx="1"/><path d="M7 7.5h.01m0 9h.01m4-9h6m-6 9h6"/>', shield: '<path d="m12 3 8 3v5c0 5-3 8-8 10-5-2-8-5-8-10V6z"/>', transfer: '<path d="M3 8h16l-4-4M21 16H5l4 4"/>', user: '<circle cx="12" cy="7" r="3"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/>', wallet: '<path d="M20 8H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h15V8zM3 10V6l14-3v5m3 4h-4v4h4"/>', order: '<rect x="5" y="5" width="14" height="16" rx="2"/><path d="M9 5V3h6v2m-6 6h6m-6 5h6"/>', file: '<path d="M6 3h8l4 4v14H6zM14 3v5h4"/>', pulse: '<path d="M3 13h4l3-8 4 14 3-6h4"/>', book: '<path d="M5 3h14v18H5zM8 7h8m-8 4h8m-8 4h8"/>', notice: '<path d="M4 9h5l10-5v16l-10-5H4zM7 15l2 5"/>', bell: '<path d="M5 17h14l-2-4V9a5 5 0 0 0-10 0v4zm5 3h4"/>', moon: '<path d="M20 15a9 9 0 0 1-11-11A9 9 0 1 0 20 15Z"/>', sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/>', next: '<path d="m9 5 7 7-7 7"/>', cloud: '<path d="M6 18h11a4 4 0 0 0 0-8 6 6 0 0 0-11-2 5 5 0 0 0 0 10Z"/>', firstPage: '<path d="M18 6l-6 6 6 6M6 6v12"/>', prevPage: '<path d="m15 6-6 6 6 6"/>', nextPage: '<path d="m9 6 6 6-6 6"/>', lastPage: '<path d="m6 6 6 6-6 6M18 6v12"/>', plus: '<path d="M12 5v14M5 12h14"/>', search: '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>', clear: '<path d="m4 15 9-10 7 6-7 9H8zM8 11l7 6m-2 3h8"/>', close: '<path d="m6 6 12 12M18 6 6 18"/>', key: '<circle cx="8" cy="9" r="4"/><path d="m11 12 9 9m-4-4 3-3"/>', copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/>', info: '<circle cx="12" cy="12" r="9"/><path d="M12 10v6m0-9h.01"/>',
-  cog: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
-  wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"/>',
-  power: '<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>',
-  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
-  pencil: '<path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
-  desktop: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/>',
-  external: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
-  check: '<path d="M20 6 9 17l-5-5"/>',
-  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
-  eyeOff: '<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/>',
-  hammer: '<path d="m15 12-8.5 8.5c-.83.83-2.17.83-3 0 0 0 0 0 0 0a2.12 2.12 0 0 1 0-3L12 9"/><path d="M17.64 15 22 10.64"/><path d="m20.91 11.7-1.25-1.25c-.6-.6-.93-1.4-.93-2.25v-.86L16.01 4.6a5.56 5.56 0 0 0-3.94-1.64H9l.92.82A6.18 6.18 0 0 1 12 8.4v1.56l2 2h2.47l2.26 1.91"/>'
-};
-const icon = (name, cls = '') => `<svg class="icon ${cls}" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name] || ''}</svg>`;
-const link = (url, title, type = '', i = '') => `<a class="${type ? `btn ${type}` : ''}" href="${e(url)}">${i ? icon(i) : ''}${e(title)}</a>`;
-const feedLink = (url, title, detail) => `<a href="${e(url)}"><span>${e(title)}</span><small>${detail}</small></a>`;
-const btn = (title, type = '', attrs = '', i = '') => `<button class="btn ${type}" type="button" ${attrs}>${i ? icon(i) : ''}${e(title)}</button>`;
-const pillToggle = (checked, label, attrs = '') => `<button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="pill-switch${checked ? ' is-on' : ''}" ${attrs}><span class="pill-switch-track"><span class="pill-switch-thumb"></span></span><span class="pill-switch-label">${e(label)}</span></button>`;
-const field = (label, input) => `<label class="field"><span>${e(label)}</span>${input}</label>`;
-const fieldGroup = (label, content) => `<fieldset class="config-field"><legend>${e(label)}</legend>${content}</fieldset>`;
-const overrideSelect = (name, value, inherited) => select(name, [['', inherited], ['true', '启用'], ['false', '关闭']], value == null ? '' : String(value));
-const optionalBoolean = (value) => value == null || value === '' ? null : value === 'true';
-const input = (name, options = {}) => {
-  const html = `<input ${options.id ? `id="${e(options.id)}" ` : ''}name="${e(name)}" type="${options.type || 'text'}" value="${e(options.value)}" placeholder="${e(options.placeholder)}" ${options.required ? 'required' : ''} ${options.min != null ? `min="${options.min}"` : ''} ${options.max != null ? `max="${options.max}"` : ''} ${options.minlength ? `minlength="${options.minlength}"` : ''} ${options.maxlength ? `maxlength="${options.maxlength}"` : ''} ${options.pattern ? `pattern="${e(options.pattern)}"` : ''} ${options.inputmode ? `inputmode="${e(options.inputmode)}"` : ''} ${options.autocomplete ? `autocomplete="${e(options.autocomplete)}"` : ''} ${options.type === 'number' ? `step="${options.step || 1}"` : ''}>`;
-  return options.type === 'password'
-    ? `<div class="password-input-wrap">${html}<button type="button" class="password-eye-btn" data-toggle-password aria-label="显示密码" aria-pressed="false">${icon('eye')}</button></div>`
-    : html;
-};
-const select = (name, options, value, placeholder = '', { id, selectedContent = false } = {}) => {
-  const labelAttr = id ? `id="${e(id)}"` : `aria-label="${e(placeholder || name)}"`;
-  const preview = selectedContent && globalThis.CSS?.supports?.('appearance', 'base-select')
-    ? '<button type="button"><selectedcontent></selectedcontent></button>' : '';
-  const emptyOption = placeholder ? `<option value="">${e(placeholder)}</option>` : '';
-  const choices = options.map(option => {
-    const [val, label] = Array.isArray(option) ? option : [option, option];
-    return `<option value="${e(val)}" ${String(val) === String(value) ? 'selected' : ''}>${e(label)}</option>`;
-  }).join('');
-  return `<select name="${e(name)}" ${labelAttr}>${preview}${emptyOption}${choices}</select>`;
-};
-const area = (name, placeholder, value = '', required = true) => `<textarea name="${e(name)}" placeholder="${e(placeholder)}" ${required ? 'required' : ''} rows="6">${e(value)}</textarea>`;
-const tile = (title, content, classes = '', more = '') => `<section class="tile ${classes}"><div class="tile-head"><strong>${e(title)}</strong>${more ? `<a href="${e(more)}" aria-label="查看${e(title)}">${icon('next')}</a>` : ''}</div>${content}</section>`;
-const pageHead = (title, action = '') => `<div class="page-head"><h1>${e(title)}</h1>${action ? `<div class="page-head-actions">${action}</div>` : ''}</div>`;
-// 自动续费文案：开关开启即授权到期前从钱包扣款；站点全局关闭（AUTO_RENEW_ENABLED=0）时只记录偏好。
-// 策略来自 /branding 的 autoRenew 字段，缺失时按默认值（启用、到期前 3 天）展示。
 const autoRenewPolicy = () => {
   const policy = brand().autoRenew;
   const days = Number.isSafeInteger(policy?.daysBefore) && policy.daysBefore >= 0 ? policy.daysBefore : 3;
@@ -164,22 +23,11 @@ const autoRenewLabel = () => (autoRenewPolicy().enabled ? '自动续费（到期
 const autoRenewHint = () => {
   const { enabled, days } = autoRenewPolicy();
   if (!enabled) return '站点当前未启用自动续费，此开关仅作记录，不会扣款。';
-  return `开启即授权扣款：${days > 0 ? `到期前 ${days} 天内` : '到期时'}自动从钱包余额扣除续费费用并延长一个账期（30 天），余额不足则不续费。`;
+  // 用 {days} 占位，交给 t() 按当前语言替换，切换语言后重新渲染即可得到对应译文。
+  return t(days > 0
+    ? '开启即授权扣款：到期前 {days} 天内自动从钱包余额扣除续费费用并延长一个账期（30 天），余额不足则不续费。'
+    : '开启即授权扣款：到期时自动从钱包余额扣除续费费用并延长一个账期（30 天），余额不足则不续费。', { days });
 };
-const alertBox = (message, type = '') => `<div class="alert ${type}">${icon('info')}<div>${message}</div></div>`;
-const zNoticeCard = (title, items, tone = 'info', extraHtml = '') => `<div class="z-modal-notice is-${tone}"><div class="z-modal-notice-title">${tone === 'danger' ? icon('info') : ''}${e(title)}</div>${items.length ? `<ol class="z-modal-notice-list">${items.map(t => `<li>${e(t)}</li>`).join('')}</ol>` : ''}${extraHtml}</div>`;
-const zTipIcon = (text) => `<span class="z-help-dot" title="${e(text)}" aria-label="${e(text)}">?</span>`;
-const zGenPassword = () => {
-  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ', lower = 'abcdefghijkmnopqrstuvwxyz', digits = '23456789', sym = '!@#$%^&*';
-  const all = upper + lower + digits + sym;
-  const pick = s => s[Math.floor(Math.random() * s.length)];
-  const chars = [pick(upper), pick(lower), pick(digits), pick(sym)];
-  while (chars.length < 16) chars.push(pick(all));
-  return chars.sort(() => Math.random() - 0.5).join('');
-};
-const zPwdInputGroup = (name = 'password', placeholder = '输入密码') => `<div class="z-pwd-gen-group"><div class="password-input-wrap"><input name="${e(name)}" type="password" placeholder="${e(placeholder)}" minlength="10" maxlength="128" autocomplete="new-password" required><button type="button" class="password-eye-btn" data-toggle-password aria-label="显示密码" aria-pressed="false">${icon('eye')}</button></div><button type="button" class="btn primary z-pwd-gen-btn" data-fill-gen-pwd="${e(name)}">${icon('copy')}<span>自动生成密码</span></button></div>`;
-const empty = (name = '暂无数据', desc = '', action = '', i = 'file') => `<div class="empty">${icon(i)}<h3>${e(name)}</h3>${desc ? `<p>${e(desc)}</p>` : ''}${action}</div>`;
-const zSettingRow = (label, rightHtml, desc = '') => `<div class="z-setting-row"><div class="z-setting-label"><strong>${e(label)}</strong></div><div class="z-setting-content">${rightHtml}${desc ? `<small class="muted z-setting-desc">${desc}</small>` : ''}</div></div>`;
 function snapshotSection({ managed = false } = {}) {
   const formId = managed ? 'z-snapshot-inline-form' : 'vm-snapshot-inline-form';
   const listId = managed ? 'snapshot-list' : 'vm-snapshot-list';
@@ -227,108 +75,6 @@ function snapshotTable(snapshots, { managed = false } = {}) {
     emptyMarkup: '<span class="muted">暂无快照</span>',
   };
 }
-const zPanel = (pairs, suffix = '') => `<div class="z-setting-panel">${pairs.map(([k, v, d]) => zSettingRow(k, v, d || '')).join('')}${suffix}</div>`;
-const info = pairs => `<dl class="info-grid">${pairs.map(([key, value]) => `<dt>${e(key)}</dt><dd>${value}</dd>`).join('')}</dl>`;
-const tabs = (options, active) => `<nav class="tabs" aria-label="栏目">${options.map(([key, label, href]) => `<a href="${e(href)}" ${key === active ? 'aria-current="page"' : ''}>${e(label)}</a>`).join('')}</nav>`;
-const aId = (href, id) => link(href, `#${id}`);
-const openVncConsole = (target) => window.open('/console.html?' + new URLSearchParams(target), '_blank', 'noopener');
-const requestId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-const resourceFields = [['cpu','CPU','核'],['memory','内存','GB'],['disk','系统盘','GB'],['bandwidth','带宽上限','Mbps'],['traffic','流量配额','GB']];
-const OS_FAMILIES = [
-  { asset: 'Windows', label: 'Windows', pattern: /\b(?:windows(?:\s*server)?|win\s*(?:server|pe|xp|vista|\d+)|w(?:in)?2k\d*|wvista|wxp|wepe)(?=\b|\d)/ },
-  { asset: 'TencentOS-Server', label: 'TencentOS Server', pattern: /\b(?:tencent\s*os(?:\s*server)?|tlinux)(?=\b|\d)/ },
-  { asset: 'LinuxMint', label: 'Linux Mint', pattern: /\b(?:linux\s*mint|mint)(?=\b|\d)/ },
-  { asset: 'AlmaLinux', label: 'AlmaLinux', pattern: /\b(?:alma\s*linux|alma)(?=\b|\d)/ },
-  { asset: 'Rocky', label: 'Rocky Linux', pattern: /\brocky(?:\s*linux)?(?=\b|\d)/ },
-  { asset: 'RedHat', label: 'Red Hat', pattern: /\b(?:red\s*hat|rhel)(?=\b|\d)/ },
-  { asset: 'CentOS', label: 'CentOS', pattern: /\bcent\s*os(?:\s*stream)?(?=\b|\d)/ },
-  { asset: 'Kali', label: 'Kali Linux', pattern: /\bkali(?:\s*linux)?(?=\b|\d)/ },
-  { asset: 'Deepin', label: 'Deepin', pattern: /\bdeepin(?=\b|\d)|深度系统/ },
-  { asset: 'Ubuntu', label: 'Ubuntu', pattern: /\bubuntu(?=\b|\d)|\b(?:jammy|noble|focal)\b/ },
-  { asset: 'Debian', label: 'Debian', pattern: /\bdebian(?=\b|\d)|\b(?:bullseye|bookworm|trixie)\b/ },
-  { asset: 'Fedora', label: 'Fedora', pattern: /\bfedora(?=\b|\d)/ },
-  { asset: 'Alpine', label: 'Alpine', pattern: /\balpine(?=\b|\d)/ },
-  { asset: 'openSUSE', label: 'openSUSE', pattern: /\b(?:open\s*suse|suse|sles)(?=\b|\d)/ },
-  { asset: 'FreeBSD', label: 'FreeBSD', pattern: /\bfree\s*bsd(?=\b|\d)/ },
-  { asset: 'Arch', label: 'Arch Linux', pattern: /\barch\s*linux(?=\b|\d)|(?<!\bmulti )\barch(?=\b|\d)/ },
-];
-const osName = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^a-z0-9\u3400-\u9fff]+/g, ' ').trim();
-const osFamily = normalized => OS_FAMILIES.find(entry => entry.pattern.test(normalized));
-const imageGroup = name => osFamily(osName(name))?.label || String(name ?? '').split(/[-_\s]+(?=\d)/, 1)[0];
-function matchOsIcon(...names) {
-  const normalized = names.map(osName);
-  const family = normalized.map(osFamily).find(Boolean);
-  if (family) return family.asset;
-  return normalized.some(name => /\blinux\b|^l2[46]$/.test(name)) ? 'Linux' : '';
-}
-function templateMappingSuggestion(template) {
-  const alias = template.aliases?.[0] || template.cachedAlias;
-  if (alias) return alias;
-
-  const name = String(template.name ?? '').trim();
-  const normalized = osName(name);
-  const family = osFamily(normalized);
-  if (!family) return name;
-  const match = family.pattern.exec(normalized);
-  const suffix = normalized.slice(match.index + match[0].length).trim();
-
-  if (family.asset === 'Ubuntu') {
-    const release = /^(\d{2})\s?(0[1-9]|1[0-2])(?= |$)/.exec(suffix);
-    const codename = /\b(noble|jammy|focal)\b/.exec(normalized)?.[1];
-    const version = release ? `${release[1]}.${release[2]}` : { noble: '24.04', jammy: '22.04', focal: '20.04' }[codename];
-    if (!version) return name;
-    const lts = /\blts\b/.test(normalized) || /^(?:1[02468]|2[02468]|30)\.04$/.test(version);
-    const variant = /\bdesktop\b/.test(normalized) ? ' Desktop' : '';
-    return `Ubuntu ${version}${lts ? ' LTS' : ''}${variant}`;
-  }
-  if (family.asset === 'Windows') {
-    const release = /\b(?:windows|win)\s*(?:(server)\s*)?(20\d{2}|11|10|8|7|xp|vista)(?= |$)/.exec(normalized);
-    if (!release) return name;
-    const [, server, version] = release;
-    if (server && version === '2022' && /\bstandard\b/.test(suffix)) {
-      if (/\bcore\b/.test(suffix)) return 'Windows Server 2022 Standard Core';
-      if (/\bdesktop\b/.test(suffix)) return 'Windows Server 2022 Standard Desktop Experience';
-    }
-    const editions = { r2: 'R2', datacenter: 'Datacenter', standard: 'Standard', enterprise: 'Enterprise',
-      evaluation: 'Evaluation', essentials: 'Essentials', core: 'Core', desktop: 'Desktop', home: 'Home',
-      pro: 'Pro', ltsc: 'LTSC', education: 'Education', iot: 'IoT' };
-    const qualifiers = normalized.slice(release.index + release[0].length).trim().split(' ')
-      .filter(word => Object.hasOwn(editions, word)).map(word => editions[word]);
-    const label = server || /^20\d{2}$/.test(version) ? 'Windows Server' : 'Windows';
-    return [label, { xp: 'XP', vista: 'Vista' }[version] || version, ...qualifiers].join(' ');
-  }
-  if (family.asset === 'Debian') {
-    const codename = /\b(trixie|bookworm|bullseye)\b/.exec(normalized)?.[1];
-    const version = /^([1-9]\d?)(?= |$)/.exec(suffix)?.[1] || { trixie: '13', bookworm: '12', bullseye: '11' }[codename];
-    return version ? `Debian ${version}` : name;
-  }
-  // Preserve explicit dotted versions without treating trailing VMIDs as version components.
-  const releaseSuffix = name.normalize('NFKC').toLowerCase().replace(/[^a-z0-9.\u3400-\u9fff]+/g, ' ')
-    .split(family.pattern, 2)[1]?.trim();
-  const version = /^v?([1-9]\d?(?:\.\d{1,2}){0,2})(?= |$)/.exec(releaseSuffix || '')?.[1];
-  if (!version) return name;
-  const label = family.asset === 'CentOS' && /\bstream\b/.test(match[0]) ? 'CentOS Stream' : family.label;
-  return `${label} ${version}`;
-}
-const osIconImage = (asset, size, className = '') => `<img src="/cvm-os/${asset}.png"${className ? ' class="' + className + '"' : ''} alt="" width="${size}" height="${size}" decoding="async">`;
-function osLogoHtml(imageName, { aliases = [], decorative = false } = {}) {
-  const raw = String(imageName ?? '').trim();
-  if (!raw || raw === '—') return '<span class="muted">—</span>';
-  const matched = matchOsIcon(...aliases, raw);
-  const attributes = decorative ? 'aria-hidden="true"' : `role="img" aria-label="${e(raw)}" title="${e(raw)}"`;
-  return `<span class="list-os-badge${matched ? '' : ' list-os-fallback'}" ${attributes}>${matched ? osIconImage(matched, 26) : icon('server')}</span>`;
-}
-const templateOsLabel = (name, aliases) => `<span class="os-title">${osLogoHtml(name, { aliases, decorative: true })}<strong>${e(name)}</strong></span>`;
-function osSelectHtml(name, values, current) {
-  const opts = values.map(v => {
-    const matched = matchOsIcon(v);
-    const graphic = matched
-      ? osIconImage(matched, 20, 'os-opt-img')
-      : `<span class="os-opt-fallback" aria-hidden="true">${icon('server')}</span>`;
-    return `<option value="${e(v)}" ${String(v) === String(current) ? 'selected' : ''}>${graphic}<span>${e(v)}</span></option>`;
-  }).join('');
-  return `<select name="${e(name)}" class="os-select" aria-label="${e(name)}"><button type="button"><selectedcontent></selectedcontent></button>${opts}</select>`;
-}
 function listTrafficHtml(usedGB, totalGB) {
   const used = Math.max(0, Number(usedGB || 0));
   const total = Math.max(0, Number(totalGB || 0));
@@ -337,80 +83,6 @@ function listTrafficHtml(usedGB, totalGB) {
     ? `已用流量 ${used.toFixed(2)}GB (${pct}%)`
     : `已用流量 ${used.toFixed(2)}GB (不限)`;
   return `<div class="list-traffic-cell"><div class="list-traffic-bar"><span style="width:${pct}%"></span></div><div class="list-traffic-label">${icon('transfer')}<span>${e(label)}</span></div></div>`;
-}
-const periods = [[1,'1个月'],[3,'3个月'],[6,'6个月'],[12,'12个月'],[24,'24个月'],[36,'36个月']];
-const adminSections = [
-  ['overview', '运营总览', '/admin'],
-  ['products', '商品管理', '/admin/products'],
-  ['users', '用户列表', '/admin/users'],
-  ['realname', '实名认证', '/admin/realnames'],
-  ['instances', '实例台账', '/admin/instances'],
-  ['vms', '虚拟机列表', '/admin/vms'],
-  ['nodes', '计算节点', '/admin/compute-nodes'],
-  ['ipam', 'IP 地址池', '/admin/ip-addresses'],
-  ['ipv6-pool', 'IPv6 地址库', '/admin/ipv6-addresses'],
-  ['nat', 'NAT 规则', '/admin/nat-rules'],
-  ['ip-changes', 'IP 更换', '/admin/ip-changes'],
-  ['backups', '云端备份', '/admin/backups'],
-  ['tickets', '工单处理', '/admin/tickets'],
-  ['orders', '订单交付', '/admin/orders'],
-  ['recharges', '充值记录', '/admin/recharges'],
-  ['withdrawals', '提现审核', '/admin/withdrawals'],
-  ['billing-settings', '货币与支付网关', '/admin/billing-settings'],
-  ['coupons', '优惠码', '/admin/coupons'],
-  ['branding', '站点与品牌', '/admin/branding'],
-  ['notices', '公告管理', '/admin/notices'],
-  ['help-docs', '帮助文档', '/admin/help-docs'],
-  ['operations', '运维通知', '/admin/operations'],
-  ['config', '系统配置', '/admin/system-config'],
-  ['auth-settings', '身份验证与安全', '/admin/auth-settings'],
-  ['email', '邮件服务与验证', '/admin/email'],
-  ['assistant', 'AI 配置助手', '/admin/assistant'],
-  ['jobs', '异步任务', '/admin/jobs'],
-  ['lifecycle', '生命周期日志', '/admin/lifecycle-logs'],
-  ['email-logs', '邮件投递日志', '/admin/email-logs'],
-  ['audit', '操作审计', '/admin/audit'],
-  ['log-cleanup', '日志清理', '/admin/log-cleanup']
-];
-const adminGroups = [
-  ['dashboard', '数据看板', 'pulse', ['overview']],
-  ['catalog', '商品配置', 'cart', ['products']],
-  ['users', '用户管理', 'user', ['users', 'realname']],
-  ['instances', '实例管理', 'server', ['instances', 'vms', 'nodes', 'ipam', 'ipv6-pool', 'nat', 'ip-changes', 'backups', 'config:templates']],
-  ['support', '工单处理', 'tickets', ['tickets']],
-  ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings']],
-  ['marketing', '营销推广', 'notice', ['coupons']],
-  ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:epay', 'email', 'assistant']],
-  ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
-];
-const adminEntryMeta = {
-  'config:epay': ['config:epay', '易支付参数', '/admin/system-config?group=epay'],
-  'config:identity': ['config:identity', '实名渠道参数', '/admin/system-config?group=identity'],
-  'config:security': ['config:security', '安全与反代', '/admin/system-config?group=security'],
-  'config:social': ['config:social', '社交账户开关', '/admin/system-config?group=social'],
-  'config:runtime': ['config:runtime', '服务运行参数', '/admin/system-config?group=runtime'],
-  'config:delivery': ['config:delivery', '全局交付设置', '/admin/system-config?group=delivery'],
-  'config:quotas': ['config:quotas', '带宽与上限设置', '/admin/system-config?group=quotas'],
-  'config:lifecycle': ['config:lifecycle', '生命周期与冷却', '/admin/system-config?group=lifecycle'],
-  'config:templates': ['config:templates', '模板下载设置', '/admin/system-config?group=templates'],
-};
-const adminSectionMap = new Map(adminSections.map(item => [item[0], item]));
-const resolveAdminEntry = key => adminEntryMeta[key] || adminSectionMap.get(key);
-const activeAdminEntry = section => {
-  if (section !== 'config') return section;
-  const group = new URLSearchParams(location.search).get('group') || 'runtime';
-  return adminEntryMeta[`config:${group}`] ? `config:${group}` : 'config:runtime';
-};
-function adminNav(activeSection) {
-  const entry = activeAdminEntry(activeSection);
-  const [activeGroupId, , , activeKeys] = adminGroups.find(([, , , keys]) => keys.includes(entry)) || adminGroups[0];
-  const groupItems = activeKeys.map(resolveAdminEntry);
-  return `<nav class="admin-cat-nav" aria-label="管理中心分类"><div class="admin-cat-pills">${adminGroups.map(([id, title, glyph, keys]) => {
-    const firstHref = resolveAdminEntry(keys[0])[2];
-    const current = id === activeGroupId;
-    return `<a class="admin-cat-pill${current ? ' is-active' : ''}" href="${e(firstHref)}" ${current ? 'aria-current="true"' : ''}>${icon(glyph)}<span>${e(title)}</span></a>`;
-  }).join('')}</div>${groupItems.length > 1 ? tabs(groupItems, entry) : ''}</nav>`;
 }
 const accountTabs = [['profile','资料','/account'],['password','密码','/account?tab=password'],['email','邮箱','/account?tab=email'],['realname','实名认证','/account?tab=realname'],['totp','两步验证','/account?tab=totp']];
 const deploymentFailed = row => row.provisionStatus === 'failed' || (row.status === 'pending' && Boolean(row.deploymentFailedAt));
@@ -464,7 +136,7 @@ const upstreamSystemLabel = '供应商默认系统（以实际交付为准）';
 const instancesLink = instance => `${instance.kind === 'cloud' ? '/cloud-servers' : '/dedicated-servers'}/server?id=${instance.id}`;
 function flash(message, err = false) {
   status.className = err ? 'toast error' : 'toast';
-  status.textContent = message;
+  status.textContent = t(message);
   clearTimeout(statusTimer);
   statusTimer = setTimeout(() => { status.textContent = ''; status.className = ''; }, 4200);
 }
@@ -633,13 +305,13 @@ function siteFooterHtml(b) {
 function shell(content, title, mode = 'console') {
   const b = brand();
   const siteTitle = b.siteName || 'IDC 控制台';
-  document.title = title + ' - ' + siteTitle;
+  document.title = t(title) + ' - ' + siteTitle;
   const activeUser = session.user && !session.user.mustChangePassword;
   const withNav = activeUser && mode === 'console';
   const topbarHtml = '<header class="topbar"><div class="topbar-inner"><a class="brand" href="/products" aria-label="' + e(siteTitle) + ' 首页">' + brandMarkHtml(b) + '<span>' + e(siteTitle) + '</span></a>'
   + (withNav ? btn('', 'bare nav-toggle', 'data-toggle-nav aria-label="切换导航" aria-controls="sidebar" aria-expanded="false"', 'menu') : '')
   + ((withNav && location.pathname !== '/') || mode === 'product' ? '<nav class="crumb" aria-label="面包屑"><a href="/" aria-label="首页">' + icon('home') + '</a>' + icon('next') + (location.pathname !== '/products' && (mode === 'product' || location.pathname.startsWith('/products')) ? link('/products', '产品与服务') + icon('next') : '') + '<span>' + e((mode === 'product' || location.pathname.startsWith('/products')) && title === '创建云服务器实例' ? '云服务器' : title === '订单' ? '订单列表' : title) + '</span></nav>' : '')
-  + '<div class="top-actions">' + (activeUser ? btn('', 'bare', 'data-notifications aria-label="打开事件通知"', 'bell') : '') + btn('', 'bare', 'data-theme-toggle aria-label="切换深色模式" aria-pressed="' + (theme() === 'dark') + '"', theme() === 'dark' ? 'sun' : 'moon')
+  + '<div class="top-actions">' + (activeUser ? btn('', 'bare', 'data-notifications aria-label="打开事件通知"', 'bell') : '') + '<button type="button" class="btn bare lang-toggle" data-lang-toggle data-i18n-skip aria-label="' + (language() === 'en' ? '切换到中文' : 'Switch to English') + '" aria-pressed="' + (language() === 'en') + '"><span>' + (language() === 'en' ? '中文' : 'EN') + '</span></button>' + btn('', 'bare', 'data-theme-toggle aria-label="切换深色模式" aria-pressed="' + (theme() === 'dark') + '"', theme() === 'dark' ? 'sun' : 'moon')
   + (activeUser ? '<details class="user-menu"><summary aria-label="用户菜单">' + icon('user') + '</summary><div class="menu-panel"><strong>' + e(session.user.name) + '</strong>' + link('/account', '账户') + link('/wallet', '钱包') + (isAdmin(session.user) ? link('/admin', '平台管理') : '') + btn('退出登录', 'secondary', 'data-logout') + '</div></details>' : mode !== 'auth' ? link('/login', '登录', 'secondary', 'user') : '')
   + (activeUser && mode === 'product' ? link('/', '控制台', 'primary console-shortcut', 'home') : '') + '</div></div></header>';
   const mainHtml = content + siteFooterHtml(b);
@@ -899,7 +571,7 @@ function attachTable(root, spec) {
       previousBody = body;
     }
     previousRows = currentRows;
-    const pagination = (simple && pages <= 1) ? '' : `${btn('', 'bare', `aria-label="第一页" data-page="1" ${page === 1 ? 'disabled' : ''}`, 'firstPage')}${btn('', 'bare', `aria-label="上一页" data-page="${page - 1}" ${page === 1 ? 'disabled' : ''}`, 'prevPage')}${btn(String(page), 'page-current', `aria-label="第${page}页" aria-current="page"`)}${btn('', 'bare', `aria-label="下一页" data-page="${page + 1}" ${page === pages ? 'disabled' : ''}`, 'nextPage')}${btn('', 'bare', `aria-label="最后一页" data-page="${pages}" ${page === pages ? 'disabled' : ''}`, 'lastPage')}${simple ? '' : select('size', [...new Set([pageSize, 10, 15, 25, 50])], size, '每页行数')}`;
+    const pagination = (simple && pages <= 1) || !filtered.length ? '' : `${btn('', 'bare', `aria-label="第一页" data-page="1" ${page === 1 ? 'disabled' : ''}`, 'firstPage')}${btn('', 'bare', `aria-label="上一页" data-page="${page - 1}" ${page === 1 ? 'disabled' : ''}`, 'prevPage')}${btn(String(page), 'page-current', `aria-label="第${page}页" aria-current="page"`)}${btn('', 'bare', `aria-label="下一页" data-page="${page + 1}" ${page === pages ? 'disabled' : ''}`, 'nextPage')}${btn('', 'bare', `aria-label="最后一页" data-page="${pages}" ${page === pages ? 'disabled' : ''}`, 'lastPage')}${simple ? '' : select('size', [...new Set([pageSize, 10, 15, 25, 50])], size, '每页行数')}`;
     if (pagination !== previousPager) pager.innerHTML = previousPager = pagination;
     updateSelection();
   }
@@ -1027,7 +699,7 @@ async function homePage() {
   const help = `<div class="help-grid">${[['⚡','产品指南','丰富的功能，满足您的需求'],['🧑','用户指南','详细的账户操作说明'],['📘','操作指南','订购、续费和使用教程'],['🛠','疑难解答','专业的工单支持']].map(([glyph,title,desc]) => `<a href="/help"><b>${glyph}</b><span><strong>${title}</strong><small>${desc}</small></span></a>`).join('')}</div><div class="card-footer">${link('/help','浏览文档','secondary','book')}</div>`;
   const overview = `<section class="tile overview"><div class="tile-head">${icon('home')}<a href="/account" aria-label="查看账户">${icon('next')}</a></div>${account}</section>`;
   const serverCard = `<section class="tile server-card"><div class="tile-head"><strong>服务器</strong><div class="server-links">${link('/cloud-servers','云服务器')}${link('/dedicated-servers','物理服务器')}</div></div>${serviceRows}</section>`;
-  const affiliate = `<section class="tile affiliate-card"><div class="affiliate-copy"><small>Partner</small><h3>Our Affiliate Program is Launching Soon</h3><p>Unlock Earnings with Cloud Affiliate Program. Partner with a Leading Cloud Server Provider. Don't Miss Out!</p></div><div class="affiliate-art"><svg class="affiliate-svg" viewBox="0 0 170 190" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M54 47c-13 0-23 9-23 20s9 19 21 19h62c13 0 23-9 23-21 0-11-9-19-20-19-4-14-16-24-31-24-15 0-27 10-32 25Z"/><path d="M84 92v39"/><path d="M66 111h36"/><path d="M65 147c0-14 9-25 20-25s20 11 20 25"/><path d="M53 183c2-20 13-31 32-31s30 11 32 31"/><circle cx="120" cy="34" r="9"/><circle cx="145" cy="56" r="4"/><path d="M31 91h12M25 104h8"/></svg></div></section>`;
+  const affiliate = `<section class="tile affiliate-card"><div class="affiliate-copy"><small>合作伙伴</small><h3>推广返利计划即将上线</h3><p>推广本站产品即可获得返利。功能上线后，可在这里查看推广链接与返利记录。</p></div><div class="affiliate-art"><svg class="affiliate-svg" viewBox="0 0 170 190" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M54 47c-13 0-23 9-23 20s9 19 21 19h62c13 0 23-9 23-21 0-11-9-19-20-19-4-14-16-24-31-24-15 0-27 10-32 25Z"/><path d="M84 92v39"/><path d="M66 111h36"/><path d="M65 147c0-14 9-25 20-25s20 11 20 25"/><path d="M53 183c2-20 13-31 32-31s30 11 32 31"/><circle cx="120" cy="34" r="9"/><circle cx="145" cy="56" r="4"/><path d="M31 91h12M25 104h8"/></svg></div></section>`;
   const customHome = brand().homeContent ? tile('站点公告与介绍', '<div class="prose">' + e(brand().homeContent) + '</div>', 'home-custom-card') : '';
   const body = customHome + `<div class="home-grid"><div class="home-main">${overview}${tile('钱包', wallet, 'wallet-card', '/wallet')}${tile('工单处理', ticketRows + `<div class="card-footer">${link('/tickets','查看全部','text-btn')}</div>`, 'tickets-card','/tickets')}${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div><div class="home-bottom">${tile('帮助文档', help, 'help-card','/help')}${affiliate}</div></div>`;
   return view('控制台首页', body, () => {
@@ -1224,6 +896,7 @@ async function unboundVmDetail(nodeId, vmid) {
       ${isRunning ? btn('关机', 'danger-solid', 'data-vm-op-power="stop"', 'power') : btn('开机', 'primary', 'data-vm-op-power="start"', 'power')}
       ${btn('重启', 'secondary', 'data-vm-op-power="reboot"', 'refresh')}
       ${btn('VNC', 'secondary', 'data-vm-op-vnc', 'desktop')}
+      ${btn('串口终端', 'secondary', 'data-vm-op-serial', 'monitor')}
       ${btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
       <details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
@@ -1314,6 +987,7 @@ async function unboundVmDetail(nodeId, vmid) {
 
   return view(`#${vmid} · ${vmName}`, body, async () => {
     document.querySelectorAll('[data-vm-op-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ node: nodeId, vmid })));
+    document.querySelectorAll('[data-vm-op-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ node: nodeId, vmid })));
     document.querySelectorAll('[data-vm-op-power]').forEach(button => button.addEventListener('click', () => {
       const act = button.dataset.vmOpPower;
       const execPower = () => runAction(button, async () => {
@@ -2761,6 +2435,7 @@ async function serviceDetail(id) {
         </div>
         <div class="z-setting-panel">
           ${cap.console ? zSettingRow('VNC 控制台', btn('打开 VNC 控制台', 'primary', 'data-vnc', 'desktop')) : ''}
+          ${cap.serial && !/^windows/i.test(item.image || '') ? zSettingRow('串口终端', btn('打开串口终端', 'secondary', 'data-serial', 'monitor'), '命令行连接，需要系统已在串口上启用登录') : ''}
           ${zSettingRow('系统登录用户', `<code>${e(loginUser || '未同步')}</code>`)}
           ${zSettingRow('登录密码', `<div class="action-row" style="margin-top:0">${item.hasInitialPassword ? btn('查看初始密码', 'secondary', 'data-show-credentials') : ''}${cap.password ? btn('重置登录密码', 'primary', 'data-password', 'key') : '<span class="muted">当前实例不支持重置密码</span>'}</div>`)}
           ${zSettingRow('SSH 连接入口', `<div class="z-kv-inline"><span class="z-ip-pill">${e(item.sshEndpoint || item.ip || '待分配')}</span>${(item.sshEndpoint || item.ip) ? `<button type="button" class="z-inline-icon-btn" data-copy-text="${e(item.sshEndpoint || item.ip)}" aria-label="复制 SSH 入口">${icon('copy')}</button>` : ''}</div>`)}
@@ -2935,6 +2610,7 @@ async function serviceDetail(id) {
       dialog.close(); flash('实例设置已保存'); await render();
     })));
     document.querySelectorAll('[data-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ instance: id })));
+    document.querySelectorAll('[data-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ instance: id })));
     document.querySelectorAll('[data-power]').forEach(button => button.addEventListener('click', () => {
       const act = button.dataset.power;
       const execPower = () => runAction(button, async () => {
@@ -3505,7 +3181,7 @@ async function ticketDetail(id) {
     ['优先级', e(ticketPriorityLabel(item.priority))],
     ['SLA 截止', date(item.slaDueAt)],
     ...(item.instanceId ? [['关联产品', aId(`/cloud-servers/server?id=${item.instanceId}`, item.instanceId)]] : [])
-  ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p>${e(message.content)}</p></article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
+  ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
     setupForm('#reply-form',async values=>{await api(`/tickets/${id}/replies`,'POST',values); await render();});
     document.querySelector('[data-ticket-close]')?.addEventListener('click',()=>localAction('关闭工单','关闭后的工单将停止接收回复。', async()=>{await api(`/tickets/${id}/close`,'POST',{});dialog.close();await render();}));
   });
@@ -3763,7 +3439,7 @@ async function adminPage(section = 'overview') {
         e(node.pve?.nodeName || '—'), e(node.ikuai?.publicHost || '—'),
         cap ? (cap.available.cpu + '/' + cap.capacity.cpu + ' vCPU · ' + Math.floor(cap.available.memoryMB / 1024) + '/' + Math.floor(cap.capacity.memoryMB / 1024) + ' GB') : '未配置',
         `<div class="node-tpl-summary"><small>模板: <code>${e(node.pve?.templateVmid ? '#' + node.pve.templateVmid : '未设')}</code> · 映射 ${Object.keys(node.pve?.imageSources || {}).length} 项</small><small>救援: ${node.pve?.rescueIso ? `<code>${e(String(node.pve.rescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'} / ${node.pve?.winRescueIso ? `<code>${e(String(node.pve.winRescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'}</small></div>`,
-        statusBadge(node.enabled ? 'active' : 'pending', node.enabled ? '已启用' : '已停用'),
+        `<div class="node-monitor-cell">${statusBadge(node.enabled ? 'active' : 'pending', node.enabled ? '已启用' : '已停用')}${monitorBadge(node)}</div>`,
         btn('编辑', 'text-btn', `data-edit-node="${node.id}"`) + btn('网卡绑定', 'text-btn', `data-binding-node="${node.id}"`) + btn('节点控制', 'text-btn', `data-control-node="${node.id}"`) + btn('模板与组件', 'text-btn', `data-components-node="${node.id}"`) + btn('连通性测试', 'text-btn', `data-test-all="${node.id}"`) + (['pbs','nfs','cifs'].includes(node.backup?.cloudProtocol) ? btn('同步存储', 'text-btn', `data-sync-storage="${node.id}"`) : '') + btn('探测', 'text-btn', `data-discover-node="${node.id}"`) + btn('删除', 'text-btn danger', `data-delete-node="${node.id}"`)
       ]);
     });
@@ -3845,6 +3521,7 @@ async function adminPage(section = 'overview') {
   if (section === 'help-docs') return adminHelpDocsPage(section);
   if (section === 'assistant') return adminAssistantPage(section);
   if (section === 'billing-settings') return adminBillingSettingsPage(section);
+  if (section === 'reconcile') return adminReconcilePage(section);
   if (section === 'auth-settings') return adminAuthSettingsPage(section);
   if (section === 'branding') return adminBrandingPage(section);
   if (section === 'config') return adminConfigPage(section);
@@ -4167,7 +3844,7 @@ async function adminPage(section = 'overview') {
   </div>`;
   return view('平台管理', `${pageHead('平台管理')}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${summaryGrid}${''}`, null);
 }
-const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试' };
+const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定', node_offline: '节点掉线', node_recovery: '节点恢复', daily_reconcile: '每日对账' };
 async function adminLogCleanupPage(section) {
   const path = '/admin/log-cleanup';
   let preview = await api(path);
@@ -7308,6 +6985,62 @@ async function adminBillingSettingsPage(section) {
     });
   });
 }
+// 节点定时监控的结果；未探测过的节点不显示标签。
+function monitorBadge(node) {
+  if (!node.monitorCheckedAt) return '';
+  const checked = new Date(node.monitorCheckedAt).toLocaleString();
+  if (node.monitorStatus === 'offline') {
+    const since = node.monitorSince ? new Date(node.monitorSince).toLocaleString() : '';
+    return `<span class="badge danger" title="${e(`自 ${since} 起离线，已连续失败 ${node.monitorFailures || 0} 次：${node.monitorError || '未知错误'}`)}">监控离线</span>`;
+  }
+  return `<span class="badge info" title="${e(`最近探测：${checked}`)}">在线 · ${Number(node.monitorLatencyMs) || 0} ms</span>`;
+}
+// 与服务端 daily-reconcile 的摘要保持一致，金额单位为分。
+function reconcileSummaryText(report) {
+  const money = cents => `¥${Math.trunc(cents / 100)}.${String(Math.abs(cents % 100)).padStart(2, '0')}`;
+  const parts = [`当日订单 ${report.orders.count} 笔，合计 ${money(report.orders.total)}`,
+    `钱包收入 ${money(report.wallet.inflow.total)}、支出 ${money(Math.abs(report.wallet.outflow.total))}`,
+    `待处理提现 ${report.withdrawals.pendingCount} 笔，合计 ${money(report.withdrawals.pendingTotal)}`];
+  parts.push(report.channelEnabled ? `已向支付网关核对 ${report.checks.channelChecked} 笔在线充值，其中 ${report.checks.channelMatched} 笔一致` : '未启用支付网关查单，在线充值未与网关核对');
+  return parts;
+}
+
+// 每日资金对账报告列表；可手动对账昨天或指定日期。
+async function adminReconcilePage(section) {
+  const run = async (day) => {
+    await api('/admin/reconcile-reports/run', 'POST', day ? { day } : {});
+    flash(`已完成 ${day || '昨天'} 的资金对账`);
+    await render();
+  };
+  const cell = (report) => {
+    const pending = report.attention.length;
+    return `<div class="reconcile-cell">
+      <strong>${e(report.day)}</strong>
+      <small class="muted">${e(new Date(report.generatedAt).toLocaleString())} 生成</small>
+      <small>${pending ? `<span class="badge danger">${pending} 项需要关注</span>` : '<span class="badge success">核对一致</span>'}</small>
+      ${report.attention.map((item) => `<small class="form-error">${e(item)}</small>`).join('')}
+      <small class="muted">${e(reconcileSummaryText(report).join('；'))}</small>
+      <button class="btn bare text-btn" type="button" data-reconcile-day="${e(report.day)}">重新对账该日</button>
+    </div>`;
+  };
+  const data = await api('/admin/reconcile-reports');
+  return list({
+    title: '资金对账',
+    action: btn('立即对账昨天', 'primary', 'data-reconcile-now', 'check'),
+    columns: ['对账日', '核对结果与汇总'],
+    rows: (data.reports || []).map(report => [e(report.day), cell(report)]),
+    emptyMarkup: empty('暂无对账报告', '每天会自动生成前一天的报告，也可以点击右上角按钮立即对账。', '', 'wallet'),
+    navigation: adminNav(section),
+    afterMount(root) {
+      root.addEventListener('click', event => {
+        if (event.target.closest('[data-reconcile-now]')) void runAction(event.target.closest('[data-reconcile-now]'), () => run());
+        const again = event.target.closest('[data-reconcile-day]');
+        if (again) void runAction(again, () => run(again.dataset.reconcileDay));
+      });
+    },
+  });
+}
+
 async function adminAuthSettingsPage(section) {
   const data = await api('/admin/auth-settings');
   const providers = data.providers || [
@@ -7347,6 +7080,18 @@ async function adminAuthSettingsPage(section) {
     <div class="brand-field-cell" style="max-width:460px">
       ${field('单 IP 注册上限（24小时）', input('ipRegistrationLimit24h', { type: 'number', min: 0, max: 10000, value: data.ipRegistrationLimit24h ?? 0 }))}
       <small class="muted">单个客户端 IP 在 24 小时内最多允许注册的账号数，设为 0 为不限制</small>
+    </div>
+    <div class="brand-field-cell" style="max-width:460px">
+      ${field('登录失败锁定次数', input('loginMaxFailures', { type: 'number', min: 0, max: 1000, value: data.loginMaxFailures ?? 5 }))}
+      <small class="muted">同一账号在统计窗口内密码错误达到该次数后临时锁定，设为 0 为不锁定</small>
+    </div>
+    <div class="brand-field-cell" style="max-width:460px">
+      ${field('失败次数统计窗口（分钟）', input('loginWindowMinutes', { type: 'number', min: 1, max: 1440, value: data.loginWindowMinutes ?? 15 }))}
+      <small class="muted">密码错误次数在该时间范围内累计</small>
+    </div>
+    <div class="brand-field-cell" style="max-width:460px">
+      ${field('锁定时长（分钟）', input('loginLockMinutes', { type: 'number', min: 1, max: 10080, value: data.loginLockMinutes ?? 10 }))}
+      <small class="muted">锁定期间该账号无法用密码登录，并邮件通知账号已验证的邮箱；服务重启会清除锁定状态</small>
     </div>
     <div class="setting-switch-list">
       ${switchRow('requireEmailVerificationOnRegister', '电子邮件验证', '要求新注册账户先绑定/验证有效邮箱后再登录', data.requireEmailVerificationOnRegister)}
@@ -7453,6 +7198,9 @@ async function adminAuthSettingsPage(section) {
         registrationEnabled: form.elements.registrationEnabled.checked,
         passwordRegistrationEnabled: form.elements.passwordRegistrationEnabled.checked,
         ipRegistrationLimit24h: Number(values.ipRegistrationLimit24h || 0),
+        loginMaxFailures: Number(values.loginMaxFailures || 0),
+        loginWindowMinutes: Number(values.loginWindowMinutes || 15),
+        loginLockMinutes: Number(values.loginLockMinutes || 10),
         requireEmailVerificationOnRegister: form.elements.requireEmailVerificationOnRegister.checked,
         emailDomainRestrictionEnabled: form.elements.emailDomainRestrictionEnabled.checked,
         emailAliasRestrictionEnabled: form.elements.emailAliasRestrictionEnabled.checked,
@@ -8050,6 +7798,13 @@ document.addEventListener('click', async event => {
     switchTheme(themeButton);
     return;
   }
+  const langButton = event.target.closest('[data-lang-toggle]');
+  if (langButton) {
+    // 切换语言后重新渲染，保证动态内容也按新语言显示。
+    await setLanguage(language() === 'en' ? 'zh' : 'en');
+    void render();
+    return;
+  }
   const logout = event.target.closest('button[data-logout]');
   if (logout) {
     if (logout.disabled) return;
@@ -8099,7 +7854,7 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-admin-ticket]')) {
       const [ticket, users] = await Promise.all([api('/admin/tickets/' + el.dataset.adminTicket), api('/admin/users')]);
       const admins = users.filter(user => ['admin', 'super_admin'].includes(user.role)).map(user => [String(user.id), `${user.name} #${user.id}`]);
-      const thread = `<div class="thread">${ticket.messages.map(message=>`<article><strong>${message.author==='admin'?'平台运营':'客户'}${message.internal ? ' · 内部备注' : ''}</strong><small>${date(message.createdAt)}</small><p>${e(message.content)}</p></article>`).join('')}</div>`;
+      const thread = `<div class="thread">${ticket.messages.map(message=>`<article><strong>${message.author==='admin'?'平台运营':'客户'}${message.internal ? ' · 内部备注' : ''}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>`;
       const controls = info([['优先级', e(ticketPriorityLabel(ticket.priority))],['SLA 截止', date(ticket.slaDueAt)],['指派', ticket.assignedTo ? `#${ticket.assignedTo}` : '未指派']]) + field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], ticket.priority || 'normal')) + field('指派给', select('assignedTo', [['','未指派'], ...admins], ticket.assignedTo ? String(ticket.assignedTo) : '')) + (ticket.status==='open' ? field('回复 / 内部备注', area('content','输入回复内容')) + `<label class="check switch-check"><input type="checkbox" name="internal"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>仅管理员可见的内部备注</span></label>` : '');
       modal(ticket.title, thread + controls, '保存', async values => {
         const patch = { priority: values.priority, assignedTo: values.assignedTo ? Number(values.assignedTo) : null };

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { appSource } from './app-source.mjs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const app = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const app = appSource;
 const css = await readFile(new URL('../public/style.css', import.meta.url), 'utf8');
 
 test('order UI exposes advanced cloud options, bulk selection and stable pagination', () => {

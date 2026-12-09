@@ -75,6 +75,7 @@ export class MockDriver {
     return this.create({ ...options, vmid: String(vmid) });
   }
   async vnc(vmid) { return { node: this.nodeId, vmid, ticket: 'mock-ticket', port: 5900 }; }
+  async serial(vmid) { return { node: this.nodeId, vmid, ticket: 'mock-serial-ticket', port: 5901 }; }
   async metrics() { return []; }
   async firewallRules() { return []; }
   async addFirewallRule() { return { ok: true }; }

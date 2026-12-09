@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { appSource } from './app-source.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,7 +102,7 @@ test('removing a node template clears only its matching aliases and default VMID
 });
 
 test('template management exposes a destructive delete action with typed confirmation', async () => {
-  const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  const source = appSource;
   assert.match(source, /btn\('删除模板', 'text-btn danger', `data-delete-node-template=/);
   assert.match(source, /nodeId, vmid: tpl\.vmid, name: tpl\.name, template: true/);
   assert.match(source, /请输入 DELETE 以确认销毁/);

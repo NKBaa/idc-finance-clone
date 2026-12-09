@@ -120,3 +120,23 @@ export function optionPrice(product, options, invalid) {
   const discountRate = options.discountCode === 'SAVE20' ? 20 : options.discountCode === 'SAVE10' ? 10 : 0;
   return { monthly, discountRate };
 }
+
+// 价格类设置以「元」为单位、可带小数，内部换算成「分」参与计算。
+// 旧版以「分」为单位的 *_PRICE_CENTS 变量仍兼容读取；新变量有值时以新变量为准。
+export function priceCents(raw, fallbackCents) {
+  // 按十进制字符串逐位换算，避免 1.005 * 100 这类浮点误差；第三位小数四舍五入。
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(String(raw ?? '').trim());
+  if (!match) return fallbackCents;
+  const fraction = Number((match[2] || '').padEnd(3, '0').slice(0, 3));
+  const cents = Number(match[1]) * 100 + Math.round(fraction / 10);
+  return Number.isSafeInteger(cents) ? cents : fallbackCents;
+}
+
+export function priceEnv(env, name, fallbackCents) {
+  const modern = env[`${name}_YUAN`];
+  if (modern !== undefined && String(modern).trim() !== '') return priceCents(modern, fallbackCents);
+  const legacy = env[`${name}_CENTS`];
+  if (legacy === undefined || String(legacy).trim() === '') return fallbackCents;
+  const cents = Number(String(legacy).trim());
+  return Number.isSafeInteger(cents) && cents >= 0 ? cents : fallbackCents;
+}

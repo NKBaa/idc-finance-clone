@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { appSource } from './app-source.mjs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -10,7 +11,7 @@ import { createApp } from '../server.mjs';
 import { addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
 
-const app = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+const app = appSource;
 const css = await readFile(new URL('../public/style.css', import.meta.url), 'utf8');
 
 test('sidebar uses the reference accordion, dimensions and transition timing', () => {

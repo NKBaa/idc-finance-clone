@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>串口终端</title>
+<link rel="stylesheet" href="/console.css">
+<link rel="stylesheet" href="/vendor/xterm/xterm.css">
+</head>
+<body>
+<div class="console-shell terminal-shell">
+  <header class="console-bar">
+    <div class="console-brand">
+      <strong>串口终端</strong>
+      <span id="terminal-status" class="console-status" role="status">正在连接…</span>
+    </div>
+    <div class="console-tools" role="toolbar" aria-label="终端工具栏">
+      <div class="tool-group">
+        <button type="button" class="tool-btn" id="btn-reconnect" hidden>重新连接</button>
+        <button type="button" class="tool-btn" id="btn-clear">清屏</button>
+      </div>
+    </div>
+  </header>
+  <div class="terminal-hint" id="terminal-hint">通过实例的串行端口连接，需要系统已在串口上启用登录（Linux 云镜像默认支持）。如果长时间没有输出，请按一次回车。</div>
+  <div id="terminal" class="terminal-screen" data-i18n-skip></div>
+</div>
+<script src="/vendor/xterm/xterm.js"></script>
+<script src="/vendor/xterm/addon-fit.js"></script>
+<script type="module" src="/i18n.js"></script>
+<script type="module" src="/terminal.js"></script>
+</body>
+</html>
