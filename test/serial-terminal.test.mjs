@@ -151,6 +151,10 @@ test('the terminal page and its components are served from the project itself', 
     const html = await (await fetch(base + '/terminal.html')).text();
     assert.match(html, /\/vendor\/xterm\/xterm\.js/);
     assert.match(html, /\/terminal\.js/);
+    // 页面跟随已保存的语言，并提供切换入口；终端屏幕不参与翻译。
+    assert.match(html, /\/i18n\.js/);
+    assert.match(html, /id="btn-language"[^>]*data-lang-toggle/);
+    assert.match(html, /id="terminal"[^>]*data-i18n-skip/);
   } finally {
     server.close();
   }
@@ -158,6 +162,7 @@ test('the terminal page and its components are served from the project itself', 
   assert.match(js, /\/serial'/);
   assert.match(js, /binaryType = 'arraybuffer'/);
   assert.doesNotMatch(js, /https?:\/\//, 'the page must not load anything from another origin');
+  assert.match(js, /setLanguage\(language\(\) === 'en' \? 'zh' : 'en'\)/, 'the language button toggles the interface language');
   const appJs = appSource;
   assert.match(appJs, /openSerialTerminal\(\{ instance: id \}\)/);
 });

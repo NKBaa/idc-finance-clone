@@ -1,5 +1,5 @@
 // 实例串口终端：向后端申请一次性票据，再经控制台代理连接 PVE 的串口 WebSocket。
-import { t } from './i18n.js';
+import { language, setLanguage, t } from './i18n.js';
 
 const statusEl = document.querySelector('#terminal-status');
 const hintEl = document.querySelector('#terminal-hint');
@@ -28,9 +28,21 @@ let retryTimer;
 let retryCount = 0;
 let stopped = false;
 
+// 状态和提示在连接过程中会动态写入；记住中文原文，切换语言后按新语言重新显示。
+let statusSource = '';
+let hintSource = '';
+function renderTexts() {
+  statusEl.textContent = t(statusSource);
+  if (hintSource !== null) hintEl.textContent = t(hintSource);
+}
 function setStatus(text, tone = '') {
-  statusEl.textContent = text;
+  statusSource = text;
   statusEl.dataset.tone = tone;
+  renderTexts();
+}
+function setHint(text) {
+  hintSource = text;
+  renderTexts();
 }
 
 // 与 console.js 相同：先取登录会话里的请求令牌，再申请一次性票据。
@@ -55,21 +67,23 @@ function scheduleReconnect() {
   if (stopped) return;
   retryCount += 1;
   btnReconnect.hidden = false;
-  if (retryCount > 5) { setStatus(t('连接已断开'), 'error'); return; }
+  if (retryCount > 5) { setStatus('连接已断开', 'error'); return; }
   const delay = Math.min(15000, 1000 * 2 ** retryCount);
   setStatus(t('{seconds} 秒后重连…', { seconds: Math.round(delay / 1000) }));
   retryTimer = setTimeout(() => void connect(), delay);
 }
 
 async function connect() {
-  if (!endpoint) { setStatus(t('缺少实例参数'), 'error'); hintEl.textContent = t('请从实例详情页打开串口终端。'); return; }
+  if (!endpoint) { setStatus('缺少实例参数', 'error'); setHint('请从实例详情页打开串口终端。'); return; }
   clearTimeout(retryTimer);
-  setStatus(t('正在连接…'));
+  setStatus('正在连接…');
   let ticket;
   try { ticket = await requestTicket(); }
   catch (error) {
-    setStatus(t('连接失败'), 'error');
-    hintEl.textContent = t(error.message);
+    setStatus('连接失败', 'error');
+    // 后端报错已是当前语言（i18n 的 t() 翻译的是中文原文），直接显示。
+    hintSource = null;
+    hintEl.textContent = error.message;
     if (!error.terminal) scheduleReconnect();
     return;
   }
@@ -82,7 +96,7 @@ async function connect() {
     clearTimeout(timeout);
     retryCount = 0;
     btnReconnect.hidden = true;
-    setStatus(t('已连接'));
+    setStatus('已连接');
     hintEl.hidden = true;
     fit.fit();
     term.focus();
@@ -90,7 +104,7 @@ async function connect() {
   socket.onmessage = (event) => {
     term.write(typeof event.data === 'string' ? event.data : decoder.decode(new Uint8Array(event.data), { stream: true }));
   };
-  socket.onclose = () => { clearTimeout(timeout); setStatus(t('连接已断开'), 'error'); scheduleReconnect(); };
+  socket.onclose = () => { clearTimeout(timeout); setStatus('连接已断开', 'error'); scheduleReconnect(); };
   socket.onerror = () => { try { socket?.close(); } catch { /* 由 onclose 统一处理 */ } };
 }
 
@@ -99,5 +113,13 @@ term.onData((data) => { if (socket?.readyState === WebSocket.OPEN) socket.send(e
 term.writeln('\x1b[90m' + t('正在连接串口终端…') + '\x1b[0m');
 btnReconnect.addEventListener('click', () => { stopped = false; retryCount = 0; void connect(); });
 btnClear.addEventListener('click', () => term.clear());
+// 页面上有语言切换入口；i18n.js 会改写标题栏、状态和按钮文字，终端屏幕区域标记为跳过，不会被翻译。
+document.querySelector('#btn-language').addEventListener('click', () => void setLanguage(language() === 'en' ? 'zh' : 'en'));
+// i18n.js 遍历文档时只认识「先出现中文、再被翻译」的节点；这里按保存的原文重写，切换后动态状态也是新语言。
+window.addEventListener('idc-language-change', () => {
+  renderTexts();
+  // 后端报错在切换语言后没有对应的其他语言版本，提示回到初始说明。
+  if (hintSource === null) hintEl.textContent = t('请从实例详情页打开串口终端。');
+});
 window.addEventListener('beforeunload', () => { stopped = true; clearTimeout(retryTimer); try { socket?.close(); } catch { /* 页面正在关闭 */ } });
 void connect();
