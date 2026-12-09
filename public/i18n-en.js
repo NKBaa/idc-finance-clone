@@ -444,10 +444,6 @@ export const en = {
   "跳过爱快证书校验": "Skip the iKuai certificate check",
   "启用节点 SSH（镜像传输、服务维护与物理网卡实时采样）": "Enable node SSH (image transfer, maintenance and live NIC sampling)",
   "分片大小 (MB)": "Chunk size (MB)",
-  "上传成功后保留本地暂存": "Keep the local staging file after upload",
-  "S3 使用 Path Style": "Use S3 path-style addressing",
-  "跳过 TLS/SSH 校验": "Skip TLS/SSH verification",
-  "FTP 使用 FTPS": "Use FTPS for FTP",
   "内存基数 (MB)": "Memory base (MB)",
   "磁盘基数 (GB)": "Disk base (GB)",
   "启用此计算节点": "Enable this compute node",
@@ -492,6 +488,25 @@ export const en = {
   // 资金对账：停机后补跑
   "停机补跑": "Backfilled after downtime",
   "一并补跑 {count} 天：{from} 至 {to}": "Backfilled {count} days in the same run: {from} to {to}",
+  // 计算节点向导：备份与快照
+  "备份位置": "Backup location", "仅保存在节点本地": "Keep on the node only", "本地暂存后上传到云端": "Stage on the node, then upload to the cloud",
+  "直接写入 PVE 已挂载的存储": "Write directly to storage mounted in PVE", "本地存储": "Local storage", "本地备份目录": "Local backup directory",
+  "云端服务类型": "Cloud service type", "PBS 备份服务器": "PBS (Proxmox Backup Server)", "S3 对象存储": "S3 object storage",
+  "连接与存储位置": "Connection and storage location", "服务地址": "Service URL", "主机名": "Host", "服务端": "Server", "目录": "Directory", "导出 / 共享": "Export / share",
+  "PBS 证书指纹": "PBS certificate fingerprint", "访问凭据": "Credentials", "高级选项": "Advanced options", "压缩算法": "Compression",
+  "S3 使用路径风格": "Use S3 path-style addressing", "跳过 TLS / SSH 证书校验": "Skip TLS / SSH certificate verification",
+  "上传后保留本地副本": "Keep a local copy after upload", "FTP 使用 FTPS": "Use FTPS for FTP",
+  "第 5 步：选择备份位置和云端服务类型，只需填写与所选服务相关的参数；不常用的选项在「高级选项」里。": "Step 5: Choose where backups are stored and the cloud service type. Only the settings for the selected service are shown; rarely used options are under \"Advanced options\".",
+  "备份保存在节点本地的 PVE 存储中，不经过网络传输。": "Backups are kept in a PVE storage on the node and are not sent over the network.",
+  "先在节点本地生成备份，再上传到云端。上传需要启用「节点 SSH」一步的 SSH 连接。": "Backups are created on the node first and then uploaded. Uploading requires SSH enabled in the \"Node SSH\" step.",
+  "由 PVE 直接写入已挂载的 PBS / NFS / CIFS 存储，请先在 PVE 中挂载好存储。": "PVE writes directly to mounted PBS / NFS / CIFS storage. Mount the storage in PVE first.",
+  "需要节点已挂载 Proxmox Backup Server。": "Requires Proxmox Backup Server to be mounted on the node.",
+  "需要节点已挂载 NFS。": "Requires NFS to be mounted on the node.",
+  "需要节点已挂载 CIFS / SMB。": "Requires CIFS / SMB to be mounted on the node.",
+  "兼容 S3 协议的对象存储，例如 AWS S3、MinIO、阿里云 OSS。": "S3-compatible object storage such as AWS S3, MinIO or Alibaba Cloud OSS.",
+  "通过 HTTP 访问的 WebDAV 目录。": "A WebDAV directory accessed over HTTP.",
+  "通过 SSH 上传到远端服务器。": "Upload to a remote server over SSH.",
+  "通过 FTP 上传到远端服务器；FTPS 请在高级选项中开启。": "Upload to a remote server over FTP; enable FTPS under Advanced options.",
 };
 // 带变量的文案：按正则匹配中文原文，替换成带同样变量的英文。
 export const patterns = [

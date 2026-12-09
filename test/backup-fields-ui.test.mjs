@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { appSource } from './app-source.mjs';
+
+// 只取出与备份字段显隐有关的源码，不依赖浏览器 DOM。
+const start = appSource.indexOf('// cloudField 与 field 的参数相同');
+const end = appSource.indexOf('function nodeModal(');
+const helper = appSource.slice(start, end).replace(/^export (?=(?:const|let|function|async function))/gm, '');
+assert.ok(start > 0 && end > start, 'backup visibility helpers should sit before nodeModal');
+const { syncNodeBackupFields, switchValue } = runInNewContext(helper + '\n({ syncNodeBackupFields, switchValue })');
+
+const SERVICE_FIELDS = ['cloudStorageId', 'cloudEndpoint', 'cloudHost', 'cloudPort', 'cloudServer', 'cloudBucket', 'cloudRegion', 'cloudPrefix', 'cloudBasePath', 'cloudExport', 'cloudDatastore', 'cloudPbsFingerprint',
+  'backupAccessKey', 'backupSecretKey', 'backupUsername', 'backupPassword', 'backupPrivateKey', 'backupPassphrase'];
+const SCOPES = {
+  cloudStorageId: 'pbs nfs cifs', cloudEndpoint: 's3 webdav', cloudHost: 'sftp ftp', cloudPort: 'sftp ftp', cloudServer: 'pbs nfs cifs', cloudBucket: 's3', cloudRegion: 's3', cloudPrefix: 's3',
+  cloudBasePath: 'sftp', cloudExport: 'nfs cifs', cloudDatastore: 'pbs', cloudPbsFingerprint: 'pbs', backupAccessKey: 's3', backupSecretKey: 's3', backupUsername: 'pbs cifs webdav sftp ftp',
+  backupPassword: 'pbs cifs webdav sftp ftp', backupPrivateKey: 'sftp', backupPassphrase: 'sftp',
+};
+const SWITCH_NAMES = ['cloudForcePathStyle', 'cloudSecure', 'cloudInsecure', 'keepLocalAfterUpload'];
+
+function fixture() {
+  const elements = {};
+  const add = (name, scope) => {
+    // A field with a scope is wrapped in [data-cloud]; a plain control is only inside .check.
+    const label = scope ? { hidden: false, dataset: { cloud: scope } } : { hidden: false };
+    const matches = selector => selector === '[data-cloud]' ? Boolean(scope) : selector === '.check' ? !scope : false;
+    const control = { name, value: 'kept', disabled: false, closest: selector => matches(selector) ? label : null, label };
+    elements[name] = control;
+  };
+  for (const [name, scope] of Object.entries(SCOPES)) add(name, scope);
+  for (const name of SWITCH_NAMES) add(name, '');
+  const storageMode = { value: 'local' };
+  const cloudProtocol = { value: 'none', options: ['none', 'pbs', 'nfs', 'cifs', 's3', 'webdav', 'sftp', 'ftp'].map(value => ({ value, disabled: false })) };
+  // Two fieldsets group the cloud fields; each one lists the labels of the fields it contains.
+  // Same membership as the real pane: the connection group, the credentials group; port/region/prefix live in the advanced section.
+  const groupOf = name => ['cloudEndpoint', 'cloudHost', 'cloudServer', 'cloudBucket', 'cloudBasePath', 'cloudExport', 'cloudDatastore', 'cloudPbsFingerprint'].includes(name) ? 0
+    : ['backupAccessKey', 'backupSecretKey', 'backupUsername', 'backupPassword', 'backupPrivateKey', 'backupPassphrase'].includes(name) ? 1 : -1;
+  const groups = [0, 1].map(index => ({ hidden: false, querySelectorAll: () => Object.values(elements).filter(control => control.label.dataset && groupOf(control.name) === index).map(control => control.label) }));
+  const form = { elements, querySelectorAll: selector => selector === 'fieldset' ? groups : [] };
+  const storageHint = { textContent: '' }, storageCloud = { hidden: false }, cloudFields = { hidden: false };
+  const switches = {};
+  const sync = () => syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches: value => Object.assign(switches, value) });
+  return { elements, groups, storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, switches, sync };
+}
+const visible = f => SERVICE_FIELDS.filter(name => !f.elements[name].label.hidden);
+const enabled = f => SERVICE_FIELDS.filter(name => !f.elements[name].disabled);
+
+test('local backups hide every cloud field and only offer "none" as the service type', () => {
+  const f = fixture();
+  f.sync();
+  assert.deepEqual(visible(f), []);
+  assert.deepEqual(enabled(f), []);
+  assert.deepEqual(f.cloudProtocol.options.filter(o => !o.disabled).map(o => o.value), ['none']);
+  assert.equal(f.storageCloud.hidden, true);
+  assert.equal(f.storageHint.textContent.includes('节点本地'), true);
+});
+
+test('direct PVE storage offers PBS / NFS / CIFS and shows only the fields of the chosen one', () => {
+  const f = fixture();
+  f.storageMode.value = 'cloud';
+  f.sync();
+  assert.deepEqual(f.cloudProtocol.options.filter(o => !o.disabled).map(o => o.value), ['pbs', 'nfs', 'cifs']);
+  assert.equal(f.cloudProtocol.value, 'pbs', 'a service type from another location is replaced');
+  assert.deepEqual(visible(f).sort(), ['backupPassword', 'backupUsername', 'cloudDatastore', 'cloudPbsFingerprint', 'cloudServer', 'cloudStorageId'].sort());
+
+  f.cloudProtocol.value = 'nfs';
+  f.sync();
+  assert.deepEqual(visible(f).sort(), ['cloudExport', 'cloudServer', 'cloudStorageId'].sort());
+});
+
+test('S3 shows only the S3 fields and clears values left over from another service type', () => {
+  const f = fixture();
+  f.storageMode.value = 'local_staging_cloud';
+  f.cloudProtocol.value = 'webdav';
+  f.sync();
+  f.elements.backupPassword.value = 'typed-for-webdav';
+  f.cloudProtocol.value = 's3';
+  f.sync();
+  assert.deepEqual(visible(f).sort(), ['backupAccessKey', 'backupSecretKey', 'cloudBucket', 'cloudEndpoint', 'cloudPrefix', 'cloudRegion'].sort());
+  assert.equal(f.elements.backupPassword.value, '', 'a credential of the previous service type is not submitted');
+  assert.equal(f.elements.backupPassword.disabled, true, 'hidden fields are left out of the form data');
+  assert.equal(f.elements.cloudEndpoint.value, 'kept', 'a field shared by both service types keeps its value');
+});
+
+test('the advanced switches follow the service type and the backup location', () => {
+  const f = fixture();
+  f.storageMode.value = 'local_staging_cloud';
+  f.cloudProtocol.value = 's3';
+  f.sync();
+  assert.deepEqual(Object.entries(f.switches).filter(([, shown]) => shown).map(([name]) => name).sort(), ['cloudForcePathStyle', 'cloudInsecure', 'keepLocalAfterUpload']);
+  assert.equal(f.elements.cloudSecure.label.hidden, true);
+
+  f.cloudProtocol.value = 'ftp';
+  f.sync();
+  assert.deepEqual(Object.entries(f.switches).filter(([, shown]) => shown).map(([name]) => name).sort(), ['cloudSecure', 'keepLocalAfterUpload']);
+});
+
+test('a hidden switch is left out of the payload so the saved value is kept', () => {
+  const applicable = { cloudForcePathStyle: false, cloudSecure: true };
+  assert.equal(switchValue({}, 'cloudForcePathStyle', applicable), undefined);
+  assert.equal(switchValue({ cloudSecure: 'on' }, 'cloudSecure', applicable), true);
+  assert.equal(switchValue({}, 'cloudSecure', applicable), false, 'a visible but unchecked switch is saved as off');
+});
+test('a group whose fields are all hidden is hidden together with its title', () => {
+  const f = fixture();
+  f.storageMode.value = 'local';
+  f.sync();
+  assert.deepEqual(f.groups.map(group => group.hidden), [true, true]);
+
+  f.storageMode.value = 'cloud';
+  f.cloudProtocol.value = 'nfs';
+  f.sync();
+  // NFS only needs the server and the export, so the credentials group is empty.
+  assert.deepEqual(f.groups.map(group => group.hidden), [false, true]);
+
+  f.cloudProtocol.value = 'cifs';
+  f.sync();
+  assert.deepEqual(f.groups.map(group => group.hidden), [false, false]);
+});

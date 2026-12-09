@@ -1037,6 +1037,75 @@ export function syncNodeVmPreferenceFields(form) {
   hostCpu.hidden = hostCpu.disabled = !vpKvm.checked;
 }
 
+// cloudField 与 field 的参数相同，只是在字段上标记它适用于哪些云端服务类型，
+// 由 syncNodeBackupFields 按当前选择显示或隐藏。
+const cloudField = (scope, label, input) => `<label class="field" data-cloud="${e(scope)}"><span>${e(label)}</span>${input}</label>`;
+
+// 备份与快照：按「备份位置 + 云端服务类型」只显示相关字段。
+// 不相关的字段会被隐藏、禁用并清空，避免把 S3 的地址残留成其他服务的配置。
+// 凭据输入框默认为空、留空表示不修改；切换到其他服务类型时，已填写但不适用于新类型的凭据会被清空，避免误存。
+const BACKUP_MODE_HINTS = {
+  local: '备份保存在节点本地的 PVE 存储中，不经过网络传输。',
+  local_staging_cloud: '先在节点本地生成备份，再上传到云端。上传需要启用「节点 SSH」一步的 SSH 连接。',
+  cloud: '由 PVE 直接写入已挂载的 PBS / NFS / CIFS 存储，请先在 PVE 中挂载好存储。',
+};
+const BACKUP_PROTOCOL_HINTS = {
+  pbs: '需要节点已挂载 Proxmox Backup Server。',
+  nfs: '需要节点已挂载 NFS。',
+  cifs: '需要节点已挂载 CIFS / SMB。',
+  s3: '兼容 S3 协议的对象存储，例如 AWS S3、MinIO、阿里云 OSS。',
+  webdav: '通过 HTTP 访问的 WebDAV 目录。',
+  sftp: '通过 SSH 上传到远端服务器。',
+  ftp: '通过 FTP 上传到远端服务器；FTPS 请在高级选项中开启。',
+};
+
+// 复选框未勾选时不会出现在表单数据里，与「因不适用而隐藏」无法区分。
+// applicable 由显隐函数给出：开关不适用时返回 undefined，后端因此保留已保存的值。
+const switchValue = (values, name, applicable) => applicable[name] ? values[name] === 'on' : undefined;
+
+export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches, translate = value => value }) {
+  const mode = storageMode.value;
+  const allowed = mode === 'local' ? ['none'] : mode === 'cloud' ? ['pbs', 'nfs', 'cifs'] : ['s3', 'webdav', 'sftp', 'ftp'];
+  [...cloudProtocol.options].forEach(option => { option.disabled = !allowed.includes(option.value); });
+  if (!allowed.includes(cloudProtocol.value)) cloudProtocol.value = allowed[0];
+  const protocol = cloudProtocol.value;
+  const showCloud = mode !== 'local';
+
+  // 字段上标记了适用的服务类型（空格分隔）；只在列表中时才显示。
+  for (const control of Object.values(form.elements)) {
+    const label = control.closest?.('[data-cloud]');
+    if (!label) continue;
+    const show = showCloud && String(label.dataset.cloud || '').split(' ').includes(protocol);
+    label.hidden = !show;
+    control.disabled = !show;
+    if (!show && typeof control.value === 'string') control.value = '';
+  }
+  // 分组内所有字段都隐藏时，连同分组标题一起隐藏，避免留下空标题。
+  for (const group of form.querySelectorAll('fieldset')) {
+    const scoped = [...group.querySelectorAll('[data-cloud]')];
+    if (scoped.length) group.hidden = scoped.every(label => label.hidden);
+  }
+  // 开关与备份位置相关，按当前的服务类型和位置显示。
+  const switches = {
+    cloudForcePathStyle: protocol === 's3',
+    cloudSecure: protocol === 'ftp',
+    cloudInsecure: ['s3', 'webdav', 'sftp'].includes(protocol),
+    keepLocalAfterUpload: mode === 'local_staging_cloud',
+  };
+  onSwitches?.(switches);
+  for (const [name, show] of Object.entries(switches)) {
+    const label = form.elements[name]?.closest('.check');
+    if (!label) continue;
+    label.hidden = !show;
+    form.elements[name].disabled = !show;
+  }
+  // 高级选项里只剩分片大小和压缩时（仅本地备份）也保留，因为这两项对所有位置都适用。
+  if (cloudFields) cloudFields.hidden = !showCloud;
+  if (storageCloud) storageCloud.hidden = !showCloud;
+  // 每句话单独翻译后再拼接；拼接后的整句无法对应任何词条。
+  if (storageHint) storageHint.textContent = [BACKUP_MODE_HINTS[mode], BACKUP_PROTOCOL_HINTS[protocol]].filter(Boolean).map(translate).join(' ');
+}
+
 export function nodeModal(existing, modernPreset) {
   const preset = { ...MODERN_VM_PREFERENCES, ...modernPreset };
   const draft = loadNodeWizardDraft(existing?.id);
@@ -1044,6 +1113,8 @@ export function nodeModal(existing, modernPreset) {
   const ssh = existing?.ssh || {};
   const backup = existing?.backup || {};
   const cloud = backup.cloudConfig || {};
+  // 记录各云端开关是否适用于当前选择，提交时据此决定是否沿用已保存的值。
+  const backupSwitches = {};
   const k = existing?.ikuai || {};
   const cap = existing?.capacity || {};
   const steps = [
@@ -1129,37 +1200,57 @@ export function nodeModal(existing, modernPreset) {
     </section>
 
     <section class="wizard-pane" data-wizard-pane="5" hidden>
-      ${fieldGroup('快照与备份存储', `<div class="modal-grid">
-        ${field('存储模式', select('storageMode', [['local','仅本地'],['cloud','仅云端直写（PBS/NFS/CIFS）'],['local_staging_cloud','本地暂存 + 云端持久']], backup.storageMode || 'local'))}
-        ${field('本地 PVE 存储', input('localStorage', { value: backup.localStorage || 'local', placeholder: 'local' }))}
-        ${field('本地 dump 目录', input('localDumpDir', { value: backup.localDumpDir || '', placeholder: '/var/lib/vz/dump' }))}
-        ${field('云端协议', select('cloudProtocol', [['none','无'],['pbs','PBS'],['nfs','NFS'],['cifs','CIFS'],['s3','S3'],['webdav','WebDAV'],['sftp','SFTP'],['ftp','FTP']], backup.cloudProtocol || 'none'))}
-        ${field('PVE 存储 ID', input('cloudStorageId', { value: backup.cloudStorageId || '', placeholder: 'pbs-backup / nfs-backup' }))}
-        ${field('压缩', select('compression', [['zstd','zstd'],['lzo','lzo'],['gzip','gzip']], backup.compression || 'zstd'))}
+      <div class="modal-grid">
+        ${field('备份位置', select('storageMode', [['local','仅保存在节点本地'],['local_staging_cloud','本地暂存后上传到云端'],['cloud','直接写入 PVE 已挂载的存储']], backup.storageMode || 'local'))}
+        ${field('本地存储', input('localStorage', { value: backup.localStorage || 'local', placeholder: 'local' }))}
+        ${field('本地备份目录', input('localDumpDir', { value: backup.localDumpDir || '', placeholder: '/var/lib/vz/dump' }))}
+      </div>
+      <p class="muted" data-storage-hint></p>
+      <div class="modal-grid" data-storage-cloud>
+        ${field('云端服务类型', select('cloudProtocol', [['none','无'],['pbs','PBS 备份服务器'],['nfs','NFS'],['cifs','CIFS / SMB'],['s3','S3 对象存储'],['webdav','WebDAV'],['sftp','SFTP'],['ftp','FTP']], backup.cloudProtocol || 'none'))}
+        ${cloudField('pbs nfs cifs', 'PVE 存储 ID', input('cloudStorageId', { value: backup.cloudStorageId || '', placeholder: 'pbs-backup / nfs-backup' }))}
+      </div>
+      <div data-cloud-fields>
+        ${fieldGroup('连接与存储位置', `<div class="modal-grid">
+        ${cloudField('s3 webdav', '服务地址', input('cloudEndpoint', { value: cloud.endpoint || '', placeholder: 'https://s3.example.com' }))}
+        ${cloudField('sftp ftp', '主机名', input('cloudHost', { value: cloud.host || '', placeholder: 'sftp.example.com' }))}
+        ${cloudField('pbs nfs cifs', '服务端', input('cloudServer', { value: cloud.server || '' }))}
+        ${cloudField('s3', 'Bucket', input('cloudBucket', { value: cloud.bucket || '' }))}
+        ${cloudField('sftp', '目录', input('cloudBasePath', { value: cloud.basePath || '', placeholder: '/backups' }))}
+        ${cloudField('nfs cifs', '导出 / 共享', input('cloudExport', { value: cloud.export || cloud.share || '' }))}
+        ${cloudField('pbs', 'Datastore', input('cloudDatastore', { value: cloud.datastore || '' }))}
+        ${cloudField('pbs', 'PBS 证书指纹', input('cloudPbsFingerprint', { value: cloud.fingerprint || '', maxlength: 95 }))}
+        </div>`)}
+        ${fieldGroup('访问凭据', `<div class="modal-grid" data-cred-note="留空表示不修改已保存的凭据">
+        ${cloudField('s3', 'Access Key', input('backupAccessKey', { value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
+        ${cloudField('s3', 'Secret Key', input('backupSecretKey', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
+        ${cloudField('pbs cifs webdav sftp ftp', '用户名', input('backupUsername', { value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : 'WebDAV / SFTP / FTP' }))}
+        ${cloudField('pbs cifs webdav sftp ftp', '密码', input('backupPassword', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
+        ${cloudField('sftp', '私钥', area('backupPrivateKey', 'SFTP 私钥；留空不修改', '', false))}
+        ${cloudField('sftp', '私钥口令', input('backupPassphrase', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
+        </div>`)}
+      </div>
+      <details class="wizard-advanced" data-cloud-advanced>
+        <summary>高级选项</summary>
+        <div class="modal-grid">
+        ${cloudField('sftp ftp', '端口', input('cloudPort', { type: 'number', value: cloud.port || 0, min: 0, max: 65535 }))}
+        ${cloudField('s3', '区域', input('cloudRegion', { value: cloud.region || 'us-east-1' }))}
+        ${cloudField('s3', '对象前缀', input('cloudPrefix', { value: cloud.prefix || '', placeholder: 'idc/backups' }))}
         ${field('分片大小 (MB)', input('chunkSizeMB', { type: 'number', value: backup.chunkSizeMB || 16, min: 1, max: 1024 }))}
+        ${field('压缩算法', select('compression', [['zstd','zstd'],['lzo','lzo'],['gzip','gzip']], backup.compression || 'zstd'))}
+        </div>
+        <div class="wizard-checks">
+        <label class="check switch-check"><input type="checkbox" name="cloudForcePathStyle" ${cloud.forcePathStyle !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>S3 使用路径风格</span></label>
+        <label class="check switch-check"><input type="checkbox" name="cloudInsecure" ${cloud.insecure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>跳过 TLS / SSH 证书校验</span></label>
+        <label class="check switch-check"><input type="checkbox" name="cloudSecure" ${cloud.secure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>FTP 使用 FTPS</span></label>
+        <label class="check switch-check"><input type="checkbox" name="keepLocalAfterUpload" ${backup.keepLocalAfterUpload ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>上传后保留本地副本</span></label>
+        </div>
+      </details>
+      <div class="modal-grid">
         ${field('快照上限（0 不限）', input('maxSnapshotsPerInstance', { type: 'number', value: backup.maxSnapshotsPerInstance ?? '', min: 0, max: 1000, placeholder: '跟随全局' }))}
         ${field('备份上限（0 不限）', input('maxBackupsPerInstance', { type: 'number', value: backup.maxBackupsPerInstance ?? '', min: 0, max: 1000, placeholder: '跟随全局' }))}
         ${field('实例销毁后的备份', select('deleteCloudBackupsOnDestroy', [['','跟随全局'],['true','删除'],['false','保留']], backup.deleteCloudBackupsOnDestroy == null ? '' : String(backup.deleteCloudBackupsOnDestroy)))}
-      </div><div class="wizard-checks"><label class="check switch-check"><input type="checkbox" name="keepLocalAfterUpload" ${backup.keepLocalAfterUpload ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>上传成功后保留本地暂存</span></label></div>`)}
-      <div data-cloud-config-wrap>${fieldGroup('云端连接参数与凭据', `<div class="modal-grid">
-        ${field('S3 / WebDAV Endpoint', input('cloudEndpoint', { value: cloud.endpoint || '', placeholder: 'https://s3.example.com' }))}
-        ${field('云端主机', input('cloudHost', { value: cloud.host || '', placeholder: 'sftp.example.com' }))}
-        ${field('云端端口', input('cloudPort', { type: 'number', value: cloud.port || 0, min: 0, max: 65535 }))}
-        ${field('S3 Bucket', input('cloudBucket', { value: cloud.bucket || '' }))}
-        ${field('S3 区域', input('cloudRegion', { value: cloud.region || 'us-east-1' }))}
-        ${field('对象前缀', input('cloudPrefix', { value: cloud.prefix || '', placeholder: 'idc/backups' }))}
-        ${field('远端基础路径', input('cloudBasePath', { value: cloud.basePath || '', placeholder: '/backups' }))}
-        ${field('PBS/NFS/CIFS 服务端', input('cloudServer', { value: cloud.server || '' }))}
-        ${field('NFS 导出 / CIFS 共享', input('cloudExport', { value: cloud.export || cloud.share || '' }))}
-        ${field('PBS Datastore', input('cloudDatastore', { value: cloud.datastore || '' }))}
-        ${field('PBS TLS 指纹（自签名证书）', input('cloudPbsFingerprint', { value: cloud.fingerprint || '', maxlength: 95 }))}
-        ${field('S3 Access Key', input('backupAccessKey', { value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
-        ${field('S3 Secret Key', input('backupSecretKey', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
-        ${field('云端用户名', input('backupUsername', { value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : 'WebDAV / SFTP / FTP' }))}
-        ${field('云端密码', input('backupPassword', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
-        ${field('SFTP 私钥', area('backupPrivateKey', 'SFTP 私钥；留空不修改', '', false))}
-        ${field('私钥口令', input('backupPassphrase', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
-      </div><div class="wizard-checks"><label class="check switch-check"><input type="checkbox" name="cloudForcePathStyle" ${cloud.forcePathStyle !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>S3 使用 Path Style</span></label><label class="check switch-check"><input type="checkbox" name="cloudInsecure" ${cloud.insecure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>跳过 TLS/SSH 校验</span></label><label class="check switch-check"><input type="checkbox" name="cloudSecure" ${cloud.secure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>FTP 使用 FTPS</span></label></div>`)}</div>
+      </div>
     </section>
 
     <section class="wizard-pane" data-wizard-pane="4" hidden>
@@ -1219,7 +1310,15 @@ export function nodeModal(existing, modernPreset) {
         maxBackupsPerInstance: values.maxBackupsPerInstance === '' ? null : Number(values.maxBackupsPerInstance),
         keepLocalAfterUpload: values.keepLocalAfterUpload === 'on',
         deleteCloudBackupsOnDestroy: optionalBoolean(values.deleteCloudBackupsOnDestroy),
-        cloudConfig: { endpoint: values.cloudEndpoint, host: values.cloudHost, port: Number(values.cloudPort || 0), bucket: values.cloudBucket, region: values.cloudRegion, prefix: values.cloudPrefix, basePath: values.cloudBasePath, server: values.cloudServer, export: values.cloudExport, share: values.cloudProtocol === 'cifs' ? values.cloudExport : '', datastore: values.cloudDatastore, fingerprint: values.cloudPbsFingerprint, forcePathStyle: values.cloudForcePathStyle === 'on', secure: values.cloudSecure === 'on', insecure: values.cloudInsecure === 'on' }
+        // 隐藏的云端字段会提交空值，以清除已保存但不适用于当前服务类型的配置。
+        // 开关在隐藏时不提交（undefined），保留用户原先的设置。
+        cloudConfig: {
+          endpoint: values.cloudEndpoint ?? '', host: values.cloudHost ?? '', port: Number(values.cloudPort || 0),
+          bucket: values.cloudBucket ?? '', region: values.cloudRegion ?? '', prefix: values.cloudPrefix ?? '', basePath: values.cloudBasePath ?? '',
+          server: values.cloudServer ?? '', export: values.cloudExport ?? '',
+          share: values.cloudProtocol === 'cifs' ? (values.cloudExport ?? '') : '', datastore: values.cloudDatastore ?? '', fingerprint: values.cloudPbsFingerprint ?? '',
+          forcePathStyle: switchValue(values, "cloudForcePathStyle", backupSwitches), secure: switchValue(values, "cloudSecure", backupSwitches), insecure: switchValue(values, "cloudInsecure", backupSwitches)
+        }
       },
       ikuai: {
         mode: values.ikuaiMode,
@@ -1287,7 +1386,7 @@ export function nodeModal(existing, modernPreset) {
     '第 2 步：虚拟机偏好',
     '第 3 步：配置该节点对应的爱快（iKuai）路由器地址、公网入口与 NAT 端口池（可先选模拟模式）。',
     '第 4 步：按需开启节点 SSH，用于物理网卡实时采样、模板和救援镜像传输、在线升级与断点续传。',
-    '第 5 步：配置节点本地/云端快照备份模式、限额与云端存储协议；仅本地备份可跳过云端参数。',
+    '第 5 步：选择备份位置和云端服务类型，只需填写与所选服务相关的参数；不常用的选项在「高级选项」里。',
     '第 6 步：设置物理机总容量基数与超开比；保存后可在列表点击「连通性测试」验证。',
   ];
   const hintBox = form.querySelector('[data-wizard-hint]');
@@ -1359,8 +1458,6 @@ export function nodeModal(existing, modernPreset) {
 
   const storageMode = dialog.querySelector('[name="storageMode"]');
   const cloudProtocol = dialog.querySelector('[name="cloudProtocol"]');
-  const cloudWrap = dialog.querySelector('[data-cloud-config-wrap]');
-  const pbsFingerprint = form.elements.cloudPbsFingerprint;
   const sshEnabled = dialog.querySelector('[name="sshEnabled"]');
   const sshFields = dialog.querySelector('[data-ssh-fields]');
   const syncConditional = () => {
@@ -1369,14 +1466,11 @@ export function nodeModal(existing, modernPreset) {
     form.querySelector('[data-node-disk-io]').hidden = !managesDisks;
     syncDiskIoFields(form, managesDisks);
     syncDiskIoFields(form, managesDisks, 'dedicatedDiskIo');
+    const storageHint = dialog.querySelector('[data-storage-hint]');
+    const storageCloud = dialog.querySelector('[data-storage-cloud]');
+    const cloudFields = dialog.querySelector('[data-cloud-fields]');
     if (storageMode && cloudProtocol) {
-      const mode = storageMode.value;
-      const allowed = mode === 'local' ? ['none'] : mode === 'cloud' ? ['pbs', 'nfs', 'cifs'] : ['s3', 'webdav', 'sftp', 'ftp'];
-      [...cloudProtocol.options].forEach(option => { option.disabled = !allowed.includes(option.value); });
-      if (!allowed.includes(cloudProtocol.value)) cloudProtocol.value = allowed[0];
-      if (cloudWrap) cloudWrap.hidden = mode === 'local' || cloudProtocol.value === 'none';
-      pbsFingerprint.disabled = cloudProtocol.value !== 'pbs';
-      pbsFingerprint.closest('.field').hidden = pbsFingerprint.disabled;
+      syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches: value => Object.assign(backupSwitches, value), translate: t });
     }
     if (sshEnabled && sshFields) sshFields.hidden = !sshEnabled.checked;
   };
