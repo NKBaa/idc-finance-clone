@@ -22,7 +22,7 @@ test('session state is only changed through setSession and clearSession', async 
 });
 
 test('app.js no longer assigns the session binding and no page owns session state', async () => {
-  const app = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  const app = (await import('./page-source.mjs')).pageSource;
   const context = await readFile(new URL('../public/context.js', import.meta.url), 'utf8');
   assert.match(app, /import \{[^}]*\bsession\b[^}]*\} from '\.\/context\.js';/);
   assert.doesNotMatch(app, /(^|[^\w.])session = /m, 'session must only be replaced via setSession/clearSession in context.js');

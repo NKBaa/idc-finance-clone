@@ -95,8 +95,12 @@ test('backend messages with variables are translated, including nested labels', 
 });
 
 test('the console exposes a language toggle and translates messages shown to the user', async () => {
-  const [app, server] = await Promise.all([readFile(new URL('../public/app.js', import.meta.url), 'utf8'), readFile(new URL('../server.mjs', import.meta.url), 'utf8')]);
-  assert.match(app, /import \{ language, setLanguage, t \} from '\.\/i18n\.js';/);
+  // 页面拆在 public/app-*.js 里，这里用拼接后的连续源码。
+  const [app, server] = await Promise.all([import('./page-source.mjs').then(m => m.pageSource), readFile(new URL('../server.mjs', import.meta.url), 'utf8')]);
+  // 页面模块各自从 i18n.js 引入所需的语言函数；不限定导入顺序与集合。
+  assert.match(app, /import \{[^}]*\blanguage\b[^}]*\} from '\.\/i18n\.js';/);
+  assert.match(app, /import \{[^}]*\bsetLanguage\b[^}]*\} from '\.\/i18n\.js';/);
+  assert.match(app, /import \{[^}]*\bt\b[^}]*\} from '\.\/i18n\.js';/);
   assert.match(app, /data-lang-toggle/);
   assert.match(app, /status\.textContent = t\(message\)/);
   assert.match(app, /const next = language\(\) === 'en' \? 'zh' : 'en';\s*await setLanguage\(next\);/, 'the language button toggles the interface language');

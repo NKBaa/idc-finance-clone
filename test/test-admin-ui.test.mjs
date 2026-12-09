@@ -278,7 +278,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
     modal(_title, fields, _label, handler) { markup = fields; submit = handler; },
     dialog: { classList: { add() {} }, querySelector: () => null, close() {} },
     e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
-    select: () => '', input: () => '', info: () => '', flash() {}, render() {}, periods: [],
+    select: () => '', input: () => '', info: () => '', flash() {}, rerender() {}, goTo() {}, periods: [],
   });
   assert.match(markup, /<input type="checkbox" name="applyPveBandwidth">/);
   const values = { claimType: 'instance', userId: '1', productId: '2', months: '1', cpu: '1', memory: '1', disk: '10',

@@ -16,7 +16,26 @@
 
 ## UI 约定
 
-新功能必须复用 `public/app.js` 的 `tile`、`info`、`field`、`select`、`area`、`modal`、`data-table`、`statusBadge`、`alertBox` 和 `empty`，不引入第三方 UI 框架。
+新功能必须复用 `public/app-core.js` 的 `tile`、`info`、`field`、`select`、`area`、`modal`、`data-table`、`statusBadge`、`alertBox` 和 `empty`，不引入第三方 UI 框架。
+
+### 前端文件组织
+
+前端入口 `public/app.js` 只负责加载路由，页面按领域拆在以下文件里，新页面放进对应文件：
+
+| 文件 | 内容 |
+| --- | --- |
+| `app-core.js` | 渲染基础设施：`api`、`flash`、`view`、`shell`、`sidebar`、`modal`、`list`、`attachTable`、`setupForm`、`runAction`、通知 |
+| `app-home.js` | 首页、钱包与账户相关弹窗、实例列表入口 |
+| `app-customer.js` | 客户端页面：订购、订单、实例详情、工单、账户、安全组、IP 更换与转移 |
+| `app-admin.js` | 管理后台页面与各类管理弹窗 |
+| `app-router.js` | 路由表、`render`、`navigate` 与启动 |
+
+约束：
+
+- 共享状态（会话、品牌、语言）放在 `public/context.js`，修改会话只能用 `setSession` / `clearSession`。
+- 页面模块之间不要互相 import `render` / `navigate`：用 `context.js` 的 `rerender()` / `goTo()`，路由器启动时会注册真正的实现。
+- ES 模块的导入绑定是只读的。需要跨模块修改的状态（如 `loginStep`、`routeVersion`）用对象包装，通过 `.current` / `.value` 修改。
+- `test/app-source.mjs` 会按 `app-core` → `app-home` → `app-customer` → `app-admin` → `app-router` 的顺序把这些文件拼回一份连续源码，很多用例按源码标记（如 `const record =`）切片。**不要改变文件顺序或把函数挪到别的文件**，否则切片会取到错位内容而静默失效。
 
 ## 节点隔离
 

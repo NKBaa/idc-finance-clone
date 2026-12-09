@@ -19,3 +19,11 @@ export function clearSession() {
 }
 // 接口请求需要带上会话里的 CSRF 令牌。
 export const csrfToken = () => session.csrf;
+
+// 页面模块不直接依赖路由器：render / navigate 定义在 app-router.js，而它又需要调用所有页面，
+// 直接 import 会形成循环。路由器启动时把真正的实现注册到这里，页面只调用下面的函数。
+let renderer = () => {};
+let navigator = () => {};
+export const registerRouter = ({ render, navigate }) => { renderer = render; navigator = navigate; };
+export const rerender = (...args) => renderer(...args);
+export const goTo = (...args) => navigator(...args);

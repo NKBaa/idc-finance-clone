@@ -1,0 +1,2190 @@
+import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instancesLink, list, localAction, loginStep, modal, orderBadge, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, shell, snapshotSection, snapshotTable, status, theme, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
+import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
+import { withdrawModal } from './app-home.js';
+import { render } from './app-router.js';
+import { imageGroup, matchOsIcon, osFamily, osIconImage, osName, osSelectHtml, resourceFields } from './catalog.js';
+import { adminNav, periods } from './admin-nav.js';
+import { t } from './i18n.js';
+import { ipImportModalWithPool } from './app-admin.js';
+export async function ordersPage() {
+  let orders = await api('/orders');
+  const orderRow = row => record(row, [date(row.createdAt), aId(`/orders/order?id=${row.id}`, row.id), e(row.type),
+    e(row.product.name), e(row.payment), deliveryProgressHtml(row) || orderBadge(row), formatMoney(row.total), ''], {
+    choice: ({ '新订单': 'new', '续费订单': 'renew', '充值订单': 'recharge' }[row.type] || 'manual'),
+    search: `${row.id} ${row.product.name} ${row.type}`,
+  });
+  const isTracking = row => deliveryIsActive(row) || deliveryAwaitsScheduling(row);
+  return list({
+    title: '订单', tableClass: 'orders-table', patchCells: true,
+    orderBy: { 0: row => Date.parse(row.createdAt), 1: row => row.id, 6: row => row.total },
+    columns: ['下单时间','ID','类型','商品','支付方式','状态','总价',''],
+    choices: [['all','全部'],['new','新订单'],['renew','续费订单'],['upgrade','升降级订单'],['manual','人工订单'],['recharge','充值订单']],
+    defaultChoice: 'all', rows: orders.map(orderRow), placeholder: '输入关键字',
+    filters: [filters('status', '选择状态', [['unpaid','待支付'],['pending','待处理'],['provisioning','开通中'],['fulfilled','已开通'],['cancelled','已取消'],['refunded','已退款'],['awaiting_payment','待支付'],['credited','已到账']])],
+    emptyMarkup: '暂无数据',
+    afterMount(root, replaceRows) {
+      if (!orders.some(isTracking)) return;
+      const refresh = createPollingRefresh(root, async () => {
+        const latest = await api('/orders?deliveryKind=all');
+        if (!root.isConnected) return false;
+        const byId = new Map(latest.map(row => [row.id, row]));
+        // A delivered or cancelled order drops out of the progress feed.
+        orders = orders.some(row => isTracking(row) && !byId.has(row.id))
+          ? await api('/orders') : orders.map(row => byId.get(row.id) ?? row);
+        if (!root.isConnected) return false;
+        replaceRows(orders.map(orderRow));
+        return orders.some(isTracking);
+      }, () => orders.some(deliveryIsActive) ? 3500 : 15000, true);
+      void refresh().catch(() => {});
+    },
+  });
+}
+export const rechargeChannel = value => ({ alipay: '支付宝', wxpay: '微信支付', qqpay: 'QQ 钱包' }[value] ?? value);
+export const rechargeOrderPath = id => `/orders/order?id=${id}`;
+export const rechargeCheckoutButton = row => btn('继续支付', 'secondary', `data-recharge-checkout="${row.id}"`);
+
+export function openEpay(result) {
+  if (!result.checkoutUrl) return goTo(rechargeOrderPath(result.order.id));
+  const url = new URL(result.checkoutUrl);
+  if (url.protocol !== 'https:') throw new Error('支付网关地址无效');
+  location.assign(url.href);
+}
+
+export function rechargeModal(options) {
+  let attempt;
+  const presets = Array.isArray(options.presetAmounts) ? options.presetAmounts : [];
+  const discounts = Array.isArray(options.amountDiscounts) ? options.amountDiscounts : [];
+  const presetsHtml = presets.length
+    ? `<div class="field"><span>快捷充值金额</span><div class="option-row">${presets.map(amt => btn(`￥${amt}`, 'option', `data-preset-amount="${amt}"`)).join('')}</div></div>`
+    : '';
+  const discountsHint = discounts.length
+    ? `<p class="muted" style="margin:4px 0 8px">阶梯优惠：${discounts.map(d => `满 ￥${d.minAmountYuan} 享 ${(d.discountPercent / 10).toFixed(1).replace(/\.0$/, '')} 折`).join(' · ')}</p>`
+    : '';
+  modal('在线充值', presetsHtml + field('金额（人民币元）', input('amount', {
+    type: 'number', required: true, min: options.minAmount / 100, max: options.maxAmount / 100, step: 0.01, placeholder: '例如 10.00'
+  })) + discountsHint + '<p class="muted" data-recharge-discount-preview></p>' + field('支付渠道', select('channel', options.channels.map(({ id, label }) => [id, label]), options.channels[0].id)),
+  '前往支付', async values => {
+    const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(values.amount);
+    if (!match) throw new Error('请输入最多两位小数的充值金额');
+    const amount = Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
+    const { channel } = values;
+    if (!attempt || attempt.amount !== amount || attempt.channel !== channel) attempt = { amount, channel, requestId: requestId() };
+    await openEpay(await api('/wallet/recharges', 'POST', attempt));
+  }, { draft: false });
+
+  const amtInput = dialog.querySelector?.('[name="amount"]');
+  const previewEl = dialog.querySelector?.('[data-recharge-discount-preview]');
+  const updatePreview = () => {
+    const val = Number(amtInput?.value || 0);
+    (dialog.querySelectorAll ? dialog.querySelectorAll('[data-preset-amount]') : []).forEach(b => b.classList.toggle('selected', Number(b.dataset.presetAmount) === val));
+    if (!previewEl || !discounts.length || !Number.isFinite(val) || val <= 0) { if (previewEl) previewEl.textContent = ''; return; }
+    let matched = null;
+    for (const d of discounts) if (val >= d.minAmountYuan) matched = d;
+    if (matched && matched.discountPercent < 100) {
+      const pay = (val * matched.discountPercent / 100).toFixed(2);
+      previewEl.textContent = `实付金额：￥${pay}（已享 ${(matched.discountPercent / 10).toFixed(1).replace(/\.0$/, '')} 折，到账 ￥${val.toFixed(2)}）`;
+    } else {
+      previewEl.textContent = '';
+    }
+  };
+  amtInput?.addEventListener('input', updatePreview);
+  (dialog.querySelectorAll ? dialog.querySelectorAll('[data-preset-amount]') : []).forEach(b => b.addEventListener('click', () => {
+    if (amtInput) { amtInput.value = b.dataset.presetAmount; updatePreview(); }
+  }));
+}
+export function rechargeResult(row) {
+  const paid = row.status === 'credited';
+  const message = paid ? `充值 ${formatMoney(row.amount)} 已到账。` : '充值单等待易支付确认。如果已付款，请稍后刷新到账状态。';
+  return tile(`充值订单 #${row.id}`, alertBox(message) + `<div class="action-row">${link(rechargeOrderPath(row.id), '查看订单', 'secondary')}${paid ? '' : btn('刷新状态', 'secondary', 'data-recharge-refresh')}</div>`);
+}
+
+export async function walletPage() {
+  const params = new URLSearchParams(location.search);
+  const rechargeId = params.get('recharge');
+  const tab = ['balance','recharges','withdrawals'].includes(params.get('tab')) ? params.get('tab') : 'bill';
+  const [data, options, recharges, result] = await Promise.all([
+    api('/wallet'), api('/wallet/recharge-options'), tab === 'recharges' ? api('/wallet/recharges') : [],
+    rechargeId ? api(`/wallet/recharges/${encodeURIComponent(rechargeId)}`).catch(error => {
+      if (error.status === 404 || error.status === 400) return false;
+      throw error;
+    }) : null
+  ]);
+  const summary = `<div class="wallet-hero"><div><span class="muted">可用余额</span><strong>${formatMoney(data.balance)}</strong></div><div class="wallet-hero-actions">${btn('提现', 'secondary', 'data-wallet-withdraw')}${btn('充值', 'primary', 'data-wallet-topup', 'plus')}</div></div>`;
+  const resultMarkup = result ? rechargeResult(result) : result === false ? alertBox('未找到该充值单，请从充值记录查看本人订单。') : '';
+  const nav = tabs([['bill','账单','/wallet'],['balance','余额变动','/wallet?tab=balance'],['recharges','充值记录','/wallet?tab=recharges'],['withdrawals','提现记录','/wallet?tab=withdrawals']], tab);
+  return view('钱包', `${summary}${resultMarkup}${nav}<div id="wallet-list"></div>`, () => {
+    const root = document.querySelector('#wallet-list');
+    if (tab === 'withdrawals') attachTable(root, { columns: ['申请时间','ID','金额','收款信息','状态'], rows: data.withdrawals.map(row => record(row, [date(row.createdAt), `#${row.id}`, formatMoney(row.amount), e(row.destination), statusBadge(row.status)])), emptyMarkup: empty('暂无提现记录') });
+    else if (tab === 'recharges') attachTable(root, {
+      columns: ['创建时间','订单 ID','金额','渠道','状态','到账时间'],
+      rows: recharges.map(row => record(row, [date(row.createdAt), aId(rechargeOrderPath(row.id), row.id), formatMoney(row.amount), e(rechargeChannel(row.channel)), statusBadge(row.status), date(row.paidAt)])),
+      emptyMarkup: empty('暂无充值记录')
+    });
+    else {
+      const balanceTab = tab === 'balance';
+      const amountCell = row => `<strong class="${row.amount < 0 ? 'negative' : 'positive'}">${row.amount < 0 ? '-' : '+'}${formatMoney(Math.abs(row.amount))}</strong>`;
+      attachTable(root, {
+        columns: balanceTab ? ['变动时间','ID','类型','说明','金额','余额'] : ['交易时间','交易 ID','订单 ID','类型','支付方式','交易流水号','金额'],
+        choices: balanceTab ? [] : [['all','全部'],['新订单','新订单'],['续费订单','续费订单'],['升降级订单','升降级订单'],['充值','充值订单']],
+        defaultChoice: 'all',
+        rows: data.transactions.map(row => record(row, balanceTab
+          ? [date(row.createdAt),`#${row.id}`,e(row.type),e(row.note),amountCell(row),formatMoney(row.balance)]
+          : [date(row.createdAt),`#${row.id}`,row.orderId ? aId(rechargeOrderPath(row.orderId), row.orderId) : '—',e(row.type),e(row.payment ?? '钱包'),e(row.tradeNo ?? `TX-${row.id}`),amountCell(row)],
+        { choice: ['在线充值','人工充值'].includes(row.type) ? '充值' : row.type })),
+        emptyMarkup: empty(balanceTab ? '暂无余额变动' : '暂无账单')
+      });
+    }
+    document.querySelector('[data-wallet-withdraw]')?.addEventListener('click', withdrawModal);
+    document.querySelector('[data-wallet-topup]')?.addEventListener('click', () => {
+      if (!options.enabled) { flash('在线充值暂未开放，请联系平台运营办理人工充值。'); return; }
+      const bcfg = options.presetAmounts ? options : (brand().billingConfig || null);
+      const merged = bcfg ? { ...bcfg, ...options, channels: (bcfg.channels?.length ? bcfg.channels : options.channels), presetAmounts: bcfg.presetAmounts || options.presetAmounts, amountDiscounts: bcfg.amountDiscounts || options.amountDiscounts, minAmount: Math.max(options.minAmount, bcfg.minAmount || 0), maxAmount: Math.min(options.maxAmount, bcfg.maxAmount || options.maxAmount) } : options;
+      rechargeModal(merged);
+    });
+  });
+}
+export async function logbookPage() {
+  const rows = await api('/logbook');
+  return list({ title: '日志', columns: ['创建时间','ID','描述','IP 地址'], rows: rows.map(row => record(row, [date(row.createdAt), `#${row.id}`, e(row.description), e(row.ip || '本地会话')])), placeholder: '输入关键字', emptyMarkup: empty('暂无日志') });
+}
+export const ipChangeStates = { pending:'待处理', approved:'已更换', rejected:'已拒绝', cancelled:'已取消' };
+export const ipChangeBadge = row => statusBadge(row.status, ipChangeStates[row.status] ?? row.status);
+export async function ipChangesPage() {
+  const [changes, instances] = await Promise.all([api('/ip-changes'), api('/instances?kind=cloud')]);
+  const rows = changes.map(row => record(row, [date(row.createdAt), e(row.requestNumber || `IP${String(row.id).padStart(6,'0')}`), e(row.instanceName || `#${row.instanceId}`), row.orderAccessible ? aId(`/orders/order?id=${row.orderId}`, row.orderId) : '—', ipChangeBadge(row), e(row.refundProgress || '—'), formatMoney(row.amount || 0)], { status: row.status, search: `${row.requestNumber} ${row.instanceName} ${row.orderId} ${row.status}` }));
+  return list({
+    title: '我的更换记录', tableClass: 'ip-changes-table', pageSize: 15,
+    action: btn('申请更换 IP', instances.length ? 'primary' : 'secondary', 'data-new-ip-change', 'plus'),
+    columns: ['申请时间','申请编号','云服务器','付款订单','申请状态','退款进度','金额'], rows,
+    filters: [filters('status','申请状态',Object.entries(ipChangeStates), '')],
+    emptyMarkup: empty('暂无数据'),
+    afterMount: () => document.querySelector('[data-new-ip-change]')?.addEventListener('click', () => {
+      if (!instances.length) { flash('暂无可申请实例，请先订购云服务器', true); return; }
+      modal('申请更换 IP', field('云服务器', select('instanceId', instances.map(item => [item.id, `${item.name} #${item.id}${item.ip ? ` · ${item.ip}` : ''}`]), instances[0].id)) + input('requestId', { type: 'hidden', value: requestId(), minlength: 12, required: true }), '提交申请', async values => {
+        await api('/ip-changes', 'POST', { instanceId: Number(values.instanceId), requestId: values.requestId });
+        dialog.close(); flash('IP 更换申请已提交'); await rerender();
+      });
+    })
+  });
+}
+export async function noticesPage() {
+  const notices = await api('/notices');
+  const active = new URLSearchParams(location.search).get('category') || 'security';
+  const rows = notices.filter(row => row.category === active);
+  return view('公告', `${pageHead('公告')}${tabs([['security','安全公告','/notices?category=security'],['service','服务公告','/notices?category=service']], active)}<div class="notice-feed">${rows.length ? rows.map(row => feedLink(`/notices/notice?id=${row.id}`, row.title, date(row.createdAt))).join('') : empty('暂无公告')}</div>`);
+}
+export async function transferPage() {
+  const [data,instances] = await Promise.all([api('/transfers'),api('/instances')]);
+  const active = new URLSearchParams(location.search).get('tab') || 'available';
+  const available = active === 'available';
+  const incoming = row => row.recipientId === session.user.id && row.status === 'pending';
+  const rows = available ? instances.map(row => record(row, [`#${row.id}`,e(row.name),e(row.ip || '待分配'),formatMoney(row.monthlyPrice),date(row.expiresAt),'—',btn('转移','text-btn',`data-start-transfer="${row.id}" data-transfer-name="${e(row.name)}"`)])) : data.transfers.filter(row=>active !== 'incoming' || incoming(row)).map(row=>record(row,[`#${row.instanceId}`,e(row.name),statusBadge(row.status),date(row.createdAt),incoming(row) ? btn('接收','text-btn',`data-transfer-id="${row.id}" data-decision="accept"`) + btn('拒绝','text-btn',`data-transfer-id="${row.id}" data-decision="reject"`) : row.status === 'pending' ? btn('取消','text-btn',`data-transfer-id="${row.id}" data-decision="cancel"`) : '—']));
+  const codeBanner = `<div class="transfer-code-bar"><div class="transfer-code-left">${icon('info')}<span class="muted">您的转移码</span><code class="transfer-code-pill">${e(data.code)}</code></div><div class="transfer-code-actions">${btn('复制转移码', 'secondary', 'data-copy-code', 'copy')}</div></div>`;
+  return view('实例转移', `${pageHead('实例转移')}${tabs([['available','可转移实例','/transfer'],['incoming','待接收实例','/transfer?tab=incoming'],['history','转移记录','/transfer?tab=history']], active)}${codeBanner}<div id="transfer-list"></div>`, () => {
+    attachTable(document.querySelector('#transfer-list'), { columns: available ? ['ID','实例名称','IP地址','续费价格','到期时间','转移手续费','操作'] : ['ID','实例名称','状态','提交时间','操作'], rows, emptyMarkup:empty(available?'暂无可转移实例':'暂无转移记录') });
+    document.querySelector('[data-copy-code]').addEventListener('click', async () => {await copyTextSafe(data.code, '转移码已复制');});
+  });
+}
+export function usernameField(value, optional = false) {
+  return field(optional ? '用户名（选填）' : '用户名', input('username', {
+    value, minlength: 3, maxlength: 32,
+    placeholder: optional ? '3–32 位字母、数字或 . _ -' : '3–32 个字母、数字、点、下划线或连字符',
+    autocomplete: 'username',
+  }));
+}
+export async function loadTurnstileScript() {
+  if (window.turnstile) return true;
+  return new Promise((resolve) => {
+    const existing = document.querySelector('script[data-cf-turnstile]');
+    if (existing) { existing.addEventListener('load', () => resolve(true), { once: true }); existing.addEventListener('error', () => resolve(false), { once: true }); return; }
+    const s = document.createElement('script');
+    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    s.async = true;
+    s.defer = true;
+    s.dataset.cfTurnstile = '1';
+    s.onload = () => resolve(true);
+    s.onerror = () => resolve(false);
+    document.head.appendChild(s);
+  });
+}
+
+export async function oauthCallbackPage(provider, params) {
+  const errDesc = params.get('error_description') || params.get('error');
+  if (errDesc) {
+    return view('登录失败', `<div class="auth-card"><h1>第三方登录取消或失败</h1><p class="muted" style="margin:12px 0">${e(errDesc)}</p>${link('/login', '返回登录', 'primary')}</div>`, null, 'auth');
+  }
+  const payload = Object.fromEntries(params.entries());
+  try {
+    const result = await api(`/oauth/${encodeURIComponent(provider)}/callback`, 'POST', payload);
+    if (result.requiresTotp) {
+      loginStep.current = { totp: result };
+      history.replaceState({}, '', '/login');
+      return authPage(false);
+    }
+    setSession(result);
+    const destination = sessionStorage.getItem('idc-return');
+    sessionStorage.removeItem('idc-return');
+    const target = destination?.startsWith('/') && !destination.startsWith('//') ? destination : (isAdmin(session.user) ? '/admin' : '/');
+    history.replaceState({}, '', target);
+    setTimeout(() => rerender(), 0);
+    return view('登录成功', '<div class="auth-card"><p class="muted">正在跳转控制台…</p></div>', null, 'auth');
+  } catch (err) {
+    return view('登录失败', `<div class="auth-card"><h1>OAuth 登录失败</h1><p class="form-error" style="margin:12px 0">${e(err.message)}</p>${link('/login', '返回登录', 'primary')}</div>`, null, 'auth');
+  }
+}
+
+export function readInjectedAuthOptions() {
+  try {
+    const raw = document.querySelector('meta[name="idc-auth-options"]')?.getAttribute?.('content');
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+export function authPage(register = false) {
+  const authOpts = session.authOptions || readInjectedAuthOptions() || {
+    passwordLoginEnabled: true, registrationEnabled: true, passwordRegistrationEnabled: true,
+    turnstileEnabled: false, turnstileSiteKey: '', oauthProviders: [],
+  };
+  const { challenge, totp, account: previousAccount, message } = (register ? {} : loginStep.current);
+  const step = challenge || totp;
+  const title = register ? '创建账户' : totp ? '两步验证' : challenge ? '验证登录' : '欢迎回来';
+  const account = field(register ? '邮箱' : '用户名或邮箱', input(register ? 'email' : 'account', {
+    type: register ? 'email' : 'text', required: true, maxlength: 254, value: previousAccount,
+    placeholder: register ? '请输入邮箱' : '请输入用户名或邮箱', autocomplete: register ? 'email' : 'username'
+  }));
+  const pass = field('密码', input('password', {
+    type: 'password', required: true, minlength: register ? 12 : undefined, maxlength: 128,
+    placeholder: register ? '至少 12 个字符' : '请输入密码', autocomplete: register ? 'new-password' : 'current-password'
+  }));
+  const codeField = challenge ? `<p class="muted">验证码已发送至 ${e(challenge.maskedEmail)}，10 分钟内有效。</p>${field('六位验证码', input('code', {
+    inputmode: 'numeric', pattern: '[0-9]{6}', minlength: 6, maxlength: 6, autocomplete: 'one-time-code', required: true
+  }))}` : '';
+  const totpField = totp ? `<p class="muted">请输入身份验证器中的 6 位动态验证码，5 分钟内有效。</p>${field('动态验证码', input('code', {
+    inputmode: 'numeric', pattern: '[0-9]{6}', minlength: 6, maxlength: 6, autocomplete: 'one-time-code', required: true
+  }))}` : '';
+  const regDisabled = register && (!authOpts.registrationEnabled || !authOpts.passwordRegistrationEnabled);
+  const credentials = (register ? field('姓名', input('name', {
+    required: true, maxlength: 60, placeholder: '输入您的姓名', autocomplete: 'name',
+  })) + usernameField(undefined, true) : '') + account + pass;
+  const turnstileBox = !step && !regDisabled && authOpts.turnstileEnabled && authOpts.turnstileSiteKey
+    ? `<div id="turnstile-widget" class="turnstile-box"></div>` : '';
+  const oauthList = authOpts.oauthProviders || [];
+  const oauthSection = !step && oauthList.length
+    ? `<div class="oauth-login-divider"><span>或使用第三方账号继续</span></div>
+       <div class="oauth-login-buttons">${oauthList.map(p => btn(p.name, 'secondary', `data-oauth-login="${e(p.id)}"`)).join('')}</div>`
+    : '';
+  const canSubmit = !regDisabled;
+  const switchLink = !step && !register && authOpts.registrationEnabled && authOpts.passwordRegistrationEnabled
+    ? link('/register', '没有账户？立即注册') : '';
+
+  const authFormHtml = `<form id="auth-form" class="auth-card" method="post">
+    <div class="auth-title"><h1>${title}</h1>${switchLink}</div>
+    ${regDisabled ? alertBox('当前平台暂未开放密码注册，请返回登录或联系管理员。') : (step ? (totp ? totpField : codeField) : credentials)}
+    ${turnstileBox}
+    ${step ? `<div class="form-actions"><button class="btn primary" type="submit">确认登录</button>${btn('返回账号登录', 'secondary', 'data-login-back')}</div>` : (canSubmit ? `<button class="btn primary" type="submit">${register ? title : '登录'}</button>` : '')}
+    <p class="form-error auth-form-error" role="alert">${e(message)}</p>
+    ${oauthSection}
+    ${register ? `<p class="auth-switch">已有账户？${link('/login', '登录')}</p>` : ''}
+  </form>`;
+  const authBody = `<div class="z-auth-split${register ? ' z-auth-split--register' : ''}">
+    <div class="z-auth-shell">
+      <div class="z-auth-visual">
+        <div><span class="badge" style="background:rgba(255,255,255,.16);color:#fff">${e(brandName())}</span><h2 style="margin-top:20px">云基础设施控制台</h2>
+          ${register ? '' : '<p>高性能云服务器、弹性网络、自动快照与云端容灾备份，一站式全链路交付。</p>'}
+        </div>
+        ${register ? '' : '<div class="z-kv-list"><div class="z-kv"><span style="color:#bfdbfe">高可用基础设施</span><strong>99.95% SLA</strong></div><div class="z-kv"><span style="color:#bfdbfe">交付模式</span><strong>PVE 原生直连</strong></div></div>'}
+      </div>
+      <div class="z-auth-form-pane">${authFormHtml}</div>
+    </div>
+  </div>`;
+  return view(register ? '注册' : '登录', authBody, async () => {
+    let turnstileToken = '';
+    if (turnstileBox) {
+      const ok = await loadTurnstileScript();
+      const widget = document.querySelector('#turnstile-widget');
+      if (ok && window.turnstile && widget) {
+        window.turnstile.rerender(widget, {
+          sitekey: authOpts.turnstileSiteKey,
+          theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+          ...(register && widget.clientWidth < 300 ? { size: 'compact' } : {}),
+          callback: (token) => { turnstileToken = token; },
+          'expired-callback': () => { turnstileToken = ''; },
+        });
+      }
+    }
+    (document.querySelectorAll ? document.querySelectorAll('[data-oauth-login]') : []).forEach(button => button.addEventListener('click', async () => {
+      const provider = button.dataset.oauthLogin;
+      button.disabled = true;
+      try {
+        const res = await api(`/oauth/${encodeURIComponent(provider)}/start`);
+        if (res.widgetMode && res.botUsername) {
+          modal('Telegram 授权登录', '<p class="muted">请点击下方 Telegram 按钮完成授权：</p><div id="tg-login-container" style="margin-top:12px"></div>', '关闭', async () => dialog.close(), { draft: false });
+          const sc = document.createElement('script');
+          sc.src = 'https://telegram.org/js/telegram-widget.js?22';
+          sc.async = true;
+          sc.setAttribute('data-telegram-login', res.botUsername);
+          sc.setAttribute('data-size', 'large');
+          sc.setAttribute('data-auth-url', res.callbackUrl);
+          sc.setAttribute('data-request-access', 'write');
+          document.querySelector('#tg-login-container')?.appendChild(sc);
+          button.disabled = false;
+          return;
+        }
+        if (res.url) location.href = res.url;
+      } catch (err) {
+        flash(err.message, true);
+        button.disabled = false;
+      }
+    }));
+    if (step) {
+      document.querySelector('#auth-form [name="code"]')?.focus();
+      document.querySelector('[data-login-back]')?.addEventListener('click', async () => {
+        if (document.querySelector('#auth-form [type="submit"]')?.disabled) return;
+        loginStep.current = { account: previousAccount };
+        await rerender();
+      });
+    } else if (previousAccount) document.querySelector('#auth-form [name="password"]')?.focus();
+    setupForm('#auth-form', async (values, form) => {
+      form.querySelector('.form-error').textContent = '';
+      const version = routeVersion;
+      let result;
+      if (step) {
+        try {
+          result = await api(totp ? '/login/totp/confirm' : '/login/verification/confirm', 'POST', { challengeId: step.challengeId, code: values.code.trim() });
+        } catch (error) {
+          if (!['LOGIN_EMAIL_CODE_EXPIRED', 'TOTP_CHALLENGE_EXPIRED', 'TOTP_INVALID'].includes(error.code)) throw error;
+          if (version !== routeVersion) return;
+          loginStep.current = { account: previousAccount, message: error.message };
+          return rerender();
+        }
+      } else {
+        if (register && !values.username?.trim()) delete values.username;
+        if (turnstileBox) values.turnstileToken = turnstileToken;
+        result = await api(register ? '/register' : '/login', 'POST', values);
+        if (result.requiresEmailVerification) {
+          if (version !== routeVersion) return;
+          loginStep.current = { challenge: result, account: values.account };
+          return rerender();
+        }
+        if (result.requiresTotp) {
+          if (version !== routeVersion) return;
+          loginStep.current = { totp: result, account: values.account };
+          return rerender();
+        }
+        if (result.requiresLogin) {
+          if (version !== routeVersion) return;
+          loginStep.current = { account: values.email };
+          await goTo('/login');
+          flash('账户已创建，请登录并完成邮箱验证');
+          return;
+        }
+      }
+      loginStep.current = {};
+      setSession(result);
+      const destination = sessionStorage.getItem('idc-return');
+      sessionStorage.removeItem('idc-return');
+      if (session.user.mustChangePassword) return rerender();
+      await goTo(destination?.startsWith('/') && !destination.startsWith('//') ? destination : '/');
+    });
+  }, 'auth');
+}
+export function changePasswordPage() {
+  const newPassword = { type: 'password', required: true, minlength: 12, maxlength: 128, autocomplete: 'new-password' };
+  return view('修改初始密码', `<form id="change-password-form" class="auth-card" method="post">
+    <div class="auth-title"><h1>修改初始密码</h1></div>
+    <p class="muted">首次登录必须设置新密码，完成后才能进入控制台。</p>
+    ${field('当前密码', input('currentPassword', { type: 'password', required: true, maxlength: 128, autocomplete: 'current-password' }))}
+    ${field('新密码', input('password', { ...newPassword, placeholder: '输入 12–128 个字符' }))}
+    ${field('确认新密码', input('confirm', newPassword))}
+    <div class="form-actions">${btn('退出登录', 'secondary', 'data-logout')}<button class="btn primary" type="submit">保存新密码</button></div>
+    <p class="form-error auth-form-error" role="alert"></p>
+  </form>`, () => setupForm('#change-password-form', async (values, form) => {
+    form.querySelector('.form-error').textContent = '';
+    if (values.password !== values.confirm) throw new Error('两次输入的新密码不一致');
+    try {
+      setSession(await api('/account/password', 'POST', { currentPassword: values.currentPassword, password: values.password }));
+    } catch (error) {
+      if (error.status !== 401) throw error;
+      clearSession();
+      return rerender();
+    }
+    history.replaceState({}, '', '/admin');
+    await rerender();
+  }), 'auth');
+}
+export async function accountPage() {
+  const user = await api('/account');
+  const active = new URLSearchParams(location.search).get('tab') || 'profile';
+  if (active === 'email') return accountEmailPage(user);
+  if (active === 'realname') return accountRealnamePage(user);
+  if (active === 'totp') return accountTotpPage(user);
+  const isPass = active === 'password';
+  const title = isPass ? '密码' : '资料';
+  const roleLabel = ['admin','super_admin'].includes(user.role) ? '管理员' : '普通账户';
+  const countries = [...new Set([user.country, '中国香港', '中国大陆', '中国台湾', '日本', '新加坡', '美国', '德国', '英国', '澳大利亚', '加拿大', '其他'].filter(Boolean))];
+  const socialEnabled = user.features?.telegramLinking === true;
+  const socialSection = socialEnabled || user.telegram
+    ? `<div class="section-label social-label">社交账户（可选）</div><div class="social-account"><div><strong>Telegram</strong><small>${user.telegram ? `已关联 ${e(user.telegram)}` : '未关联'}</small></div>${socialEnabled || user.telegram ? btn(user.telegram ? '取消关联' : '关联', 'secondary', 'data-telegram') : ''}</div><p class="muted">${socialEnabled ? '可按需绑定 Telegram 用户名，用于联系与工单沟通备注。' : '当前平台已关闭新增社交账户关联，仅保留已有绑定供取消。'}</p>`
+    : '';
+  const profileControls = field('姓名', input('name', { value: user.name, required: true })) +
+    (!user.email && user.username === 'admin' ? info([['用户名', e(user.username)]]) : usernameField(user.username)) +
+    field('组织机构名称', input('organization', { value: user.organization })) +
+    field('国家/地区', select('country', countries, user.country, '选择国家/地区')) +
+    field('地址', input('address', { value: user.address })) +
+    socialSection;
+  const controls = isPass ? field('当前密码', input('currentPassword', { type: 'password', required: true })) + field('新密码', input('password', { type: 'password', required: true, minlength: 12 })) + field('确认新密码', input('confirm', { type: 'password', required: true, minlength: 12 })) + '' : profileControls;
+  return view('账户管理', `<div class="z-account-container">${tabs(accountTabs, active)}<form class="form-card" id="account-form" method="post"><div class="section-heading"><div class="section-label">${title}</div><span class="account-role">${roleLabel}</span></div>${controls}<div class="form-actions">${link('/', '取消', 'secondary')}<button class="btn primary" type="submit">保存变更</button></div><p class="form-error" role="alert"></p></form></div>`, () => {
+    setupForm('#account-form', async values => {
+      if (isPass) {
+        if (values.confirm !== values.password) throw new Error('两次输入的密码不一致');
+        setSession(await api('/account/password', 'POST', { currentPassword: values.currentPassword, password: values.password }));
+      } else {
+        if (!values.username?.trim() && !user.username) delete values.username;
+        session.user = await api('/account', 'PATCH', values);
+      }
+      flash('已保存'); await rerender();
+    });
+    document.querySelector('[data-telegram]')?.addEventListener('click', () => {
+      if (user.telegram) {
+        modal('取消 Telegram 关联', '<p>取消后需要重新关联才能使用快捷登录。</p>', '取消关联', async () => {
+          session.user = await api('/account', 'PATCH', { telegram: '' });
+          dialog.close(); flash('Telegram 已取消关联'); await rerender();
+        });
+      } else {
+        modal('关联 Telegram', field('Telegram 用户名', input('telegram', { placeholder: '@username', required: true, maxlength: 64 })), '保存', async values => {
+          session.user = await api('/account', 'PATCH', { telegram: values.telegram });
+          dialog.close(); flash('Telegram 已关联'); await rerender();
+        });
+      }
+    });
+  });
+}
+export const emailPasswordField = () => field('当前密码', input('currentPassword', { type: 'password', autocomplete: 'current-password', required: true, maxlength: 128 }));
+export async function accountRealnamePage(user) {
+  const record = await api('/account/realname');
+  const status = record.status === 'approved' ? statusBadge('active', '已通过') : record.status === 'pending' ? statusBadge('pending', '审核中') : record.status === 'rejected' ? statusBadge('failed', '未通过') : statusBadge('', '未提交');
+  const detailsRows = record.status === 'none' ? [] : [
+    ['认证类型', e({id_card:'身份证',passport:'护照',business:'企业'}[record.type] || record.type)],
+    ['姓名', e(record.maskedName)],
+    ['证件号', e(record.maskedIdNumber)],
+    ['提交时间', date(record.submittedAt)],
+    ['审核时间', date(record.reviewedAt)],
+    ...(record.rejectReason ? [['拒绝原因', e(record.rejectReason)]] : [])
+  ];
+  const external = record.identity?.enabled ? btn('使用渠道认证','secondary','data-realname-external') + (record.status === 'pending' ? btn('查询渠道结果','secondary','data-realname-query') : '') : '';
+  const form = record.status === 'approved' ? '' : `<form id="realname-form" class="form-card">${field('认证类型', select('type', [['id_card','身份证'],['passport','护照'],['business','企业资质']], record.type || 'id_card'))}${field('姓名 / 企业名称', input('name', { required: true, maxlength: 80 }))}${field('证件号码 / 统一社会信用代码', input('idNumber', { required: true, maxlength: 64 }))}<div class="form-actions">${external}<button class="btn primary" type="submit">提交审核</button></div><p class="form-error" role="alert"></p></form>`;
+  return view('账户管理', `<div class="z-account-container">${tabs(accountTabs, 'realname')}<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>实名认证</h2></div>${zPanel([['认证状态', status], ...detailsRows])}${form}</section></div></div>`, () => {
+    setupForm('#realname-form', async values => { await api('/account/realname', 'POST', values); flash('实名资料已提交'); await rerender(); });
+    document.querySelector('[data-realname-external]')?.addEventListener('click', () => modal('渠道实名认证', field('姓名', input('name',{required:true})) + field('身份证号', input('idNumber',{required:true,maxlength:18})), '发起认证', async values => { const task = await api('/account/realname/verify','POST',{...values,returnUrl:location.href}); dialog.close(); if (task.verifyUrl) window.open(task.verifyUrl,'_blank','noopener'); flash('认证任务已创建'); await rerender(); }));
+    document.querySelector('[data-realname-query]')?.addEventListener('click', async () => { const result = await api('/account/realname/verify/query','POST',{}); flash(result.message || `认证状态：${result.status}`); await rerender(); });
+  });
+}
+export async function accountTotpPage(user) {
+  const enabled = user.totpEnabled === true;
+  const action = enabled ? btn('关闭两步验证', 'secondary danger', 'data-totp-disable') : btn('设置两步验证', 'primary', 'data-totp-setup');
+  return view('账户管理', `<div class="z-account-container">${tabs(accountTabs, 'totp')}<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>两步验证</h2></div>${zPanel([['当前状态', statusBadge(enabled ? 'active' : 'pending', enabled ? '已启用' : '未启用')], ['适用账户', '超级管理员登录时必须验证'], ['操作', `<div class="action-row" style="margin-top:0">${action}</div>`]])}</section></div></div>`, () => {
+    document.querySelector('[data-totp-setup]')?.addEventListener('click', async () => {
+      const setup = await api('/account/totp/setup', 'POST', {});
+      modal('设置两步验证', info([['密钥', `<code>${e(setup.secret)}</code>`],['配置地址', `<code class="break-all">${e(setup.otpauth)}</code>`]]) + alertBox('请将密钥或配置地址添加到身份验证器，然后输入当前 6 位验证码。') + field('验证码', input('code', { inputmode: 'numeric', pattern: '[0-9]{6}', maxlength: 6, required: true })), '启用', async values => {
+        await api('/account/totp/enable', 'POST', { code: values.code }); dialog.close(); flash('两步验证已启用'); await rerender();
+      });
+    });
+    document.querySelector('[data-totp-disable]')?.addEventListener('click', () => modal('关闭两步验证', alertBox('关闭后登录将不再要求动态验证码。') + field('当前验证码', input('code', { inputmode: 'numeric', pattern: '[0-9]{6}', maxlength: 6, required: true })), '确认关闭', async values => {
+      await api('/account/totp/disable', 'POST', { code: values.code }); dialog.close(); flash('两步验证已关闭'); await rerender();
+    }));
+  });
+}
+export async function accountEmailPage(user) {
+  const smtp = await api('/account/email');
+  const state = user.emailVerifiedAt ? statusBadge('active', '已验证') : statusBadge(user.email ? 'pending' : '', user.email ? '待验证' : '未绑定');
+  const verificationRequired = smtp.enabled || smtp.loginEmailVerification;
+  const manage = verificationRequired && !smtp.configured ? btn('邮件服务未就绪', 'secondary', 'disabled aria-disabled="true"') : btn(user.email ? (verificationRequired ? '验证或更换邮箱' : '更换邮箱') : '绑定邮箱', 'secondary', 'data-manage-email');
+  const canUnbind = user.email && user.username && !smtp.loginEmailVerification;
+  const actions = `<div class="form-actions">${manage}${canUnbind ? btn('解绑邮箱', 'text-btn danger', 'data-unbind-email') : ''}</div>`;
+  const notice = smtp.configured ? '' : alertBox(verificationRequired ? '邮件服务尚未配置，暂时无法发送验证码和业务通知。' : '邮件服务未启用。保存的邮箱可用于登录，业务通知需在启用后完成验证。');
+  const unbindHint = smtp.loginEmailVerification ? '<p class="muted">全站已开启登录邮箱验证，可验证或更换邮箱。</p>' : !user.username && user.email ? `<p class="muted">解绑前请先在${link('/account', '账户资料', 'text-btn')}设置用于登录的用户名。</p>` : '';
+  return view('账户管理', `<div class="z-account-container">${tabs(accountTabs, 'email')}<form class="form-card narrow" id="email-preferences" method="post"><div class="section-heading"><div class="section-label">邮箱</div>${state}</div>${info([['邮箱地址', e(user.email || '—')]])}${notice}${actions}${unbindHint}<div class="section-label social-label">邮件通知</div><label class="check switch-check"><input type="checkbox" name="emailNotifications" ${user.emailNotifications !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>接收业务通知</span></label><div class="form-actions"><button class="btn primary" type="submit">保存通知偏好</button></div><p class="form-error" role="alert"></p></form></div>`, () => {
+    setupForm('#email-preferences', async (_values, form) => {
+      session.user = await api('/account', 'PATCH', { emailNotifications: form.elements.emailNotifications.checked });
+      flash('通知偏好已保存'); await rerender();
+    });
+    document.querySelector('[data-manage-email]')?.addEventListener('click', () => accountEmailModal(user, { ...smtp, enabled: verificationRequired }));
+    document.querySelector('[data-unbind-email]')?.addEventListener('click', () => modal('解绑邮箱', alertBox('解绑后请使用用户名登录，邮件通知将暂停。') + emailPasswordField(), '确认解绑', async values => {
+      session.user = await api('/account', 'PATCH', { email: '', currentPassword: values.currentPassword });
+      dialog.close(); flash('邮箱已解绑'); await rerender();
+    }));
+  });
+}
+export function accountEmailModal(user, smtp) {
+  const addressField = field('邮箱地址', input('email', { type: 'email', value: user.email || '', placeholder: 'name@example.com', required: true, maxlength: 254, autocomplete: 'email' }));
+  modal(user.email ? '验证或更换邮箱' : '绑定邮箱', addressField + (smtp.enabled ? emailPasswordField() : ''), smtp.enabled ? '发送验证码' : '保存邮箱', async values => {
+    if (!smtp.enabled) {
+      session.user = await api('/account', 'PATCH', { email: values.email });
+      dialog.close(); flash('邮箱已保存'); await rerender();
+      return;
+    }
+    const email = values.email.trim().toLowerCase();
+    const { resendAfter } = await api('/account/email/verification/request', 'POST', { email, currentPassword: values.currentPassword });
+    modal('确认邮箱验证码', info([['邮箱地址', e(email)]]) + `<p class="muted">请在 10 分钟内输入验证码。${resendAfter} 秒后可重新获取。</p>` + field('六位验证码', input('code', { minlength: 6, maxlength: 6, autocomplete: 'one-time-code', required: true })), '验证邮箱', async ({ code }) => {
+      session.user = await api('/account/email/verification/confirm', 'POST', { email, code: code.trim() });
+      dialog.close(); flash('邮箱已验证'); await rerender();
+    });
+  });
+}
+export const productBlock = (title, body) => `<section class="product-block"><h2>${title}</h2>${body}</section>`;
+export async function productsIndexPage() {
+  const [cloudProducts, dedicatedProducts] = await Promise.all([
+    api('/products?kind=cloud').catch(() => []),
+    api('/products?kind=dedicated').catch(() => []),
+  ]);
+  const all = [...cloudProducts, ...dedicatedProducts];
+  const regions = [...new Set(all.map(p => p.region).filter(Boolean))];
+  const lowestOf = list => list.length ? Math.min(...list.map(p => Number(p.monthlyPrice || 0))) : 0;
+  const cloudMin = lowestOf(cloudProducts);
+  const dedMin = lowestOf(dedicatedProducts);
+  const hotProducts = all.slice(0, 6);
+  const cardsHtml = [
+    '<div class="products-hero tile">',
+      '<div class="products-hero-copy">',
+        `<span class="badge">${e(brandName())}</span>`,
+        '<h1>产品与服务</h1>',
+        '<p class="muted">按区域与线路灵活选购高性能云服务器与独享物理服务器，支持即时交付与全栈自助运维。</p>',
+      '</div>',
+      '<div class="products-hero-stats">',
+        `<div class="products-stat"><span>云服务器</span><strong>${cloudProducts.length} 款</strong></div>`,
+        `<div class="products-stat"><span>物理服务器</span><strong>${dedicatedProducts.length} 款</strong></div>`,
+        `<div class="products-stat"><span>可用区域</span><strong>${regions.length || 1} 个</strong></div>`,
+      '</div>',
+    '</div>',
+    '<div class="products-category-grid">',
+      '<section class="tile product-hub-card">',
+        '<div class="product-hub-head">',
+          `<div class="product-hub-icon">${icon('cloud')}</div>`,
+          '<div><h2>云服务器</h2><small class="muted">Elastic Cloud Server</small></div>',
+          cloudProducts.length ? '<span class="badge success">可订购</span>' : '<span class="badge">暂未上架</span>',
+        '</div>',
+        '<p class="muted">KVM 全虚拟化独立内核，秒级创建，支持弹性升降级、快照备份、自定义端口映射与在线控制台。</p>',
+        '<div class="product-hub-specs">',
+          `<span>${icon('pulse')} 支持弹性配置与按月计费</span>`,
+          `<span>${icon('shield')} 支持安全组防火墙</span>`,
+          `<span>${icon('transfer')} 支持独立公网 IP 与 NAT 端口转发</span>`,
+        '</div>',
+        '<div class="product-hub-foot">',
+          `<div class="product-hub-price">${cloudMin > 0 ? `<strong>${formatMoney(cloudMin)}</strong><small> / 月起</small>` : '<span class="muted">按配置计费</span>'}</div>`,
+          link('/products/cloud-server', '立即选购', 'primary', 'cart'),
+        '</div>',
+      '</section>',
+      '<section class="tile product-hub-card">',
+        '<div class="product-hub-head">',
+          `<div class="product-hub-icon">${icon('server')}</div>`,
+          '<div><h2>物理服务器</h2><small class="muted">Dedicated Bare Metal</small></div>',
+          dedicatedProducts.length ? '<span class="badge success">可订购</span>' : '<span class="badge">按需咨询</span>',
+        '</div>',
+        '<p class="muted">独享物理机 CPU、内存与 NVMe/SSD 磁盘性能，无虚拟化性能损耗，适合高并发、大流量与核心数据库负载。</p>',
+        '<div class="product-hub-specs">',
+          `<span>${icon('server')} 独享硬件与高主频处理器</span>`,
+          `<span>${icon('shield')} 独立网络接入</span>`,
+          `<span>${icon('tickets')} 支持工单定制与专属交付</span>`,
+        '</div>',
+        '<div class="product-hub-foot">',
+          `<div class="product-hub-price">${dedMin > 0 ? `<strong>${formatMoney(dedMin)}</strong><small> / 月起</small>` : '<span class="muted">查看可用机型</span>'}</div>`,
+          link('/products/dedicated-server', '浏览机型', 'secondary', 'next'),
+        '</div>',
+      '</section>',
+    '</div>',
+    hotProducts.length ? `<section class="tile products-featured"><div class="tile-head"><strong>热门产品方案</strong>${link('/products/cloud-server', '查看全部', 'text-btn')}</div><div class="products-featured-grid">${hotProducts.map(p => {
+      const href = p.kind === 'dedicated' ? `/products/dedicated-server/configure?id=${p.id}` : `/products/cloud-server?id=${p.id}`;
+      const trafficText = Number(p.traffic || 0) > 0 ? `${p.traffic}GB/月` : '不限流量';
+      return `<a class="featured-plan" href="${e(href)}"><div class="featured-plan-top"><strong>${e(p.name)}</strong><span class="badge">${e(p.region)}</span></div><small class="muted">${e(p.family)} · ${p.cpu} vCPU / ${p.memory}GB / ${p.disk}GB</small><div class="featured-plan-meta"><span>${p.bandwidth}Mbps · ${e(trafficText)}</span><b>${formatMoney(p.monthlyPrice)}<small>/月</small></b></div></a>`;
+    }).join('')}</div></section>` : '',
+  ].join('');
+  return view('产品与服务', `<div class="product-container products-hub">${cardsHtml}</div>`, null, 'product');
+}
+export async function dedicatedCatalog() {
+  const products = await api('/products?kind=dedicated');
+  const regions = [...new Set(products.map(product => product.region))];
+  const families = [...new Set(products.map(product => product.family))];
+  const vendors = [...new Set(products.map(product => product.cpuVendor).filter(Boolean))];
+  return view('物理服务器', `<div class="product-container">${pageHead('物理服务器')}<div class="dedicated-grid"><aside class="form-card dedicated-filters"><h2>筛选 <button class="btn text-btn" type="button" data-dedicated-clear>清除</button></h2><form id="dedicated-filters">
+    <details open><summary>价格</summary><div class="price-range">${field('最低月价',input('min',{type:'number',min:0,step:'0.01',placeholder:'￥'}))}${field('最高月价',input('max',{type:'number',min:0,step:'0.01',placeholder:'￥'}))}</div></details>
+    <details open><summary>地区</summary>${select('region',regions,'','全部地区')}</details>
+    <details open><summary>运营商 / 线路</summary>${select('family',families,'','全部线路')}</details>
+    <details><summary>CPU 厂商</summary>${select('cpuVendor',vendors,'','全部厂商')}</details>
+    <details><summary>加速频率</summary>${input('frequency',{placeholder:'例如 4.30'})}</details>
+    ${[['cpu','CPU 核心','核'],['memory','内存','GB'],['disk','硬盘','GB'],['ssd','SSD 容量','GB'],['hdd','HDD 容量','GB']].map(([key,label,unit]) => `<details><summary>${label}</summary>${field(`最小 ${label}（${unit}）`,input(key,{type:'number',min:0}))}</details>`).join('')}
+    <button class="btn secondary" type="reset">清除筛选</button></form></aside><section class="dedicated-results"><h2 aria-live="polite"></h2><div class="dedicated-items"></div></section><aside class="form-card dedicated-summary"><h2>当前选择</h2><div data-dedicated-summary></div></aside></div></div>`, () => {
+    const form = document.querySelector('#dedicated-filters');
+    const results = document.querySelector('.dedicated-results');
+    const summary = document.querySelector('[data-dedicated-summary]');
+    let selected = products.find(product => product.stock > 0) || products[0] || null;
+    function renderSummary() {
+      if (!selected) { summary.innerHTML = empty('未选择机型', '', '', 'server'); return; }
+      summary.innerHTML = `<div class="dedicated-selected"><strong>${e(selected.name)}</strong><small>${e(selected.region)} · ${e(selected.family)}</small></div><dl class="info-grid"><dt>CPU</dt><dd>${e(selected.cpuVendor || '未指定')} · ${selected.cpu} 核</dd><dt>加速频率</dt><dd>${e(selected.cpuFrequency || '—')}</dd><dt>内存</dt><dd>${selected.memory} GB</dd><dt>SSD</dt><dd>${selected.ssd ? `${selected.ssd} GB` : '—'}</dd><dt>HDD</dt><dd>${selected.hdd ? `${selected.hdd} GB` : '—'}</dd><dt>流量</dt><dd>${selected.traffic} GB</dd><dt>带宽</dt><dd>${selected.bandwidth} Mbps</dd><dt>交付</dt><dd>${e(selected.deliveryTime || '—')}</dd><dt>价格</dt><dd>${formatMoney(selected.monthlyPrice)} / 月</dd></dl>${selected.stock ? link(`/products/dedicated-server/configure?id=${selected.id}`, '立即订购', 'primary', 'cart') : statusBadge('pending','库存不足')}`;
+    }
+    function renderResults(matches) {
+      results.querySelector('h2').textContent = `${matches.length} 款机型`;
+      results.querySelector('.dedicated-items').innerHTML = matches.length ? matches.map(product => `<button class="dedicated-card ${selected?.id === product.id ? 'selected' : ''}" type="button" data-dedicated-product="${product.id}" ${product.stock ? '' : 'disabled'}><div class="dedicated-card-head"><strong>${e(product.name)}</strong>${product.stock ? statusBadge('active','可订购') : statusBadge('pending','库存不足')}</div><p class="muted">${e(product.description || '按需选择线路与配置。')}</p><div class="dedicated-card-specs"><span>${e(product.cpuVendor || 'CPU')} ${product.cpu} 核</span>${product.cpuFrequency ? `<span>${e(product.cpuFrequency)}</span>` : ''}<span>内存 ${product.memory} GB</span>${product.ssd ? `<span>SSD ${product.ssd} GB</span>` : ''}${product.hdd ? `<span>HDD ${product.hdd} GB</span>` : ''}<span>流量 ${product.traffic} GB</span></div><div class="dedicated-card-foot"><strong>${formatMoney(product.monthlyPrice)} / 月</strong><small>${e(product.deliveryTime || `${product.region} · ${product.family}`)}</small></div></button>`).join('') : empty('暂无可订购产品','','','server');
+    }
+    function update() {
+      const { min,max,region,family,cpuVendor,frequency,cpu,memory,disk,ssd,hdd } = Object.fromEntries(new FormData(form));
+      const matches = products.filter(product => product.monthlyPrice >= Math.round(Number(min) * 100) &&
+        (!max || product.monthlyPrice <= Math.round(Number(max) * 100)) && (!region || product.region === region) &&
+        (!family || product.family === family) && (!cpuVendor || product.cpuVendor === cpuVendor) &&
+        (!frequency || String(product.cpuFrequency || '').includes(frequency)) && product.cpu >= Number(cpu) && product.memory >= Number(memory) &&
+        product.disk >= Number(disk) && (product.ssd || 0) >= Number(ssd) && (product.hdd || 0) >= Number(hdd));
+      if (!matches.some(product => product.id === selected?.id)) selected = matches.find(product => product.stock > 0) || matches[0] || null;
+      renderResults(matches); renderSummary();
+    }
+    form.addEventListener('input', update);
+    form.addEventListener('reset', () => queueMicrotask(update));
+    form.addEventListener('submit', event => event.preventDefault());
+    document.querySelector('[data-dedicated-clear]').addEventListener('click', () => { form.reset(); queueMicrotask(update); });
+    results.addEventListener('click', event => {
+      const button = event.target.closest('[data-dedicated-product]');
+      if (!button || button.disabled) return;
+      selected = products.find(product => product.id === Number(button.dataset.dedicatedProduct)) || null;
+      update();
+    });
+    update();
+  }, session.user ? 'console' : 'product');
+}
+let purchaseReturnDraft;
+export const cvmFlag = (() => {
+  const petal = '<path fill="#fff" d="M12 8c-3-1-3.5-4 .2-5.3-1 1.4 1.6 2.4-.2 5.3Z"/>';
+  const stripes = Array.from({ length:7 }, (_, i) => `<path d="M0 ${i * 2.46 + .61}h24"/>`).join('');
+  const flags = new Map([
+    ['HK', '<path fill="#de2910" d="M0 0h24v16H0z"/>' + Array.from({ length:5 }, (_, i) => `<g transform="rotate(${72 * i} 12 8)">${petal}</g>`).join('')],
+    ['JP', '<path fill="#fff" d="M0 0h24v16H0z"/><circle cx="12" cy="8" r="4.7" fill="#bc002d"/>'],
+    ['DE', '<path d="M0 0h24v16H0z"/><path fill="#df171d" d="M0 5.33h24V16H0z"/><path fill="#ffce00" d="M0 10.67h24V16H0z"/>'],
+    ['US', `<path fill="#fff" d="M0 0h24v16H0z"/><g stroke="#b31942" stroke-width="1.23">${stripes}</g><path fill="#29356b" d="M0 0h9.6v8.62H0z"/><path stroke="#fff" stroke-dasharray=".7 1" d="M1 1.5h8M1 3.3h8M1 5.1h8M1 6.9h8"/>`],
+    ['SG', '<path fill="#fff" d="M0 0h24v16H0z"/><path fill="#ed2939" d="M0 0h24v8H0z"/><circle cx="4.7" cy="4" r="2.75" fill="#fff"/><circle cx="5.7" cy="3.8" r="2.35" fill="#ed2939"/><path stroke="#fff" stroke-linecap="round" d="M7 2.5h.02m1.6 1.3h.02m-3.2 0h.02m2.5 2h.02m-2.1 0h.02"/>'],
+  ]);
+  return code => flags.has(code) ? `<svg viewBox="0 0 24 16" width="24" height="16" focusable="false">${flags.get(code)}</svg>` : icon('external');
+})();
+export async function productPage(kind) {
+  const cloud = kind === 'cloud';
+  const purchaseRoute = location.pathname + location.search;
+  const [catalog, securityGroups] = await Promise.all([
+    api(`/products?kind=${kind}`),
+    session.user ? api('/security/groups').catch(() => []) : Promise.resolve([]),
+  ]);
+  const sgList = Array.isArray(securityGroups) ? securityGroups : [];
+  const selection = Number(new URLSearchParams(location.search).get('id'));
+  const products = cloud ? catalog : catalog.filter(product => product.id === selection);
+  const title = cloud ? '创建云服务器实例' : '物理服务器';
+  const regions = [...new Set(products.map(p => p.region))];
+  const families = [...new Set(products.map(p => p.family))];
+  const restored = purchaseReturnDraft?.path === purchaseRoute ? purchaseReturnDraft : null;
+  purchaseReturnDraft = undefined;
+  const initialProduct = products.find(p => p.id === (restored?.productId ?? selection)) || products.find(p => p.stock > 0) || products[0];
+  let region = initialProduct?.region || '', family = initialProduct?.family || '', chosen = null, image = '', months = 1, quantity = 1, hostname = '', agree = false, autoRenew = false;
+  let accessPassword = '', passwordVisible = false, appliedCoupon = null, couponMessage = '', couponError = false;
+  let couponOpen = cloud, couponDraft = '', dataDiskOpen = false, mobileOpen = false;
+  const newPassword = () => {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    return Array.from(crypto.getRandomValues(new Uint8Array(20)), byte => alphabet[byte & 63]).join('');
+  };
+  const familyHelp = name => ({ '经典通用型':'高性价比，适合大多数业务场景', '大盘存储型':'大容量存储，适合数据密集业务', '高频性能型':'高频处理器，单核性能强劲', General:'高性价比，适合大多数业务场景', Storage:'大容量存储，适合数据密集业务', Performance:'高频处理器，单核性能强劲' })[name] || '';
+  const familyTitle = name => ({ General:'经典通用型', Storage:'大盘存储型', Performance:'高频性能型' })[name] || name;
+  let lastOrderPayload, orderRequestId;
+  let currentFilter = [], config = {}, group = '';
+  let options = { dataDisk: 0, ipv4: 1, ipv6: 0, securityGroup: false, securityGroupId: sgList[0]?.id ?? null, discountCode: '' };
+  const dynamic = () => chosen?.billingMode === 'dynamic';
+  const optionMonthly = () => {
+    const addons = chosen?.addonPrices || {};
+    const price = (key, fallback = 0) => Number.isSafeInteger(addons[key]) && addons[key] >= 0 ? addons[key] : fallback;
+    return Math.trunc(options.dataDisk / 100) * price('dataDisk') + ((chosen?.networkMode || 'nat') === 'dedicated' ? Math.max(0, options.ipv4 - 1) * price('ipv4') : 0) + Math.max(0, options.ipv6) * price('ipv6');
+  };
+  const quoteInput = () => {
+    const { securityGroupId, ...restOpts } = options;
+    return { productId: chosen?.id, months, quantity, image, ...(dynamic() ? { config: { ...config } } : {}), options: { ...restOpts, ...(options.securityGroup && securityGroupId ? { securityGroupId: Number(securityGroupId) } : {}) } };
+  };
+  const quoteSignature = () => JSON.stringify(quoteInput());
+  const setProduct = product => {
+    chosen = product;
+    image = chosen?.images[0] || '';
+    group = imageGroup(image);
+    config = Object.fromEntries(resourceFields.map(([key]) => [key, chosen?.[key]]));
+    options = { dataDisk: 0, ipv4: 1, ipv6: 0, securityGroup: false, securityGroupId: sgList[0]?.id ?? null, discountCode: options.discountCode };
+    dataDiskOpen = false;
+    accessPassword = '';
+    passwordVisible = false;
+  };
+  const resourceText = key => chosen && Number.isSafeInteger(config[key]) ? `${config[key]}${resourceFields.find(([id]) => id === key)[2]}` : '—';
+  const specText = () => chosen && Number.isSafeInteger(config.cpu) && Number.isSafeInteger(config.memory) ? `${config.cpu}vCPU | ${config.memory}GB` : '—';
+  const priceFor = product => product.monthlyPrice + (product.billingMode === 'dynamic'
+    ? resourceFields.reduce((sum, [key]) => sum + product[key] * product.resources[key].unitPrice, 0) : 0);
+  const estimate = () => {
+    if (!chosen || !Number.isInteger(quantity) || quantity < 1 || quantity > 20) return '—';
+    let price = chosen.monthlyPrice;
+    if (chosen.billingMode === 'dynamic') for (const [key] of resourceFields) {
+      const rule = chosen.resources[key], amount = config[key];
+      if (!Number.isSafeInteger(amount) || amount < rule.min || amount > rule.max) return '—';
+      if (rule.choices ? !rule.choices.includes(amount) : (amount - rule.min) % rule.step) return '—';
+      price += amount * rule.unitPrice;
+    }
+    price += optionMonthly();
+    if (appliedCoupon?.signature === quoteSignature()) price = appliedCoupon.quote.monthlyPrice;
+    return formatMoney(price * months * quantity);
+  };
+  const resourceForm = fields => fields.map(([key,label,unit]) => {
+    const { min, max, step, unitPrice, choices } = chosen.resources[key];
+    const count = (max - min) / step + 1;
+    const values = choices || (key !== 'disk' && count <= 8 ? Array.from({length:count}, (_, i) => min + step * i) : null);
+    const price = unitPrice ? `<small class="muted cvm-resource-price">${formatMoney(unitPrice)} / ${unit} / 月</small>` : '';
+    if (values) {
+      const options = values.map(value => {
+        const selected = config[key] === value;
+        return btn(key === 'traffic' && value === 0 ? '无限' : `${value}${unit}`, `option ${selected ? 'selected' : ''}`, `data-resource="${key}" data-resource-value="${value}" aria-pressed="${selected}"`);
+      }).join('');
+      return fieldGroup(label, `<div class="option-row">${options}</div>${input(`config-${key}`,{type:'hidden',value:config[key]})}${price}`);
+    }
+    const number = input(`config-${key}`, { type:'number', value:config[key], min, max, step, required:true });
+    const slider = key === 'disk' && max > min ? `<input type="range" aria-label="调整系统盘" data-disk-slider min="${min}" max="${max}" step="${step}" value="${config[key]}">` : '';
+    if (key === 'disk' && cloud) return fieldGroup(label, `<div class="cvm-system-disk"><div class="cvm-disk-head"><strong>系统盘存储</strong><label class="cvm-disk-size"><span class="sr-only">系统盘容量</span>${number}<span>${unit}</span></label></div>${slider}<small class="muted">${min}–${max}${unit} · 步长 ${step}</small>${price}</div>`);
+    const control = `${field(`${label}（${unit}）`, number)}${slider}<small class="muted">${min}–${max}${unit} · 步长 ${step}</small>${price}`;
+    return fieldGroup(label, control);
+  }).join('');
+  const optionChoices = (key, values, unit = '', labels = {}) => values.map(value => {
+    const selected = options[key] === value;
+    return btn(labels[value] ?? `${value}${unit}`, `option ${selected ? 'selected' : ''}`, `data-option="${key}" data-option-value="${value}" aria-pressed="${selected}"`);
+  }).join('');
+  return view(title, `<div class="product-container${cloud ? ' cvm-purchase' : ''}">${pageHead(title)}<div id="product-config"></div></div>`, () => {
+    const root = document.querySelector('#product-config');
+    let groups = [];
+    function updateSummary() {
+      root.querySelector('[data-summary-spec]').textContent = chosen && cloud ? `${familyTitle(chosen.family)} | ${specText()}` : specText();
+      root.querySelector('[data-summary-disk]').textContent = chosen && cloud ? `SSD | ${resourceText('disk')}` : resourceText('disk');
+      root.querySelector('[data-summary-bandwidth]').textContent = chosen && cloud ? `${config.traffic ? '按流量配额计费 | ' : ''}${resourceText('bandwidth')}` : resourceText('bandwidth');
+      root.querySelector('[data-summary-traffic]').textContent = chosen && config.traffic === 0 ? '不限流量' : resourceText('traffic');
+      root.querySelector('[data-summary-ip]').textContent = chosen ? `${chosen.networkMode === 'dedicated' ? `${options.ipv4}IPv4` : 'NAT'}${options.ipv6 ? ` | ${options.ipv6}IPv6` : ''}` : '—';
+      root.querySelector('[data-summary-data-disk]').textContent = options.dataDisk ? `${options.dataDisk}GB` : '未添加';
+      const ddBadge = root.querySelector('[data-data-disk-badge]'); if (ddBadge) { ddBadge.textContent = options.dataDisk ? `${options.dataDisk}GB` : '未添加'; ddBadge.className = 'badge ' + (options.dataDisk ? 'info' : ''); }
+      const pickedSg = options.securityGroup && options.securityGroupId ? sgList.find(g => Number(g.id) === Number(options.securityGroupId)) : null;
+      root.querySelector('[data-summary-security]').textContent = options.securityGroup ? (pickedSg ? pickedSg.name : '已启用') : '未启用';
+      for (const [key, visible] of [['data-disk', Boolean(options.dataDisk)], ['security', Boolean(options.securityGroup)]]) {
+        const rowValue = root.querySelector(`[data-summary-${key}]`)?.closest('dd');
+        if (!rowValue) continue;
+        rowValue.hidden = !visible;
+        const rowLabel = rowValue.previousElementSibling;
+        if (rowLabel?.tagName === 'DT') rowLabel.hidden = !visible;
+      }
+      const total = estimate();
+      root.querySelector('#buy-total').textContent = total;
+      root.querySelector('[data-mobile-total]').textContent = total;
+      const coupon = root.querySelector('[data-coupon-feedback]');
+      if (coupon) { coupon.textContent = couponMessage; coupon.dataset.error = String(couponError); }
+      root.querySelector('[data-quantity-step="-1"]').disabled = quantity <= 1;
+      root.querySelector('[data-quantity-step="1"]').disabled = quantity >= 20;
+    }
+    let activeCouponRequest = 0;
+    function checkCoupon() {
+      const signature = quoteSignature();
+      if (!options.discountCode || !chosen || estimate() === '—' || appliedCoupon?.signature === signature) {
+        updateSummary();
+        return;
+      }
+      const token = ++activeCouponRequest;
+      couponMessage = '正在核对优惠码…'; couponError = false; updateSummary();
+      void api('/quote', 'POST', quoteInput()).then(quote => {
+        if (!root.isConnected || token !== activeCouponRequest || signature !== quoteSignature()) return;
+        appliedCoupon = { signature, quote };
+        couponMessage = quote.discount ? `已优惠 ${formatMoney(quote.discount)} / 台 / 月` : '优惠码已应用';
+      }).catch(error => {
+        if (!root.isConnected || token !== activeCouponRequest || signature !== quoteSignature()) return;
+        appliedCoupon = null; couponMessage = error.message; couponError = true;
+      }).finally(() => { if (root.isConnected && token === activeCouponRequest && signature === quoteSignature()) updateSummary(); });
+    }
+    function display() {
+      const regionProducts = products.filter(p => p.region === region);
+      const availableFamilies = [...new Set(regionProducts.map(p => p.family))];
+      if (!availableFamilies.includes(family)) family = (regionProducts.find(p => p.stock > 0) || regionProducts[0])?.family || '';
+      currentFilter = regionProducts.filter(p => p.family === family);
+      if (!currentFilter.some(p => p.id === chosen?.id)) {
+        setProduct(currentFilter.find(p => p.id === selection && p.stock > 0) || currentFilter.find(p => p.stock > 0) || null);
+      }
+      const regionMeta = new Map([
+        ['HK',['HK','中国香港']], ['HONG KONG',['HK','中国香港']], ['中国香港',['HK','中国香港']],
+        ['JP',['JP','日本']], ['JAPAN',['JP','日本']], ['日本',['JP','日本']],
+        ['DE',['DE','德国']], ['GERMANY',['DE','德国']], ['德国',['DE','德国']],
+        ['US',['US','美国']], ['USA',['US','美国']], ['美国',['US','美国']],
+        ['SG',['SG','新加坡']], ['SINGAPORE',['SG','新加坡']], ['新加坡',['SG','新加坡']],
+      ]);
+      const regionLabel = value => regionMeta.get(value?.toUpperCase())?.[1] || value || '—';
+      const card = (type, label, index, selected, graphic = '', sub = '') =>
+        `<button type="button" class="btn option cvm-choice ${type}-option ${selected ? 'selected' : ''}" data-${type}="${index}" aria-pressed="${selected}">${graphic}<strong>${e(label)}</strong>${sub ? `<small>${e(sub)}</small>` : ''}</button>`;
+      const regionBtns = regions.map((r,i) => card('region', regionLabel(r), i, r === region,
+        `<span class="region-flag" aria-hidden="true">${cvmFlag(regionMeta.get(r.toUpperCase())?.[0])}</span>`)).join('');
+      const familyBtns = availableFamilies.map(f => card('family', familyTitle(f), families.indexOf(f), f === family, '', familyHelp(f))).join('');
+      const billingMode = chosen?.traffic === 0 && !chosen?.resources?.traffic?.max ? '不限流量' : '按流量配额计费';
+      const catalog = currentFilter.map(p => `<button type="button" class="product-option ${chosen?.id === p.id ? 'selected' : ''}" data-product="${p.id}" aria-pressed="${chosen?.id === p.id}" ${p.stock > 0 ? '' : 'disabled'}><span class="product-option-body">
+        <strong class="product-option-heading">${e(p.name)}</strong>
+        <span class="product-option-copy"><span>${e(p.description || `${regionLabel(p.region)} · ${familyTitle(p.family)}`)}</span><small>${icon('server')} ${e([p.cpuVendor, p.cpuFrequency].filter(Boolean).join(' ') || `${p.cpu} vCPU | ${p.memory} GB`)}</small></span>
+        <span class="product-option-price"><strong>${formatMoney(priceFor(p))}<small> 起</small></strong><small>${p.traffic ? `含 ${p.traffic}GB 流量` : '不限流量'}</small></span>
+      </span>${p.stock > 0 ? '' : '<span class="product-sold-out">库存不足</span>'}</button>`).join('');
+      groups = [...new Set((chosen?.images || []).map(imageGroup))];
+      const images = (chosen?.images || []).filter(name => imageGroup(name) === group);
+      const imageOptions = groups.map((name, i) => {
+        const osIcon = matchOsIcon(name);
+        const graphic = osIcon ? osIconImage(osIcon, 42, 'cvm-os') : `<span class="cvm-os cvm-os-fallback" aria-hidden="true">${icon('desktop')}</span>`;
+        return card('image-group', name, i, name === group, graphic);
+      }).join('');
+      const imageControls = !groups.length ? '<p class="muted">该商品暂无可用系统模板</p>' :
+        fieldGroup('镜像', `<div class="cvm-choice-grid image-options">${imageOptions}</div>`) + field('版本', select('image', images, image))
+        + (chosen?.checkout?.onDemandImages?.includes(image) ? '<small class="muted">节点没有此模板时，将在开通时自动下载。</small>' : '');
+      const summaryValue = (key, value = '—') => `<span data-summary-${key}>${value}</span>`;
+      const summary = info([
+        ['线路', e(regionLabel(chosen?.region))], ['规格', summaryValue('spec')], ['镜像', summaryValue('image', e(image || '—'))],
+        ['系统盘', summaryValue('disk')], ['数据盘', summaryValue('data-disk')], ['公网 IP', summaryValue('ip')],
+        ['带宽', summaryValue('bandwidth')], ['流量', summaryValue('traffic')], ['安全组', summaryValue('security')],
+        ...ddosGradeRow(chosen?.ddosProtectionLevel),
+      ]);
+      const dataDiskAvailable = chosen?.checkout?.dataDiskImages?.includes(image);
+      if (!dataDiskAvailable) { options.dataDisk = 0; dataDiskOpen = false; }
+      const total = estimate();
+      const diskPricePer100 = Number(chosen?.addonPrices?.dataDisk || 0);
+      const diskOptions = optionChoices('dataDisk', [0, 100, 200, 500], 'GB', { 0: '不添加' });
+      const dataDisk = dataDiskAvailable
+        ? `<div class="cvm-data-disk-card">
+            <div class="cvm-disk-head">
+              <div><strong>附加数据盘 (SSD)</strong>${diskPricePer100 > 0 ? `<small class="muted">${formatMoney(diskPricePer100)} / 100GB / 月</small>` : ''}</div>
+              <span class="badge ${options.dataDisk ? 'info' : ''}" data-data-disk-badge>${options.dataDisk ? `${options.dataDisk}GB` : '未添加'}</span>
+            </div>
+            <div id="data-disk-options" class="option-row cvm-disk-options">${diskOptions}</div>
+          </div>`
+        : '<small class="muted">所选镜像暂不支持添加数据盘。</small>';
+      const ipv4Options = optionChoices('ipv4', [1]);
+      const ipv6Options = optionChoices('ipv6', chosen?.checkout?.ipv6Enabled ? [0, 1] : [0], '', { 0: '不添加' });
+      const networkOptions = (chosen?.networkMode === 'dedicated' ? fieldGroup('IPv4 地址数量', `<div class="option-row">${ipv4Options}</div>`) : '') +
+        fieldGroup('IPv6 地址数量', `<div class="option-row">${ipv6Options}</div>`) +
+        fieldGroup('启用安全组', `<div class="cvm-sg-box">
+          <label class="check switch-check" style="margin:0"><input type="checkbox" role="switch" aria-label="启用安全组" name="securityGroup" ${options.securityGroup ? 'checked' : ''} ${session.user && !sgList.length ? 'disabled' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span class="switch-text">${options.securityGroup ? '开启（开通时自动绑定所选安全组）' : '关闭'}</span></label>
+          <div class="cvm-sg-picker" data-sg-picker ${options.securityGroup ? '' : 'hidden'}>
+            ${!session.user
+              ? '<small class="muted">请先 <a href="/login">登录</a> 后选择已有安全组，或在开通后于控制台绑定。</small>'
+              : sgList.length
+                ? `<div class="cvm-sg-select-row">${select('securityGroupId', sgList.map(g => [String(g.id), `${g.name} (${(g.rules || []).length} 条规则)`]), options.securityGroupId ? String(options.securityGroupId) : String(sgList[0].id))}${link('/security/groups', '管理安全组', 'secondary', 'external')}</div>`
+                : `<div class="cvm-sg-select-row"><span class="muted">暂无可用安全组</span>${link('/security/groups', '去创建安全组', 'secondary', 'plus')}</div>`}
+          </div>
+        </div>`);
+      const passwordAvailable = chosen?.checkout?.passwordImages?.includes(image);
+      if (passwordAvailable && !accessPassword) accessPassword = newPassword();
+      const windowsImage = osFamily(osName(image))?.asset === 'Windows';
+      const passwordField = passwordAvailable ? `<div class="field"><label for="cvm-password">登录密码</label><div class="purchase-password"><input id="cvm-password" name="initialPassword" type="${passwordVisible ? 'text' : 'password'}" placeholder="输入密码" minlength="12" maxlength="64" autocomplete="new-password" required><button class="btn secondary" type="button" data-password-visibility aria-label="${passwordVisible ? '隐藏密码' : '显示密码'}">${icon('eye')}</button><button class="btn primary" type="button" data-password-generate>自动生成密码</button></div><small>${windowsImage ? 'Administrator · 12–64 位，至少含大写字母、小写字母、数字、符号中的三类' : 'root · 12–64 位可见 ASCII 字符'}</small></div>` : '';
+      const resources = keys => dynamic() ? resourceForm(keys) : keys.map(([key,label]) => fieldGroup(label, `<div class="option-row"><span class="btn option selected cvm-static-option">${resourceText(key)}</span></div>`)).join('');
+      const emptyCatalog = empty('暂无可订购产品', '', '', 'server');
+      root.innerHTML = `<form class="product-grid" id="buy-form">
+        <div class="product-main">
+          ${productBlock(cloud ? '选择线路' : '选择产品', products.length ? fieldGroup('区域', `<div class="cvm-choice-grid">${regionBtns}</div>`) +
+            fieldGroup('类型', `<div class="cvm-choice-grid">${familyBtns}</div>`) +
+            (cloud ? fieldGroup('计费方式', `<div class="cvm-choice-grid"><span class="billing-card selected"><strong>${billingMode}</strong></span></div>`) : '') +
+            fieldGroup('产品', `<div class="catalog">${catalog}</div>`) : emptyCatalog)}
+          ${chosen && cloud ? productBlock('计算资源', resources(resourceFields.slice(0, 3)) + fieldGroup('数据盘', dataDisk)) + productBlock('网络与安全', resources(resourceFields.slice(3).toReversed()) + networkOptions) : ''}
+          ${chosen ? productBlock('选择镜像', imageControls) + productBlock('其他设置', field('主机名（选填）', input('hostname',{value:hostname,placeholder:'输入主机名',maxlength:63})) + passwordField) : ''}
+        </div>
+        <aside id="buy-summary" class="product-summary${mobileOpen ? ' cvm-summary-open' : ''}" tabindex="-1" aria-labelledby="buy-summary-title">
+          <h2 id="buy-summary-title">所选配置</h2><div class="form-card product-summary-card">
+            ${cloud ? '<div class="cvm-summary-details">' : ''}<h3>配置详情</h3>${summary}${cloud ? '</div><div class="cvm-summary-divider"></div><div class="cvm-summary-order">' : ''}
+            ${field('购买时长', select('months', periods, months))}
+            <div class="field"><label for="buy-quantity">购买数量</label><div class="quantity-stepper"><button class="btn secondary" type="button" data-quantity-step="-1" aria-label="减少数量">−</button><input id="buy-quantity" name="quantity" type="number" value="${quantity || ''}" min="1" max="20" required><span class="cvm-quantity-unit">台</span><button class="btn secondary" type="button" data-quantity-step="1" aria-label="增加数量">+</button></div></div>
+            <label class="check switch-check" title="${e(autoRenewHint())}"><input type="checkbox" name="autoRenew" ${autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>${e(autoRenewLabel())}</span></label>
+            ${cloud ? '</div><div class="cvm-summary-divider"></div><div class="cvm-summary-price">' : ''}
+            <div class="total"><strong>配置费用</strong><b id="buy-total" aria-live="polite">${total}</b></div>
+            <div class="coupon-box">${cloud ? '' : `<button class="btn text-btn" type="button" data-coupon-toggle aria-expanded="${couponOpen}" aria-controls="buy-coupon">${couponOpen ? '收起优惠码' : '我有优惠码，立即使用'}</button>`}<div id="buy-coupon" class="coupon-entry" ${couponOpen ? '' : 'hidden'}><input name="discountCode" value="${e(couponDraft)}" aria-label="优惠码" placeholder="输入优惠码" maxlength="32" autocomplete="off"><button class="btn secondary" type="button" data-coupon-apply>应用</button><small data-coupon-feedback role="status" data-error="${couponError}">${e(couponMessage)}</small></div></div>
+            ${cloud ? '</div>' : ''}
+            <label class="check purchase-agreement"><input type="checkbox" name="agree" ${agree ? 'checked' : ''} required><span>我已阅读并同意 <a href="/agreement" target="_blank" rel="noopener">《服务协议》</a></span></label>
+            <p class="form-error" role="alert"></p>
+            <button class="btn primary" type="submit" ${!chosen || !image ? 'disabled' : ''}>${chosen ? '立即购买' : currentFilter.length ? '库存不足' : '暂无产品'}</button>
+          </div>
+        </aside>
+      </form>
+      <div class="mobile-total">${cloud ? `<button type="button" data-summary-link aria-expanded="${mobileOpen}" aria-controls="buy-summary"><span>总价<strong data-mobile-total>${total}</strong></span>${icon('next')}</button>` : `<a href="#buy-summary">总价 <strong data-mobile-total>${total}</strong> ${icon('next')}</a>`}</div>`;
+      if (passwordAvailable) root.querySelector('[name="initialPassword"]').value = accessPassword;
+      checkCoupon();
+      setupForm('#buy-form', submitPurchase);
+    }
+    async function submitPurchase(values, form) {
+      if (!session.user) {
+        purchaseReturnDraft = { path: purchaseRoute, productId: chosen?.id, months, quantity, config: { ...config }, image, hostname, autoRenew, options: { ...options }, couponDraft };
+        sessionStorage.setItem('idc-return', purchaseRoute);
+        return goTo('/login');
+      }
+      if (!chosen || !image || estimate() === '—') throw new Error('请检查所选商品、规格、镜像和数量。');
+      if (couponDraft.trim().toUpperCase() !== options.discountCode) throw new Error('请先应用优惠码，或清空输入框。');
+      const source = quoteInput();
+      const product = chosen;
+      const payload = { ...source, hostname: values.hostname, ...(values.initialPassword ? { initialPassword: values.initialPassword } : {}), autoRenew: values.autoRenew === 'on' };
+      const quote = await api('/quote', 'POST', source);
+      if (!form.isConnected || location.pathname + location.search !== purchaseRoute || quoteSignature() !== JSON.stringify(source)) return;
+      if (!quote.available) throw new Error('所选规格或数量超出可用库存');
+      payload.quoteKey = quote.quoteKey;
+      const sgLabel = quote.options.securityGroup ? (sgList.find(g => Number(g.id) === Number(quote.options.securityGroupId))?.name || '已启用') : '未启用';
+      const netLabel = product.networkMode === 'dedicated' ? `独立 IP (${quote.options.ipv4} IPv4${quote.options.ipv6 ? ` / ${quote.options.ipv6} IPv6` : ''})` : `NAT${quote.options.ipv6 ? ` + ${quote.options.ipv6} IPv6` : ''}`;
+      const specPairs = [
+        ['CPU / 内存', `${quote.config.cpu} 核 / ${quote.config.memory} GB`],
+        ['系统盘', `SSD ${quote.config.disk} GB`],
+        ...(cloud ? [['数据盘', quote.options.dataDisk ? `${quote.options.dataDisk} GB` : '未添加']] : []),
+        ['带宽 / 流量', `${quote.config.bandwidth} Mbps · ${Number(quote.config.traffic) === 0 ? '不限流量' : `${quote.config.traffic} GB/月`}`],
+        ...(cloud ? [['网络模式', netLabel], ['安全组', sgLabel]] : []),
+        ...ddosGradeRow(quote.options.ddosProtectionLevel),
+        ['每台月价', formatMoney(quote.monthlyPrice)],
+        ['优惠折扣', quote.discount ? `−${formatMoney(quote.discount)} / 台 / 月` : '未使用'],
+      ];
+      const details = `<div class="confirm-order-box">
+        <div class="confirm-order-hero">
+          <div><strong>${e(product.name)}</strong><small class="muted">${e(product.region)} · ${e(payload.image)}</small></div>
+          <span class="badge info">${quote.months} 个月 × ${quote.quantity} 台</span>
+        </div>
+        <div class="confirm-order-specs">${specPairs.map(([k, v]) => `<div class="confirm-spec-item"><span>${e(k)}</span><strong>${e(v)}</strong></div>`).join('')}</div>
+        <div class="confirm-order-total"><span>配置费用</span><strong>${formatMoney(quote.total)}</strong></div>
+      </div>`;
+      modal('确认购买', details + '<label class="check switch-check confirm-defer-row"><input type="checkbox" name="deferPayment"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>稍后支付（库存短时保留）</span></label>', '提交订单', async confirmed => {
+        const request = { ...payload, deferPayment: confirmed.deferPayment === 'on' };
+        const signature = JSON.stringify(request);
+        if (signature !== lastOrderPayload) {
+          orderRequestId = requestId();
+          lastOrderPayload = signature;
+        }
+        let order;
+        try { order = await api('/orders', 'POST', { ...request, requestId: orderRequestId }); }
+        catch (error) {
+          if (error.code === 'QUOTE_CHANGED' && form.isConnected) {
+            dialog.close(); form.querySelector('.form-error').textContent = error.message;
+            form.querySelector('[type="submit"]').focus();
+            return;
+          }
+          throw error;
+        }
+        accessPassword = ''; lastOrderPayload = '';
+        dialog.close(); flash('订单已提交'); await goTo(`/orders/order?id=${order.id}`);
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+    }
+
+    function changeImage(next) {
+      if (!next || next === image) return;
+      image = next; group = imageGroup(next);
+      accessPassword = ''; passwordVisible = false;
+      display();
+    }
+    if (restored && initialProduct?.id === restored.productId && initialProduct.stock > 0) {
+      setProduct(initialProduct);
+      ({ months, quantity, hostname, autoRenew, couponDraft } = restored);
+      config = restored.config;
+      for (const key of Object.keys(options)) if (Object.hasOwn(restored.options, key)) options[key] = restored.options[key];
+      image = initialProduct.images.includes(restored.image) ? restored.image : image;
+      group = imageGroup(image);
+      couponOpen = cloud || Boolean(couponDraft);
+    }
+    root.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      const d = button.dataset;
+      if (d.summaryLink !== undefined) {
+        mobileOpen = !mobileOpen;
+        button.setAttribute('aria-expanded', String(mobileOpen));
+        const summary = root.querySelector('#buy-summary');
+        summary.classList.toggle('cvm-summary-open', mobileOpen);
+        if (mobileOpen) summary.focus({ preventScroll: true });
+      } else if (d.dataDiskToggle !== undefined) {
+        dataDiskOpen = !dataDiskOpen;
+        button.setAttribute('aria-expanded', String(dataDiskOpen));
+        button.textContent = dataDiskOpen ? '收起数据盘选项' : '+ 添加数据盘';
+        root.querySelector('#data-disk-options').hidden = !dataDiskOpen;
+      } else if (d.option || d.resource) {
+        const key = d.option || d.resource, value = Number(d.option ? d.optionValue : d.resourceValue);
+        (d.option ? options : config)[key] = value;
+        for (const item of root.querySelectorAll(d.option ? '[data-option]' : '[data-resource]')) {
+          if ((item.dataset.option || item.dataset.resource) !== key) continue;
+          const selected = Number(item.dataset.optionValue ?? item.dataset.resourceValue) === value;
+          item.classList.toggle('selected', selected);
+          item.setAttribute('aria-pressed', String(selected));
+        }
+        checkCoupon();
+      } else if (d.quantityStep) {
+        quantity = Math.max(1, Math.min(20, (quantity || 1) + Number(d.quantityStep)));
+        root.querySelector('[name="quantity"]').value = quantity;
+        checkCoupon();
+      } else if (d.passwordVisibility !== undefined || d.passwordGenerate !== undefined) {
+        const password = root.querySelector('[name="initialPassword"]');
+        if (d.passwordVisibility !== undefined) {
+          passwordVisible = !passwordVisible;
+          password.type = passwordVisible ? 'text' : 'password';
+          button.setAttribute('aria-label', passwordVisible ? '隐藏密码' : '显示密码');
+        } else {
+          accessPassword = newPassword();
+          password.value = accessPassword;
+        }
+      } else if (d.couponToggle !== undefined) {
+        couponOpen = !couponOpen;
+        button.setAttribute('aria-expanded', String(couponOpen));
+        button.textContent = couponOpen ? '收起优惠码' : '我有优惠码，立即使用';
+        root.querySelector('#buy-coupon').hidden = !couponOpen;
+        if (couponOpen) root.querySelector('[name="discountCode"]').focus();
+      } else if (d.couponApply !== undefined) {
+        options.discountCode = couponDraft.trim().toUpperCase();
+        appliedCoupon = null;
+        couponMessage = ''; couponError = false;
+        checkCoupon();
+      } else if (d.imageGroup !== undefined) {
+        changeImage(chosen.images.find(name => imageGroup(name) === groups[Number(d.imageGroup)]));
+        root.querySelector(`[data-image-group="${d.imageGroup}"]`)?.focus({ preventScroll:true });
+      } else if (d.product || d.region !== undefined || d.family !== undefined) {
+        if (d.product && Number(d.product) !== chosen?.id) setProduct(currentFilter.find(p => p.id === Number(d.product) && p.stock > 0) || chosen);
+        if (d.region !== undefined) region = regions[Number(d.region)];
+        if (d.family !== undefined) family = families[Number(d.family)];
+        display();
+        const [attribute, value] = Object.entries(d).find(([key]) => ['product','region','family'].includes(key));
+        root.querySelector(`[data-${attribute}="${value}"]`)?.focus({ preventScroll:true });
+      }
+    });
+    root.addEventListener('input', ({target}) => {
+      const { name, value, checked } = target;
+      if (name === 'agree') agree = checked;
+      else if (name === 'autoRenew') autoRenew = checked;
+      else if (name === 'hostname') hostname = value;
+      else if (name === 'initialPassword') accessPassword = value;
+      else if (name === 'discountCode') {
+        couponDraft = value;
+        if (value.trim().toUpperCase() !== options.discountCode) {
+          options.discountCode = ''; appliedCoupon = null; couponMessage = ''; couponError = false; updateSummary();
+        }
+      } else if (name === 'image') {
+        changeImage(value);
+        root.querySelector('[name="image"]')?.focus({ preventScroll:true });
+      } else {
+        if (name === 'months') months = Number(value);
+        else if (name === 'quantity') quantity = Number(value);
+        else if (name === 'securityGroup') {
+          options.securityGroup = checked;
+          if (checked && !options.securityGroupId && sgList[0]?.id) options.securityGroupId = sgList[0].id;
+          const picker = root.querySelector('[data-sg-picker]');
+          if (picker) picker.hidden = !checked;
+          const lbl = target.closest('.switch-check')?.querySelector('.switch-text');
+          if (lbl) lbl.textContent = checked ? '开启（开通时自动绑定所选安全组）' : '关闭';
+        }
+        else if (name === 'securityGroupId') options.securityGroupId = value ? Number(value) : null;
+        else if (target.matches('[data-disk-slider]')) {
+          config.disk = Number(value);
+          root.querySelector('[name="config-disk"]').value = value;
+        } else if (dynamic() && name?.startsWith('config-')) {
+          const key = name.slice('config-'.length);
+          config[key] = value === '' ? null : Number(value);
+          const slider = key === 'disk' && root.querySelector('[data-disk-slider]');
+          if (slider && value !== '') slider.value = value;
+        } else return;
+        checkCoupon();
+      }
+    });
+    root.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target.name === 'discountCode') {
+        event.preventDefault(); root.querySelector('[data-coupon-apply]').click();
+      }
+      if (event.key === 'Escape' && mobileOpen && event.target.closest('#buy-summary')) root.querySelector('[data-summary-link]').click();
+    });
+    display();
+  }, session.user ? 'console' : 'product');
+}
+export async function orderDetail(id) {
+  const order = await api(`/orders/${id}`);
+  if (order.recharge) {
+    const row = order.recharge;
+    const options = await api('/wallet/recharge-options');
+    const pending = row.status === 'awaiting_payment';
+    const actions = pending ? `<div class="action-row" style="margin-top:0">${btn('刷新状态','secondary','data-recharge-refresh')}${options.channels.some(channel => channel.id === row.channel) ? rechargeCheckoutButton(row) : ''}</div>` : '';
+    return view('充值订单', pageHead(`充值订单 #${row.id}`, link('/orders','返回订单','secondary')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>订单详情</h2></div>${zPanel([
+      ['状态', statusBadge(row.status)], ['充值金额', `<strong>${formatMoney(row.amount)}</strong>`], ['币种', e(row.currency)], ['支付渠道', e(rechargeChannel(row.channel))],
+      ['商户订单号', `<code>${e(row.outTradeNo)}</code>`], ['网关流水号', `<code>${e(row.tradeNo ?? '—')}</code>`], ['创建时间', date(row.createdAt)], ['到账时间', date(row.paidAt)],
+      ['钱包流水', row.transactionId ? link('/wallet', `#${row.transactionId}`) : '—'],
+      ...(actions ? [['操作', actions]] : [])
+    ])}</section></div>`);
+  }
+  const instanceLinks = row => (row.visibleInstanceIds ?? row.instanceIds ?? [])
+    .map(instanceId => aId(`/${row.product.kind === 'cloud' ? 'cloud' : 'dedicated'}-servers/server?id=${instanceId}`, instanceId)).join('　') || '—';
+  const deliveryStatus = row => deliveryIsActive(row) && !deploymentFailed(row) && row.refundStatus !== 'processing'
+    ? statusBadge('warning', '开通中') : orderBadge(row);
+  const deliveryNotice = row => deploymentFailed(row)
+    ? alertBox(`${e(row.provisionError || '订单部署失败，仍待处理。')} ${link('/tickets/create', '提交工单', 'text-btn')}`) : '';
+  const refundRow = row => {
+    const credited = row.refundedAmount > 0 && row.refundedAt ? zSettingRow('已退至余额',
+      `<strong>${formatMoney(row.refundedAmount)}</strong> · ${date(row.refundedAt)}`) : '';
+    if (row.refundStatus === 'processing') return credited + zSettingRow('退款进度', e(row.refundDelayed
+      ? '处理延迟，平台正在重试或核对。' : '服务正在停机和销毁，确认完成后自动入账。'));
+    if (row.canRefundToWallet) return credited + zSettingRow('操作', btn('退款至余额', 'secondary danger', 'data-refund-order'));
+    if (['pending', 'provisioning', 'fulfilled'].includes(row.status) && ['新订单', '续费订单'].includes(row.type) && row.refundUnavailableReason) {
+      return credited + zSettingRow('自助退款', e(row.refundUnavailableReason));
+    }
+    return credited;
+  };
+  const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn('立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
+  return view('订单详情', pageHead(`订单 #${order.id}`, link('/orders','返回订单','secondary')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
+    ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
+    ['订单类型', e(order.type)], ['订单状态', `<div data-delivery-status>${deliveryStatus(order)}</div><div data-template-progress>${deliveryProgressHtml(order)}</div>`], ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
+    ...resourceFields.map(([key,label,unit]) => [label, e(`${order.product[key]} ${unit}`)]),
+    ...(order.options ? [['数据盘', order.options.dataDisk ? `${order.options.dataDisk}GB` : '未添加'], ['公网 IP', `${order.options.ipv4}IPv4`], ['IPv6', `${order.options.ipv6}IPv6`], ['安全组', order.options.securityGroup ? '已启用' : '未启用'], ['优惠码', order.options.discountCode || '未使用']] : []),
+    ...ddosGradeRow(ddosGradeFromSnapshot(order), order.legacyDdosRefundRequired),
+    ['购买时长', `${order.months}个月`], ['购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)],
+    ['创建时间', date(order.createdAt)], ['总价', `<strong style="font-size:18px;color:var(--blue)">${formatMoney(order.total)}</strong>`],
+    ['关联服务', `<span data-delivery-instances>${instanceLinks(order)}</span>`],
+    ...(unpaidActions ? [['操作', unpaidActions]] : [])
+  ], `<div data-refund-row aria-live="polite">${refundRow(order)}</div>`)}</section></div>`, () => {
+    const section = document.querySelector('[data-order-delivery]');
+    let processingRefund = order.refundStatus === 'processing';
+    const shouldPoll = row => row.refundStatus === 'processing' || deliveryIsActive(row) || deliveryAwaitsScheduling(row);
+    let currentOrder = order;
+    const updateDetail = row => {
+      const update = (selector, markup) => {
+        const el = section.querySelector(selector);
+        if (el.innerHTML !== markup) el.innerHTML = markup;
+      };
+      update('[data-delivery-status]', deliveryStatus(row));
+      update('[data-template-progress]', deliveryProgressHtml(row));
+      update('[data-delivery-notice]', deliveryNotice(row));
+      update('[data-delivery-instances]', instanceLinks(row));
+      update('[data-refund-row]', refundRow(row));
+      if (processingRefund && row.refundStatus !== 'processing' && row.refundedAmount > 0) flash('退款已退回余额');
+      processingRefund = row.refundStatus === 'processing';
+      currentOrder = row;
+    };
+    const readOrder = () => api(`/orders/${order.id}`);
+    const refresh = createPollingRefresh(section, async () => {
+      const latest = await readOrder();
+      if (!section.isConnected) return false;
+      updateDetail(latest);
+      return shouldPoll(latest);
+    }, () => deliveryAwaitsScheduling(currentOrder) ? 15000 : 3500, shouldPoll(order));
+    if (shouldPoll(order)) void refresh().catch(() => {});
+    const payButton = section.querySelector('[data-pay-order]');
+    payButton?.addEventListener('click', () => runAction(payButton, async () => {
+      await api(`/orders/${order.id}/pay`, 'POST', {});
+      flash('订单已支付'); await rerender();
+    }, '支付中…'));
+    document.querySelector('[data-cancel-order]')?.addEventListener('click', () => localAction('取消订单', '取消后会释放库存和优惠码占用。', async () => {
+      await api(`/orders/${order.id}/cancel`, 'POST', {}); dialog.close(); flash('订单已取消'); await rerender();
+    }));
+    section.addEventListener('click', event => {
+      const button = event.target.closest('[data-refund-order]');
+      if (!button) return;
+      void runAction(button, async () => {
+        const latest = await readOrder(), quote = latest.refundQuote;
+        if (!section.isConnected) return;
+        if (!quote) {
+          updateDetail(latest);
+          if (shouldPoll(latest)) void refresh().catch(() => {});
+          flash(latest.refundUnavailableReason || '订单已更新，请确认当前状态', true);
+          return;
+        }
+        const prorated = quote.kind === 'prorated';
+        const details = prorated
+          ? zNoticeCard('确认后立即停机并销毁以下实例，磁盘与快照无法恢复。备份按节点策略处理。', [], 'danger')
+            + zPanel([['受影响实例', quote.instanceIds.map(id => `#${e(id)}`).join('、')],
+              ...(quote.entries || []).map(line => [`订单 #${e(line.orderId)}`, formatMoney(line.amount)]),
+              ['预计退回余额', `<strong>${formatMoney(quote.amount)}</strong>`, '按提交时的剩余有效期结算。']])
+          : zPanel([['退回余额', `<strong>${formatMoney(quote.amount)}</strong>`]]);
+        modal('退款至余额', details, prorated ? '确认销毁并退款' : '确认退款', async () => {
+          const result = await api(`/orders/${order.id}/refund`, 'POST', prorated ? { quoteKey: quote.key } : {});
+          dialog.close();
+          if (!section.isConnected) return;
+          updateDetail(result);
+          if (result.refundStatus === 'processing') {
+            flash('退款已受理，正在终止服务');
+            void refresh().catch(() => {});
+          } else flash('退款已退回余额');
+        }, { draft: false });
+        dialog.querySelector('button[type="submit"]')?.classList.add('danger');
+      }, '查询中…');
+    });
+  });
+}
+
+export function renderDonutSvg(pct, label, sub = '') {
+  const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+  const r = 42, c = 2 * Math.PI * r, dash = (clamped / 100) * c;
+  return `<div class="z-donut"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--line)" stroke-width="8"></circle><circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--blue)" stroke-width="8" stroke-linecap="round" stroke-dasharray="${dash.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 50 50)"></circle></svg><div class="z-donut-center"><strong>${Math.round(clamped)}%</strong><small>${e(label)}</small>${sub ? `<small>${e(sub)}</small>` : ''}</div></div>`;
+}
+export function renderSparklineSvg(values = [], color = 'var(--blue)', unit = '') {
+  const pts = values.length >= 2 ? values : [0, 0, 0, 0, 0, 0];
+  const min = Math.min(...pts), max = Math.max(...pts, min + 1), w = 240, h = 74, pad = 6;
+  const coords = pts.map((v, i) => `${(pad + (i / (pts.length - 1)) * (w - pad * 2)).toFixed(1)},${(h - pad - ((v - min) / (max - min)) * (h - pad * 2)).toFixed(1)}`);
+  const area = `${pad},${h - pad} ${coords.join(' ')} ${(w - pad).toFixed(1)},${h - pad}`;
+  return `<div class="z-spark-wrap"><svg viewBox="0 0 ${w} ${h}" class="z-spark-svg" preserveAspectRatio="none" aria-hidden="true"><polygon points="${area}" fill="${color}" fill-opacity="0.14"></polygon><polyline points="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></polyline></svg><div class="z-spark-meta"><span>${e(String(Number(pts[pts.length - 1] || 0).toFixed(2)))}${e(unit)}</span></div></div>`;
+}
+export function renderMonitorChart(title, points, series, unit = '') {
+  const w = 720, h = 160, pad = 20;
+  const max = Math.max(1, ...series.flatMap(s => points.map(p => Number(s.pick(p) || 0))));
+  const lines = series.map(s => {
+    const pts = (points.length >= 2 ? points : [{}, {}]).map((p, i, arr) => `${(pad + (i / (arr.length - 1)) * (w - pad * 2)).toFixed(1)},${(h - pad - (Number(s.pick(p) || 0) / max) * (h - pad * 2)).toFixed(1)}`);
+    return `<polyline points="${pts.join(' ')}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline>`;
+  }).join('');
+  const legend = series.map(s => `<span class="z-legend-item"><i style="background:${s.color}"></i>${e(s.label)}：<strong>${points.length ? Number(s.pick(points[points.length - 1]) || 0).toFixed(2) : '0.00'}${e(unit)}</strong></span>`).join('');
+  return `<section class="tile z-monitor-card"><div class="tile-head"><strong>${e(title)}</strong><div class="z-legend">${legend}</div></div><svg viewBox="0 0 ${w} ${h}" class="z-chart-svg" preserveAspectRatio="none" aria-hidden="true"><line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="var(--line)" stroke-width="1"></line><line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--line)" stroke-dasharray="4 4" stroke-width="1"></line>${lines}</svg></section>`;
+}
+export async function serviceDetail(id) {
+  const search = new URLSearchParams(location.search);
+  const ownerId = isAdmin(session.user) && /^[1-9]\d*$/.test(search.get('owner') || '') ? Number(search.get('owner')) : null;
+  const fromVms = search.get('from') === 'vms';
+  const detailContext = ownerId ? `&owner=${ownerId}` : fromVms ? '&from=vms' : '';
+  const tfParam = search.get('tf') || 'hour';
+  const timeframe = ['hour', 'day', 'week', 'month', 'year'].includes(tfParam) ? tfParam : 'hour';
+  const item = await api(ownerId ? `${userVmsPath(ownerId)}/${id}` : `/instances/${id}`);
+  const cap = item.capabilities || {
+    power: true, password: true, console: true, nodeControls: true, resize: true, dataDisk: true, upgrade: true, rescue: true,
+    reinstall: item.deliveryMode === 'pve', renew: true,
+  };
+  const isOwner = Number(item.userId) === Number(session.user.id);
+  const [metricsData, securityGroupsList] = await Promise.all([
+    api(`/instances/${id}/metrics?timeframe=${encodeURIComponent(timeframe)}`).catch(error => ({ source: 'none', points: [], error: error.message })),
+    search.get('tab') === 'network' && cap.nodeControls ? api(`/instances/${id}/security-groups`).catch(error => ({ error: error.message })) : [],
+  ]);
+  const sgList = Array.isArray(securityGroupsList) ? securityGroupsList : [];
+  const groupLoadError = securityGroupsList?.error;
+  const currentSg = item.securityGroupId ? sgList.find(g => Number(g.id) === Number(item.securityGroupId)) : null;
+  const back = item.kind === 'cloud' ? '/cloud-servers' : '/dedicated-servers';
+  const sections = [['overview','概要'],['monitor','监控'],['access','访问控制'],['disks','硬盘'],['network','网络与安全'],
+    ...(cap.nodeControls ? [['backups','备份与快照']] : []), ['billing','计费'],['activity','日志']];
+  const key = search.get('tab');
+  const active = sections.some(([value]) => value === key) ? key : 'overview';
+  const activeInstance = cap.nodeControls;
+  const liveStatus = metricsData?.live?.status || (item.status === 'active' ? 'running' : item.status);
+  const isRunning = liveStatus === 'running';
+  const totalTrafficGB = Number(item.product?.traffic || 0), usedTrafficGB = Number(item.trafficUsedGB || 0), remainTrafficGB = Math.max(0, totalTrafficGB - usedTrafficGB);
+  const trafficPct = totalTrafficGB > 0 ? Math.min(100, (usedTrafficGB / totalTrafficGB) * 100) : 0;
+  const resetText = item.trafficResetAt ? date(item.trafficResetAt) : date(new Date(Date.now() + 28 * 86400000).toISOString());
+  const pts = Array.isArray(metricsData?.points) ? metricsData.points : [];
+  const cpuPct = metricsData?.live?.cpu != null ? Math.round(Number(metricsData.live.cpu) * 100) : (pts.length ? Math.round(pts[pts.length - 1].cpu || 0) : 0);
+  const totalMemGB = Number(item.product?.memory || 1);
+  const usedMemGB = metricsData?.live?.mem != null ? Number((metricsData.live.mem / 1024 ** 3).toFixed(2)) : (pts.length ? Number(pts[pts.length - 1].memUsedGB || 0) : 0);
+  const memPct = totalMemGB > 0 ? Math.min(100, Math.round((usedMemGB / totalMemGB) * 100)) : 0;
+  const cpuSeries = pts.slice(-24).map(p => Number(p.cpu || 0));
+  const memSeries = pts.slice(-24).map(p => Number(p.memUsedGB || 0));
+  const netSeries = pts.slice(-24).map(p => Number(p.netInMbps || 0) + Number(p.netOutMbps || 0));
+  const ipDisplay = item.ipv4 || item.ip || '待登记';
+  const imageLabel = item.provisionMode === 'upstream' ? upstreamSystemLabel : (item.image || '—');
+  const vmOsIcon = item.provisionMode === 'upstream' ? null : matchOsIcon(item.image);
+  const loginUser = item.initialUser || (item.provisionMode === 'upstream' ? '' : 'root');
+  const specText = `${item.product.cpu}vCPU | ${item.product.memory}GB`;
+  const relatedOrder = item.orderId && item.orderAccessible !== false ? aId(`/orders/order?id=${item.orderId}`, item.orderId) : '—';
+  const heroHeader = `<div class="z-detail-topbar">${ownerId ? link(userVmsPath(ownerId), '返回用户虚拟机', 'secondary') : fromVms ? link('/admin/vms', '返回虚拟机列表', 'secondary') : link(back, '返回服务器列表', 'secondary')}</div>
+  <header class="z-detail-hero">
+    <div class="z-hero-left">
+      <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}" title="${isRunning ? '运行中' : '已停止'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
+      <div class="z-hero-main">
+        <div class="z-hero-title-row"><h1>${e(item.name)}</h1><span class="z-hero-id">#${e(item.id)} <button type="button" class="z-inline-icon-btn" data-copy-id="${e(item.id)}" title="复制实例编号" aria-label="复制实例编号">${icon('copy')}</button></span></div>
+        <div class="z-hero-sub-row"><span>${e(item.product.family || 'KVM')} | ${e(item.remark || '备注')}</span><button type="button" class="z-inline-icon-btn" data-instance-edit title="编辑名称与备注" aria-label="编辑名称与备注">${icon('pencil')}</button></div>
+        <div class="z-hero-facts">
+          <div class="z-fact"><span>地区线路</span><strong>${e(item.region)} · ${e(item.product.name)}</strong></div>
+          <div class="z-fact"><span>IP 地址</span><strong>${e(ipDisplay)}${item.ipv6 ? ` · ${e(item.ipv6)}` : ''}</strong></div>
+          <div class="z-fact"><span>计算资源</span><strong>${e(specText)}</strong></div>
+          <div class="z-fact"><span>计费状态</span><div>${statusBadge(serviceState(item))}</div></div>
+        </div>
+      </div>
+    </div>
+    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${cap.console ? btn('VNC', 'secondary', 'data-vnc', 'desktop') : ''}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${btn('编辑实例设置', 'text-btn', 'data-instance-edit')}</div></details></div>` : ''}
+  </header>`;
+  const navTabs = `<div class="z-server-tabs">${tabs(sections.map(([value, label]) => [value, label, instancesLink(item) + (value === 'overview' ? '' : `&tab=${value}`) + detailContext]), active)}</div>`;
+  const rescueBanner = item.rescueMode
+    ? `<div class="z-rescue-banner" role="status"><div class="z-rescue-banner-left">${icon('info')}<span>该实例当前处于救援模式中${item.rescueOs === 'windows' ? '（Windows PE）' : item.rescueOs === 'linux' ? '（Linux 救援）' : ''}，可通过 VNC 控制台进行系统修复。</span></div>${activeInstance ? btn('退出救援模式', 'secondary', 'data-rescue') : ''}</div>`
+    : '';
+  const helpDocsLinks = [['云服务器控制台操作指南','/help'],['云服务器计费详情介绍','/help'],['云服务器常见问题解答','/help'],['端口映射与防火墙排查方法','/help'],['无法连接服务器公网IP排查方法','/help']];
+  const overviewBento = `<div class="z-bento-grid">
+    <section class="tile z-card z-span-8"><div class="z-card-head"><strong>流量</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-meter"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${icon('transfer')} 已用流量 ${usedTrafficGB.toFixed(2)}GB (${trafficPct.toFixed(0)}%)</span></div></div><div class="z-kv-list"><div class="z-kv"><span>总流量</span><div>${totalTrafficGB}GB</div></div><div class="z-kv"><span>剩余流量</span><div><strong>${remainTrafficGB.toFixed(0)}GB</strong></div></div><div class="z-kv"><span>重置时间</span><div>${e(resetText)}</div></div><div class="z-kv"><span>购流偏好</span><div><label class="check switch-check" style="margin:0;min-height:auto"><input type="checkbox" data-toggle-auto-traffic aria-label="购流偏好（不会自动扣款）" ${item.autoTrafficPurchase ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label></div></div></div></div>${cap.upgrade ? btn('购买流量 / 升级配额', 'primary w-full', 'data-upgrade-open', 'plus') : ''}</div></section>
+    <section class="tile z-card z-span-8"><div class="z-card-head"><strong>访问</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=access${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div style="display:flex;flex-direction:column;align-items:center;gap:10px;margin-bottom:14px"><div class="z-hero-icon-wrap" style="width:52px;height:52px;border-radius:12px"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div></div><strong>${e(imageLabel)}</strong></div><div class="z-kv-list"><div class="z-kv"><span>IP 地址</span><div class="z-kv-inline"><span>${e(ipDisplay)}</span><button type="button" class="z-inline-icon-btn" data-copy-text="${e(ipDisplay)}" aria-label="复制 IP">${icon('copy')}</button></div></div><div class="z-kv"><span>用户名</span><div class="z-kv-inline"><span>${e(loginUser || '未同步')}</span>${loginUser ? `<button type="button" class="z-inline-icon-btn" data-copy-text="${e(loginUser)}" aria-label="复制用户名">${icon('copy')}</button>` : ''}</div></div><div class="z-kv"><span>密码</span><div class="z-kv-inline">${item.hasInitialPassword ? `<span data-ov-pwd>********</span><button type="button" class="z-inline-icon-btn" data-ov-toggle-pwd aria-label="显示或隐藏密码">${icon('eye')}</button><button type="button" class="z-inline-icon-btn" data-ov-copy-pwd aria-label="复制密码">${icon('copy')}</button>` : '未保存'}</div></div></div></div><div class="z-help-actions">${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', item.rescueMode ? 'primary' : 'secondary', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'primary', 'data-reinstall', 'hammer') : (cap.password ? btn('重置密码', 'primary', 'data-password', 'key') : '')}</div></div></section>
+    <section class="tile z-card z-span-7"><div class="z-card-head"><strong>计费</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=billing${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div class="z-kv-list"><div class="z-kv"><span>计费方式</span><div>${totalTrafficGB > 0 ? '按流量配额计费' : '按月固定计费'}</div></div><div class="z-kv"><span>计费状态</span><div>${statusBadge(serviceState(item))}</div></div><div class="z-kv"><span>续费金额</span><div><strong>${formatMoney(item.monthlyPrice)}</strong></div></div><div class="z-kv"><span>到期时间</span><div>${date(item.expiresAt)}</div></div><div class="z-kv"><span>自动续费</span><div><label class="check switch-check" style="margin:0;min-height:auto" title="${e(autoRenewHint())}"><input type="checkbox" data-toggle-auto-renew aria-label="${e(autoRenewLabel())}" ${item.autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label></div></div></div>${cap.renew ? btn('￥ 续费', 'primary w-full', 'data-renew') : ''}</div></section>
+    <section class="tile z-card z-span-11"><div class="z-card-head"><strong>网络</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-kv-list"><div class="z-kv"><span>带宽上限</span><div>${item.product.bandwidth}Mbps</div></div><div class="z-kv"><span>${item.networkMode === 'dedicated' ? 'IPv4 地址' : '内网 / 入口'}</span><div><span class="z-ip-pill">${e(ipDisplay)}</span></div></div>${item.sshEndpoint ? `<div class="z-kv"><span>SSH 入口</span><div><span class="z-ip-pill">${e(item.sshEndpoint)}</span></div></div>` : ''}${item.ipv6 ? `<div class="z-kv"><span>IPv6 地址</span><div><span class="z-ip-pill">${e(item.ipv6)}</span></div></div>` : ''}</div><div class="z-divider"></div><div class="z-mini-chart-title"><span>实时网络吞吐</span><small class="muted">Mbps</small></div>${renderSparklineSvg(netSeries, '#38bdf8', ' Mbps')}</div>${link(`${instancesLink(item)}&tab=network${detailContext}`, '网络管理', 'secondary w-full', 'next')}</div></section>
+    <section class="tile z-card z-span-12"><div class="z-card-head"><strong>资源</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=monitor${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-res-chip"><span>${icon('pulse')} CPU</span><strong>${item.product.cpu}核</strong></div><div class="z-res-row">${renderDonutSvg(cpuPct, 'CPU')}${renderSparklineSvg(cpuSeries, '#60a5fa', '%')}</div><div class="z-divider"></div><div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${item.product.memory}GB</strong></div><div class="z-res-row">${renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`)}${renderSparklineSvg(memSeries, '#4ade80', ' GB')}</div></div>${cap.upgrade ? btn('升降级', 'primary w-full', 'data-upgrade-open') : ''}</div></section>
+    <section class="tile z-card z-span-5"><div class="z-card-head"><strong>硬盘</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=disks${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-res-chip"><span>${icon('server')} system</span><strong>${item.product.disk}GB</strong></div>${item.options?.dataDisk ? `<div class="z-res-chip" style="margin-top:8px"><span>${icon('server')} data</span><strong>${item.options.dataDisk}GB</strong></div>` : ''}</div>${link(`${instancesLink(item)}&tab=disks${detailContext}`, '硬盘管理', 'secondary w-full', 'next')}</div></section>
+    <section class="tile z-card z-span-8"><div class="z-card-head"><strong>帮助文档</strong><a class="z-card-jump" href="/help">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-help-links">${helpDocsLinks.map(([t, href]) => `<a href="${href}">${e(t)} ${icon('external')}</a>`).join('')}</div><p class="muted" style="margin:10px 0">如果问题仍然存在，请通过提交工单与我们联系。</p></div><div class="z-help-actions">${link(`/tickets/create?instance=${id}`, '提交工单', 'secondary', 'tickets')}${link('/help', '浏览文档', 'primary', 'book')}</div></div></section>
+  </div>`;
+  const tfBar = `<div class="z-tf-bar"><div class="segments">${[['hour','1小时'],['day','24小时'],['week','7天'],['month','1个月'],['year','1年']].map(([v, lbl]) => `<a class="btn segment${timeframe === v ? ' is-selected' : ''}" href="${e(instancesLink(item))}&tab=monitor&tf=${v}${detailContext}" aria-pressed="${timeframe === v}">${lbl}</a>`).join('')}</div>${statusBadge(metricsData?.source === 'pve' ? 'active' : 'pending', metricsData.error || (metricsData.source === 'pve' ? '实时监控数据' : metricsData.source === 'upstream' ? '上游仅提供实例状态' : '暂无采样数据'))}</div>`;
+  const isDedicated = item.networkMode === 'dedicated';
+  const v4List = Array.isArray(item.ipv4Addresses) && item.ipv4Addresses.length ? item.ipv4Addresses : ((item.ipv4 || item.ip) ? [item.ipv4 || item.ip] : []);
+  const v4Rows = v4List.length
+    ? v4List.map(ip4 => `<tr><td><span class="z-ip-pill">${e(ip4)}</span></td><td>${e(item.networkProfile?.prefix ? ('255.255.255.0 /' + item.networkProfile.prefix) : '255.255.255.0')}</td><td>${e(item.networkProfile?.gateway || '—')}</td></tr>`).join('')
+    : `<tr><td colspan="3" class="empty-cell muted">暂未分配 IPv4 地址</td></tr>`;
+  const v6List = item.ipv6Addresses?.length ? item.ipv6Addresses : (item.ipv6 ? [item.ipv6] : []);
+  const v6Rows = v6List.length
+    ? v6List.map(ip6 => `<tr><td><span class="z-ip-pill">${e(ip6)}</span></td><td>/${e(item.networkProfile?.ipv6Prefix || 64)}</td><td>${e(item.networkProfile?.ipv6Gateway || 'SLAAC / 自动')}</td></tr>`).join('')
+    : `<tr><td colspan="3" class="empty-cell muted">暂未配置 IPv6 地址</td></tr>`;
+  const sysDiskType = item.product?.ssd ? 'SSD' : 'NVMe / SSD';
+
+  const zSettingRow = (label, rightHtml, desc = '') => `<div class="z-setting-row">
+    <div class="z-setting-label"><strong>${e(label)}</strong></div>
+    <div class="z-setting-content">${rightHtml}${desc ? `<small class="muted z-setting-desc">${desc}</small>` : ''}</div>
+  </div>`;
+
+  const pane = {
+    overview: overviewBento,
+    monitor: tfBar + (metricsData.error ? '' : `<div class="z-monitor-grid">
+      ${renderMonitorChart('CPU 占用率（%）', pts, [{ label: 'CPU', color: '#60a5fa', pick: p => p.cpu }], '%')}
+      ${renderMonitorChart('内存使用量（GB）', pts, [{ label: '已用内存', color: '#4ade80', pick: p => p.memUsedGB }, { label: '总内存', color: '#94a3b8', pick: p => p.memTotalGB }], ' GB')}
+      ${renderMonitorChart('网络上下行速率（Mbps）', pts, [{ label: '下行', color: '#38bdf8', pick: p => p.netInMbps }, { label: '上行', color: '#fbbf24', pick: p => p.netOutMbps }], ' Mbps')}
+      ${renderMonitorChart('磁盘 I/O 速率（MB/s）', pts, [{ label: '读取', color: '#a78bfa', pick: p => p.diskReadMBps }, { label: '写入', color: '#fb7185', pick: p => p.diskWriteMBps }], ' MB/s')}
+    </div>`),
+    access: `<div class="z-section-stack">
+      <section class="z-section-block">
+        <div class="z-section-head">
+          <h2>访问控制</h2>
+          
+        </div>
+        <div class="z-setting-panel">
+          ${cap.console ? zSettingRow('VNC 控制台', btn('打开 VNC 控制台', 'primary', 'data-vnc', 'desktop')) : ''}
+          ${cap.serial && !/^windows/i.test(item.image || '') ? zSettingRow('串口终端', btn('打开串口终端', 'secondary', 'data-serial', 'monitor'), '命令行连接，需要系统已在串口上启用登录') : ''}
+          ${zSettingRow('系统登录用户', `<code>${e(loginUser || '未同步')}</code>`)}
+          ${zSettingRow('登录密码', `<div class="action-row" style="margin-top:0">${item.hasInitialPassword ? btn('查看初始密码', 'secondary', 'data-show-credentials') : ''}${cap.password ? btn('重置登录密码', 'primary', 'data-password', 'key') : '<span class="muted">当前实例不支持重置密码</span>'}</div>`)}
+          ${zSettingRow('SSH 连接入口', `<div class="z-kv-inline"><span class="z-ip-pill">${e(item.sshEndpoint || item.ip || '待分配')}</span>${(item.sshEndpoint || item.ip) ? `<button type="button" class="z-inline-icon-btn" data-copy-text="${e(item.sshEndpoint || item.ip)}" aria-label="复制 SSH 入口">${icon('copy')}</button>` : ''}</div>`)}
+          ${isOwner ? zSettingRow('SSH 公钥', `<div class="action-row" style="margin-top:0">${link('/security/ssh-keys', '管理 SSH 密钥', 'secondary', 'key')}</div>`) : ''}
+          ${(cap.rescue || cap.reinstall) ? zSettingRow(cap.reinstall ? '救援与重装' : '救援模式', `<div class="action-row" style="margin-top:0">${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '进入救援模式', 'secondary', 'data-rescue', 'shield') : ''}${cap.reinstall ? btn('重装系统', 'secondary danger', 'data-reinstall') : ''}</div>`) : ''}
+        </div>
+      </section>
+    </div>`,
+    disks: `<div class="z-section-stack">
+      <section class="z-section-block">
+        <div class="z-section-head"><h2>硬盘</h2></div>
+        <div class="z-setting-panel">
+          ${zSettingRow('系统盘', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>名称</th><th>容量</th><th>类型</th><th>创建时间</th></tr></thead><tbody><tr><td><strong>system</strong></td><td>${item.product.disk}GB</td><td>${e(sysDiskType)}</td><td>${date(item.createdAt).slice(0, 10)}</td></tr></tbody></table></div></div></div>${cap.resize ? `<div class="action-row" style="margin-top:8px">${btn('扩容系统盘', 'primary', 'data-resize', 'plus')}</div>` : ''}`)}
+          ${zSettingRow('数据盘', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>名称</th><th>容量</th><th>类型</th><th>创建时间</th></tr></thead><tbody>${item.options?.dataDisk ? `<tr><td><strong>data</strong></td><td>${item.options.dataDisk}GB</td><td>${e(sysDiskType)}</td><td>${date(item.createdAt).slice(0, 10)}</td></tr>` : '<tr><td colspan="4" class="empty-cell muted">暂无数据盘</td></tr>'}</tbody></table></div></div></div>${cap.dataDisk ? `<div class="action-row" style="margin-top:8px">${btn(item.options?.dataDisk ? '升级数据盘' : '添加数据盘', 'primary', 'data-data-disk', 'plus')}</div>` : ''}`)}
+        </div>
+      </section>
+    </div>`,
+    network: `<div class="z-section-stack">
+      <section class="z-section-block">
+        <div class="z-section-head">
+          <h2>公共网络</h2>
+          ${cap.upgrade ? `<p class="muted">如需调整带宽上限或流量配额，请 <button type="button" class="btn text-btn" style="padding:0 2px;min-height:auto;vertical-align:baseline" data-upgrade-open>前往升降级</button>。</p>` : ''}
+        </div>
+        <div class="z-setting-panel">
+          ${zSettingRow('带宽上限', `<strong>${item.product.bandwidth}Mbps</strong>`)}
+          ${ddosGradeRow(ddosGradeFromSnapshot(item), item.legacyDdosRenewalReview).map(([label, value]) => zSettingRow(label, `<strong>${e(value)}</strong>`)).join('')}
+          ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center">${item.dualNic ? `<strong>双网卡 (NAT + IPv6)</strong> <span class="z-ip-pill">NAT: ${e(item.bridge || 'vmbr1')}</span> <span class="z-ip-pill">IPv6 公网: ${e(item.bridge1 || 'vmbr0')}</span>` : (isDedicated ? '<strong>独立公网直连</strong>' : (item.networkMode === 'nat' ? '<strong>NAT 内网映射</strong>' : '<strong>未记录</strong>'))}${!isDedicated && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`, isDedicated ? '当前实例为独立公网 IPv4 模式，已隐藏 NAT 端口映射相关配置。' : (item.allowDedicatedSwitch ? '当前为 NAT 模式，不可增购独立 IPv4；如需独立公网 IP，可一键切换为独立 IP 模式。' : '当前商品仅支持 NAT 内网映射模式，不可添加独立 IPv4。'))}
+          ${isDedicated ? zSettingRow('IPv4 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IP 地址</th><th>子网掩码</th><th>网关</th></tr></thead><tbody>${v4Rows}</tbody></table></div></div></div>${activeInstance && !v4List.length ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
+          ${zSettingRow('IPv6 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IPv6 地址</th><th>前缀</th><th>网关</th></tr></thead><tbody>${v6Rows}</tbody></table></div></div></div>${activeInstance && !v6List.length ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
+        </div>
+      </section>
+      ${isDedicated || !activeInstance ? '' : `<section class="z-section-block">
+        <div class="z-section-head">
+          <h2>NAT 端口映射</h2>
+          <p class="muted">通过节点边缘网关将公网端口转发到本实例内网端口（内网地址：${e(ipDisplay)} · SSH 默认入口：${e(item.sshEndpoint || '待分配')}）。</p>
+        </div>
+        <div class="z-setting-panel">
+          ${zSettingRow('计数 / 上限', '<strong id="nat-quota-text">—</strong>')}
+          ${zSettingRow('访问控制', `<div id="instance-nat"></div>${activeInstance ? `<div class="action-row" style="margin-top:10px">${btn('新增端口映射', 'primary', 'data-nat-add', 'plus')}</div>` : ''}`)}
+        </div>
+      </section>`}
+      <section class="z-section-block">
+        <div class="z-section-head">
+          <h2>安全组</h2>
+          
+        </div>
+        <div class="z-setting-panel">
+          ${activeInstance && item.securityGroupId ? zSettingRow('安全组', `<div class="z-sg-current"><strong>${e(currentSg?.name || `安全组 #${item.securityGroupId}`)}</strong> ${statusBadge(item.firewallSyncStatus === 'synced' ? 'active' : 'pending', item.firewallSyncStatus === 'synced' ? '已同步' : (item.firewallSyncStatus === 'failed' ? '同步失败' : '待同步'))}</div><div class="action-row" style="margin-top:6px">${btn('解除关联', 'danger-solid', 'data-sg-unbind', 'close')}${isOwner ? link(`/security/groups/group?id=${item.securityGroupId}`, '管理此安全组', 'primary', 'external') : ''}${btn('同步安全组', 'secondary', 'data-firewall-sync', 'refresh')}</div>`) : ''}
+          ${!activeInstance ? zSettingRow('绑定状态', '<span class="muted">当前实例不支持安全组同步</span>') : (groupLoadError ? zSettingRow('可选安全组', alertBox(e(groupLoadError), 'warning')) : zSettingRow(item.securityGroupId ? '修改安全组' : '加入安全组', `<div class="z-sg-join-row">${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ? String(item.securityGroupId) : '', '选择安全组')}${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}${btn('确认', 'primary', 'data-sg-join', 'check')}</div><p class="muted z-setting-desc" style="margin-top:4px">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>`))}
+        </div>
+      </section>
+      <section class="z-section-block">
+        <div class="z-section-head"><h2>网络流量</h2><p class="muted">当前周期已用流量 <strong>${usedTrafficGB.toFixed(2)} GB</strong> / 总配额 <strong>${totalTrafficGB} GB</strong>（剩余 ${remainTrafficGB.toFixed(0)} GB）。</p></div>
+        <div class="z-setting-panel">
+          ${zSettingRow('流量进度', `<div class="z-meter" style="margin:0"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>已用 ${trafficPct.toFixed(1)}% · 重置时间：${e(resetText)}</span></div></div>`)}
+          ${zSettingRow('购流偏好', `<label class="check switch-check" style="margin:0"><input type="checkbox" data-toggle-auto-traffic aria-label="购流偏好（不会自动扣款）" ${item.autoTrafficPurchase ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>仅保存偏好，不会自动购流或扣款</span></label>`)}
+        </div>
+      </section>
+    </div>`,
+    backups: `<div class="z-section-stack">
+      <section class="z-section-block">
+        <div class="z-section-head"><h2>备份</h2></div>
+        ${isRunning ? alertBox('您的服务器正在运行中。为了确保数据的完整性和一致性，我们建议您在执行备份前确认服务器处于非I/O活跃状态；或在关闭服务器后再执行备份。', 'warning') : ''}
+        <div id="backup-section-wrap" class="z-setting-panel">
+          ${zSettingRow('计数 / 上限', `<strong id="backup-quota-text">— / —</strong>`)}
+          ${zSettingRow('创建整机备份', `<form id="z-backup-inline-form" class="z-inline-create-form">${input('name', { placeholder: '备注 / 备份名称（选填）', maxlength: 119 })}<button type="submit" class="btn primary" id="z-backup-submit">${icon('check')}确认</button></form>`)}
+          ${zSettingRow('备份副本', `<div id="backup-list"></div>`)}
+        </div>
+      </section>
+      ${snapshotSection({ managed: true })}
+      <section class="z-section-block">
+        <div class="z-section-head">
+          <h2>任务列表</h2>
+          <p class="muted">备份与快照任务会自动按顺序排队执行；尚未开始执行（排队中）的任务可随时取消。</p>
+        </div>
+        <div class="z-setting-panel">
+          ${zSettingRow('队列任务', `<div id="instance-task-list"></div>`)}
+        </div>
+      </section>
+    </div>`,
+    billing: `<div class="z-section-stack">
+      <section class="z-section-block">
+        <div class="z-section-head"><h2>计费与续费</h2></div>
+        <div class="z-setting-panel">
+          ${zSettingRow('购买订单', relatedOrder)}
+          ${zSettingRow('计费方式', totalTrafficGB > 0 ? '按流量配额计费' : '按月固定计费')}
+          ${zSettingRow('计费状态', statusBadge(serviceState(item)))}
+          ${zSettingRow('续费单价', `<strong>${formatMoney(item.monthlyPrice)} / 月</strong>`)}
+          ${zSettingRow('到期时间', date(item.expiresAt))}
+          ${zSettingRow('自动续费', `<label class="check switch-check" style="margin:0" title="${e(autoRenewHint())}"><input type="checkbox" data-toggle-auto-renew aria-label="${e(autoRenewLabel())}" ${item.autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>${e(autoRenewLabel())}</span></label>`, e(autoRenewHint()))}
+          ${item.autoRenewedAt ? zSettingRow('上次自动续费', date(item.autoRenewedAt)) : ''}
+          ${item.autoRenewError ? zSettingRow('自动续费未执行', alertBox(e(item.autoRenewError), 'error')) : ''}
+          ${zSettingRow('操作', `<div class="action-row" style="margin-top:0">${cap.renew ? btn('￥ 立即续费', 'primary', 'data-renew') : ''}${btn('编辑偏好', 'secondary', 'data-instance-edit')}${isOwner && cap.renew ? link('/wallet', '前往钱包充值', 'secondary', 'wallet') : ''}</div>`)}
+        </div>
+      </section>
+    </div>`,
+    activity: `<div class="z-section-stack">
+      <section class="z-section-block">
+        <div class="z-section-head"><h2>实例日志</h2></div>
+        ${item.activity?.length ? `<div class="table-wrap" style="margin:0"><table><thead><tr><th>时间</th><th>事件说明</th></tr></thead><tbody>${item.activity.map(row => `<tr><td>${date(row.createdAt)}</td><td>${e(row.description)}</td></tr>`).join('')}</tbody></table></div>` : empty('暂无活动记录')}
+      </section>
+    </div>`,
+  };
+  const body = heroHeader + navTabs + rescueBanner + `<div class="z-tab-content">${pane[active]}</div>`;
+  return view(item.name, body, async () => {
+    document.querySelectorAll('[data-copy-id]').forEach(btnEl => btnEl.addEventListener('click', async () => {
+      await copyTextSafe(String(item.id), '实例编号已复制');
+    }));
+    document.querySelectorAll('[data-copy-text]').forEach(btnEl => btnEl.addEventListener('click', async () => {
+      await copyTextSafe(btnEl.dataset.copyText || '', '已复制到剪贴板');
+    }));
+    let ovRevealed = false, ovCachedPwd = null;
+    const loadOvPassword = async () => {
+      if (ovCachedPwd !== null) return ovCachedPwd;
+      const cred = await api(`/instances/${id}/credentials`);
+      ovCachedPwd = cred.password || '';
+      return ovCachedPwd;
+    };
+    document.querySelectorAll('[data-ov-toggle-pwd]').forEach(ovBtn => ovBtn.addEventListener('click', () => runAction(ovBtn, async () => {
+      const ovText = ovBtn.parentElement?.querySelector('[data-ov-pwd]') || document.querySelector('[data-ov-pwd]');
+      if (!ovText) return;
+      if (!ovRevealed) {
+        const pwd = await loadOvPassword();
+        ovText.textContent = pwd || '未记录';
+        ovBtn.innerHTML = icon('eyeOff');
+        ovBtn.setAttribute('aria-pressed', 'true');
+        ovRevealed = true;
+      } else {
+        ovText.textContent = '********';
+        ovBtn.innerHTML = icon('eye');
+        ovBtn.setAttribute('aria-pressed', 'false');
+        ovRevealed = false;
+      }
+    })));
+    document.querySelectorAll('[data-ov-copy-pwd]').forEach(copyBtn => copyBtn.addEventListener('click', () => runAction(copyBtn, async () => {
+      const pwd = await loadOvPassword();
+      if (!pwd) { flash('该实例未记录初始密码（可在访问控制重置密码）', true); return; }
+      await copyTextSafe(pwd, '登录密码已复制');
+    })));
+    document.querySelector('[data-toggle-auto-renew]')?.addEventListener('change', async ev => {
+      try {
+        await api(`/instances/${id}`, 'PATCH', { autoRenew: ev.target.checked });
+        flash(ev.target.checked ? (autoRenewPolicy().enabled ? '已开启自动续费：到期前将从钱包自动扣款' : '已记录续费偏好：站点当前未启用自动续费，不会扣款') : '已关闭自动续费');
+      } catch (err) { ev.target.checked = !ev.target.checked; flash(err.message, true); }
+    });
+    document.querySelector('[data-toggle-auto-traffic]')?.addEventListener('change', async ev => {
+      try {
+        await api(`/instances/${id}`, 'PATCH', { autoTrafficPurchase: ev.target.checked });
+        flash(ev.target.checked ? '已开启自动购流偏好' : '已关闭自动购流偏好');
+      } catch (err) { ev.target.checked = !ev.target.checked; flash(err.message, true); }
+    });
+    document.querySelectorAll('[data-renew]').forEach(btnEl => btnEl.addEventListener('click', () => {
+      const key = requestId();
+      let renewMonths = 1;
+      const renewNotice = zNoticeCard('续费说明', [
+        '您可以根据需要选择不同的续费时长（如按月、按季或按年）。',
+        '若未能按时续费，服务器将会暂停；宽限期结束后数据将被永久删除且无法恢复。',
+      ], 'info');
+      const cards = [[1, '月'], [3, '季'], [12, '年']].map(([m, label]) => `<button type="button" class="z-choice-card${m === 1 ? ' selected' : ''}" data-renew-months="${m}"><div class="z-choice-card-top"><strong>${label}</strong><span class="z-choice-check">${icon('check')}</span></div><div class="z-choice-card-price">${formatMoney(item.monthlyPrice * m)}</div></button>`).join('');
+      modal('续费', renewNotice + `<div class="z-modal-field"><span class="z-modal-label">续费时长</span><div class="z-choice-cards">${cards}</div></div>`, '确认', async () => {
+        await api(`/instances/${id}/renew`, 'POST', { months: renewMonths, requestId: key });
+        dialog.close(); flash('续费完成'); await rerender();
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+      dialog.querySelectorAll('[data-renew-months]').forEach(card => card.addEventListener('click', () => {
+        renewMonths = Number(card.dataset.renewMonths);
+        dialog.querySelectorAll('[data-renew-months]').forEach(c => c.classList.toggle('selected', Number(c.dataset.renewMonths) === renewMonths));
+      }));
+    }));
+    document.querySelectorAll('[data-instance-edit]').forEach(elBtn => elBtn.addEventListener('click', () => modal('实例设置',field('名称',input('name',{value:item.name,required:true})) + field('备注', input('remark', { value: item.remark || '', maxlength: 120, placeholder: '可选备注' })) + field('自动续费',select('autoRenew',[[false,'关闭'],[true,autoRenewLabel()]],item.autoRenew)),'保存',async values => {
+      await api(`/instances/${id}`, 'PATCH', { name:values.name, remark: values.remark || '', autoRenew:values.autoRenew === 'true' });
+      dialog.close(); flash('实例设置已保存'); await rerender();
+    })));
+    document.querySelectorAll('[data-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ instance: id })));
+    document.querySelectorAll('[data-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ instance: id })));
+    document.querySelectorAll('[data-power]').forEach(button => button.addEventListener('click', () => {
+      const act = button.dataset.power;
+      const execPower = () => runAction(button, async () => {
+        await api(`/instances/${id}/power`, 'POST', { action: act });
+        flash(act === 'start' ? '已开机' : act === 'stop' ? '已关机' : '已发送重启指令');
+        await rerender();
+      });
+      if (act === 'start') void execPower();
+      else localAction(act === 'stop' ? '确认关机' : '确认重启', act === 'stop' ? `确认关闭服务器「${item.name}」吗？未保存的内存数据将会丢失。` : `确认立即重启服务器「${item.name}」吗？`, async () => { dialog.close(); await execPower(); });
+    }));
+    document.querySelectorAll('[data-show-credentials]').forEach(btnEl => btnEl.addEventListener('click', () => runAction(btnEl, async () => {
+      const cred = await api(`/instances/${id}/credentials`);
+      modal('实例登录凭据', info([
+        ['登录地址', `<div class="z-kv-inline"><span>${e(item.sshEndpoint || item.ip || '—')}</span>${(item.sshEndpoint || item.ip) ? `<button type="button" class="z-inline-icon-btn" data-modal-copy="${e(item.sshEndpoint || item.ip)}" aria-label="复制登录地址">${icon('copy')}</button>` : ''}</div>`],
+        ['用户名', `<div class="z-kv-inline"><code>${e(cred.username)}</code><button type="button" class="z-inline-icon-btn" data-modal-copy="${e(cred.username)}" aria-label="复制用户名">${icon('copy')}</button></div>`],
+        ['登录密码', cred.password ? `<div class="z-kv-inline"><code>${e(cred.password)}</code><button type="button" class="z-inline-icon-btn" data-modal-copy="${e(cred.password)}" aria-label="复制密码">${icon('copy')}</button></div>` : '未记录'],
+      ]), '关闭', async () => dialog.close());
+      dialog.querySelectorAll('[data-modal-copy]').forEach(copyBtn => copyBtn.addEventListener('click', () => void copyTextSafe(copyBtn.dataset.modalCopy || '', '已复制到剪贴板')));
+    })));
+    document.querySelectorAll('[data-password]').forEach(btnEl => btnEl.addEventListener('click', () => {
+      const warn = zNoticeCard('请先启动实例并确认来宾代理可用。修改成功后，原登录密码将失效。', [], 'danger');
+      const windows = item.guestOsFamily === 'windows' || item.initialUser === 'Administrator';
+      const passwordHint = windows ? '10-128 位字符，至少包含大写字母、小写字母、数字、符号中的三类' : '10-128 位字符，建议包含大小写字母、数字与特殊符号';
+      const body = warn + `<div class="z-modal-field"><span class="z-modal-label">登录用户</span><code>${e(item.initialUser || 'root')}</code></div><div class="z-modal-field"><span class="z-modal-label">登录密码 ${zTipIcon(passwordHint)}</span>${zPwdInputGroup('password', '输入密码')}</div>`;
+      modal('重置密码', body, '确认', async values => {
+        const result = await api(`/instances/${id}/password`, 'POST', { password: values.password });
+        dialog.close(); flash(passwordChangeMessage(result.passwordMethod)); await rerender();
+      }, { draft: false });
+    }));
+    document.querySelectorAll('[data-upgrade-open]').forEach(elBtn => elBtn.addEventListener('click', () => runAction(elBtn, async () => {
+      const upData = await api(`/instances/${id}/upgrade-options`);
+      const cur = upData.current;
+      const opts = upData.options;
+      const sel = { cpu: cur.cpu, memory: cur.memory, bandwidth: cur.bandwidth, traffic: cur.traffic };
+      const reqKey = `upg-${id}-${requestId()}`;
+      const bwRule = opts.bandwidth || { type: 'step', min: 10, max: 1000, step: 10 };
+
+      const fmtUpgVal = (key, v, unit) => key === 'traffic' && Number(v) === 0 ? '无限' : `${v}${unit}`;
+      const changeTag = (key, oldV, newV, unit = '') => {
+        if (newV === oldV) return '';
+        const isUp = key === 'traffic' ? (newV === 0 || (oldV !== 0 && newV > oldV)) : newV > oldV;
+        const cls = isUp ? 'success' : 'danger';
+        return `<span class="badge ${cls}">${fmtUpgVal(key, oldV, unit)} → ${fmtUpgVal(key, newV, unit)}</span>`;
+      };
+      const optBtns = (key, list, unit) => list.map(v => btn(fmtUpgVal(key, v, unit), `option ${sel[key] === v ? 'selected' : ''}`, `data-upg-key="${key}" data-upg-val="${v}"`)).join('');
+      const bwControl = bwRule.choices
+        ? `<div class="option-row">${optBtns('bandwidth', bwRule.choices, 'Mbps')}</div>`
+        : `<div class="z-upg-bw-wrap"><div class="z-kv-inline"><input type="number" name="upgBandwidthNum" value="${sel.bandwidth}" step="1" style="width:130px"> <strong>Mbps</strong></div><input type="range" name="upgBandwidthRange" min="${bwRule.min}" max="${bwRule.max}" step="${bwRule.step}" value="${sel.bandwidth}" style="width:100%;accent-color:var(--blue)"><small class="muted">可调整至 ${bwRule.min}–${bwRule.max} Mbps，每档 ${bwRule.step} Mbps</small></div>`;
+
+      const bodyHtml = `
+        ${zNoticeCard('升降级配置计费说明', [
+          '可根据需求随时调整 CPU、内存、带宽与流量配额，确认后自动同步至实例配置。',
+          '中途变更按当前计费周期剩余天数折算差价；降级差价自动退回钱包余额。',
+        ], 'info')}
+        <div class="z-upg-body">
+          <div class="z-upg-group"><div class="z-upg-head"><strong>CPU</strong><span data-upg-badge="cpu"></span></div><div class="option-row">${optBtns('cpu', opts.cpu, '核')}</div></div>
+          <div class="z-upg-group"><div class="z-upg-head"><strong>内存</strong><span data-upg-badge="memory"></span></div><div class="option-row">${optBtns('memory', opts.memory, 'GB')}</div></div>
+          <div class="z-upg-group"><div class="z-upg-head"><strong>带宽上限</strong><span data-upg-badge="bandwidth"></span></div>${bwControl}<small class="muted">确认后自动应用虚拟网卡限速。</small></div>
+          <div class="z-upg-group"><div class="z-upg-head"><strong>流量配额</strong><span data-upg-badge="traffic"></span></div><div class="option-row">${optBtns('traffic', opts.traffic, 'GB')}</div></div>
+          <div class="z-setting-panel">
+            ${zSettingRow('当前月费', `<strong>${formatMoney(upData.currentMonthlyPrice)} / 月</strong>`)}
+            ${zSettingRow('变更后月费', '<strong id="upg-new-monthly">—</strong>')}
+            ${zSettingRow('本次结算差价', '<strong id="upg-prorated" style="font-size:17px;color:var(--blue)">未变更</strong>', '按当前剩余周期自动折算；降级差价将自动退回钱包余额。')}
+          </div>
+        </div>
+      `;
+
+      modal('实例配置升降级', bodyHtml, '确认升降级', async () => {
+        const res = await api(`/instances/${id}/upgrade`, 'POST', { ...sel, requestId: reqKey });
+        dialog.close();
+        flash(res.pveSyncWarning ? `升降级已生效（提示：${res.pveSyncWarning}）` : '升降级完成，实例配置已自动同步');
+        await rerender();
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+
+      const refreshQuote = async () => {
+        const unitMap = { cpu: '核', memory: 'GB', bandwidth: 'Mbps', traffic: 'GB' };
+        for (const k of Object.keys(unitMap)) {
+          const b = dialog.querySelector(`[data-upg-badge="${k}"]`);
+          if (b) b.innerHTML = changeTag(k, cur[k], sel[k], unitMap[k]);
+        }
+        const submitBtn = dialog.querySelector('.modal-footer [type="submit"]');
+        try {
+          const q = await api(`/instances/${id}/upgrade/quote`, 'POST', sel);
+          const nm = dialog.querySelector('#upg-new-monthly');
+          const pr = dialog.querySelector('#upg-prorated');
+          if (nm) nm.textContent = `${formatMoney(q.newMonthlyPrice)} / 月`;
+          if (pr) {
+            if (!q.changed) { pr.textContent = '未变更'; pr.style.color = 'var(--muted)'; }
+            else if (q.proratedCents >= 0) { pr.textContent = `需支付 ${formatMoney(q.proratedCents)}`; pr.style.color = 'var(--blue)'; }
+            else { pr.textContent = `退还至钱包 ${formatMoney(Math.abs(q.proratedCents))}`; pr.style.color = 'var(--ok)'; }
+          }
+          if (submitBtn) submitBtn.disabled = !q.changed;
+        } catch (err) {
+          const errBox = dialog.querySelector('.form-error');
+          if (errBox) errBox.textContent = err.message;
+          if (submitBtn) submitBtn.disabled = true;
+        }
+      };
+
+      dialog.querySelector('.modal-content')?.addEventListener('click', ev => {
+        const b = ev.target.closest('[data-upg-key]');
+        if (!b) return;
+        const k = b.dataset.upgKey;
+        const v = Number(b.dataset.upgVal);
+        sel[k] = v;
+        dialog.querySelectorAll(`[data-upg-key="${k}"]`).forEach(btnEl => {
+          btnEl.classList.toggle('selected', Number(btnEl.dataset.upgVal) === v);
+        });
+        refreshQuote();
+      });
+      const bwNum = dialog.querySelector('[name="upgBandwidthNum"]');
+      const bwRange = dialog.querySelector('[name="upgBandwidthRange"]');
+      bwNum?.addEventListener('input', () => {
+        const v = Number(bwNum.value || cur.bandwidth);
+        sel.bandwidth = v;
+        if (bwRange) bwRange.value = String(v);
+        refreshQuote();
+      });
+      bwRange?.addEventListener('input', () => {
+        const v = Number(bwRange.value);
+        sel.bandwidth = v;
+        if (bwNum) bwNum.value = String(v);
+        refreshQuote();
+      });
+      await refreshQuote();
+    })));
+    document.querySelectorAll('[data-resize]').forEach(btnEl => btnEl.addEventListener('click', () => {
+      const curDisk = Number(item.product.disk || 10);
+      const notice = zNoticeCard('扩容说明', [
+        '系统盘容量仅支持扩容，扩容后不可缩减。',
+        '执行后将自动调整虚拟磁盘大小，部分系统需重启或在线扩展分区生效。',
+      ], 'info');
+      const body = notice
+        + zNoticeCard('操作前请确认已做好重要数据快照或备份。', [], 'danger')
+        + `<div class="z-box" style="margin:12px 0 4px"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>类型</th><th>当前容量</th><th>目标容量 (GB)</th></tr></thead><tbody><tr><td><strong>system (SSD)</strong></td><td>${curDisk} GB</td><td><div class="z-kv-inline"><input name="sizeGB" type="number" min="${curDisk + 1}" max="4096" value="${curDisk + 10}" required style="width:120px"> <span>GB</span></div></td></tr></tbody></table></div></div></div>`;
+      modal('扩容系统盘', body, '确认', async values => {
+        await api(`/instances/${id}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB) });
+        dialog.close(); flash('系统盘扩容已完成'); await rerender({ preserveScroll: true });
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+    }));
+    document.querySelectorAll('[data-data-disk]').forEach(btnEl => btnEl.addEventListener('click', () => {
+      const curData = Number(item.options?.dataDisk ?? 0);
+      const minTarget = curData + 100;
+      if (minTarget > 4096) { flash('数据盘已达单盘最大容量上限 4096GB', true); return; }
+      const unitPer100 = Number(item.product?.addonPrices?.dataDisk ?? 0);
+      const remainMs = Math.max(0, Date.parse(item.expiresAt || '') - Date.now());
+      const ratio = Math.min(1, Math.max(0.05, remainMs / (30 * 86400000)));
+      const reqKey = `dd-${id}-${requestId()}`;
+      const notice = zNoticeCard('添加 / 升级数据盘说明', [
+        '数据盘以 100GB 为一档增购或扩容，支持挂载新盘及在线扩容已有数据盘。',
+        '新增费用按当前计费周期剩余天数折算；下周期续费按调整后总月价计算。',
+      ], 'info');
+      const warn = zNoticeCard('扩容后容量不可缩减。新增数据盘挂载后需在系统内执行分区、格式化与挂载，操作前请做好重要数据备份。', [], 'danger');
+      const tableHtml = `<div class="z-box" style="margin:12px 0 4px"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>磁盘</th><th>当前容量</th><th>目标容量 (GB)</th></tr></thead><tbody><tr><td><strong>data (${e(sysDiskType)})</strong></td><td>${curData ? `${curData} GB` : '未挂载'}</td><td><div class="quantity-stepper" style="width:190px"><button class="btn secondary" type="button" data-dd-step="-100">−</button><input name="sizeGB" type="number" min="${minTarget}" max="4096" step="100" value="${minTarget}" required><button class="btn secondary" type="button" data-dd-step="100">+</button></div></td></tr></tbody></table></div></div></div>`;
+      const summaryHtml = `<div class="z-ip-price-line"><span>所需费用：<strong id="dd-charge-now">—</strong></span><span class="muted">|</span><span>下周期续费：<strong id="dd-next-monthly">—</strong></span><span class="muted">|</span><span>较当前多付：<strong id="dd-monthly-delta">—</strong></span></div>`;
+      modal(curData > 0 ? '升级数据盘' : '添加数据盘', notice + warn + tableHtml + summaryHtml, '确认', async values => {
+        const sizeGB = Number(values.sizeGB);
+        if (!Number.isInteger(sizeGB) || sizeGB < minTarget || sizeGB > 4096 || sizeGB % 100 !== 0) {
+          throw new Error(`目标容量需为 100 的整数倍，且在 ${minTarget}–4096 GB 之间`);
+        }
+        const res = await api(`/instances/${id}/data-disk`, 'POST', { sizeGB, requestId: reqKey });
+        dialog.close();
+    flash(res.diskIoStatus === 'pending' ? '数据盘配置已保存，完整关机再开机后生效' :
+      res.action === 'resized' ? `数据盘已扩容至 ${sizeGB}GB` : `已挂载 ${sizeGB}GB 数据盘（请在系统内初始化挂载）`);
+        await rerender({ preserveScroll: true });
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+      const sizeInput = dialog.querySelector('[name="sizeGB"]');
+      const updatePrice = () => {
+        const raw = Number(sizeInput?.value || minTarget);
+        const valid = Number.isFinite(raw) ? Math.min(4096, Math.max(minTarget, Math.round(raw / 100) * 100)) : minTarget;
+        const deltaGB = Math.max(100, valid - curData);
+        const deltaMonthly = Math.trunc(deltaGB / 100) * unitPer100;
+        const charge = deltaMonthly > 0 ? Math.max(1, Math.round(deltaMonthly * ratio)) : 0;
+        const nowEl = dialog.querySelector('#dd-charge-now');
+        const nextEl = dialog.querySelector('#dd-next-monthly');
+        const deltaEl = dialog.querySelector('#dd-monthly-delta');
+        if (nowEl) nowEl.textContent = formatMoney(charge);
+        if (nextEl) nextEl.textContent = `${formatMoney(Number(item.monthlyPrice || 0) + deltaMonthly)} / 月`;
+        if (deltaEl) deltaEl.textContent = `+${formatMoney(deltaMonthly)} / 月`;
+      };
+      dialog.querySelectorAll('[data-dd-step]').forEach(stepBtn => stepBtn.addEventListener('click', () => {
+        const step = Number(stepBtn.dataset.ddStep || 0);
+        const curVal = Number(sizeInput?.value || minTarget);
+        const next = Math.min(4096, Math.max(minTarget, Math.round((curVal + step) / 100) * 100));
+        if (sizeInput) sizeInput.value = String(next);
+        updatePrice();
+      }));
+      sizeInput?.addEventListener('input', updatePrice);
+      updatePrice();
+    }));
+    document.querySelectorAll('[data-reinstall]').forEach(btnEl => btnEl.addEventListener('click', async () => {
+      const choices = item.product?.images?.filter(Boolean) || [];
+      if (!choices.length && item.image) choices.push(item.image);
+      const sshKeys = await api('/security/ssh-keys').catch(() => []);
+      const groupList = [...new Set(choices.map(imageGroup))];
+      const currentImage = choices.includes(item.image) ? item.image : (choices[0] || '');
+      const curGroup = imageGroup(currentImage);
+      const notice = zNoticeCard('重装系统注意事项', [
+        '重装系统会清除系统盘上的所有数据，包括操作系统、已安装的软件和系统设置。',
+        '检测到附加数据盘时会阻止重装。',
+      ], 'info');
+      const snapWarn = zNoticeCard('如果该实例有已创建的快照，重装系统可能会导致快照失效，请提前备份。', [], 'danger');
+      const versionsFor = grp => choices.filter(c => imageGroup(c) === grp);
+      const body = notice + snapWarn
+        + field('镜像', osSelectHtml('imgGroup', groupList, curGroup))
+        + field('版本', select('image', versionsFor(curGroup), currentImage))
+        + `<div class="z-modal-field"><span class="z-modal-label">登录方式</span><div class="radio-row"><label><input type="radio" name="reinstallAuth" value="password" checked> 密码</label><label><input type="radio" name="reinstallAuth" value="ssh"${sshKeys.length ? '' : ' disabled'}> SSH 密钥${sshKeys.length ? '' : '（未配置）'}</label></div></div>`
+        + `<div data-reinstall-pwd-wrap><div class="z-modal-field"><span class="z-modal-label">登录密码 ${zTipIcon('10-128 位；留空则沿用原密码或随机生成')}</span><div class="z-pwd-gen-group"><div class="password-input-wrap"><input name="reinstallPassword" type="password" placeholder="留空沿用当前密码" minlength="10" maxlength="128" autocomplete="new-password"><button type="button" class="password-eye-btn" data-toggle-password aria-label="显示密码" aria-pressed="false">${icon('eye')}</button></div><button type="button" class="btn primary z-pwd-gen-btn" data-fill-gen-pwd="reinstallPassword">${icon('copy')}<span>自动生成密码</span></button></div></div></div>`
+        + `<div data-reinstall-ssh-wrap hidden>${field('选择 SSH 密钥', select('sshKeyId', sshKeys.map(k => [String(k.id), k.name]), sshKeys[0] ? String(sshKeys[0].id) : '', '请选择 SSH 密钥'))}</div>`
+        + field('输入 REINSTALL 确认重装', input('confirmText', { required: true, placeholder: '输入 REINSTALL 确认' }));
+
+      modal('重装系统', body, '确认', async values => {
+        if (String(values.confirmText || '').trim().toUpperCase() !== 'REINSTALL') throw new Error('请输入 REINSTALL 确认重装系统');
+        const payload = { image: values.image || item.image };
+        if (values.reinstallAuth === 'ssh' && values.sshKeyId) payload.sshKeyId = Number(values.sshKeyId);
+        else if (values.reinstallPassword) payload.password = values.reinstallPassword;
+        await api(`/instances/${id}/reinstall`, 'POST', payload);
+        dialog.close(); flash('系统重装已完成'); await rerender();
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+
+      const grpSel = dialog.querySelector('[name="imgGroup"]');
+      const verSel = dialog.querySelector('[name="image"]');
+      grpSel?.addEventListener('change', () => {
+        const list = versionsFor(grpSel.value);
+        if (verSel) verSel.innerHTML = list.map(v => `<option value="${e(v)}">${e(v)}</option>`).join('');
+      });
+      const pwdWrap = dialog.querySelector('[data-reinstall-pwd-wrap]');
+      const sshWrap = dialog.querySelector('[data-reinstall-ssh-wrap]');
+      dialog.querySelectorAll('[name="reinstallAuth"]').forEach(r => r.addEventListener('change', () => {
+        const isSsh = dialog.querySelector('[name="reinstallAuth"]:checked')?.value === 'ssh';
+        if (pwdWrap) pwdWrap.hidden = isSsh;
+        if (sshWrap) sshWrap.hidden = !isSsh;
+      }));
+    }));
+    document.querySelector('[data-sg-refresh]')?.addEventListener('click', () => runAction(document.querySelector('[data-sg-refresh]'), async () => {
+      await rerender({ preserveScroll: true });
+      flash('安全组列表已刷新');
+    }));
+    document.querySelector('[data-sg-join]')?.addEventListener('click', async () => {
+      const sel = document.querySelector('[name="sgSelectId"]');
+      const gid = Number(sel?.value || 0);
+      if (!gid) { flash('请先选择要加入的安全组', true); return; }
+      const targetName = sgList.find(g => Number(g.id) === gid)?.name || `#${gid}`;
+      localAction('提示', `您确定将实例加入安全组 ${targetName} 吗？`, async () => {
+        const updated = await api(`/instances/${id}/security-group`, 'POST', { groupId: gid });
+        const synced = updated.firewallSyncStatus === 'synced';
+        dialog.close();
+        flash(synced ? '安全组已绑定并同步' : (updated.firewallSyncError || '安全组已绑定，等待节点同步'), !synced);
+        await rerender({ preserveScroll: true });
+      });
+    });
+    document.querySelector('[data-sg-unbind]')?.addEventListener('click', () => localAction(
+      '提示', '确定从安全组中移除该实例吗？',
+      async () => {
+        await api(`/instances/${id}/security-group`, 'POST', { groupId: null });
+        dialog.close(); flash('已解除安全组关联'); await rerender();
+      }
+    ));
+    document.querySelectorAll('[data-firewall-sync]').forEach(btnEl => btnEl.addEventListener('click', () => runAction(btnEl, async () => {
+      try {
+        await api(`/instances/${id}/firewall/sync`, 'POST', {});
+        flash('安全组规则已同步');
+      } finally { await rerender({ preserveScroll: true }); }
+    })));
+    const openAddIpModal = (ipKind) => {
+      const isV6 = ipKind === 'ipv6';
+      const unitMonthly = Number(item.product?.addonPrices?.[isV6 ? 'ipv6' : 'ipv4'] ?? 0);
+      const remainMs = Math.max(0, Date.parse(item.expiresAt || '') - Date.now());
+      const ratio = Math.min(1, Math.max(0.05, remainMs / (30 * 86400000)));
+      const notice = zNoticeCard('新增 IP 计费说明', [
+        `将自动从节点「${isV6 ? 'IPv6 地址库' : '独立公网 IPv4 地址池'}」分配地址并配置到实例网卡。`,
+        '新增费用按当前计费周期剩余天数折算，下周期续费按新增后总月价计算。',
+      ], 'info');
+      const summary = `<div class="z-ip-price-line"><span>所需费用：<strong id="ip-charge-now">—</strong></span><span class="muted">|</span><span>下周期续费：<strong id="ip-next-monthly">—</strong></span></div>`;
+      modal('添加 IP 地址', notice + summary, '确认', async () => {
+        const res = await api(`/instances/${id}/${ipKind}`, 'POST', { count: 1 });
+        dialog.close(); flash(`已自动分配 ${isV6 ? 'IPv6' : 'IPv4'}：${(res.added || []).join(', ')}`); await rerender({ preserveScroll: true });
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+      const charge = unitMonthly > 0 ? Math.max(1, Math.round(unitMonthly * ratio)) : 0;
+      const nowEl = dialog.querySelector('#ip-charge-now');
+      const nextEl = dialog.querySelector('#ip-next-monthly');
+      if (nowEl) nowEl.textContent = formatMoney(charge);
+      if (nextEl) nextEl.textContent = formatMoney(Number(item.monthlyPrice || 0) + unitMonthly) + ' / 月';
+    };
+    document.querySelector('[data-add-ipv4]')?.addEventListener('click', () => openAddIpModal('ipv4'));
+    document.querySelector('[data-add-ipv6]')?.addEventListener('click', () => openAddIpModal('ipv6'));
+    document.querySelector('[data-switch-dedicated]')?.addEventListener('click', () => localAction(
+      '切换为独立公网 IP 模式',
+      '切换后将从节点公网池自动分配独立 IPv4、切换网卡至公网直连，并自动清理该实例现有的 NAT 端口映射规则。是否确认切换？',
+      async () => {
+        const res = await api(`/instances/${id}/network-mode`, 'POST', { networkMode: 'dedicated' });
+        dialog.close(); flash(`已切换为独立 IP 模式（${res.instance?.ipv4 || ''}）`); await rerender();
+      }
+    ));
+    const natRoot = document.querySelector('#instance-nat');
+    if (natRoot) {
+      const updateNatTable = refreshableTable(natRoot);
+      const renderNatTable = async () => {
+        const nat = await api(`/instances/${id}/nat-rules`);
+        if (!natRoot.isConnected) return;
+        const natRules = nat.rules || [];
+        const maxNatRules = Number(nat.maxRules ?? 10);
+        const natQuotaEl = document.querySelector('#nat-quota-text');
+        if (natQuotaEl) natQuotaEl.textContent = `${natRules.length} / ${maxNatRules === 0 ? '不限' : maxNatRules}`;
+        const natAddBtn = document.querySelector('[data-nat-add]');
+        if (natAddBtn) {
+          const full = maxNatRules > 0 && natRules.length >= maxNatRules;
+          natAddBtn.disabled = full;
+          natAddBtn.innerHTML = full ? '已达上限' : `${icon('plus')}新增端口映射`;
+        }
+        updateNatTable({
+          simple: true,
+          columns: ['公网地址', '私网地址', '协议', '状态', '操作'],
+          rows: natRules.map(rule => record(rule, [e(`${rule.publicIp}:${rule.publicPort}`), e(`${rule.privateIp}:${rule.privatePort}`), e(rule.protocol.toUpperCase()), statusBadge(rule.status), btn('删除', 'text-btn danger', `data-nat-delete="${rule.id}"`)])),
+          emptyMarkup: '<span class="muted">暂无数据</span>',
+        });
+      };
+      await renderNatTable();
+      natRoot.addEventListener('click', event => {
+        const delBtn = event.target.closest?.('[data-nat-delete]');
+        if (!delBtn) return;
+        localAction('删除端口映射', '删除后公网端口将立即释放。', async () => {
+          await api(`/instances/${id}/nat-rules/${delBtn.dataset.natDelete}`, 'DELETE');
+          dialog.close();
+          flash('端口映射已删除');
+          await renderNatTable();
+        });
+      });
+      document.querySelector('[data-nat-add]')?.addEventListener('click', () => modal('新增端口映射', field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '留空自动分配' })) + field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true })) + field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP']], 'tcp')), '保存', async values => {
+        await api(`/instances/${id}/nat-rules`, 'POST', { publicPort: values.publicPort ? Number(values.publicPort) : null, privatePort: Number(values.privatePort), protocol: values.protocol });
+        dialog.close();
+        flash('端口映射已创建');
+        await renderNatTable();
+      }));
+    }
+    let renderBackupTable = null;
+    const taskRoot = document.querySelector('#instance-task-list');
+    const taskTypeMap = {
+      backup_create: '创建备份',
+      backup_upload: '上传云端备份',
+      backup_restore: '恢复备份',
+      backup_delete: '删除备份',
+      snapshot_create: '创建快照',
+      snapshot_rollback: '回滚快照',
+      snapshot_delete: '删除快照',
+    };
+    const snapshotRoot = document.querySelector('#snapshot-list');
+    const updateSnapshotTable = refreshableTable(snapshotRoot);
+    const updateTaskTable = refreshableTable(taskRoot);
+    const renderSnapshotTable = createPollingRefresh(snapshotRoot, async () => {
+      const snapshotData = await api(`/instances/${id}/snapshots`);
+      if (!snapshotRoot.isConnected) return;
+      const snaps = snapshotData.snapshots || [];
+      const maxSnaps = Number(snapshotData.maxSnapshots ?? 5);
+      const snapQuotaEl = document.querySelector('#snapshot-quota-text');
+      if (snapQuotaEl) snapQuotaEl.textContent = `${snaps.length} / ${maxSnaps === 0 ? '不限' : maxSnaps}`;
+      const snapSubmitControl = document.querySelector('#z-snapshot-submit-control');
+      if (snapSubmitControl) snapSubmitControl.disabled = maxSnaps > 0 && snaps.length >= maxSnaps;
+      updateSnapshotTable(snapshotTable(snaps, { managed: true }));
+    });
+    let snapshotTaskRevision;
+    const activeTask = task => task.status === 'pending' || task.status === 'running';
+    const renderTaskTable = createPollingRefresh(taskRoot, async () => {
+      const data = await api(`/instances/${id}/tasks`);
+      if (!taskRoot.isConnected) return;
+      const tasks = data.tasks || [];
+      updateTaskTable({
+        simple: true,
+        columns: ['任务 ID', '类型', '对象', '状态', '进度 / 说明', '创建时间', '操作'],
+        rows: tasks.map(t => {
+          const badgeTone = t.status === 'completed' ? 'active' : t.status === 'failed' ? 'pending' : t.status === 'cancelled' ? 'cancelled' : t.status === 'running' ? 'warning' : 'pending';
+          const statusLabel = t.status === 'pending' ? '排队中' : t.status === 'running' ? '执行中' : t.status === 'completed' ? '已完成' : t.status === 'cancelled' ? '已取消' : '失败';
+          const detailCell = t.error
+            ? `<span class="negative">${e(t.error)}</span>`
+            : (jobProgressHtml(t) || '<span class="muted">—</span>');
+          const actionCell = t.status === 'pending'
+            ? btn('取消任务', 'text-btn danger', `data-cancel-task="${t.id}"`)
+            : '<span class="muted">—</span>';
+          return record(t, [
+            '#' + t.id,
+            e(taskTypeMap[t.type] || t.type),
+            e(t.targetName || '—'),
+            statusBadge(badgeTone, statusLabel),
+            detailCell,
+            date(t.createdAt),
+            actionCell,
+          ]);
+        }),
+        emptyMarkup: '<span class="muted">暂无任务</span>'
+      });
+      // Avoid calling the node's snapshot API while only backup uploads are progressing.
+      const snapshotTasks = tasks.filter(t => t.type?.startsWith('snapshot_') || t.type === 'backup_restore');
+      const revision = snapshotTasks.map(t => `${t.id}:${t.status}`).join(',');
+      if (revision !== snapshotTaskRevision || snapshotTasks.some(activeTask)) await renderSnapshotTable();
+      snapshotTaskRevision = revision;
+      return tasks.some(activeTask);
+    });
+    if (snapshotRoot) {
+      if (!taskRoot) await renderSnapshotTable();
+      setupForm('#z-snapshot-inline-form', async (values, form) => {
+        const res = await api(`/instances/${id}/snapshots`, 'POST', { name: values.name, description: values.description || '', vmstate: values.vmstate === 'on' });
+        form.reset();
+        if (res?.queued) {
+          flash(`当前实例有任务进行中，快照创建已自动排队（任务 #${res.job?.id || '—'}）`);
+          await renderTaskTable();
+        } else {
+          flash('快照已创建');
+          await renderSnapshotTable();
+          await renderTaskTable();
+        }
+      });
+      snapshotRoot.addEventListener('click', event => {
+        const rbBtn = event.target.closest?.('[data-snapshot-rollback]');
+        if (rbBtn) {
+          localAction('提示', `确认恢复到快照 ${rbBtn.dataset.snapshotRollback} 吗？恢复到选定的快照将会覆盖您云服务器上的现有数据，请确保在操作前已经保存所有重要信息。`, async () => {
+            const res = await api(`/instances/${id}/snapshots/${encodeURIComponent(rbBtn.dataset.snapshotRollback)}/rollback`, 'POST', {});
+            dialog.close();
+            flash(res?.queued ? `快照回滚已自动排队（任务 #${res.job?.id || '—'}）` : '快照回滚已完成');
+            await renderSnapshotTable();
+            await renderTaskTable();
+          });
+          return;
+        }
+        const delBtn = event.target.closest?.('[data-snapshot-delete]');
+        if (delBtn) {
+          localAction('提示', `确认要删除快照 ${delBtn.dataset.snapshotDelete} 吗？删除后，该快照将被永久移除且无法恢复，请谨慎操作。`, async () => {
+            const res = await api(`/instances/${id}/snapshots/${encodeURIComponent(delBtn.dataset.snapshotDelete)}`, 'DELETE');
+            dialog.close();
+            flash(res?.queued ? `快照删除已自动排队（任务 #${res.job?.id || '—'}）` : '快照已删除');
+            await renderSnapshotTable();
+            await renderTaskTable();
+          });
+        }
+      });
+    }
+    if (taskRoot) {
+      await renderTaskTable();
+      taskRoot.addEventListener('click', event => {
+        const cancelBtn = event.target.closest?.('[data-cancel-task]');
+        if (!cancelBtn) return;
+        const jobId = cancelBtn.dataset.cancelTask;
+        localAction('取消排队任务', `确定取消尚未执行的任务 #${jobId} 吗？`, async () => {
+          await api(`/instances/${id}/tasks/${jobId}/cancel`, 'POST', {});
+          dialog.close();
+          flash(`任务 #${jobId} 已取消`);
+          await renderTaskTable();
+          await renderBackupTable?.();
+        });
+      });
+    }
+    const backupRoot = document.querySelector('#backup-list');
+    if (backupRoot) {
+      const modeLabel = mode => ({ local: '本地', cloud: '远程云端', local_staging_cloud: '暂存+云端' }[mode] || mode);
+      const backupStatus = backup => statusBadge(backup.status) + (backup.errorMessage ? `<div class="muted">${e(backup.errorMessage)}</div>` : '');
+      const ACTIVE_BK = new Set(['queued', 'running', 'uploading', 'restoring', 'deleting']);
+      const updateBackupTable = refreshableTable(backupRoot);
+      renderBackupTable = createPollingRefresh(backupRoot, async () => {
+        const backupData = await api(`/instances/${id}/backups`);
+        if (!backupRoot.isConnected) return;
+        const backups = backupData.backups || [];
+        const activeBackups = backups.filter(b => b.status !== 'deleted');
+        const maxBackups = Number(backupData.maxBackups ?? 3);
+        const bkQuotaEl = document.querySelector('#backup-quota-text');
+        if (bkQuotaEl) bkQuotaEl.textContent = `${activeBackups.length} / ${maxBackups === 0 ? '不限' : maxBackups}`;
+        const bkSubmit = document.querySelector('#z-backup-submit');
+        if (bkSubmit) {
+          const full = maxBackups > 0 && activeBackups.length >= maxBackups;
+          bkSubmit.disabled = full;
+          bkSubmit.textContent = full ? '已达上限' : '立即备份';
+        }
+        updateBackupTable({
+          simple: true,
+          columns: ['名称', '模式', '状态', '进度', '创建时间', '操作'],
+          rows: backups.map(backup => record(backup, [
+            e(backup.name), e(modeLabel(backup.storageMode)), backupStatus(backup), backupProgressHtml(backup), date(backup.createdAt),
+            `<span class="action-row" style="margin-top:0">${backup.status === 'failed' ? btn('重试','text-btn',`data-backup-retry="${backup.id}"`) : ''}${backup.status === 'completed' ? btn('恢复','text-btn',`data-backup-restore="${backup.id}"`, 'refresh') : ''}${backup.status !== 'deleted' ? btn('删除','text-btn danger',`data-backup-delete="${backup.id}"`) : ''}</span>`
+          ])),
+          emptyMarkup: '<span class="muted">暂无数据</span>'
+        });
+        return backups.some(b => ACTIVE_BK.has(b.status));
+      });
+      await renderBackupTable();
+      backupRoot.addEventListener('click', async event => {
+        const retryBtn = event.target.closest?.('[data-backup-retry]');
+        if (retryBtn) {
+          await runAction(retryBtn, async () => {
+            const result = await api(`/instances/${id}/backups/${retryBtn.dataset.backupRetry}/retry`, 'POST', {});
+            flash(`已重新排队（任务 #${result.job?.id || '—'}）`);
+            await renderBackupTable();
+            await renderTaskTable();
+          });
+          return;
+        }
+        const restoreBtn = event.target.closest?.('[data-backup-restore]');
+        if (restoreBtn) {
+          localAction('提示', '确认恢复到选定的备份副本吗？恢复到选定的备份副本将会覆盖您云服务器上的现有数据和现有快照，无法恢复，请确保在操作前已经保存所有重要信息。', async () => {
+            const result = await api(`/instances/${id}/backups/${restoreBtn.dataset.backupRestore}/restore`, 'POST', {});
+            dialog.close();
+            flash(`恢复任务已排队（任务 #${result.job?.id || '—'}）`);
+            await renderBackupTable();
+            await renderTaskTable();
+          });
+          return;
+        }
+        const delBtn = event.target.closest?.('[data-backup-delete]');
+        if (delBtn) {
+          localAction('提示', '确认要删除该备份副本吗？删除后，该备份将被永久移除（含本地暂存与云端文件）且无法恢复，请谨慎操作。', async () => {
+            const result = await api(`/instances/${id}/backups/${delBtn.dataset.backupDelete}`, 'DELETE');
+            dialog.close();
+            flash(`删除任务已排队（任务 #${result.job?.id || '—'}）`);
+            await renderBackupTable();
+            await renderTaskTable();
+          });
+        }
+      });
+      setupForm('#z-backup-inline-form', async values => {
+        const result = await api(`/instances/${id}/backups`, 'POST', { name: values.name || undefined });
+        flash(result.queued ? `当前实例有任务进行中，备份已自动排队（任务 #${result.job?.id || '—'}）` : `备份任务已排队（任务 #${result.job?.id || '—'}）`);
+        await renderBackupTable();
+        await renderTaskTable();
+      });
+    }
+    document.querySelectorAll('[data-rescue]').forEach(btnEl => btnEl.addEventListener('click', () => {
+      if (item.rescueMode) {
+        const exitNotice = zNoticeCard('退出救援模式说明', [
+          ...(item.rescueRecoveryPending ? ['上次切换未完成，此操作会尝试恢复。'] : []),
+          '将卸载救援光盘、恢复原引导设置并自动启动实例。',
+        ], 'info');
+        modal('退出救援模式', exitNotice, '确认退出并重启', async (_values, form) => {
+          const sub = form?.querySelector?.('[type="submit"]');
+          if (sub) sub.dataset.loadingText = '正在退出并重启...';
+          await api(`/instances/${id}/rescue`, 'POST', { mode: 'exit' });
+          dialog.close(); flash('已退出救援模式，实例已重启恢复正常引导'); await rerender();
+        }, { draft: false });
+        dialog.classList.add('wizard-dialog');
+        return;
+      }
+      const notice = zNoticeCard('救援模式注意事项', [
+        '救援模式提供一个独立的最小化系统环境，用于诊断和修复问题。',
+        '确认后将挂载救援镜像并自动重启实例从救援环境引导。',
+        '操作完成后再次点击「退出救援模式」，恢复原引导设置。',
+      ], 'info');
+      const isWinImg = matchOsIcon(item.image) === 'Windows';
+      const defaultOs = isWinImg ? 'windows' : 'linux';
+      const linuxGraphic = osIconImage('Linux', 20, 'os-opt-img');
+      const winGraphic = osIconImage('Windows', 20, 'os-opt-img');
+      const osPickerHtml = `<div class="z-modal-field"><span class="z-modal-label">救援模式镜像</span><select name="osType" class="os-select z-full-select" aria-label="救援模式镜像"><button type="button"><selectedcontent></selectedcontent></button><option value="linux" ${defaultOs === 'linux' ? 'selected' : ''}>${linuxGraphic}<span>Linux 救援镜像（SystemRescue / Alpine）</span></option><option value="windows" ${defaultOs === 'windows' ? 'selected' : ''}>${winGraphic}<span>Windows PE 救援镜像（WePE）</span></option></select></div>`;
+      modal('进入救援模式', notice + osPickerHtml, '确认进入并重启', async (values, form) => {
+        const sub = form?.querySelector?.('[type="submit"]');
+        if (sub) sub.dataset.loadingText = '正在挂载并重启...';
+        await api(`/instances/${id}/rescue`, 'POST', { mode: 'enter', osType: values.osType || defaultOs });
+        dialog.close(); flash('已进入救援模式并自动重启，请通过 VNC 控制台连接'); await rerender();
+      }, { draft: false });
+      dialog.classList.add('wizard-dialog');
+    }));
+  });
+}
+export async function ticketDetail(id) {
+  const item = await api(`/tickets/${id}`);
+  return view('工单详情', pageHead(item.title, link('/tickets','返回工单','secondary')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>工单信息</h2></div>${zPanel([
+    ['工单编号', `#${item.id} / ${e(item.category)}`],
+    ['当前状态', statusBadge(item.status)],
+    ['优先级', e(ticketPriorityLabel(item.priority))],
+    ['SLA 截止', date(item.slaDueAt)],
+    ...(item.instanceId ? [['关联产品', aId(`/cloud-servers/server?id=${item.instanceId}`, item.instanceId)]] : [])
+  ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
+    setupForm('#reply-form',async values=>{await api(`/tickets/${id}/replies`,'POST',values); await rerender();});
+    document.querySelector('[data-ticket-close]')?.addEventListener('click',()=>localAction('关闭工单','关闭后的工单将停止接收回复。', async()=>{await api(`/tickets/${id}/close`,'POST',{});dialog.close();await rerender();}));
+  });
+}
+export async function noticeDetail(id) {
+  const item = await api(`/notices/${id}`);
+  return view('公告详情', pageHead('公告详情',link('/notices','返回公告','secondary')) + tile(item.title,`<small>${date(item.createdAt)}</small><p class="prose">${e(item.content)}</p>`));
+}
+export const serviceState = row => row.status === 'active' && Date.parse(row.expiresAt) <= Date.now() ? 'expired' : row.status;
+export const adminTab = (section, spec) => list({ ...spec, navigation:adminNav(section) });
+export const ipPoolStatuses = { available: '可用', reserved: '已预留', allocated: '已分配', cooldown: '冷却中', disabled: '已停用' };
+export const selectedIpPoolNode = () => new URLSearchParams(location.search).get('node') || '';
+export function setIpPoolNode(nodeId) {
+  if (selectedIpPoolNode() === nodeId) return;
+  const url = new URL(location.href);
+  if (nodeId) url.searchParams.set('node', nodeId);
+  else url.searchParams.delete('node');
+  history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+}
+export async function adminIpPoolPage(section) {
+  const ipv6 = section === 'ipv6-pool';
+  const data = await api(ipv6 ? '/admin/ip-addresses?pool=ipv6' : '/admin/ip-addresses');
+  let addresses = (data.addresses || []).filter(row => (row.poolType === 'ipv6') === ipv6);
+  const nodes = new Map((data.nodes || []).map(({ id, name }) => [id, name || id]));
+  const counts = new Map();
+  const recalculateCounts = () => {
+    counts.clear();
+    for (const { nodeId } of addresses) {
+      if (!nodes.has(nodeId)) nodes.set(nodeId, nodeId);
+      counts.set(nodeId, (counts.get(nodeId) || 0) + 1);
+    }
+  };
+  recalculateCounts();
+  const nodeLabel = id => nodes.get(id) === id ? id : `${nodes.get(id)} · ${id}`;
+  const nodeOption = id => id ? `${nodeLabel(id)}（${counts.get(id) || 0}）` : `全部节点（${addresses.length}）`;
+  const poolSummary = () => `全库 IPv6 · 可用 ${addresses.filter(row => row.status === 'available').length} 个 · 已分配或预留 ${addresses.filter(row => ['allocated', 'reserved'].includes(row.status)).length} 个`;
+  const makeRows = () => addresses.map(row => {
+    const nodeName = nodes.get(row.nodeId);
+    return record({ ...row, nodeName }, [
+      ipv6 ? `<span class="z-ip-pill">${e(row.ip)}</span>` : e(row.ip),
+      e(nodeLabel(row.nodeId)),
+      ipv6 ? `/${e(row.prefix || 64)}` : row.poolType === 'public' ? '独立公网' : 'NAT',
+      e(row.gateway || '—'),
+      ...(ipv6 ? [e(row.bridgeOverride || '跟随节点 IPv6 网桥')] : []),
+      statusBadge(row.status === 'available' ? 'active' : row.status === 'disabled' ? 'pending' : 'warning', ipPoolStatuses[row.status] || row.status),
+      row.instanceId ? '实例 #' + row.instanceId : '—',
+      row.status === 'available' ? btn('删除', 'text-btn danger', `data-delete-ip="${e(row.id)}"`) : '—'
+    ]);
+  });
+  const rows = makeRows();
+  const replaceAddressRows = (root, replaceRows, nextAddresses) => {
+    if (!root.isConnected) return;
+    addresses = nextAddresses.filter(row => (row.poolType === 'ipv6') === ipv6);
+    recalculateCounts();
+    replaceRows(makeRows());
+    const nodeSelect = root.querySelector('.filters select[name="nodeId"]');
+    if (nodeSelect) {
+      const existing = new Set();
+      for (const option of nodeSelect.options) {
+        option.textContent = nodeOption(option.value);
+        existing.add(option.value);
+      }
+      for (const id of nodes.keys()) if (!existing.has(id)) nodeSelect.add(new Option(nodeOption(id), id));
+    }
+    const summary = document.querySelector('[data-ip-pool-summary]');
+    if (summary && ipv6) summary.textContent = poolSummary();
+  };
+  return adminTab(section, {
+    title: ipv6 ? 'IPv6 地址库' : 'IP 地址池',
+    action: ipv6 ? btn('批量导入 IPv6', 'primary', 'data-import-ipv6', 'plus') : btn('导入地址', 'primary', 'data-import-ip', 'plus'),
+    afterNavigation: ipv6 ? alertBox(`<span data-ip-pool-summary>${poolSummary()}</span>`) : '',
+    placeholder: '搜索 IP 或节点',
+    tableClass: 'ip-pool-table',
+    columns: ipv6 ? ['IPv6 地址', '节点', '前缀', '网关', '网桥', '状态', '归属', '操作'] : ['IP 地址', '节点', '池类型', '网关', '状态', '归属', '操作'],
+    filters: [
+      { ...filters('nodeId', nodeOption(''), Array.from(nodes.keys(), id => [id, nodeOption(id)])), selectedContent: true },
+      filters('status', '全部状态', Object.entries(ipPoolStatuses))
+    ],
+    rows,
+    emptyMarkup: empty(ipv6 ? '暂无 IPv6 地址' : '暂无 IP 地址', '', '', 'network'),
+    afterMount(root, replaceRows) {
+      const nodeSelect = root.querySelector('.filters select[name="nodeId"]');
+      if (nodeSelect) {
+        const selected = selectedIpPoolNode();
+        if (nodes.has(selected)) {
+          nodeSelect.value = selected;
+          nodeSelect.dispatchEvent(new Event('input', { bubbles: true }));
+        } else if (selected) setIpPoolNode('');
+        nodeSelect.addEventListener('change', () => setIpPoolNode(nodeSelect.value));
+        nodeSelect.form.addEventListener('reset', () => setIpPoolNode(''));
+      }
+      root.addEventListener('click', event => {
+        const importButton = event.target.closest('[data-import-ip], [data-import-ipv6]');
+        if (importButton) {
+          void ipImportModalWithPool(ipv6 ? 'ipv6' : 'nat', created => replaceAddressRows(root, replaceRows, [...addresses, ...created]), data.nodes)
+            .catch(error => flash(error.message, true));
+          return;
+        }
+        const deleteButton = event.target.closest('[data-delete-ip]');
+        if (!deleteButton) return;
+        localAction('删除 IP 地址', '仅未分配地址可以删除。', async () => {
+          const { id } = await api('/admin/ip-addresses/' + deleteButton.dataset.deleteIp, 'DELETE');
+          dialog.close();
+          replaceAddressRows(root, replaceRows, addresses.filter(row => row.id !== id));
+          flash('IP 地址已删除');
+        });
+      });
+    }
+  });
+}
+export const userVmsPath = userId => `/admin/users/${userId}/instances`;
+export const canManageUserVms = user => user.role !== 'super_admin' || session.user?.role === 'super_admin';
+export const vmAccountLabel = user => `${user.username || user.name} (#${user.id})`;
