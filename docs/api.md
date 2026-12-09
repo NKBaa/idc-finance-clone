@@ -60,6 +60,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | --- | --- | --- | --- |
 | POST | `/logout` | `{}` | `{ ok: true }` |
 | GET | `/dashboard` | 无 | 首页摘要 |
+| GET | `/nav-counts` | 无 | 侧边栏角标：客户的待支付订单、未关闭工单、待审提现、待处理 IP 更换；管理员为全平台并含待审核实名 |
 | GET | `/account` | 无 | 当前用户（含可选功能开关 `features`） |
 | PATCH | `/account` | `name? username? email? emailNotifications? currentPassword? organization? country? address? telegram?` | 更新后的用户 |
 | GET | `/account/email` | 无 | `{ enabled, configured, loginEmailVerification }`，SMTP 启用、配置和全站登录验证状态 |
