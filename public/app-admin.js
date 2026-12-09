@@ -1042,8 +1042,9 @@ export function syncNodeVmPreferenceFields(form) {
 const cloudField = (scope, label, input) => `<label class="field" data-cloud="${e(scope)}"><span>${e(label)}</span>${input}</label>`;
 
 // 备份与快照：按「备份位置 + 云端服务类型」只显示相关字段。
-// 不相关的字段会被隐藏、禁用并清空，避免把 S3 的地址残留成其他服务的配置。
-// 凭据输入框默认为空、留空表示不修改；切换到其他服务类型时，已填写但不适用于新类型的凭据会被清空，避免误存。
+// 不相关的字段会被隐藏并禁用：禁用的字段不会进入表单数据，提交时按空值处理，
+// 所以 S3 的地址不会残留成其他服务的配置；输入框里的内容则保留，切回原服务类型时不用重填。
+// 凭据输入框默认为空、留空表示不修改。
 const BACKUP_MODE_HINTS = {
   local: '备份保存在节点本地的 PVE 存储中，不经过网络传输。',
   local_staging_cloud: '先在节点本地生成备份，再上传到云端。上传需要启用「节点 SSH」一步的 SSH 连接。',
@@ -1072,13 +1073,13 @@ export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storage
   const showCloud = mode !== 'local';
 
   // 字段上标记了适用的服务类型（空格分隔）；只在列表中时才显示。
+  // 这里只改显隐和禁用状态，不清空输入值。
   for (const control of Object.values(form.elements)) {
     const label = control.closest?.('[data-cloud]');
     if (!label) continue;
     const show = showCloud && String(label.dataset.cloud || '').split(' ').includes(protocol);
     label.hidden = !show;
     control.disabled = !show;
-    if (!show && typeof control.value === 'string') control.value = '';
   }
   // 分组内所有字段都隐藏时，连同分组标题一起隐藏，避免留下空标题。
   for (const group of form.querySelectorAll('fieldset')) {
@@ -1216,7 +1217,7 @@ export function nodeModal(existing, modernPreset) {
         ${cloudField('sftp ftp', '主机名', input('cloudHost', { value: cloud.host || '', placeholder: 'sftp.example.com' }))}
         ${cloudField('pbs nfs cifs', '服务端', input('cloudServer', { value: cloud.server || '' }))}
         ${cloudField('s3', 'Bucket', input('cloudBucket', { value: cloud.bucket || '' }))}
-        ${cloudField('sftp', '目录', input('cloudBasePath', { value: cloud.basePath || '', placeholder: '/backups' }))}
+        ${cloudField('webdav sftp ftp', '目录', input('cloudBasePath', { value: cloud.basePath || '', placeholder: '/backups' }))}
         ${cloudField('nfs cifs', '导出 / 共享', input('cloudExport', { value: cloud.export || cloud.share || '' }))}
         ${cloudField('pbs', 'Datastore', input('cloudDatastore', { value: cloud.datastore || '' }))}
         ${cloudField('pbs', 'PBS 证书指纹', input('cloudPbsFingerprint', { value: cloud.fingerprint || '', maxlength: 95 }))}
@@ -1310,7 +1311,7 @@ export function nodeModal(existing, modernPreset) {
         maxBackupsPerInstance: values.maxBackupsPerInstance === '' ? null : Number(values.maxBackupsPerInstance),
         keepLocalAfterUpload: values.keepLocalAfterUpload === 'on',
         deleteCloudBackupsOnDestroy: optionalBoolean(values.deleteCloudBackupsOnDestroy),
-        // 隐藏的云端字段会提交空值，以清除已保存但不适用于当前服务类型的配置。
+        // 隐藏的云端字段已被禁用、不在表单数据里，这里按空值提交，以清除已保存但不适用于当前服务类型的配置。
         // 开关在隐藏时不提交（undefined），保留用户原先的设置。
         cloudConfig: {
           endpoint: values.cloudEndpoint ?? '', host: values.cloudHost ?? '', port: Number(values.cloudPort || 0),
@@ -1454,6 +1455,8 @@ export function nodeModal(existing, modernPreset) {
     if (event.target !== form.querySelector('input:invalid, select:invalid, textarea:invalid')) return;
     const step = panes.indexOf(event.target.closest('[data-wizard-pane]'));
     if (step >= 0 && step !== currentStep) setStep(step, false);
+    // 折叠区域里的控件无法获得焦点，浏览器只会静默阻止提交；先展开再让它显示校验提示。
+    event.target.closest('details:not([open])')?.setAttribute('open', '');
   }, true);
 
   const storageMode = dialog.querySelector('[name="storageMode"]');

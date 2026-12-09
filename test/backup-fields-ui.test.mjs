@@ -14,7 +14,7 @@ const SERVICE_FIELDS = ['cloudStorageId', 'cloudEndpoint', 'cloudHost', 'cloudPo
   'backupAccessKey', 'backupSecretKey', 'backupUsername', 'backupPassword', 'backupPrivateKey', 'backupPassphrase'];
 const SCOPES = {
   cloudStorageId: 'pbs nfs cifs', cloudEndpoint: 's3 webdav', cloudHost: 'sftp ftp', cloudPort: 'sftp ftp', cloudServer: 'pbs nfs cifs', cloudBucket: 's3', cloudRegion: 's3', cloudPrefix: 's3',
-  cloudBasePath: 'sftp', cloudExport: 'nfs cifs', cloudDatastore: 'pbs', cloudPbsFingerprint: 'pbs', backupAccessKey: 's3', backupSecretKey: 's3', backupUsername: 'pbs cifs webdav sftp ftp',
+  cloudBasePath: 'webdav sftp ftp', cloudExport: 'nfs cifs', cloudDatastore: 'pbs', cloudPbsFingerprint: 'pbs', backupAccessKey: 's3', backupSecretKey: 's3', backupUsername: 'pbs cifs webdav sftp ftp',
   backupPassword: 'pbs cifs webdav sftp ftp', backupPrivateKey: 'sftp', backupPassphrase: 'sftp',
 };
 const SWITCH_NAMES = ['cloudForcePathStyle', 'cloudSecure', 'cloudInsecure', 'keepLocalAfterUpload'];
@@ -69,7 +69,7 @@ test('direct PVE storage offers PBS / NFS / CIFS and shows only the fields of th
   assert.deepEqual(visible(f).sort(), ['cloudExport', 'cloudServer', 'cloudStorageId'].sort());
 });
 
-test('S3 shows only the S3 fields and clears values left over from another service type', () => {
+test('S3 shows only the S3 fields and leaves out the values of other service types', () => {
   const f = fixture();
   f.storageMode.value = 'local_staging_cloud';
   f.cloudProtocol.value = 'webdav';
@@ -78,8 +78,13 @@ test('S3 shows only the S3 fields and clears values left over from another servi
   f.cloudProtocol.value = 's3';
   f.sync();
   assert.deepEqual(visible(f).sort(), ['backupAccessKey', 'backupSecretKey', 'cloudBucket', 'cloudEndpoint', 'cloudPrefix', 'cloudRegion'].sort());
-  assert.equal(f.elements.backupPassword.value, '', 'a credential of the previous service type is not submitted');
-  assert.equal(f.elements.backupPassword.disabled, true, 'hidden fields are left out of the form data');
+  assert.equal(f.elements.backupPassword.value, 'typed-for-webdav', 'the typed value is kept in the form');
+  assert.equal(f.elements.backupPassword.disabled, true, 'hidden fields are disabled, so FormData leaves them out');
+
+  f.cloudProtocol.value = 'webdav';
+  f.sync();
+  assert.equal(f.elements.backupPassword.disabled, false);
+  assert.equal(f.elements.backupPassword.value, 'typed-for-webdav', 'switching back restores what was typed');
   assert.equal(f.elements.cloudEndpoint.value, 'kept', 'a field shared by both service types keeps its value');
 });
 
@@ -94,6 +99,16 @@ test('the advanced switches follow the service type and the backup location', ()
   f.cloudProtocol.value = 'ftp';
   f.sync();
   assert.deepEqual(Object.entries(f.switches).filter(([, shown]) => shown).map(([name]) => name).sort(), ['cloudSecure', 'keepLocalAfterUpload']);
+});
+
+test('WebDAV and FTP keep the remote directory field, which older configurations rely on', () => {
+  const f = fixture();
+  f.storageMode.value = 'local_staging_cloud';
+  for (const protocol of ['webdav', 'ftp']) {
+    f.cloudProtocol.value = protocol;
+    f.sync();
+    assert.equal(f.elements.cloudBasePath.disabled, false, protocol + ' can edit the remote directory');
+  }
 });
 
 test('a hidden switch is left out of the payload so the saved value is kept', () => {
@@ -117,4 +132,16 @@ test('a group whose fields are all hidden is hidden together with its title', ()
   f.cloudProtocol.value = 'cifs';
   f.sync();
   assert.deepEqual(f.groups.map(group => group.hidden), [false, false]);
+});
+
+test('an invalid control inside the collapsed Advanced section opens it before the browser reports the control', () => {
+  // A control inside a closed <details> cannot be focused, so the browser blocks the submit silently.
+  // The wizard's capture-phase "invalid" handler has to open that section first.
+  const source = appSource.slice(appSource.indexOf('function nodeModal('));
+  const handler = source.slice(source.indexOf("form.addEventListener('invalid',"), source.indexOf('const storageMode ='));
+  assert.ok(
+    handler.includes("event.target.closest('details:not([open])')?.setAttribute('open', '')"),
+    'the invalid handler opens the collapsed section that contains the control'
+  );
+  assert.ok(handler.trimEnd().endsWith('}, true);'), 'the handler runs in the capture phase, before the browser reports the control');
 });
