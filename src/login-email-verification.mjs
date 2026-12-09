@@ -50,7 +50,10 @@ export function createLoginEmailVerifier(service) {
       };
       challenges.set(user.id, challenge);
       try {
-        await service.send({ to, subject: 'IDC 控制台 · 登录验证码', text: `你的登录验证码是 ${code}，10 分钟内有效。如非本人操作，请忽略此邮件。` });
+        // 登录验证码按账户记录的界面语言发送。
+        await service.send(user.language === 'en'
+          ? { to, subject: 'IDC Console · Sign-in verification code', text: `Your sign-in code is ${code}. It expires in 10 minutes. If you did not try to sign in, you can ignore this email.` }
+          : { to, subject: 'IDC 控制台 · 登录验证码', text: `你的登录验证码是 ${code}，10 分钟内有效。如非本人操作，请忽略此邮件。` });
       } catch {
         throw error(502, 'LOGIN_EMAIL_SEND_FAILED', '登录验证码发送失败，请稍后重试');
       } finally {

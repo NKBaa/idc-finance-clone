@@ -7808,7 +7808,12 @@ document.addEventListener('click', async event => {
   const langButton = event.target.closest('[data-lang-toggle]');
   if (langButton) {
     // 切换语言后重新渲染，保证动态内容也按新语言显示。
-    await setLanguage(language() === 'en' ? 'zh' : 'en');
+    const next = language() === 'en' ? 'zh' : 'en';
+    await setLanguage(next);
+    // 已登录时把语言记到账户上，通知邮件按这个语言发送；失败不影响界面切换。
+    if (session.user && !session.user.mustChangePassword) {
+      api('/account', 'PATCH', { language: next }).then(() => { if (session.user) session.user.language = next; }).catch(() => {});
+    }
     void render();
     return;
   }
@@ -8158,6 +8163,15 @@ function readInjectedBranding() {
 (async () => {
   const branding = readInjectedBranding();
   try { const s = await api('/session'); session = { ...s, branding: s.branding || branding, authOptions: s.authOptions || session.authOptions }; } catch { session = { user: null, csrf: null, branding, authOptions: session.authOptions }; }
+  // 浏览器里保存的语言优先；账户记录的语言只在浏览器没有记录时采用，并在登录后同步回账户。
+  if (session.user && !session.user.mustChangePassword) {
+    const saved = (() => { try { return localStorage.getItem('idc-language'); } catch { return null; } })();
+    if (saved === 'en' || saved === 'zh') {
+      if (session.user.language && session.user.language !== saved) api('/account', 'PATCH', { language: saved }).catch(() => {});
+    } else if (session.user.language === 'en' || session.user.language === 'zh') {
+      await setLanguage(session.user.language);
+    }
+  }
   session.branding = session.branding || branding;
   session.authOptions = session.authOptions || readInjectedAuthOptions();
   await render();

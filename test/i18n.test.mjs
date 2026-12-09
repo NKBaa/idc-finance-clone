@@ -99,7 +99,8 @@ test('the console exposes a language toggle and translates messages shown to the
   assert.match(app, /import \{ language, setLanguage, t \} from '\.\/i18n\.js';/);
   assert.match(app, /data-lang-toggle/);
   assert.match(app, /status\.textContent = t\(message\)/);
-  assert.match(app, /setLanguage\(language\(\) === 'en' \? 'zh' : 'en'\);\s*void render\(\);/);
+  assert.match(app, /const next = language\(\) === 'en' \? 'zh' : 'en';\s*await setLanguage\(next\);/, 'the language button toggles the interface language');
+  assert.match(app, /api\('\/account', 'PATCH', \{ language: next \}\)/, 'the chosen language is saved on the account so email follows it');
   assert.match(app, /<p data-i18n-skip>\$\{e\(message\.content\)\}<\/p>/);
   for (const file of ['i18n.js', 'i18n-core.js', 'i18n-en.js', 'i18n-auto.js']) assert.match(server, new RegExp(`'/${file.replace('.', '\\.')}'`), `${file} is not served`);
   // 词典只在英文界面按需加载，中文界面不下载 i18n-en.js / i18n-auto.js。

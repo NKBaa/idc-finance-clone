@@ -33,7 +33,11 @@ export function createEmailVerifier(service) {
       const code = String(randomInt(1_000_000)).padStart(6, '0');
       const challenge = { email, previous: ctx.user.email, passwordHash: ctx.user.passwordHash, session: ctx.session, digest: codeHash(code), until: time + 10 * MINUTE, resendAt: time + MINUTE, attempts: 0, ready: false };
       challenges.set(ctx.user.id, challenge);
-      try { await service.send({ to: email, subject: 'IDC 控制台 · 邮箱验证码', text: `验证码为 ${code}，10 分钟内有效。` }); }
+      // 验证码邮件按账户记录的界面语言发送。
+      const en = ctx.user.language === 'en';
+      try { await service.send(en
+        ? { to: email, subject: 'IDC Console · Email verification code', text: `Your verification code is ${code}. It expires in 10 minutes.` }
+        : { to: email, subject: 'IDC 控制台 · 邮箱验证码', text: `验证码为 ${code}，10 分钟内有效。` }); }
       catch { throw error(502, 'EMAIL_SEND_FAILED', '验证码发送失败，请稍后重试'); }
       challenge.ready = true;
       return { resendAfter: 60 };

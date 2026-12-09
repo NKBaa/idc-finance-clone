@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
 import { createEmailWorker, enqueueEmail } from '../src/email-outbox.mjs';
-import { addUser } from '../src/store.mjs';
+import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore, openTestDatabaseStore } from './test-store.mjs';
 
 test('verified email preferences and transactional notifications cover support, credit, delivery and failure', async t => {
@@ -116,6 +116,51 @@ test('verified email preferences and transactional notifications cover support, 
   assert.equal(store.read().emailOutbox.find(row=>row.id===smtpTest.id).status,'skipped','revoked test recipient must be rechecked before SMTP delivery');
 });
 
+
+test('notification emails follow the language saved on the recipient account', async () => {
+  const store = await createTestStore();
+  let zhUser, enUser;
+  store.write(db => {
+    zhUser = addUser(db, { email: 'zh@example.test', username: 'zh', name: '中文用户', password: 'password-123456' });
+    enUser = addUser(db, { email: 'en@example.test', username: 'en', name: 'English User', password: 'password-123456' });
+    zhUser.emailVerifiedAt = enUser.emailVerifiedAt = new Date().toISOString();
+    enUser.language = 'en';
+    addRow(db, 'transactions', { userId: zhUser.id, amount: 5000, balance: 5000, type: '人工充值', createdAt: new Date().toISOString() });
+    db.transactions[0].userId = enUser.id;
+    db.reconcileReports = [{ id: 1, day: '2026-12-08', generatedAt: new Date().toISOString(), orders: { count: 2, total: 3000 }, wallet: { inflow: { total: 5000 }, outflow: { total: -3000 } }, checks: { ledgerBreaks: 0, balanceMismatches: 1, unmatchedWalletOrders: [7], creditedWithoutLedger: [], staleAwaiting: 0, channelChecked: 0, channelMatched: 0, channelMismatched: [] }, withdrawals: { pendingCount: 0, pendingTotal: 0 }, channelEnabled: false, attention: ['1 个账户的钱包余额与流水合计不一致'] }];
+  });
+  const sent = [];
+  const email = { enabled: true, configured: true, operatorAddresses: [], async send(message) { sent.push(message); } };
+  store.write(db => {
+    enqueueEmail(db, email, { type: 'recharge_credited', eventId: '1', userId: enUser.id, transactionId: db.transactions[0].id });
+    enqueueEmail(db, email, { type: 'recharge_credited', eventId: '2', userId: zhUser.id, transactionId: db.transactions[0].id });
+    enqueueEmail(db, email, { type: 'login_locked', eventId: '1', userId: enUser.id });
+    enqueueEmail(db, email, { type: 'login_locked', eventId: '2', userId: zhUser.id });
+    // 对账报告没有收件用户（发给运营邮箱），语言按运营邮箱对应的账户；这里指定英文账户作为收件人。
+    enqueueEmail(db, email, { type: 'daily_reconcile', eventId: '2026-12-08', userId: enUser.id, operatorCopy: false });
+  });
+  await createEmailWorker(store, email).drain();
+  const byKey = Object.fromEntries(sent.map(message => [message.to + '|' + message.subject, message]));
+  const enTopUp = sent.find(message => message.to === 'en@example.test' && message.subject.includes('Wallet top-up'));
+  const zhTopUp = sent.find(message => message.to === 'zh@example.test' && message.subject.includes('钱包充值'));
+  assert.ok(enTopUp && zhTopUp, 'each recipient gets the mail in their own language');
+  assert.match(enTopUp.subject, /^IDC Console · /);
+  assert.match(enTopUp.text, /¥50\.00 was credited to your wallet/);
+  assert.match(zhTopUp.text, /人民币 50\.00 元已记入钱包/);
+  const enLock = sent.find(message => message.to === 'en@example.test' && message.subject.includes('Sign-in temporarily locked'));
+  const zhLock = sent.find(message => message.to === 'zh@example.test' && message.subject.includes('登录已临时锁定'));
+  assert.ok(enLock && zhLock);
+  assert.match(enLock.text, /someone is trying to sign in/);
+  assert.match(zhLock.text, /如非本人操作/);
+  const reconcile = sent.find(message => message.subject.includes('Daily financial reconciliation'));
+  assert.ok(reconcile, 'the reconciliation report is rendered in English for an English recipient');
+  assert.match(reconcile.text, /financial reconciliation report \(Beijing time\)/);
+  assert.match(reconcile.text, /1 accounts whose balance does not match/);
+  assert.match(reconcile.text, /1 wallet-paid orders without a matching ledger entry \(#7\)/);
+  assert.doesNotMatch(reconcile.text, /[\u3400-\u9fff]/, 'English mail must not contain Chinese');
+  assert.match(enTopUp.html, /<html lang="en">/);
+  assert.match(zhTopUp.html, /<html lang="zh">/);
+});
 
 test('restart marks an interrupted send uncertain and skips resolved orders and revoked notifications', async t => {
   const root = await mkdtemp(join(tmpdir(), 'idc-email-recovery-'));

@@ -740,7 +740,7 @@ addRoute('GET', '/dashboard', 'customer', '无 → Dashboard', c => ({
   notices: announcements(c.db).slice(0, 5)
 }));
 addRoute('GET', '/account', 'customer', '无 → User', c => ({ ...asUser(c.user), features: { telegramLinking: socialTelegramEnabled() } }));
-addRoute('PATCH', '/account', 'customer', '{ name?, username?, email?, emailNotifications?, currentPassword?, organization?, country?, address?, telegram? } → User', c => c.write(db => {
+addRoute('PATCH', '/account', 'customer', '{ name?, username?, email?, emailNotifications?, language?, currentPassword?, organization?, country?, address?, telegram? } → User', c => c.write(db => {
   const user = get(db, 'users', c.user.id);
   if (Object.hasOwn(c.body, 'username')) {
     if (user.username === INITIAL_ADMIN_USERNAME && !user.email && normalizeUsername(c.body.username) !== INITIAL_ADMIN_USERNAME) {
@@ -764,6 +764,8 @@ addRoute('PATCH', '/account', 'customer', '{ name?, username?, email?, emailNoti
   if (Object.hasOwn(c.body, 'emailNotifications')) {
     user.emailNotifications = choose(c.body.emailNotifications, 'emailNotifications', [true, false]);
   }
+  // 界面语言：用于决定通知邮件用中文还是英文，只接受 zh / en。
+  if (Object.hasOwn(c.body, 'language')) user.language = choose(c.body.language, 'language', ['zh', 'en']);
   if (Object.hasOwn(c.body, 'telegram') && !socialTelegramEnabled() && text(c.body.telegram, 'telegram', 0, 64)) throw fail(409, 'SOCIAL_LINKING_DISABLED', '平台未启用社交账户关联');
   for (const [field, min, max] of [['name', 1, 60], ['organization', 0, 120], ['country', 0, 60], ['address', 0, 250], ['telegram', 0, 64]]) if (Object.hasOwn(c.body, field)) user[field] = text(c.body[field], field, min, max);
   log(db, user, '更新账户资料'); return { ...asUser(user), features: { telegramLinking: socialTelegramEnabled() } };
