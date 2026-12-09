@@ -155,6 +155,8 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
       [Symbol.iterator]() { return Object.entries(this.values)[Symbol.iterator](); }
     },
     async fetch(path, options) {
+      // 侧边栏角标的后台请求不计入页面本身的接口调用。
+      if (path === '/api/v1/nav-counts') return { ok: true, json: async () => ({ data: {} }) };
       requests.push(path);
       let data;
       if (path === '/api/v1/session') data = currentSession;

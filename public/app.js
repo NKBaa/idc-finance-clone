@@ -267,9 +267,29 @@ const navMatches = url => {
   if (url === '/') return location.pathname === '/';
   return location.pathname === url || location.pathname.startsWith(url + '/');
 };
-function menuLink(url, title, glyph, child = false) {
+const navCounts = { value: null, at: 0, loading: null };
+// 侧边栏角标：待处理数量。每次渲染时若数据超过 60 秒就在后台刷新，不阻塞页面。
+async function refreshNavCounts() {
+  if (!session.user || session.user.mustChangePassword) return;
+  if (Date.now() - navCounts.at < 60000 || navCounts.loading) return navCounts.loading;
+  navCounts.loading = api('/nav-counts').then(counts => { navCounts.value = counts; navCounts.at = Date.now(); paintNavCounts(); })
+    .catch(() => { navCounts.at = Date.now(); })
+    .finally(() => { navCounts.loading = null; });
+  return navCounts.loading;
+}
+// 只更新角标文字，不重建导航，避免打断正在展开的分组。
+function paintNavCounts() {
+  for (const badge of document.querySelectorAll?.('[data-nav-count]') || []) {
+    const key = badge.dataset.navCount;
+    const count = Number(navCounts.value?.[key] || 0);
+    badge.textContent = count > 99 ? '99+' : String(count);
+    badge.hidden = !count;
+  }
+}
+const navBadge = key => `<span class="nav-badge" data-nav-count="${key}" hidden></span>`;
+function menuLink(url, title, glyph, child = false, countKey = '') {
   const active = navMatches(url);
-  return `<a href="${e(url)}" class="nav-item${child ? ' nav-child' : ''}${active ? ' current' : ''}" ${active ? 'aria-current="page"' : ''}>${glyph ? `<span class="nav-icon">${icon(glyph)}</span>` : ''}<span class="nav-text">${e(title)}</span></a>`;
+  return `<a href="${e(url)}" class="nav-item${child ? ' nav-child' : ''}${active ? ' current' : ''}" ${active ? 'aria-current="page"' : ''}>${glyph ? `<span class="nav-icon">${icon(glyph)}</span>` : ''}<span class="nav-text">${e(title)}</span>${countKey ? navBadge(countKey) : ''}</a>`;
 }
 function navGroup(title, glyph, children, activePaths = children.map(([url]) => url)) {
   const open = activePaths.some(navMatches);
@@ -278,11 +298,11 @@ function navGroup(title, glyph, children, activePaths = children.map(([url]) => 
 const navSection = (label, content) => `<div class="nav-section"><div class="nav-label">${e(label)}</div><div class="nav-list">${content}</div></div>`;
 function sidebar() {
   return `<aside class="sidebar" id="sidebar"><nav aria-label="控制台导航">
-    <div class="nav-list">${menuLink('/', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets')}</div>
+    <div class="nav-list">${menuLink('/', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
     ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']]) + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']]) + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']]) + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
-    ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order') + menuLink('/logbook', '日志', 'file'))}
+    ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order', false, 'orders') + menuLink('/logbook', '日志', 'file'))}
     ${navSection('支持', (brand().availabilityEnabled !== false ? menuLink('/status', '可用性监控', 'pulse') : '') + (brand().helpEnabled !== false ? menuLink('/help', '帮助文档', 'book') : '') + menuLink('/notices', '公告', 'notice'))}
-    ${isAdmin(session.user) ? navSection('运营', menuLink('/admin', '平台管理', 'shield')) : ''}
+    ${isAdmin(session.user) ? navSection('运营', menuLink('/admin', '平台管理', 'shield', false, 'tickets')) : ''}
   </nav></aside>`;
 }
 function brandMarkHtml(b) {
@@ -332,6 +352,8 @@ function shell(content, title, mode = 'console') {
     + '<div class="shell ' + (withNav ? 'has-nav' : '') + '">' + (withNav ? sidebar() + '<button class="backdrop" data-toggle-nav aria-label="关闭导航" hidden></button>' : '') + '<main class="' + mode + '">' + mainHtml + '</main></div>';
   }
   document.querySelector('.tabs [aria-current]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  // 侧边栏渲染完后刷新角标：有缓存就先画出来，再按需在后台更新。
+  if (withNav) { paintNavCounts(); void refreshNavCounts(); }
 }
 const MODAL_SECRET_NAMES = new Set(['password','currentPassword','newPassword','code','pveToken','pvePassword','sshPassword','sshPrivateKey','sshPassphrase','backupAccessKey','backupSecretKey','backupUsername','backupPassword','backupPrivateKey','backupPassphrase','ikuaiToken','ikuaiUsername','ikuaiPassword','defaultPassword']);
 let activeModalDraftKey = '';

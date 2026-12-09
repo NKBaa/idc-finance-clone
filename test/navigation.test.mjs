@@ -101,7 +101,7 @@ test('admin center groups all admin sections into categorized top navigation whi
   assert.ok(!keysFor('settings').includes('config:smtp'));
   assert.ok(keysFor('settings').includes('email'));
   assert.deepEqual(keysFor('logs'), ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']);
-  assert.match(app, /navSection\('运营', menuLink\('\/admin', '平台管理', 'shield'\)\)/);
+  assert.match(app, /navSection\('运营', menuLink\('\/admin', '平台管理', 'shield', false, 'tickets'\)\)/);
   assert.match(app, /class="admin-cat-nav"/);
 });
 

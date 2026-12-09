@@ -114,6 +114,10 @@ body{transition:background-color .18s ease,color .18s ease}
 .nav-item.current .nav-icon{color:var(--blue)}
 .nav-icon{display:grid;place-items:center;flex:none;width:16px;color:var(--nav-icon)}
 .nav-text{min-width:0}
+/* 侧边栏待处理数量角标 */
+.nav-badge{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--blue);color:#fff;font-size:11px;font-weight:700;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
+.nav-badge[hidden]{display:none}
+.nav-item.current .nav-badge{box-shadow:0 0 0 2px var(--card)}
 .nav-group-toggle{margin-inline:7px;padding-inline:21px}
 .nav-group .chevron{width:12px;height:12px;margin-left:auto;transform:scale(.55);transition:transform .15s cubic-bezier(.4,0,.2,1)}
 .nav-group.open .chevron{transform:scale(.55) rotate(90deg)}

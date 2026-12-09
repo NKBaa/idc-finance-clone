@@ -28,6 +28,8 @@ async function boot(path, load, role = 'customer') {
       querySelector: selector => ({ '#app': app, '#dialog': dialog, '#status': status, '#list': list, '#wallet-list': list, '[data-wallet-topup]': topupButton })[selector]
     },
     async fetch(path, request) {
+      // 侧边栏角标的后台请求不计入页面本身的接口调用。
+      if (path === '/api/v1/nav-counts') return { ok: true, json: async () => ({ data: {} }) };
       requests.push(path);
       const data = path === '/api/v1/session' ? { user: { id: 1001, name: '测试用户', role }, csrf: 'mock-csrf' } : load(path, request);
       return { ok: true, json: async () => ({ data }) };

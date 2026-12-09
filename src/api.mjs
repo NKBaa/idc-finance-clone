@@ -731,6 +731,25 @@ addRoute('DELETE', '/admin/help-docs/:id', 'admin', '路径 id → { id }', c =>
 }));
 
 
+// 侧边栏角标：各入口的待处理数量。客户只统计自己的记录，管理员统计全平台。
+addRoute('GET', '/nav-counts', 'customer', '无 → { orders?, tickets, withdrawals?, ipChanges?, realnames? }', c => {
+  const admin = ['admin', 'super_admin'].includes(c.user.role);
+  const mine = table => (c.db[table] || []).filter(row => row.userId === c.user.id);
+  const all = table => c.db[table] || [];
+  const count = (rows, test) => rows.filter(test).length;
+  return admin ? {
+    orders: count(all('orders'), row => row.status === 'pending'),
+    tickets: count(all('tickets'), row => row.status === 'open'),
+    withdrawals: count(all('withdrawals'), row => row.status === 'pending'),
+    ipChanges: count(all('ipChanges') || [], row => row.status === 'pending'),
+    realnames: count(all('users'), row => row.realnameStatus === 'pending'),
+  } : {
+    orders: count(mine('orders'), row => ['unpaid', 'pending'].includes(row.status)),
+    tickets: count(mine('tickets'), row => row.status === 'open'),
+    withdrawals: count(mine('withdrawals'), row => row.status === 'pending'),
+    ipChanges: count(mine('ipChanges') || [], row => row.status === 'pending'),
+  };
+});
 addRoute('GET', '/dashboard', 'customer', '无 → Dashboard', c => ({
   user: asUser(c.user),
   instances: ownerRows(c.db, 'instances', c.user).slice(0, 5).map(customerInstance),
