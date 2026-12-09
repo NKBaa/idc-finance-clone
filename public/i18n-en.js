@@ -514,4 +514,38 @@ export const patterns = [
   [/^「(.+)」尚未绑定到该计算节点，请在节点模板管理中绑定后再添加$/, "“$1” is not bound to this node yet. Bind it under node templates first."],
   [/^虚拟机 #(\d+) 已认领为基础设施.*$/, "VM #$1 is claimed as infrastructure and protected from deletion."],
   [/^第 (\d+) 项不是有效的商品对象$/, "Item $1 is not a valid product object."],
+  // ---- 后端报错（接口返回、经 flash / 表单错误提示显示） ----
+  // 商品规格超过平台安全上限；上限说明本身也翻译，例如「CPU 安全上限 8 核」。
+  [/^所选规格超过平台(.+)$/, (match, translate, limit) => 'The selected specification exceeds the platform ' + translate(limit)],
+  [/^CPU 安全上限 (\d+) 核$/, "CPU limit of $1 vCPU"],
+  [/^内存安全上限 (\d+) GB$/, "memory limit of $1 GB"],
+  [/^第 (\d+) 项：计算节点 (.+) 不存在$/, "Item $1: compute node $2 does not exist"],
+  [/^第 (\d+) 项：已有订单不能变更商品类型$/, "Item $1: the product type cannot be changed once it has orders"],
+  [/^#(\d+) 已关联实例或基础设施，无法从模板管理删除$/, "VM #$1 is linked to an instance or infrastructure and cannot be removed from the template manager"],
+  [/^该节点上找不到模板 #(\d+)，请刷新列表$/, "Template #$1 was not found on this node. Refresh the list"],
+  [/^#(\d+) 当前不是模板，请刷新列表$/, "VM #$1 is not a template. Refresh the list"],
+  [/^退款金额超过当前可人工退款上限 ￥([\d.]+)$/, "The refund exceeds the current manual refund limit of ¥$1"],
+  [/^还有 (\d+) 个账户缺少有效邮箱，请先完成绑定$/, "$1 accounts still lack a verified email. Complete the binding first"],
+  [/^节点存储 (.+) 不存在或未启用$/, (match, translate, storage) => 'Node storage ' + translate(storage) + ' does not exist or is not enabled'],
+  [/^节点存储 (.+) 未启用「备份」内容类型$/, "Node storage $1 does not enable the “backup” content type"],
+  [/^节点存储 (.+) 的类型与所选协议不一致$/, "Node storage $1 is not of a type that matches the selected protocol"],
+  [/^易支付查单失败（HTTP (\d+)）$/, "Payment gateway query failed (HTTP $1)"],
+  [/^单次最多导入 4096 个地址：(.+)$/, "At most 4096 addresses can be imported at a time: $1"],
+  [/^IPv6 地址格式不正确：(.+)$/, "Invalid IPv6 address: $1"],
+  [/^CIDR 前缀暂仅支持 IPv4 \/20-\/32 或 IPv6 \/116-\/128（单次≤4096）：(.+)$/, "CIDR prefixes only support IPv4 /20-/32 or IPv6 /116-/128 (up to 4096 at a time): $1"],
+  [/^IP 范围起始地址不能大于结束地址：(.+)$/, "The start of an IP range cannot be greater than its end: $1"],
+  [/^IPv6 范围起始地址不能大于结束地址：(.+)$/, "The start of an IPv6 range cannot be greater than its end: $1"],
+  [/^IP 地址格式不正确：(.+)$/, "Invalid IP address: $1"],
+  [/^子网前缀需为 1-(\d+)$/, "The subnet prefix must be between 1 and $1"],
+  [/^未注册任务处理器：(.+)$/, "No handler is registered for this job type: $1"],
+  // 环境变量配置错误只在后台「在线支付」页显示。
+  [/^([A-Z_]+) 配置无效$/, (match, translate, name) => name + ' is not configured correctly'],
+  // 字段标签本身已在词条里，先翻译标签再拼回整句。
+  // 只改写标签本身有译文的句子，避免把用户自己写的「xx格式不正确」当成界面文案。
+  [/^(.+)格式不正确$/, (match, translate, label) => translate(label) !== label ? translate(label) + ' is not in a valid format' : match],
+  [/^(.+)必须是完整 HTTP\(S\) 地址$/, (match, translate, label) => translate(label) !== label ? translate(label) + ' must be a full HTTP(S) URL' : match],
+  [/^所选带宽超过节点上限 (\d+) Mbps$/, "The selected bandwidth exceeds the node limit of $1 Mbps"],
+  [/^节点 (.+) 没有可用的(.+)地址$/, (match, translate, node, network) => translate(network) !== network ? translate(node) + ' has no available ' + translate(network) + ' address' : match],
+  [/^每个实例最多保留 (\d+) 个快照$/, "Each instance keeps at most $1 snapshots"],
+  [/^每个实例最多保留 (\d+) 个备份$/, "Each instance keeps at most $1 backups"],
 ];
