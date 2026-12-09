@@ -7,11 +7,18 @@ const source = appSource;
 const order = { id: 1010, amount: 1001, channel: 'alipay', currency: 'CNY', status: 'awaiting_payment', outTradeNo: 'Rmock-order', createdAt: '2026-12-04T12:00:00Z' };
 const options = { enabled: true, channels: [{ id: 'alipay', label: '支付宝' }], minAmount: 100, maxAmount: 1000000 };
 
-async function boot(path, load, role = 'customer') {
+async function boot(path, load, role = 'customer', moduleTest) {
   const location = new URL(path, 'http://localhost');
   const go = (_state, _title, next) => { location.href = new URL(next, location).href; };
   const requests = [];
-  const topupButton = { addEventListener(type, onClick) { assert.equal(type, 'click'); this.click = onClick; } };
+  const mounted = Promise.withResolvers();
+  const topupButton = {
+    addEventListener(type, onClick) {
+      assert.equal(type, 'click');
+      this.click = onClick;
+      mounted.resolve();
+    }
+  };
   const dialogEvents = new Map();
   const dialog = {
     classList: { remove() {} }, setAttribute() {}, addEventListener(type, handler) { dialogEvents.set(type, handler); },
@@ -19,12 +26,12 @@ async function boot(path, load, role = 'customer') {
   };
   const app = {}, status = {}, tbody = {}, pager = {};
   const list = { querySelector: selector => ({ tbody, '.pager': pager })[selector], querySelectorAll: () => [], addEventListener() {} };
-  await vm.runInNewContext(source, {
-    ...i18nStubs, AbortController, URL, URLSearchParams, location, matchMedia: () => ({ matches: false }),
+  const globals = {
+    location, matchMedia: () => ({ matches: false }),
     history: { replaceState: go, pushState: go }, window: { addEventListener() {} }, localStorage: { getItem: () => null },
     crypto: { randomUUID: () => 'test-recharge-uuid' }, FormData: class { constructor(form) { return Object.entries(form.values); } },
     document: {
-      documentElement: { dataset: {} }, addEventListener() {},
+      documentElement: { dataset: {} }, addEventListener() {}, querySelectorAll: () => [],
       querySelector: selector => ({ '#app': app, '#dialog': dialog, '#status': status, '#list': list, '#wallet-list': list, '[data-wallet-topup]': topupButton })[selector]
     },
     async fetch(path, request) {
@@ -34,7 +41,22 @@ async function boot(path, load, role = 'customer') {
       const data = path === '/api/v1/session' ? { user: { id: 1001, name: '测试用户', role }, csrf: 'mock-csrf' } : load(path, request);
       return { ok: true, json: async () => ({ data }) };
     }
-  });
+  };
+  if (moduleTest) {
+    // Source concatenation hides undeclared references to another module's variables.
+    for (const [name, value] of Object.entries(globals)) {
+      const original = Object.getOwnPropertyDescriptor(globalThis, name);
+      Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+      moduleTest.after(() => {
+        if (original) Object.defineProperty(globalThis, name, original);
+        else delete globalThis[name];
+      });
+    }
+    await import('../public/app.js');
+    await mounted.promise;
+  } else {
+    await vm.runInNewContext(source, { ...i18nStubs, AbortController, URL, URLSearchParams, ...globals });
+  }
   return { app, dialog, list, tbody, requests, location, dialogEvents, topupButton };
 }
 
@@ -58,7 +80,7 @@ test('wallet return queries local payment state without trusting the return stat
   assert.equal(requested.length, 4);
 });
 
-test('wallet creates an integer-cent payment and retries with the same request id', async () => {
+test('wallet creates an integer-cent payment and retries with the same request id through the ES module entry point', { timeout: 5000 }, async t => {
   const bodies = [];
   const ui = await boot('/wallet', (path, request) => {
     if (path === '/api/v1/wallet') return { balance: 0, transactions: [], withdrawals: [] };
@@ -71,7 +93,7 @@ test('wallet creates an integer-cent payment and retries with the same request i
       return { order, checkoutUrl: 'https://checkout.example.test/submit.php' };
     }
     assert.fail(`Unexpected request ${path}`);
-  });
+  }, 'customer', t);
   const visited = [];
   ui.location.assign = next => visited.push(next);
   ui.topupButton.click();

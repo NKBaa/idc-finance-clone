@@ -10,7 +10,7 @@ export const loginStep = { current: {} };
 // 用对象包装，render 在 app-router.js 里修改它，避免给只读的导入绑定赋值。
 export const routeVersion = { value: 0 };
 let statusTimer;
-let formHandler;
+export let formHandler;
 export const autoRenewPolicy = () => {
   const policy = brand().autoRenew;
   const days = Number.isSafeInteger(policy?.daysBefore) && policy.daysBefore >= 0 ? policy.daysBefore : 3;
@@ -264,21 +264,26 @@ export const navMatches = url => {
   if (url === '/') return location.pathname === '/';
   return location.pathname === url || location.pathname.startsWith(url + '/');
 };
-export const navCounts = { value: null, at: 0, loading: null };
+let navCounts;
 // 侧边栏角标：待处理数量。每次渲染时若数据超过 60 秒就在后台刷新，不阻塞页面。
 export async function refreshNavCounts() {
   if (!session.user || session.user.mustChangePassword) return;
-  if (Date.now() - navCounts.at < 60000 || navCounts.loading) return navCounts.loading;
-  navCounts.loading = api('/nav-counts').then(counts => { navCounts.value = counts; navCounts.at = Date.now(); paintNavCounts(); })
-    .catch(() => { navCounts.at = Date.now(); })
-    .finally(() => { navCounts.loading = null; });
-  return navCounts.loading;
+  if (navCounts?.user !== session.user) navCounts = { user: session.user, value: null, at: 0, loading: null };
+  const cache = navCounts;
+  if (Date.now() - cache.at < 60000 || cache.loading) return cache.loading;
+  cache.loading = api('/nav-counts').then(counts => { cache.value = counts; paintNavCounts(); })
+    .catch(() => {})
+    .finally(() => { cache.at = Date.now(); cache.loading = null; });
+  return cache.loading;
 }
 // 只更新角标文字，不重建导航，避免打断正在展开的分组。
 export function paintNavCounts() {
+  const counts = navCounts?.user === session.user ? navCounts?.value : null;
   for (const badge of document.querySelectorAll?.('[data-nav-count]') || []) {
     const key = badge.dataset.navCount;
-    const count = Number(navCounts.value?.[key] || 0);
+    const count = key === 'admin'
+      ? ['orders', 'tickets', 'withdrawals', 'ipChanges', 'realnames'].reduce((sum, type) => sum + (counts?.[type] || 0), 0)
+      : counts?.[key] || 0;
     badge.textContent = count > 99 ? '99+' : String(count);
     badge.hidden = !count;
   }
@@ -299,7 +304,7 @@ export function sidebar() {
     ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']]) + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']]) + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']]) + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
     ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order', false, 'orders') + menuLink('/logbook', '日志', 'file'))}
     ${navSection('支持', (brand().availabilityEnabled !== false ? menuLink('/status', '可用性监控', 'pulse') : '') + (brand().helpEnabled !== false ? menuLink('/help', '帮助文档', 'book') : '') + menuLink('/notices', '公告', 'notice'))}
-    ${isAdmin(session.user) ? navSection('运营', menuLink('/admin', '平台管理', 'shield', false, 'tickets')) : ''}
+    ${isAdmin(session.user) ? navSection('运营', menuLink('/admin', '平台管理', 'shield', false, 'admin')) : ''}
   </nav></aside>`;
 }
 export function brandMarkHtml(b) {

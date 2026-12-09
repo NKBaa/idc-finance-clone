@@ -72,15 +72,16 @@ const COMBOS = {
 
 // 状态和剪贴板提示在连接过程中动态写入；记住中文原文，切换语言后按新语言重新显示。
 // 传入的 text 是中文原文（或带 {name} 占位符的整句），params 用于替换占位符。
-let statusSource = '', clipSource = '', clipTimer, titleSource = '实例控制台', titleParams;
-function setStatus(text, tone = '', params) {
+let statusSource = '', clipSource = '', clipParams, clipTimer, titleSource = '实例控制台', titleParams;
+function setStatus(text, tone = '') {
   statusSource = text;
-  status.textContent = t(text, params);
+  status.textContent = t(text);
   status.className = 'console-status' + (tone ? ' is-' + tone : '');
 }
 function setClipNote(text, params) {
   if (!clipFeedback) return;
   clipSource = text;
+  clipParams = params;
   clipFeedback.textContent = t(text, params);
   clearTimeout(clipTimer);
   if (text) clipTimer = setTimeout(() => { if (clipSource === text) { clipSource = ''; clipFeedback.textContent = ''; } }, 3200);
@@ -89,7 +90,7 @@ document.querySelector('#btn-language')?.addEventListener('click', () => void se
 // i18n.js 遍历文档时只认识「先出现中文、再被翻译」的节点；这里按保存的原文重写，切换后动态状态也是新语言。
 window.addEventListener('idc-language-change', () => {
   if (statusSource) status.textContent = t(statusSource);
-  if (clipSource) clipFeedback.textContent = t(clipSource);
+  if (clipSource) clipFeedback.textContent = t(clipSource, clipParams);
   document.title = t(titleSource, titleParams);
 });
 
@@ -353,16 +354,16 @@ async function requestTicket() {
   return result.data;
 }
 
-function scheduleReconnect(message) {
+function scheduleReconnect() {
   if (!endpoint) {
-    setStatus(message || '连接已断开，请从实例页面重新打开控制台', 'err');
+    setStatus('连接已断开，请从实例页面重新打开控制台', 'err');
     return;
   }
   clearTimeout(retryTimer);
   const delay = Math.min(1000 * 2 ** retryCount, 15000);
   retryCount += 1;
   btnReconnect.hidden = false;
-  setStatus((message ? message + '，' : '连接已断开，') + '正在自动重连…', 'err');
+  setStatus('连接已断开，正在自动重连…', 'err');
   retryTimer = setTimeout(() => void connect(), delay);
 }
 
@@ -416,8 +417,7 @@ async function connect() {
   } catch (error) {
     if (error.terminal) {
       btnReconnect.hidden = true;
-      // 后端报错已是当前语言，直接显示；本地错误按中文原文翻译。
-      setStatus(t(error.message), 'err');
+      setStatus(error.message, 'err');
     } else scheduleReconnect();
   } finally {
     connecting = false;

@@ -482,7 +482,7 @@ export const en = {
   "暂时无法获取登录状态": "Unable to obtain login status at the moment", "登录已失效，请登录后重新打开控制台": "Your session has expired. Sign in and reopen the console",
   "当前会话无法访问此控制台": "This session cannot access the console", "获取控制台连接失败": "Failed to get the console connection",
   "连接已断开，请从实例页面重新打开控制台": "Disconnected. Reopen the console from the server page",
-  "连接已断开，": "Disconnected, ", "正在自动重连…": "reconnecting automatically…",
+  "连接已断开，正在自动重连…": "Disconnected. Reconnecting automatically…",
   "缺少控制台连接信息": "Missing console connection details",
   // 拼接的整句用占位符，切换语言后按新语言重新显示。
   "已键入 {count} 个字符": "Typed {count} characters",

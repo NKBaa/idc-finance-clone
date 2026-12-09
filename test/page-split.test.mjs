@@ -27,11 +27,8 @@ test('the front end is split into page modules behind a thin entry point', async
 
 test('the test source concatenation matches the page modules', async () => {
   // 用例按源码标记切片，拼接结果必须与磁盘上的模块一致，否则切片会取到错位内容。
-  const { appSource } = await import('./app-source.mjs');
+  const { appSource, stripImports } = await import('./app-source.mjs');
   const parts = await Promise.all(pageFiles.map(file => readFile(new URL(file, root), 'utf8')));
-  const stripped = parts.join('\n').replace(/^import \{[^}]*\} from '[^']+';\n/gm, '').replace(/^export (?=(?:const|let|function|async function))/gm, '');
-  assert.ok(appSource.includes(stripped.trim().slice(0, 2000)), 'concatenated source must start with the page modules');
-  for (const marker of ['function sidebar(', 'async function ordersPage(', 'async function adminPage(', 'async function render(']) {
-    assert.ok(appSource.includes(marker), `concatenated source must contain ${marker}`);
-  }
+  const stripped = stripImports(parts.join('\n')).replace(/^export (?=(?:const|let|function|async function))/gm, '');
+  assert.ok(appSource.endsWith(stripped), 'concatenated source must end with all page modules in order');
 });

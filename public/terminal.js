@@ -30,13 +30,15 @@ let stopped = false;
 
 // 状态和提示在连接过程中会动态写入；记住中文原文，切换语言后按新语言重新显示。
 let statusSource = '';
+let statusParams;
 let hintSource = '';
 function renderTexts() {
-  statusEl.textContent = t(statusSource);
-  if (hintSource !== null) hintEl.textContent = t(hintSource);
+  statusEl.textContent = t(statusSource, statusParams);
+  if (hintSource) hintEl.textContent = t(hintSource);
 }
-function setStatus(text, tone = '') {
+function setStatus(text, tone = '', params) {
   statusSource = text;
+  statusParams = params;
   statusEl.dataset.tone = tone;
   renderTexts();
 }
@@ -69,7 +71,7 @@ function scheduleReconnect() {
   btnReconnect.hidden = false;
   if (retryCount > 5) { setStatus('连接已断开', 'error'); return; }
   const delay = Math.min(15000, 1000 * 2 ** retryCount);
-  setStatus(t('{seconds} 秒后重连…', { seconds: Math.round(delay / 1000) }));
+  setStatus('{seconds} 秒后重连…', '', { seconds: Math.round(delay / 1000) });
   retryTimer = setTimeout(() => void connect(), delay);
 }
 
@@ -81,9 +83,8 @@ async function connect() {
   try { ticket = await requestTicket(); }
   catch (error) {
     setStatus('连接失败', 'error');
-    // 后端报错已是当前语言（i18n 的 t() 翻译的是中文原文），直接显示。
-    hintSource = null;
-    hintEl.textContent = error.message;
+    hintEl.hidden = false;
+    setHint(error.message);
     if (!error.terminal) scheduleReconnect();
     return;
   }
@@ -116,10 +117,6 @@ btnClear.addEventListener('click', () => term.clear());
 // 页面上有语言切换入口；i18n.js 会改写标题栏、状态和按钮文字，终端屏幕区域标记为跳过，不会被翻译。
 document.querySelector('#btn-language').addEventListener('click', () => void setLanguage(language() === 'en' ? 'zh' : 'en'));
 // i18n.js 遍历文档时只认识「先出现中文、再被翻译」的节点；这里按保存的原文重写，切换后动态状态也是新语言。
-window.addEventListener('idc-language-change', () => {
-  renderTexts();
-  // 后端报错在切换语言后没有对应的其他语言版本，提示回到初始说明。
-  if (hintSource === null) hintEl.textContent = t('请从实例详情页打开串口终端。');
-});
+window.addEventListener('idc-language-change', renderTexts);
 window.addEventListener('beforeunload', () => { stopped = true; clearTimeout(retryTimer); try { socket?.close(); } catch { /* 页面正在关闭 */ } });
 void connect();

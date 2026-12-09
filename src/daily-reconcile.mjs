@@ -159,26 +159,26 @@ export async function runDailyReconcile(store, { email = null, epay = null, curr
   if (!dailyReconcileEnabled(env)) return { skipped: true, reason: 'disabled' };
   if (new Date(currentTime + BEIJING_OFFSET).getUTCHours() < dailyReconcileHour(env)) return { skipped: true, reason: 'before_hour' };
   const yesterday = beijingDay(currentTime - DAY);
-  const existing = (store.read().reconcileReports || []).find((row) => row.day === yesterday);
-  if (existing) return { skipped: true, reason: 'already_done', day: yesterday, report: existing };
   // 服务停机跨天后，昨天之前的几天也会缺报告：按 DAILY_RECONCILE_BACKFILL_DAYS 把缺失的日期一起补上，
   // 由远到近逐日生成。只发昨天那封邮件，避免一次重启发一堆历史邮件；昨天那份记录一并补了哪几天。
-  const done = new Set((store.read().reconcileReports || []).map((row) => row.day));
+  const reportsByDay = new Map((store.read().reconcileReports || []).map(row => [row.day, row]));
   const backfill = Math.max(1, dailyReconcileBackfillDays(env));
   const missing = [];
   for (let offset = backfill - 1; offset >= 0; offset -= 1) {
     const day = beijingDay(currentTime - DAY * (offset + 1));
-    if (!done.has(day)) missing.push(day);
+    if (!reportsByDay.has(day)) missing.push(day);
   }
+  let report = reportsByDay.get(yesterday);
+  if (!missing.length) return { skipped: true, reason: 'already_done', day: yesterday, report };
   const backfilled = missing.filter((day) => day !== yesterday);
-  let report = null;
   for (const day of missing) {
     const caughtUp = day !== yesterday;
-    report = await buildReconcileReport(store.read(), { day, epay, currentTime });
-    if (caughtUp) report.caughtUp = true;
-    if (!caughtUp && backfilled.length) report.backfilledDays = backfilled;
-    await store.write((db) => { saveReconcileReport(db, report, caughtUp ? null : email); });
+    const built = await buildReconcileReport(store.read(), { day, epay, currentTime });
+    if (caughtUp) built.caughtUp = true;
+    else if (backfilled.length) built.backfilledDays = backfilled;
+    const saved = await store.write(db => db.reconcileReports?.find(row => row.day === day)
+      || saveReconcileReport(db, built, caughtUp ? null : email));
+    if (!caughtUp) report = saved;
   }
-  if (!report) return { skipped: true, reason: 'already_done', day: yesterday };
   return { day: yesterday, report, backfilled };
 }

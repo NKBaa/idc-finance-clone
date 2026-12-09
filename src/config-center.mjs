@@ -1,4 +1,5 @@
 import { now } from './store.mjs';
+import { parsePriceYuan } from './pricing.mjs';
 
 const bandwidthRange = { min: 1, max: 1000000 };
 const priceRange = { min: 0, max: 1000000 };
@@ -144,7 +145,16 @@ export function createConfigCenter(db, vault) {
         const value = vault.decrypt(row.encrypted_value);
         if (key !== row.config_key) {
           if (values[key] !== undefined) continue;
-          values[key] = String(Number(value) / 100);
+          const raw = value.trim();
+          const legacy = Number(raw);
+          if (/^\d+$/.test(raw) || (raw && Number.isSafeInteger(legacy) && legacy >= 0)) {
+            const cents = /^\d+$/.test(raw) ? BigInt(raw) : BigInt(legacy);
+            const fraction = String(cents % 100n).padStart(2, '0').replace(/0+$/, '');
+            values[key] = fraction ? `${cents / 100n}.${fraction}` : String(cents / 100n);
+          } else {
+            // 保留非法旧值以便报价校验报错，避免换算时把它当作合法金额。
+            values[key] = `${value}¢`;
+          }
         } else values[key] = value;
       } catch { /* ignore corrupted entry */ }
     }
@@ -169,7 +179,8 @@ export function createConfigCenter(db, vault) {
         // 只接受普通十进制写法：拒绝 1e3、0x10、Infinity 这类 Number() 能解析但运营看不懂、
         // 与后续按字符串换算价格的逻辑也不一致的值。
         const plainDecimal = /^[+-]?\d+(?:\.\d+)?$/.test(value);
-        if (!plainDecimal || !Number.isFinite(number) || number < field.min || number > field.max || (!field.step && !Number.isSafeInteger(number))) {
+        const invalidPrice = key.endsWith('_PRICE_YUAN') && parsePriceYuan(value).error;
+        if (!plainDecimal || invalidPrice || !Number.isFinite(number) || number < field.min || number > field.max || (!field.step && !Number.isSafeInteger(number))) {
           throw Object.assign(new Error(`${field.label}的有效范围为 ${field.min}–${field.max}`), { status: 400, code: 'INVALID_INPUT' });
         }
       }

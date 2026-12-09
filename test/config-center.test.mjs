@@ -131,7 +131,7 @@ test('numeric settings only accept plain decimal input', async (t) => {
   await migrate(db, { directory: join(process.cwd(), 'src/db/migrations/sqlite'), driver: 'sqlite' });
   const vault = new SecretVault('test-vault-key-32-bytes-long-value');
   const center = createConfigCenter(db, vault);
-  for (const bad of ['1e3', '0x10', '.5', 'Infinity', 'NaN', 'abc', '1,5']) {
+  for (const bad of ['1e3', '0x10', '.5', '+0.2', '-0', 'Infinity', 'NaN', 'abc', '1,5']) {
     await assert.rejects(() => center.save({ GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN: bad }), error => error.status === 400 && /有效范围/.test(error.message), bad);
   }
   assert.deepEqual(await center.save({ GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN: '0.2' }), ['GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN']);
@@ -212,6 +212,11 @@ test('price settings are stored in yuan and legacy cent values are converted whe
     assert.equal((await field('GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN')).value, '5');
     assert.equal((await field('GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN')).source, 'config-center');
     assert.equal(await field('GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS'), undefined, 'the legacy key is no longer offered');
+    await db.run("UPDATE system_configs SET encrypted_value = ? WHERE config_key = 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS'",
+      [vault.encrypt('9007199254740990')]);
+    assert.equal((await center.load()).GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN, '90071992547409.9');
+    await db.run("UPDATE system_configs SET encrypted_value = ? WHERE config_key = 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS'",
+      [vault.encrypt('500')]);
     await center.applyToEnv();
     assert.equal(process.env.GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN, '5');
     assert.equal(priceEnv(process.env, 'GLOBAL_UPGRADE_CPU_UNIT_PRICE', 1), 500);
