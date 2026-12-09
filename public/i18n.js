@@ -12,7 +12,13 @@ const ATTRIBUTE_SKIP = 'script,style,code,pre,[contenteditable="true"],[data-i18
 const dictionary = { ...en };
 // 通用兜底：形如「动作 #123」的记录行，先翻译动作名再拼回编号。
 // 放在所有具体模式之后，具体规则优先。
-const numberPattern = [/^(.+?) #(\d+)(.*)$/, (match, label, id, rest) => `${translateEn(label)} #${id}${rest ? translateEn(rest) : ''}`];
+// 动作名必须确实有译文才改写，避免把用户自己写的「xx #123」当成日志行。
+const numberPattern = [/^(.+?) #(\d+)(.*)$/, (match, label, id, rest) => {
+  const text = translateEn(label);
+  const tail = rest ? translateEn(rest) : '';
+  if (text === label && tail === rest) return match;
+  return `${text} #${id}${tail}`;
+}];
 const translateEn = createTranslator({ dict: dictionary, patterns: [...patterns, numberPattern] });
 let autoLoaded = false;
 async function loadAuto() {
@@ -109,6 +115,18 @@ function restore() {
   attrElements.clear();
 }
 
+// 浏览器标签页标题不在 body 里，单独处理；切回中文时还原。
+let titleSource;
+function translateTitle() {
+  if (titleSource === undefined) titleSource = document.title;
+  document.title = translateEn(titleSource);
+}
+function restoreTitle() {
+  if (titleSource === undefined) return;
+  document.title = titleSource;
+  titleSource = undefined;
+}
+
 function updateToggles() {
   for (const button of document.querySelectorAll('[data-lang-toggle]')) {
     const label = button.querySelector('span') || button;
@@ -124,8 +142,8 @@ export async function setLanguage(next) {
   try { localStorage.setItem(STORAGE_KEY, current); } catch { /* 无法访问本地存储时仅本次有效 */ }
   if (current === 'en') await loadAuto();
   updateToggles();
-  if (current === 'en') walk(document.body);
-  else restore();
+  if (current === 'en') { walk(document.body); translateTitle(); }
+  else { restore(); restoreTitle(); }
   window.dispatchEvent(new CustomEvent('idc-language-change', { detail: current }));
 }
 
@@ -142,5 +160,5 @@ if (typeof MutationObserver !== 'undefined' && document.body) {
   }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRIBUTES });
 }
 
-if (current === 'en' && document.body) { await loadAuto(); walk(document.body); }
+if (current === 'en' && document.body) { await loadAuto(); walk(document.body); translateTitle(); }
 updateToggles();
