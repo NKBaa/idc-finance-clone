@@ -31,8 +31,10 @@ export const DEFAULT_AUTH_SETTINGS = Object.freeze({
   registrationEnabled: true,
   passwordRegistrationEnabled: true,
   ipRegistrationLimit24h: 0,
-  // 密码登录防爆破：同一账号在窗口内错误达到次数后临时锁定
+  // 密码登录防爆破：同一账号 + 来源 IP 在窗口内错误达到次数后临时锁定该组合；
+  // 同一来源 IP 不论账号错误达到次数后锁定该来源，防止轮换账号或猜别人的账号。
   loginMaxFailures: 5,
+  loginIpMaxFailures: 20,
   loginWindowMinutes: 15,
   loginLockMinutes: 10,
   requireEmailVerificationOnRegister: false,
@@ -88,6 +90,7 @@ export function normalizeAuthSettings(input = {}, existing = null, { vault = nul
   const loginMaxFailures = Number(src.loginMaxFailures ?? base.loginMaxFailures ?? 5);
   const loginPolicy = {
     loginMaxFailures: Number.isFinite(loginMaxFailures) && loginMaxFailures >= 0 ? Math.min(1000, Math.trunc(loginMaxFailures)) : 5,
+    loginIpMaxFailures: boundedInt(src.loginIpMaxFailures ?? base.loginIpMaxFailures, 20, 0, 10000),
     loginWindowMinutes: boundedInt(src.loginWindowMinutes ?? base.loginWindowMinutes, 15, 1, 1440),
     loginLockMinutes: boundedInt(src.loginLockMinutes ?? base.loginLockMinutes, 10, 1, 10080),
   };
@@ -158,6 +161,7 @@ export function adminAuthSettingsView(raw) {
     passwordRegistrationEnabled: s.passwordRegistrationEnabled,
     ipRegistrationLimit24h: s.ipRegistrationLimit24h,
     loginMaxFailures: s.loginMaxFailures,
+    loginIpMaxFailures: s.loginIpMaxFailures,
     loginWindowMinutes: s.loginWindowMinutes,
     loginLockMinutes: s.loginLockMinutes,
     requireEmailVerificationOnRegister: s.requireEmailVerificationOnRegister,

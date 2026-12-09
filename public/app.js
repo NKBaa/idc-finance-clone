@@ -7083,7 +7083,11 @@ async function adminAuthSettingsPage(section) {
     </div>
     <div class="brand-field-cell" style="max-width:460px">
       ${field('登录失败锁定次数', input('loginMaxFailures', { type: 'number', min: 0, max: 1000, value: data.loginMaxFailures ?? 5 }))}
-      <small class="muted">同一账号在统计窗口内密码错误达到该次数后临时锁定，设为 0 为不锁定</small>
+      <small class="muted">同一账号在同一来源 IP 的统计窗口内密码错误达到该次数后临时锁定，设为 0 为不锁定</small>
+    </div>
+    <div class="brand-field-cell" style="max-width:460px">
+      ${field('单 IP 登录失败上限', input('loginIpMaxFailures', { type: 'number', min: 0, max: 10000, value: data.loginIpMaxFailures ?? 20 }))}
+      <small class="muted">同一来源 IP 不论账号在统计窗口内密码错误达到该次数后锁定该来源的密码登录，设为 0 为不限制</small>
     </div>
     <div class="brand-field-cell" style="max-width:460px">
       ${field('失败次数统计窗口（分钟）', input('loginWindowMinutes', { type: 'number', min: 1, max: 1440, value: data.loginWindowMinutes ?? 15 }))}
@@ -7199,6 +7203,7 @@ async function adminAuthSettingsPage(section) {
         passwordRegistrationEnabled: form.elements.passwordRegistrationEnabled.checked,
         ipRegistrationLimit24h: Number(values.ipRegistrationLimit24h || 0),
         loginMaxFailures: Number(values.loginMaxFailures || 0),
+        loginIpMaxFailures: Number(values.loginIpMaxFailures || 0),
         loginWindowMinutes: Number(values.loginWindowMinutes || 15),
         loginLockMinutes: Number(values.loginLockMinutes || 10),
         requireEmailVerificationOnRegister: form.elements.requireEmailVerificationOnRegister.checked,
