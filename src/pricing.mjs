@@ -140,3 +140,32 @@ export function priceEnv(env, name, fallbackCents) {
   const cents = Number(String(legacy).trim());
   return Number.isSafeInteger(cents) && cents >= 0 ? cents : fallbackCents;
 }
+
+// 解析「元」字符串为「分」。返回 { cents } 或 { error }；不静默回退默认价，
+// 运营填错价格时应该看到错误，而不是悄悄按默认价收费。
+export function parsePriceYuan(raw) {
+  const text = String(raw ?? '').trim();
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(text);
+  if (!match) return { error: `不是合法的金额：${text || '（空）'}` };
+  if (match[1].length > 14) return { error: `金额过大：${text}` };
+  const fraction = Number((match[2] || '').padEnd(3, '0').slice(0, 3));
+  const cents = Number(match[1]) * 100 + Math.round(fraction / 10);
+  if (!Number.isSafeInteger(cents)) return { error: `金额过大：${text}` };
+  return { cents };
+}
+
+// 与 priceEnv 相同的优先级（新变量 *_YUAN 优先于旧变量 *_CENTS），但变量有值却不合法时抛错。
+// 未设置任何变量时才使用 fallbackCents。
+export function priceEnvStrict(env, name, fallbackCents) {
+  const modern = env[`${name}_YUAN`];
+  if (modern !== undefined && String(modern).trim() !== '') {
+    const parsed = parsePriceYuan(modern);
+    if (parsed.error) throw new Error(`${name}_YUAN ${parsed.error}`);
+    return parsed.cents;
+  }
+  const legacy = env[`${name}_CENTS`];
+  if (legacy === undefined || String(legacy).trim() === '') return fallbackCents;
+  const cents = Number(String(legacy).trim());
+  if (!Number.isSafeInteger(cents) || cents < 0) throw new Error(`${name}_CENTS 不是合法的非负整数分：${String(legacy).trim()}`);
+  return cents;
+}

@@ -122,6 +122,22 @@ test('config center encrypts secrets, masks reads and applies values to env', as
 });
 
 
+test('numeric settings only accept plain decimal input', async (t) => {
+  const previous = process.env.GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN;
+  t.after(() => { if (previous === undefined) delete process.env.GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN; else process.env.GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN = previous; });
+  const root = await mkdtemp(join(tmpdir(), 'idc-config-'));
+  const db = await openDatabase({ driver: 'sqlite', file: join(root, 'db.sqlite') });
+  t.after(() => db.close());
+  await migrate(db, { directory: join(process.cwd(), 'src/db/migrations/sqlite'), driver: 'sqlite' });
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const center = createConfigCenter(db, vault);
+  for (const bad of ['1e3', '0x10', '.5', 'Infinity', 'NaN', 'abc', '1,5']) {
+    await assert.rejects(() => center.save({ GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN: bad }), error => error.status === 400 && /有效范围/.test(error.message), bad);
+  }
+  assert.deepEqual(await center.save({ GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN: '0.2' }), ['GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN']);
+  assert.deepEqual(await center.save({ GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN: '5' }), ['GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN']);
+});
+
 test('global bandwidth and quota settings follow instance > node/product > global hierarchy', async () => {
   const { resolveSnapshotLimit, resolveBackupLimit } = await import('../src/snapshot-backup.mjs');
   const { resolveNatRuleLimit } = await import('../src/nat-service.mjs');

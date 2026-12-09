@@ -572,6 +572,9 @@ export const patterns = [
   [/^未注册任务处理器：(.+)$/, "No handler is registered for this job type: $1"],
   // 环境变量配置错误只在后台「在线支付」页显示。
   [/^([A-Z_]+) 配置无效$/, (match, translate, name) => name + ' is not configured correctly'],
+  [/^([A-Z_]+)_YUAN 不是合法的金额：(.+)$/, "$1_YUAN is not a valid amount: $2"],
+  [/^([A-Z_]+)_YUAN 金额过大：(.+)$/, "$1_YUAN is out of range: $2"],
+  [/^([A-Z_]+)_CENTS 不是合法的非负整数分：(.+)$/, "$1_CENTS must be a non-negative integer number of cents: $2"],
   // 字段标签本身已在词条里，先翻译标签再拼回整句。
   // 只改写标签本身有译文的句子，避免把用户自己写的「xx格式不正确」当成界面文案。
   [/^(.+)格式不正确$/, (match, translate, label) => translate(label) !== label ? translate(label) + ' is not in a valid format' : match],

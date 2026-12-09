@@ -1,5 +1,5 @@
 import { isIP } from 'node:net';
-import { priceEnv, configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError } from './pricing.mjs';
+import { priceEnvStrict, configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError } from './pricing.mjs';
 import { createHash } from 'node:crypto';
 import { createEpay, notifyPath, parseEpayMoney } from './epay.mjs';
 import { autoRenewDaysBefore, autoRenewEnabled } from './auto-renew.mjs';
@@ -833,7 +833,7 @@ export function resolveBandwidthPolicy(product = null, instance = null, env = pr
   const globalMin = Math.max(1, parseEnvNonNegInt(env.GLOBAL_MIN_BANDWIDTH_MBPS, 10));
   const globalMaxRaw = parseEnvNonNegInt(env.GLOBAL_MAX_BANDWIDTH_MBPS, 1000);
   const globalStep = Math.max(1, parseEnvNonNegInt(env.GLOBAL_BANDWIDTH_STEP_MBPS, 10));
-  const globalUnitPrice = priceEnv(env, 'GLOBAL_BANDWIDTH_UNIT_PRICE', 20);
+  const globalUnitPrice = priceEnvStrict(env, 'GLOBAL_BANDWIDTH_UNIT_PRICE', 20);
   const nodeMax = nodeBandwidthLimit(node);
   const maxMbps = nodeMax ? (globalMaxRaw > 0 ? Math.min(globalMaxRaw, nodeMax) : nodeMax) : globalMaxRaw;
   const curBw = Number(instance?.product?.bandwidth ?? product?.bandwidth ?? defaultBw);
@@ -936,11 +936,11 @@ function computeUpgradePricing(db, instance, input = {}) {
   };
 
   // Default unit prices (cents per unit/month) if fixed product doesn't define dynamic pricing
-  const cpuUnit = unitPriceFor('cpu', priceEnv(process.env, 'GLOBAL_UPGRADE_CPU_UNIT_PRICE', 500));
-  const memUnit = unitPriceFor('memory', priceEnv(process.env, 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE', 300));
+  const cpuUnit = unitPriceFor('cpu', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_CPU_UNIT_PRICE', 500));
+  const memUnit = unitPriceFor('memory', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE', 300));
   const bwUnit = unitPriceFor('bandwidth', resolveBandwidthPolicy().globalUnitPrice);
-  const trafficUnit = unitPriceFor('traffic', priceEnv(process.env, 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1));
-  const unlimitedTrafficPrice = unitPriceFor('unlimitedTraffic', priceEnv(process.env, 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE', 5000));
+  const trafficUnit = unitPriceFor('traffic', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1));
+  const unlimitedTrafficPrice = unitPriceFor('unlimitedTraffic', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE', 5000));
 
   const trafficMonthlyCost = (gb) => (Number(gb) === 0 ? unlimitedTrafficPrice : Number(gb) * trafficUnit);
   const curMonthly = Number(instance.monthlyPrice ?? latestProduct.monthlyPrice ?? 0);
