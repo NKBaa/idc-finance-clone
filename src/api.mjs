@@ -4819,6 +4819,15 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         // Browser Fetch Metadata does not depend on the proxy's host or scheme.
         const fetchSite = req.headers['sec-fetch-site'];
         if (fetchSite === 'cross-site' || fetchSite === 'same-site') forbidden();
+        // Browsers always send Fetch Metadata on writes. Requests without it (older
+        // browsers, some clients) fall back to comparing Origin with the request host.
+        // The scheme is ignored because TLS is terminated by the reverse proxy.
+        if (fetchSite === undefined && req.headers.origin) {
+          const targetHost = String(req.headers['x-forwarded-host'] && isTrustProxy() ? req.headers['x-forwarded-host'] : req.headers.host || '').split(',')[0].trim().toLowerCase();
+          let originHost = '';
+          try { originHost = new URL(req.headers.origin).host.toLowerCase(); } catch { forbidden(); }
+          if (!originHost || originHost !== targetHost) forbidden();
+        }
       }
       if (item.access === 'guest') {
         const ip = requestIp(req, isTrustProxy()), time = Date.now();

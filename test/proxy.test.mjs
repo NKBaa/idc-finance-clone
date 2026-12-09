@@ -41,15 +41,28 @@ test('HTTPS deployment sets Secure session cookies', async () => {
   } finally { env.server.close(); await rm(env.root, { recursive: true, force: true }); }
 });
 
-test('the API accepts JSON writes without Fetch Metadata even when Origin differs from the backend address', async () => {
-  const env = await startApp({ secureCookie: false, trustProxy: false });
+test('writes without Fetch Metadata accept a proxy origin that matches the forwarded host and ignore the scheme', async () => {
+  const env = await startApp({ secureCookie: false, trustProxy: true });
   try {
     const customer = {};
     await call(env.base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
-    const updated = await call(env.base, '/account', { method: 'PATCH', headers: { origin: 'https://idc.example.com' }, body: { name: 'Proxy User' } }, customer);
+    const updated = await call(env.base, '/account', { method: 'PATCH', headers: { origin: 'https://idc.example.com', 'x-forwarded-host': 'idc.example.com' }, body: { name: 'Proxy User' } }, customer);
     assert.equal(updated.response.status, 200);
     assert.equal(updated.data.data.name, 'Proxy User');
   } finally { env.server.close(); await rm(env.root, { recursive: true, force: true }); }
+});
+test('writes without Fetch Metadata reject an Origin whose host differs from the request host', async t => {
+  const env = await startApp({ secureCookie: false, trustProxy: false });
+  t.after(async () => { env.server.close(); await rm(env.root, { recursive: true, force: true }); });
+  const customer = {};
+  await call(env.base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
+  for (const origin of ['https://evil.example.com', 'null', 'https://idc.example.com:8443']) {
+    const rejected = await call(env.base, '/account', { method: 'PATCH', headers: { origin }, body: { name: 'Attacker' } }, customer);
+    assert.equal(rejected.response.status, 403, origin);
+    assert.equal(rejected.data.error.code, 'FORBIDDEN', origin);
+  }
+  const unchanged = await call(env.base, '/session', {}, customer);
+  assert.equal(unchanged.data.data.user.name, 'User');
 });
 
 test('browser same-origin login and initial password change work through a proxy without origin configuration', async t => {
