@@ -101,5 +101,10 @@ test('the console exposes a language toggle and translates messages shown to the
   assert.match(app, /status\.textContent = t\(message\)/);
   assert.match(app, /setLanguage\(language\(\) === 'en' \? 'zh' : 'en'\);\s*void render\(\);/);
   assert.match(app, /<p data-i18n-skip>\$\{e\(message\.content\)\}<\/p>/);
-  for (const file of ['i18n.js', 'i18n-core.js', 'i18n-en.js']) assert.match(server, new RegExp(`'/${file.replace('.', '\\.')}'`), `${file} is not served`);
+  for (const file of ['i18n.js', 'i18n-core.js', 'i18n-en.js', 'i18n-auto.js']) assert.match(server, new RegExp(`'/${file.replace('.', '\\.')}'`), `${file} is not served`);
+  // 词典只在英文界面按需加载，中文界面不下载 i18n-en.js / i18n-auto.js。
+  const i18n = await readFile(new URL('../public/i18n.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(i18n, /^import \{[^}]*\} from '\.\/i18n-(?:en|auto)\.js';/m, 'dictionaries must not be statically imported');
+  assert.match(i18n, /import\('\.\/i18n-en\.js'\)/);
+  assert.match(i18n, /import\('\.\/i18n-auto\.js'\)/);
 });
