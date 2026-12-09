@@ -1,4 +1,4 @@
-export const RESOURCE_FIELDS = Object.freeze({ cpu: 1024, memory: 1048576, disk: 1048576, bandwidth: 1000000, traffic: 100000000 });
+const RESOURCE_FIELDS = Object.freeze({ cpu: 1024, memory: 1048576, disk: 1048576, bandwidth: 1000000, traffic: 100000000 });
 const resourceKeys = Object.keys(RESOURCE_FIELDS);
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 

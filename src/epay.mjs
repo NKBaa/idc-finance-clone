@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 
 const channelLabels = { alipay: '支付宝', wxpay: '微信支付', qqpay: 'QQ 钱包', cloudpay: '云闪付' };
-export const rechargeLimits = Object.freeze({ minAmount: 100, maxAmount: 1000000, currency: 'CNY' });
+const rechargeLimits = Object.freeze({ minAmount: 100, maxAmount: 1000000, currency: 'CNY' });
 export const notifyPath = '/api/v1/payments/epay/notify';
 
 export function parseEpayMoney(value) {
@@ -14,7 +14,7 @@ function formatEpayMoney(amount) {
   return `${Math.trunc(amount / 100)}.${String(amount % 100).padStart(2, '0')}`;
 }
 
-export function signEpay(params, key) {
+function signEpay(params, key) {
   const canonical = Object.keys(params).sort()
     .filter((name) => name !== 'sign' && name !== 'sign_type' && params[name] !== '')
     .map((name) => `${name}=${params[name]}`).join('&');

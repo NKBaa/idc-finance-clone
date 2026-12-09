@@ -1,4 +1,4 @@
-export const DISK_IO_FIELDS = Object.freeze({ readMiB: 100000, writeMiB: 100000, readIops: 1000000, writeIops: 1000000 });
+const DISK_IO_FIELDS = Object.freeze({ readMiB: 100000, writeMiB: 100000, readIops: 1000000, writeIops: 1000000 });
 export const DEFAULT_NAT_DISK_IO = Object.freeze({ readMiB: 100, writeMiB: 50, readIops: 3000, writeIops: 1500 });
 export const DEFAULT_DEDICATED_DISK_IO = DEFAULT_NAT_DISK_IO;
 export const UNLIMITED_DISK_IO = Object.freeze({ readMiB: 0, writeMiB: 0, readIops: 0, writeIops: 0 });

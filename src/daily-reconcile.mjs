@@ -7,7 +7,7 @@ const DAY = 24 * HOUR;
 const BEIJING_OFFSET = 8 * HOUR;
 const MAX_LISTED = 10;
 
-export const yuan = (cents) => `${Math.trunc(cents / 100)}.${String(Math.abs(cents % 100)).padStart(2, '0')}`;
+const yuan = (cents) => `${Math.trunc(cents / 100)}.${String(Math.abs(cents % 100)).padStart(2, '0')}`;
 
 // 对账日按北京时间划分。
 export const beijingDay = (time) => new Date(time + BEIJING_OFFSET).toISOString().slice(0, 10);
@@ -18,18 +18,18 @@ const within = (iso, start, end) => {
   return time >= start && time < end;
 };
 
-export function dailyReconcileEnabled(env = process.env) {
+function dailyReconcileEnabled(env = process.env) {
   return env.DAILY_RECONCILE_ENABLED !== '0';
 }
 
 // 北京时间几点生成前一天的报告。
-export function dailyReconcileHour(env = process.env) {
+function dailyReconcileHour(env = process.env) {
   const value = Number(env.DAILY_RECONCILE_HOUR);
   return Number.isFinite(value) && value >= 0 && value <= 23 ? Math.trunc(value) : 8;
 }
 
 // 服务停机跨天后，重启时最多补跑最近这么多天的报告（含昨天）；0 表示只生成昨天的。
-export function dailyReconcileBackfillDays(env = process.env) {
+function dailyReconcileBackfillDays(env = process.env) {
   if (env.DAILY_RECONCILE_BACKFILL_DAYS === undefined) return 7;
   const value = Number(env.DAILY_RECONCILE_BACKFILL_DAYS);
   return Number.isFinite(value) && value >= 0 ? Math.min(60, Math.trunc(value)) : 7;

@@ -3,7 +3,7 @@ import { addRow, now } from './store.mjs';
 const WORKER_NOTIFY = new WeakMap();
 const anyJob = () => true;
 
-export function registerJobNotifier(store, tickFn) {
+function registerJobNotifier(store, tickFn) {
   if (!store || typeof tickFn !== 'function') return;
   let set = WORKER_NOTIFY.get(store);
   if (!set) {

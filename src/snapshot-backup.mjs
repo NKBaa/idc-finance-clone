@@ -116,13 +116,13 @@ function backupName(vmid, requested) {
   return `vzdump-qemu-${vmid}-${stamp}`;
 }
 
-export function snapshotName(value) {
+function snapshotName(value) {
   const name = text(value);
   if (!SNAPSHOT_NAME.test(name)) throw fail(400, 'SNAPSHOT_NAME_INVALID', '快照名称只能包含字母、数字、点、下划线和短横线');
   return name;
 }
 
-export function publicSnapshot(row) { return { ...row }; }
+function publicSnapshot(row) { return { ...row }; }
 
 export function publicBackup(row) {
   const { transferState, backupConfig, backupAuthEnc, vmIdentity, restoreTempPath, restoreTempOrphans, restoreDownloadComplete, restoreArchiveInUse, ...safe } = row;

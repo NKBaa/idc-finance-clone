@@ -12,7 +12,7 @@ export function autoRenewEnabled(env = process.env) {
   return env.AUTO_RENEW_ENABLED !== '0';
 }
 
-export function autoRenewNotifyEnabled(env = process.env) {
+function autoRenewNotifyEnabled(env = process.env) {
   return env.AUTO_RENEW_NOTIFY_ENABLED !== '0';
 }
 

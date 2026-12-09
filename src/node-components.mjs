@@ -7,7 +7,7 @@ import { cacheKeyFor, confirmedTemplate, importedTemplateName, rememberTemplateC
 import { WINDOWS_RELEASE_TEMPLATES, registeredMultipartAsset } from './windows-release-templates.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
 
-export const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
+const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   {
     id: 'rescue-systemrescue',
     kind: 'rescue_iso',

@@ -5,8 +5,6 @@
 //    防止分布式或轮换账号的猜测。
 // 计数只保存在内存中：服务重启即清空，避免用户被长期锁死。
 const MINUTE = 60000;
-export const DEFAULT_LOGIN_IP_FAILURES = 20;
-
 // 策略来自后台「身份验证与安全」，loginMaxFailures / loginIpMaxFailures 为 0 表示对应的锁不启用。
 export function loginPolicy(settings) {
   const failures = Number(settings?.loginMaxFailures);

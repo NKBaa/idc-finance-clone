@@ -9,26 +9,26 @@ function boundedInt(raw, fallback, min, max) {
   return Number.isFinite(value) && value >= min ? Math.min(max, Math.trunc(value)) : fallback;
 }
 
-export function nodeMonitorEnabled(env = process.env) {
+function nodeMonitorEnabled(env = process.env) {
   return env.NODE_MONITOR_ENABLED !== '0';
 }
 
 // 多久探测一次每个节点；到期与否按每个节点上次探测时间单独判断，因此修改后立即生效。
-export function nodeMonitorIntervalSeconds(env = process.env) {
+function nodeMonitorIntervalSeconds(env = process.env) {
   return boundedInt(env.NODE_MONITOR_INTERVAL_SECONDS, 60, 10, 86400);
 }
 
 // 连续失败多少次才判定离线，避免单次网络抖动就发告警。
-export function nodeMonitorFailures(env = process.env) {
+function nodeMonitorFailures(env = process.env) {
   return boundedInt(env.NODE_MONITOR_FAILURES, 3, 1, 100);
 }
 
 // 同一节点两次告警之间的最短间隔。
-export function nodeMonitorAlertCooldownSeconds(env = process.env) {
+function nodeMonitorAlertCooldownSeconds(env = process.env) {
   return boundedInt(env.NODE_MONITOR_ALERT_COOLDOWN_SECONDS, 600, 0, 86400);
 }
 
-export function nodeMonitorAlertEnabled(env = process.env) {
+function nodeMonitorAlertEnabled(env = process.env) {
   return env.NODE_MONITOR_ALERT_ENABLED !== '0';
 }
 

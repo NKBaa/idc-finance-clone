@@ -130,7 +130,7 @@ function extractJsonProposal(text) {
   }
 }
 
-export function localRuleAssistant(messages = [], ctx = {}) {
+function localRuleAssistant(messages = [], ctx = {}) {
   const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
   const text = String(lastUser).trim();
   const nodes = ctx.nodes || [];

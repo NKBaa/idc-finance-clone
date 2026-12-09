@@ -49,7 +49,7 @@ export function initializeAdmin(db) {
   log(db, user, '初始化管理员（待修改密码）');
 }
 
-export const DEFAULT_HELP_DOCS = Object.freeze([
+const DEFAULT_HELP_DOCS = Object.freeze([
   { id: 1, category: '产品指南', icon: '⚡', title: '云服务器与镜像说明', summary: '了解 Cloud-Init、SSH 密钥与网络模式（NAT / 独立公网）', content: '本平台云服务器支持固定规格与自选规格，开通后可在实例详情查看系统用户与初始密码，支持重装系统、在线扩容、救援模式与快照/云端备份。', sortOrder: 1, published: true },
   { id: 2, category: '用户指南', icon: '🧑', title: '账户安全与实名认证', summary: '邮箱绑定、两步验证（TOTP）与钱包充值说明', content: '建议在「账户」页绑定邮箱并开启两步验证；充值支持在线网关或管理员人工入账，所有余额变动可在钱包流水核对。', sortOrder: 2, published: true },
   { id: 3, category: '操作指南', icon: '📘', title: '订购、续费与端口映射', summary: 'NAT 端口映射添加与安全组规则配置指引', content: 'NAT 实例开通时会自动分配 SSH 端口映射；您可在实例「网络与安全」页新增 TCP/UDP 端口转发或绑定安全组规则。', sortOrder: 3, published: true },

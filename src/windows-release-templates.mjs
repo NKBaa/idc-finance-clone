@@ -52,7 +52,7 @@ export function registeredMultipartAsset(id, url) {
   return item ? normalizeMultipartAsset(item) : null;
 }
 
-export function isWindowsOsType(ostype) {
+function isWindowsOsType(ostype) {
   return /^(?:win(?:\d+|xp|vista)|w\d+k\d*)$/i.test(String(ostype || ''));
 }
 

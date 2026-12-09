@@ -4,7 +4,7 @@ import { openDatabase } from './index.mjs';
 import { migrate } from './migrate.mjs';
 import { syncRelationalState } from './relational-mirror.mjs';
 
-export function normalizeState(value) {
+function normalizeState(value) {
   const base = createEmptyState();
   const state = value && typeof value === 'object' ? { ...base, ...value } : base;
   for (const key of Object.keys(base)) if (Array.isArray(base[key])) state[key] = Array.isArray(state[key]) ? state[key] : [];

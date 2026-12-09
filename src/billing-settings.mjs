@@ -1,6 +1,6 @@
 import { now } from './store.mjs';
 
-export const DEFAULT_PAYMENT_METHODS = Object.freeze([
+const DEFAULT_PAYMENT_METHODS = Object.freeze([
   { id: 'alipay', name: '支付宝', type: 'alipay', icon: 'SiAlipay', minAmount: null, enabled: true },
   { id: 'wxpay', name: '微信支付', type: 'wxpay', icon: 'SiWechat', minAmount: null, enabled: true },
   { id: 'cloudpay', name: '云闪付', type: 'cloudpay', icon: 'LuCreditCard', minAmount: null, enabled: true },

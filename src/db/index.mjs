@@ -8,7 +8,7 @@ export function resolveDriver(options = {}) {
   return /^mysql:/i.test(process.env.DATABASE_URL || '') ? 'mysql' : 'sqlite';
 }
 
-export function resolveSqliteFile(options = {}) {
+function resolveSqliteFile(options = {}) {
   return path.resolve(options.file || process.env.DB_FILE || path.join(process.cwd(), 'runtime', 'db.sqlite'));
 }
 

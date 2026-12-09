@@ -61,7 +61,7 @@ export const DEFAULT_AUTH_SETTINGS = Object.freeze({
 const bool = (v, fallback) => (v === undefined || v === null) ? fallback : (v === true || v === 'true' || v === '1' || v === 1 || v === 'on');
 const cleanStr = (v, max = 500) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
-export function normalizeEmailDomainWhitelist(raw) {
+function normalizeEmailDomainWhitelist(raw) {
   const list = String(raw || '')
     .split(/[\n,;]+/)
     .map((s) => s.trim().toLowerCase().replace(/^@+/, ''))
