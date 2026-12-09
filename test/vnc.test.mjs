@@ -126,3 +126,32 @@ test('console.html and console.js provide clipboard, shortcuts and display resol
   assert.match(js, /setDesktopSize/);
   assert.match(js, /sendCombo/);
 });
+
+test('the VNC console page follows the interface language and offers a toggle', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { createTranslator } = await import('../public/i18n-core.js');
+  const { en, patterns } = await import('../public/i18n-en.js');
+  const { auto } = await import('../public/i18n-auto.js');
+  const translate = createTranslator({ dict: { ...auto, ...en }, patterns });
+  const html = await (await readFile(new URL('../public/console.html', import.meta.url), 'utf8'));
+  const js = await readFile(new URL('../public/console.js', import.meta.url), 'utf8');
+  // 页面接入 i18n 并提供切换入口；远端画面本身不能被翻译。
+  assert.match(html, /<script type="module" src="\/i18n\.js"><\/script>/);
+  assert.match(html, /id="btn-language"[^>]*data-lang-toggle/);
+  assert.match(html, /id="screen"[^>]*data-i18n-skip|id="screen"[^>]*data-i18n-skip/);
+  assert.match(js, /import \{ language, setLanguage, t \} from '\.\/i18n\.js';/);
+  assert.match(js, /setLanguage\(language\(\) === 'en' \? 'zh' : 'en'\)/);
+  // 动态状态、剪贴板提示和标题都按原文 + 占位符生成，而不是拼接半句。
+  for (const literal of ['控制台尚未连接', '请输入要发送的文本', '已键入 {count} 个字符', '已从远端同步 {count} 个字符', '已请求切换分辨率至 {size}', '{name} - 实例控制台']) {
+    assert.ok(js.includes(literal), `console.js must use the translatable form: ${literal}`);
+  }
+  assert.doesNotMatch(js, /' \+ \w+(?:\.length)? \+ ' 个字符'/, 'counted messages must use a placeholder, not string concatenation');
+  // 页面上所有中文文案都有英文。
+  const cjk = /[\u3400-\u9fff]/;
+  const texts = new Set();
+  for (const m of html.matchAll(/>([^<>]+)</g)) if (cjk.test(m[1])) texts.add(m[1].trim());
+  for (const m of html.matchAll(/(?:title|aria-label|placeholder)="([^"]*)"/g)) if (cjk.test(m[1])) texts.add(m[1]);
+  for (const m of js.matchAll(/'([^'\n]*[\u3400-\u9fff][^'\n]*)'/g)) texts.add(m[1]);
+  const missing = [...texts].filter((text) => translate(text) === text);
+  assert.deepEqual(missing, [], 'console page text without an English version');
+});

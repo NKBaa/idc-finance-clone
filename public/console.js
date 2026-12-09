@@ -1,4 +1,5 @@
 import RFB from '/vendor/novnc/core/rfb.js';
+import { language, setLanguage, t } from './i18n.js';
 import KeyTable from '/vendor/novnc/core/input/keysym.js';
 
 const status = document.querySelector('#console-status');
@@ -69,16 +70,28 @@ const COMBOS = {
   esc: [[KeyTable.XK_Escape, 'Escape']],
 };
 
-function setStatus(text, tone = '') {
-  status.textContent = text;
+// 状态和剪贴板提示在连接过程中动态写入；记住中文原文，切换语言后按新语言重新显示。
+// 传入的 text 是中文原文（或带 {name} 占位符的整句），params 用于替换占位符。
+let statusSource = '', clipSource = '', clipTimer, titleSource = '实例控制台', titleParams;
+function setStatus(text, tone = '', params) {
+  statusSource = text;
+  status.textContent = t(text, params);
   status.className = 'console-status' + (tone ? ' is-' + tone : '');
 }
-
-function setClipNote(text) {
+function setClipNote(text, params) {
   if (!clipFeedback) return;
-  clipFeedback.textContent = text;
-  setTimeout(() => { if (clipFeedback.textContent === text) clipFeedback.textContent = ''; }, 3200);
+  clipSource = text;
+  clipFeedback.textContent = t(text, params);
+  clearTimeout(clipTimer);
+  if (text) clipTimer = setTimeout(() => { if (clipSource === text) { clipSource = ''; clipFeedback.textContent = ''; } }, 3200);
 }
+document.querySelector('#btn-language')?.addEventListener('click', () => void setLanguage(language() === 'en' ? 'zh' : 'en'));
+// i18n.js 遍历文档时只认识「先出现中文、再被翻译」的节点；这里按保存的原文重写，切换后动态状态也是新语言。
+window.addEventListener('idc-language-change', () => {
+  if (statusSource) status.textContent = t(statusSource);
+  if (clipSource) clipFeedback.textContent = t(clipSource);
+  document.title = t(titleSource, titleParams);
+});
 
 function toggleDrawer(target) {
   const showClip = target === 'clip' && drawerClipboard.hidden;
@@ -179,7 +192,7 @@ async function typeTextToRemote(text) {
       if (ev.shift) client.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', false);
       await new Promise(resolve => setTimeout(resolve, 12));
     }
-    setClipNote('已键入 ' + normalized.length + ' 个字符');
+    setClipNote('已键入 {count} 个字符', { count: normalized.length });
   } finally {
     btnClipType.disabled = false;
     btnClipSend.disabled = false;
@@ -234,7 +247,7 @@ function applyDisplayMode(mode) {
     rfb.scaleViewport = true;
     if (rfb._supportsSetDesktopSize && rfb._sock) {
       RFB.messages.setDesktopSize(rfb._sock, w, h, rfb._screenID || 0, rfb._screenFlags || 0);
-      setClipNote('已请求切换分辨率至 ' + w + '×' + h);
+      setClipNote('已请求切换分辨率至 {size}', { size: w + '×' + h });
     }
   }
   if (connected) rfb.focus();
@@ -377,7 +390,7 @@ async function connect() {
       updateResolutionBadge();
     });
     client.addEventListener('desktopname', (event) => {
-      if (event.detail?.name) document.title = event.detail.name + ' - 实例控制台';
+      if (event.detail?.name) { titleSource = '{name} - 实例控制台'; titleParams = { name: event.detail.name }; document.title = t(titleSource, titleParams); }
       updateResolutionBadge();
     });
     client.addEventListener('clipboard', async (event) => {
@@ -386,7 +399,7 @@ async function connect() {
       if (text && navigator.clipboard?.writeText) {
         try { await navigator.clipboard.writeText(text); } catch {}
       }
-      if (text) setClipNote('已从远端同步 ' + text.length + ' 个字符');
+      if (text) setClipNote('已从远端同步 {count} 个字符', { count: text.length });
     });
     client.addEventListener('credentialsrequired', () => {
       if (password) client.sendCredentials({ password });
@@ -403,7 +416,8 @@ async function connect() {
   } catch (error) {
     if (error.terminal) {
       btnReconnect.hidden = true;
-      setStatus(error.message, 'err');
+      // 后端报错已是当前语言，直接显示；本地错误按中文原文翻译。
+      setStatus(t(error.message), 'err');
     } else scheduleReconnect();
   } finally {
     connecting = false;

@@ -35,6 +35,7 @@
           </select>
         </label>
         <button type="button" class="tool-btn" id="btn-fullscreen" title="全屏显示">全屏</button>
+        <button type="button" class="tool-btn" id="btn-language" data-lang-toggle data-i18n-skip aria-label="Switch to English" aria-pressed="false">EN</button>
       </div>
     </div>
   </header>
@@ -87,8 +88,9 @@
     </div>
   </div>
 
-  <div id="screen" class="screen"></div>
+  <div id="screen" class="screen" data-i18n-skip></div>
 </div>
+<script type="module" src="/i18n.js"></script>
 <script type="module" src="/console.js"></script>
 </body>
 </html>
