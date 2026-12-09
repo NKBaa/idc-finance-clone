@@ -124,3 +124,24 @@ test('compute node stores node-specific PVE username, cloud image, nameserver, c
   assert.equal(node.pve.cicustom, 'user=local:snippets/node2.yaml');
   assert.equal(node.pve.timeoutMs, 45000);
 });
+test('a rejected node configuration reports its reason instead of a generic server error', () => {
+  // The API layer answers 500 with a generic message for errors that carry no status.
+  const base = {
+    id: 'ssh-required', name: 'SSH required', driverType: 'mock',
+    ssh: { enabled: false, host: '', port: 22, username: '', authType: 'password', hostKeyFingerprint: '' },
+    backup: { storageMode: 'local_staging_cloud', cloudProtocol: 's3', cloudConfig: { endpoint: 'https://s3.example.test', bucket: 'idc-backup' } },
+  };
+  assert.throws(
+    () => normalizeComputeNode(base, null, { vault: new SecretVault('node-backup-test-vault-key-32-bytes') }),
+    error => error.status === 400 && error.code === 'VALIDATION_ERROR' && /启用节点 SSH/.test(error.message)
+  );
+  assert.throws(
+    () => normalizeComputeNode({ ...base, id: 'bad ID', backup: { storageMode: 'local', cloudProtocol: 'none' } }, null, { vault: new SecretVault('node-backup-test-vault-key-32-bytes') }),
+    error => error.status === 400 && /节点编号/.test(error.message)
+  );
+  // A missing vault key is a server configuration problem, not a client error.
+  assert.throws(
+    () => normalizeComputeNode({ ...base, backup: { storageMode: 'local', cloudProtocol: 'none' }, pvePassword: 'secret' }, null, { vault: null }),
+    error => error.status === 503 && error.code === 'VAULT_NOT_CONFIGURED'
+  );
+});

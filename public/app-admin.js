@@ -1064,6 +1064,10 @@ const BACKUP_PROTOCOL_HINTS = {
 // applicable 由显隐函数给出：开关不适用时返回 undefined，后端因此保留已保存的值。
 const switchValue = (values, name, applicable) => applicable[name] ? values[name] === 'on' : undefined;
 
+// 本地暂存后上传到云端需要通过节点 SSH 执行上传，与后端 validateBackup 的要求一致。
+// 在向导里提前提示，而不是等到提交后才被接口拒绝。
+export const uploadRequiresSsh = (storageMode, sshEnabled) => storageMode === 'local_staging_cloud' && !sshEnabled;
+
 export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches, translate = value => value }) {
   const mode = storageMode.value;
   const allowed = mode === 'local' ? ['none'] : mode === 'cloud' ? ['pbs', 'nfs', 'cifs'] : ['s3', 'webdav', 'sftp', 'ftp'];
@@ -1396,6 +1400,11 @@ export function nodeModal(existing, modernPreset) {
 
   const validatePane = idx => {
     const pane = panes[idx];
+    if (panes[idx].dataset.wizardPane === '5' && uploadRequiresSsh(storageMode.value, sshEnabled.checked)) {
+      flash('通用协议上传需要启用节点 SSH', true);
+      setStep(3, false);
+      return false;
+    }
     for (const inputEl of pane.querySelectorAll('input, select, textarea')) {
       if (inputEl.closest('[hidden]') || inputEl.disabled) continue;
       if (!inputEl.checkValidity()) {

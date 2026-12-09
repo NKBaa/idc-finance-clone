@@ -24,6 +24,9 @@ const num = (value, fallback, min, max) => {
   return Number.isFinite(number) && number >= min && number <= max ? number : fallback;
 };
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+// 输入不合法时带上 status，接口层会把它作为 400 返回并显示具体原因；普通 Error 会被当作服务器内部错误。
+const invalid = (message, code = 'VALIDATION_ERROR') => Object.assign(new Error(message), { status: 400, code });
+
 function optionalInteger(value, label, min, max) {
   if (value == null || value === '') return null;
   const parsed = Number(value);
@@ -119,35 +122,35 @@ export function resolvePveImageSource({ image = '', product = null, node = null,
 function endpoint(value, label) {
   if (!value) return '';
   let url;
-  try { url = new URL(value); } catch { throw new Error(`${label}必须是完整 HTTP(S) 地址`); }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error(`${label}格式不正确`);
+  try { url = new URL(value); } catch { throw invalid(`${label}必须是完整 HTTP(S) 地址`); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw invalid(`${label}格式不正确`);
   return url.href.replace(/\/$/, '');
 }
 
 function host(value, label) {
   const result = text(value);
   if (!result) return '';
-  if (!HOST.test(result) || /[\/\\\s]/.test(result)) throw new Error(`${label}格式不正确`);
+  if (!HOST.test(result) || /[\/\\\s]/.test(result)) throw invalid(`${label}格式不正确`);
   return result;
 }
 
 function hostKeyFingerprint(value) {
   const result = text(value);
   if (!result) return '';
-  if (!FINGERPRINT.test(result)) throw new Error('SSH 主机指纹格式不正确，需为 SHA256 或冒号分隔的十六进制指纹');
+  if (!FINGERPRINT.test(result)) throw invalid('SSH 主机指纹格式不正确，需为 SHA256 或冒号分隔的十六进制指纹');
   return result;
 }
 
 function decryptAuth(encoded, vault) {
   if (!encoded) return {};
-  if (!vault) throw new Error('VAULT_KEY 未配置，无法读取节点凭据');
+  if (!vault) throw Object.assign(new Error('VAULT_KEY 未配置，无法读取节点凭据'), { status: 503, code: 'VAULT_NOT_CONFIGURED' });
   return vault.decryptJson(encoded);
 }
 
 function encryptAuth(value, vault, previous) {
   if (value === undefined) return previous || '';
   if (!value || !Object.values(value).some((item) => text(item))) return '';
-  if (!vault) throw new Error('VAULT_KEY 未配置，无法保存节点凭据');
+  if (!vault) throw Object.assign(new Error('VAULT_KEY 未配置，无法保存节点凭据'), { status: 503, code: 'VAULT_NOT_CONFIGURED' });
   return vault.encryptJson(value);
 }
 
@@ -175,7 +178,7 @@ function normalizedCloudConfig(input, existing) {
     else if (key === 'port') result.port = num(source.port, 0, 0, 65535);
     else if (key === 'fingerprint') {
       result[key] = text(source[key]);
-      if (result[key] && !/^(?:[0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(result[key])) throw new Error('PBS TLS 指纹需为冒号分隔的 SHA-256 指纹');
+      if (result[key] && !/^(?:[0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(result[key])) throw invalid('PBS TLS 指纹需为冒号分隔的 SHA-256 指纹');
     }
     else result[key] = text(source[key]).slice(0, 1000);
   }
@@ -185,30 +188,30 @@ function normalizedCloudConfig(input, existing) {
 function validateBackup(ssh, sshAuthEnc, backup, backupAuthEnc) {
   const mode = backup.storageMode;
   const protocol = backup.cloudProtocol;
-  if (!STORAGE_MODES.has(mode)) throw new Error('备份存储模式无效');
+  if (!STORAGE_MODES.has(mode)) throw invalid('备份存储模式无效');
   if (mode === 'local') {
-    if (protocol !== 'none') throw new Error('仅本地存储模式不能配置云端协议');
+    if (protocol !== 'none') throw invalid('仅本地存储模式不能配置云端协议');
     return;
   }
   if (mode === 'cloud') {
-    if (!NATIVE_PROTOCOLS.has(protocol)) throw new Error('仅云端直写只允许 PBS / NFS / CIFS，S3 / WebDAV / SFTP / FTP 必须使用本地暂存+云端');
-    if (!backup.cloudStorageId) throw new Error('仅云端直写必须填写 PVE 存储 ID');
+    if (!NATIVE_PROTOCOLS.has(protocol)) throw invalid('仅云端直写只允许 PBS / NFS / CIFS，S3 / WebDAV / SFTP / FTP 必须使用本地暂存+云端');
+    if (!backup.cloudStorageId) throw invalid('仅云端直写必须填写 PVE 存储 ID');
     return;
   }
-  if (!GENERIC_PROTOCOLS.has(protocol)) throw new Error('本地暂存+云端必须选择 S3 / WebDAV / SFTP / FTP');
-  if (!ssh.enabled) throw new Error('通用协议上传需要启用节点 SSH');
-  if (!ssh.host || !ssh.username) throw new Error('通用协议上传需要填写 SSH 地址和用户名');
-  if (!sshAuthEnc) throw new Error('通用协议上传需要配置 SSH 凭据');
+  if (!GENERIC_PROTOCOLS.has(protocol)) throw invalid('本地暂存+云端必须选择 S3 / WebDAV / SFTP / FTP');
+  if (!ssh.enabled) throw invalid('通用协议上传需要启用节点 SSH');
+  if (!ssh.host || !ssh.username) throw invalid('通用协议上传需要填写 SSH 地址和用户名');
+  if (!sshAuthEnc) throw invalid('通用协议上传需要配置 SSH 凭据');
   if (protocol === 's3') {
-    if (!backup.cloudConfig.endpoint || !backup.cloudConfig.bucket) throw new Error('S3 需要填写 Endpoint 和 Bucket');
+    if (!backup.cloudConfig.endpoint || !backup.cloudConfig.bucket) throw invalid('S3 需要填写 Endpoint 和 Bucket');
   } else if (protocol === 'webdav') {
-    if (!backup.cloudConfig.endpoint) throw new Error('WebDAV 需要填写 Endpoint');
+    if (!backup.cloudConfig.endpoint) throw invalid('WebDAV 需要填写 Endpoint');
   } else if (protocol === 'sftp') {
-    if (!backup.cloudConfig.host) throw new Error('SFTP 需要填写云端主机');
-    if (!backupAuthEnc) throw new Error('SFTP 需要配置登录凭据或私钥');
+    if (!backup.cloudConfig.host) throw invalid('SFTP 需要填写云端主机');
+    if (!backupAuthEnc) throw invalid('SFTP 需要配置登录凭据或私钥');
   } else if (protocol === 'ftp') {
-    if (!backup.cloudConfig.host) throw new Error('FTP 需要填写云端主机');
-    if (!backupAuthEnc) throw new Error('FTP 需要配置登录凭据');
+    if (!backup.cloudConfig.host) throw invalid('FTP 需要填写云端主机');
+    if (!backupAuthEnc) throw invalid('FTP 需要配置登录凭据');
   }
 }
 
@@ -218,7 +221,7 @@ const monitorState = existing => Object.fromEntries(MONITOR_FIELDS.filter(key =>
 
 export function normalizeComputeNode(input = {}, existing = null, { vault = null } = {}) {
   const id = text(input.id ?? existing?.id).toLowerCase();
-  if (!NODE_ID.test(id)) throw new Error('节点编号需为小写字母、数字或短横线，1-64 位');
+  if (!NODE_ID.test(id)) throw invalid('节点编号需为小写字母、数字或短横线，1-64 位');
   const pve = { ...(existing?.pve || {}), ...(input.pve || {}) };
   const pveEndpoint = text(pve.endpoint) ? validatePveEndpoint(text(pve.endpoint)) : '';
   const ikuai = { ...(existing?.ikuai || {}), ...(input.ikuai || {}) };
@@ -227,13 +230,13 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
   const maxNatRules = Object.hasOwn(input, 'maxNatRulesPerInstance') ? input.maxNatRulesPerInstance : existing?.maxNatRulesPerInstance;
   const ipCooldown = Object.hasOwn(input, 'ipCooldownMinutes') ? input.ipCooldownMinutes : existing?.ipCooldownMinutes;
   const autoProvision = Object.hasOwn(input, 'autoProvision') ? input.autoProvision : existing?.autoProvision;
-  if (autoProvision != null && typeof autoProvision !== 'boolean') throw new Error('自动开通设置无效');
+  if (autoProvision != null && typeof autoProvision !== 'boolean') throw invalid('自动开通设置无效');
   const availabilityProbe = Object.hasOwn(input, 'availabilityProbe') ? input.availabilityProbe : existing?.availabilityProbe;
-  if (availabilityProbe != null && typeof availabilityProbe !== 'boolean') throw new Error('可用性监控设置无效');
+  if (availabilityProbe != null && typeof availabilityProbe !== 'boolean') throw invalid('可用性监控设置无效');
   const sshInput = { ...(existing?.ssh || {}), ...(input.ssh || {}) };
   const backupInput = { ...(existing?.backup || {}), ...(input.backup || {}) };
   const driverType = text(input.driverType ?? existing?.driverType, 'pve').toLowerCase();
-  if (!['pve', 'mock', 'manual', 'zmf'].includes(driverType)) throw new Error('驱动类型无效');
+  if (!['pve', 'mock', 'manual', 'zmf'].includes(driverType)) throw invalid('驱动类型无效');
 
   const oldPveAuth = existing?.pveAuthEnc ? decryptAuth(existing.pveAuthEnc, vault) : {};
   const oldIkuaiAuth = existing?.ikuaiAuthEnc ? decryptAuth(existing.ikuaiAuthEnc, vault) : {};
@@ -263,7 +266,7 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
     authType: ['key', 'password'].includes(text(sshInput.authType, 'password')) ? text(sshInput.authType, 'password') : 'password',
     hostKeyFingerprint: hostKeyFingerprint(sshInput.hostKeyFingerprint),
   };
-  if (ssh.enabled && (!ssh.host || !ssh.username)) throw new Error('启用 SSH 时必须填写地址和用户名');
+  if (ssh.enabled && (!ssh.host || !ssh.username)) throw invalid('启用 SSH 时必须填写地址和用户名');
 
   const cloudConfig = normalizedCloudConfig(backupInput.cloudConfig, existing?.backup?.cloudConfig);
   if (cloudConfig.endpoint) cloudConfig.endpoint = endpoint(cloudConfig.endpoint, '云存储 Endpoint');

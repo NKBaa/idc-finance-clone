@@ -8,7 +8,7 @@ const start = appSource.indexOf('// cloudField 与 field 的参数相同');
 const end = appSource.indexOf('function nodeModal(');
 const helper = appSource.slice(start, end).replace(/^export (?=(?:const|let|function|async function))/gm, '');
 assert.ok(start > 0 && end > start, 'backup visibility helpers should sit before nodeModal');
-const { syncNodeBackupFields, switchValue } = runInNewContext(helper + '\n({ syncNodeBackupFields, switchValue })');
+const { syncNodeBackupFields, switchValue, uploadRequiresSsh } = runInNewContext(helper + '\n({ syncNodeBackupFields, switchValue, uploadRequiresSsh })');
 
 const SERVICE_FIELDS = ['cloudStorageId', 'cloudEndpoint', 'cloudHost', 'cloudPort', 'cloudServer', 'cloudBucket', 'cloudRegion', 'cloudPrefix', 'cloudBasePath', 'cloudExport', 'cloudDatastore', 'cloudPbsFingerprint',
   'backupAccessKey', 'backupSecretKey', 'backupUsername', 'backupPassword', 'backupPrivateKey', 'backupPassphrase'];
@@ -144,4 +144,15 @@ test('an invalid control inside the collapsed Advanced section opens it before t
     'the invalid handler opens the collapsed section that contains the control'
   );
   assert.ok(handler.trimEnd().endsWith('}, true);'), 'the handler runs in the capture phase, before the browser reports the control');
+});
+test('uploading from the node requires node SSH, matching the server-side rule', () => {
+  assert.equal(uploadRequiresSsh('local_staging_cloud', false), true);
+  assert.equal(uploadRequiresSsh('local_staging_cloud', true), false);
+  assert.equal(uploadRequiresSsh('local', false), false, 'local backups never need SSH');
+  assert.equal(uploadRequiresSsh('cloud', false), false, 'PVE writes directly, no upload from the node');
+  // The wizard checks this before leaving the backup step and sends the admin back to the SSH step.
+  const source = appSource.slice(appSource.indexOf('function nodeModal('));
+  const validatePane = source.slice(source.indexOf('const validatePane = idx => {'), source.indexOf('const draftKeyId'));
+  assert.ok(validatePane.includes("uploadRequiresSsh(storageMode.value, sshEnabled.checked)"), 'the backup step is checked');
+  assert.ok(validatePane.includes('setStep(3, false)'), 'the admin is sent back to the SSH step');
 });
