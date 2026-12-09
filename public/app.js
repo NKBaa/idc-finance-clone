@@ -2,14 +2,10 @@ import { resourceFields, OS_FAMILIES, osName, osFamily, imageGroup, matchOsIcon,
 import { periods, adminSections, adminGroups, adminEntryMeta, adminSectionMap, resolveAdminEntry, activeAdminEntry, adminNav } from './admin-nav.js';
 import { e, formatMoney, ddosGradeFromSnapshot, ddosGradeRow, date, formatBytes, labels, statusBadge, progressBar, backupProgressHtml, templateJobPhases, jobStateLabel, multipartJobActions, jobProgressHtml, categories, iconPaths, icon, link, feedLink, btn, pillToggle, field, fieldGroup, overrideSelect, optionalBoolean, input, select, area, tile, pageHead, alertBox, zNoticeCard, zTipIcon, zGenPassword, zPwdInputGroup, empty, zSettingRow, zPanel, info, tabs, aId, openVncConsole, openSerialTerminal, requestId } from './ui.js';
 import { language, setLanguage, t } from './i18n.js';
+import { session, setSession, clearSession, brand, brandName, isAdmin, defaultBranding } from './context.js';
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const status = document.querySelector('#status');
-let session = { user: null, csrf: null, branding: null, authOptions: null };
-const defaultBranding = { siteName: 'IDC 控制台', serverUrl: '', asyncTaskUrl: '', docsUrl: '/api-docs.md', logoUrl: '', footerText: '', aboutHtml: '', homeContent: '', userAgreement: '', privacyPolicy: '', availabilityEnabled: true, availabilityProbeNodes: true, availabilityNote: '', helpEnabled: true, helpIntro: '', helpShowApiDocs: true };
-const brand = () => ({ ...defaultBranding, ...(session.branding || {}) });
-const brandName = () => brand().siteName || 'IDC 控制台';
-const isAdmin = user => ['admin', 'super_admin'].includes(user?.role);
 let loginStep = {};
 let routeVersion = 0;
 let statusTimer;
@@ -1352,7 +1348,7 @@ async function oauthCallbackPage(provider, params) {
       history.replaceState({}, '', '/login');
       return authPage(false);
     }
-    session = { ...result, branding: result.branding || session.branding, authOptions: result.authOptions || session.authOptions };
+    setSession(result);
     const destination = sessionStorage.getItem('idc-return');
     sessionStorage.removeItem('idc-return');
     const target = destination?.startsWith('/') && !destination.startsWith('//') ? destination : (isAdmin(session.user) ? '/admin' : '/');
@@ -1510,7 +1506,7 @@ function authPage(register = false) {
         }
       }
       loginStep = {};
-      session = { ...result, branding: result.branding || session.branding };
+      setSession(result);
       const destination = sessionStorage.getItem('idc-return');
       sessionStorage.removeItem('idc-return');
       if (session.user.mustChangePassword) return render();
@@ -1532,10 +1528,10 @@ function changePasswordPage() {
     form.querySelector('.form-error').textContent = '';
     if (values.password !== values.confirm) throw new Error('两次输入的新密码不一致');
     try {
-      const nextSess = await api('/account/password', 'POST', { currentPassword: values.currentPassword, password: values.password }); session = { ...nextSess, branding: nextSess.branding || session.branding, authOptions: nextSess.authOptions || session.authOptions };
+      setSession(await api('/account/password', 'POST', { currentPassword: values.currentPassword, password: values.password }));
     } catch (error) {
       if (error.status !== 401) throw error;
-      session = { user: null, csrf: null, branding: session.branding, authOptions: session.authOptions };
+      clearSession();
       return render();
     }
     history.replaceState({}, '', '/admin');
@@ -1567,7 +1563,7 @@ async function accountPage() {
     setupForm('#account-form', async values => {
       if (isPass) {
         if (values.confirm !== values.password) throw new Error('两次输入的密码不一致');
-        session = await api('/account/password', 'POST', { currentPassword: values.currentPassword, password: values.password });
+        setSession(await api('/account/password', 'POST', { currentPassword: values.currentPassword, password: values.password }));
       } else {
         if (!values.username?.trim() && !user.username) delete values.username;
         session.user = await api('/account', 'PATCH', values);
@@ -7710,7 +7706,7 @@ async function render({ preserveScroll = false } = {}) {
     }
   } catch (error) {
     if (version !== routeVersion) return;
-    if (error.status === 401 && location.pathname !== '/login') { session = { user: null, csrf: null, branding: session.branding, authOptions: session.authOptions }; return navigate('/login'); }
+    if (error.status === 401 && location.pathname !== '/login') { clearSession(); return navigate('/login'); }
     shell(pageHead('加载失败') + alertBox(e(error.message),'error') + link('/','返回首页','btn primary','home'), '加载失败', session.user ? 'console' : 'auth');
   }
 }
@@ -7854,7 +7850,7 @@ document.addEventListener('click', async event => {
     } finally {
       logout.disabled = false;
     }
-    session = { user: null, csrf: null, branding: session.branding, authOptions: session.authOptions };
+    clearSession();
     await navigate('/login');
     return;
   }
@@ -8185,7 +8181,8 @@ function readInjectedBranding() {
 }
 (async () => {
   const branding = readInjectedBranding();
-  try { const s = await api('/session'); session = { ...s, branding: s.branding || branding, authOptions: s.authOptions || session.authOptions }; } catch { session = { user: null, csrf: null, branding, authOptions: session.authOptions }; }
+  // 启动时恢复会话：服务端没有返回品牌时用页面注入的值；失败则按未登录处理。
+  try { const loaded = await api('/session'); setSession({ ...loaded, branding: loaded.branding || branding }); } catch { clearSession(); session.branding = branding; }
   // 浏览器里保存的语言优先；账户记录的语言只在浏览器没有记录时采用，并在登录后同步回账户。
   if (session.user && !session.user.mustChangePassword) {
     const saved = (() => { try { return localStorage.getItem('idc-language'); } catch { return null; } })();
