@@ -34,7 +34,7 @@ chown -R 1000:1000 runtime
 - SQLite 使用 `docker compose up -d --build`。
 - MySQL 使用 `docker compose -f docker-compose.mysql.yml up -d --build`。在私有 `.env` 中设置两个不同的随机密码 `MYSQL_ROOT_PASSWORD` 和 `MYSQL_PASSWORD`，每个至少 16 个字符。切换数据库模式前先停止原 Compose 服务，两个模式使用同一个宿主机端口。
 
-通过 GitHub Actions 验证的 `main` 提交会发布 Linux amd64 镜像到 `ghcr.io/nbkaa/idc-finance-clone`。使用有软件包读取权限的 GitHub 凭据登录 GHCR 后，可拉取 `:latest` 或 `:sha-<完整提交 SHA>`。
+通过 GitHub Actions 验证的 `main` 提交会发布 Linux amd64 镜像到 `ghcr.io/nkbaa/idc-finance-clone`。镜像支持匿名拉取，Compose 编排可使用 `image: ghcr.io/nkbaa/idc-finance-clone:latest`，也可以用 `:sha-<完整提交 SHA>` 固定版本。
 
 保持 `VAULT_KEY` 未设置可由应用生成并保存随机密钥到 `runtime/vault.key`，也可由密钥管理器注入私有随机 32 字节密钥。数据库备份必须同时保存原 Vault 密钥，否则无法恢复已加密的节点和支付凭据。
 
