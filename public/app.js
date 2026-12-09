@@ -740,8 +740,9 @@ async function homePage() {
   });
 }
 async function withdrawModal() {
-  modal('提现', `${alertBox('提现金额以元为单位。平台审核后会按你提交的收款信息处理。')} ${field('金额（元）', input('amount', { type: 'number', min: 0.01, step: 0.01, required: true, placeholder: '例如 10.00' }))}${field('收款信息', input('destination', { required: true, placeholder: '支付宝账号或银行账户' }))}${field('请求编号', input('requestId', { required: true, value: requestId(), minlength: 12 }))}`, '提交申请', async values => {
-    await api('/wallet/withdrawals', 'POST', { ...values, amount: Math.round(Number(values.amount) * 100), requestId: values.requestId }); dialog.close(); flash('提现申请已提交'); await render();
+  modal('提现', `${alertBox('提现金额以元为单位。平台审核后会按你提交的收款信息处理。')} ${field('金额（元）', input('amount', { type: 'number', min: 0.01, step: 0.01, required: true, placeholder: '例如 10.00' }))}${field('收款信息', input('destination', { required: true, placeholder: '支付宝账号或银行账户' }))}${input('requestId', { type: 'hidden', required: true, value: requestId(), minlength: 12 })}`, '提交申请', async values => {
+    // 请求编号只用于重试时去重，不让客户填写；缺失时补一个。
+    await api('/wallet/withdrawals', 'POST', { ...values, amount: Math.round(Number(values.amount) * 100), requestId: values.requestId || requestId() }); dialog.close(); flash('提现申请已提交'); await render();
   });
 }
 async function ticketsPage() {
@@ -1290,7 +1291,7 @@ async function ipChangesPage() {
     emptyMarkup: empty('暂无数据'),
     afterMount: () => document.querySelector('[data-new-ip-change]')?.addEventListener('click', () => {
       if (!instances.length) { flash('暂无可申请实例，请先订购云服务器', true); return; }
-      modal('申请更换 IP', field('云服务器', select('instanceId', instances.map(item => [item.id, `${item.name} #${item.id}${item.ip ? ` · ${item.ip}` : ''}`]), instances[0].id)) + field('请求编号', input('requestId', { value: requestId(), minlength: 12, required: true })), '提交申请', async values => {
+      modal('申请更换 IP', field('云服务器', select('instanceId', instances.map(item => [item.id, `${item.name} #${item.id}${item.ip ? ` · ${item.ip}` : ''}`]), instances[0].id)) + input('requestId', { type: 'hidden', value: requestId(), minlength: 12, required: true }), '提交申请', async values => {
         await api('/ip-changes', 'POST', { instanceId: Number(values.instanceId), requestId: values.requestId });
         dialog.close(); flash('IP 更换申请已提交'); await render();
       });

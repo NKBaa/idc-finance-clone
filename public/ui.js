@@ -167,4 +167,9 @@ export const tabs = (options, active) => `<nav class="tabs" aria-label="栏目">
 export const aId = (href, id) => link(href, `#${id}`);
 export const openVncConsole = (target) => window.open('/console.html?' + new URLSearchParams(target), '_blank', 'noopener');
 export const openSerialTerminal = (target) => window.open('/terminal.html?' + new URLSearchParams(target), '_blank', 'noopener');
-export const requestId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+// 幂等用的请求编号：UUID → 随机字节 → 时间戳 + 计数，保证至少 12 位且在当前页面内唯一。
+let requestSeq = 0;
+export const requestId = () => {
+  try { if (crypto.randomUUID) return crypto.randomUUID(); if (crypto.getRandomValues) return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''); } catch { /* 回退到下面的实现 */ }
+  return Date.now().toString(36) + '-' + (requestSeq++).toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+};
