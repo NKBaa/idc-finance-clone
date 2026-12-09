@@ -53,7 +53,6 @@ const escapeMeta = value => JSON.stringify(value).replace(/[&"<]/g, char => ({ '
 export function createApp({
   secureCookie = process.env.IDC_SECURE_COOKIE === '1',
   trustProxy = process.env.TRUST_PROXY === '1',
-  publicOrigin = process.env.PUBLIC_ORIGIN || '',
   bootstrapAdmin = false,
   epay = createEpay(),
   email = createEmailService(),
@@ -70,7 +69,7 @@ export function createApp({
   if (bootstrapAdmin) store.write(initializeAdmin);
   retireUpstreamJobs(store);
   const resolveDirectPve = () => typeof directPve === 'function' ? directPve() : directPve;
-  const api = createApi(store, { secureCookie, trustProxy, publicOrigin, epay, email, sessionStore, directPve: resolveDirectPve, vault, vncBroker, configCenter, reloadConfig, identity });
+  const api = createApi(store, { secureCookie, trustProxy, epay, email, sessionStore, directPve: resolveDirectPve, vault, vncBroker, configCenter, reloadConfig, identity });
   const jobHandlers = { ...createProvisionJobHandlers({ store, directPve: resolveDirectPve, vault, email }), ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }), ...createNodeComponentJobHandlers({ store, vault }) };
   const mail = createEmailWorker(store, email);
   mail.recover();
@@ -134,7 +133,7 @@ export async function createProductionApp({ bootstrapAdmin = process.env.IDC_BOO
     identity.reconfigure(createIdentityService(process.env).config);
     directPve = createDirectPveDriver(process.env);
   };
-  const app = createApp({ ...options, store, sessionStore, directPve: () => directPve, vault, epay, email, configCenter, reloadConfig, identity, trustProxy: () => process.env.TRUST_PROXY === '1', publicOrigin: () => process.env.PUBLIC_ORIGIN || '' });
+  const app = createApp({ ...options, store, sessionStore, directPve: () => directPve, vault, epay, email, configCenter, reloadConfig, identity, trustProxy: () => process.env.TRUST_PROXY === '1' });
   app.database = db;
   app.store = store;
   app.sessionStore = sessionStore;

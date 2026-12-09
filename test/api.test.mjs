@@ -45,7 +45,7 @@ try {
   await call(env.base, '/login', { method:'POST', body:{ email:'user@example.test', password:'user-password-123' } }, customer);
   await call(env.base, '/admin/products', { expect:403 }, customer);
   await call(env.base, '/account', { method:'PATCH', body:{}, headers:{ origin:env.base }, expect:200 }, customer);
-  await call(env.base, '/account', { method:'PATCH', body:{}, headers:{ origin:env.base.replace('http:', 'https:') }, expect:403 }, customer);
+  await call(env.base, '/account', { method:'PATCH', body:{}, headers:{ 'sec-fetch-site':'cross-site' }, expect:403 }, customer);
   const order = await call(env.base, '/orders', { method:'POST', body:{ productId:product.data.data.id, months:1, quantity:1, image:'Debian-13', requestId:'order-request-1234' } }, customer);
   if (order.response.status !== 409) throw new Error('余额不足未拒绝');
   const users = await call(env.base, '/admin/users', {}, admin);

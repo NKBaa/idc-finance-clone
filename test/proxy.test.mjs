@@ -28,7 +28,7 @@ async function startApp(options, { seedCustomer = true } = {}) {
   return { root, server, base: `http://127.0.0.1:${server.address().port}` };
 }
 
-test('trusted HTTPS reverse proxy sets Secure session cookies and accepts forwarded origin', async () => {
+test('HTTPS deployment sets Secure session cookies', async () => {
   const env = await startApp({ secureCookie: true, trustProxy: true });
   try {
     const customer = {};
@@ -41,18 +41,19 @@ test('trusted HTTPS reverse proxy sets Secure session cookies and accepts forwar
   } finally { env.server.close(); await rm(env.root, { recursive: true, force: true }); }
 });
 
-test('untrusted proxy rejects mismatched HTTPS Origin', async () => {
-  const env = await startApp({});
+test('the API accepts JSON writes without Fetch Metadata even when Origin differs from the backend address', async () => {
+  const env = await startApp({ secureCookie: false, trustProxy: false });
   try {
     const customer = {};
     await call(env.base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
-    const rejected = await call(env.base, '/account', { method: 'PATCH', headers: { origin: 'https://idc.example.com', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'idc.example.com' }, body: { name: 'Rejected' } }, customer);
-    assert.equal(rejected.response.status, 403);
+    const updated = await call(env.base, '/account', { method: 'PATCH', headers: { origin: 'https://idc.example.com' }, body: { name: 'Proxy User' } }, customer);
+    assert.equal(updated.response.status, 200);
+    assert.equal(updated.data.data.name, 'Proxy User');
   } finally { env.server.close(); await rm(env.root, { recursive: true, force: true }); }
 });
 
 test('browser same-origin login and initial password change work through a proxy without origin configuration', async t => {
-  const env = await startApp({ bootstrapAdmin: true, secureCookie: false, trustProxy: false, publicOrigin: '' }, { seedCustomer: false });
+  const env = await startApp({ bootstrapAdmin: true, secureCookie: false, trustProxy: false }, { seedCustomer: false });
   t.after(async () => { env.server.close(); await rm(env.root, { recursive: true, force: true }); });
   const state = {};
   const headers = { origin: 'https://idc.example.com', 'sec-fetch-site': 'same-origin' };
@@ -65,13 +66,12 @@ test('browser same-origin login and initial password change work through a proxy
   assert.equal(change.data.data.user.mustChangePassword, false);
 });
 
-test('cross-site writes and same-origin requests outside the configured public origin are rejected', async t => {
-  const publicOrigin = 'https://idc.example.com';
-  const env = await startApp({ publicOrigin });
+test('browser writes from a different origin are rejected by Fetch Metadata', async t => {
+  const env = await startApp({});
   t.after(async () => { env.server.close(); await rm(env.root, { recursive: true, force: true }); });
-  for (const [origin, fetchSite] of [[publicOrigin, 'cross-site'], ['https://other.example.com', 'same-origin'], ['https://other.example.com', 'same-site']]) {
+  for (const fetchSite of ['cross-site', 'same-site']) {
     const rejected = await call(env.base, '/login', {
-      method: 'POST', headers: { origin, 'sec-fetch-site': fetchSite }, body: { email: 'user@example.test', password: 'user-password-123' }
+      method: 'POST', headers: { origin: env.base, 'sec-fetch-site': fetchSite }, body: { email: 'user@example.test', password: 'user-password-123' }
     });
     assert.equal(rejected.response.status, 403);
     assert.equal(rejected.data.error.code, 'FORBIDDEN');

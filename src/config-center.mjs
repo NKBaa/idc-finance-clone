@@ -50,7 +50,6 @@ export const CONFIG_FIELDS = [
 
   // 安全与反代
   { key: 'TRUST_PROXY', label: '信任反向代理', group: 'security', type: 'boolean', hotReload: true },
-  { key: 'PUBLIC_ORIGIN', label: '公网 Origin', group: 'security', placeholder: 'https://idc.example.com', hotReload: true },
   { key: 'IDC_SECURE_COOKIE', label: '仅 HTTPS 发送 Cookie（重启生效）', group: 'security', type: 'boolean', requiresRestart: true },
 
   // 社交账户（可选）

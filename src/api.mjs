@@ -4760,32 +4760,6 @@ function send(res, status, payload) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(payload));
 }
-function requestProtocol(req, { secureCookie = false, trustProxy = false } = {}) {
-  if (trustProxy) {
-    const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-    if (forwarded === 'https' || forwarded === 'http') return forwarded;
-  }
-  if (req.socket?.encrypted) return 'https';
-  return secureCookie ? 'https' : 'http';
-}
-
-function requestHost(req, { trustProxy = false } = {}) {
-  if (trustProxy) {
-    const forwarded = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-    if (forwarded) return forwarded;
-  }
-  return String(req.headers.host || '').trim();
-}
-
-function expectedRequestOrigin(req, options = {}) {
-  if (options.publicOrigin) {
-    try { return new URL(options.publicOrigin).origin; } catch { /* fall through */ }
-  }
-  const host = requestHost(req, options);
-  if (!host) return '';
-  try { return new URL(`${requestProtocol(req, options)}://${host}`).origin; } catch { return ''; }
-}
-
 function currentRequestOrigin(c) {
   const host = c.req?.headers?.['x-forwarded-host'] || c.req?.headers?.host;
   if (!host) return '';
@@ -4800,7 +4774,7 @@ function requestIp(req, trustProxy = false) {
   return req.socket?.remoteAddress || '';
 }
 
-export function createApi(store, { secureCookie = false, epay = createEpay(), email = createEmailService(), sessionStore = null, directPve = null, vault = null, trustProxy = false, publicOrigin = '', vncBroker = null, configCenter = null, reloadConfig = null, identity = null } = {}) {
+export function createApi(store, { secureCookie = false, epay = createEpay(), email = createEmailService(), sessionStore = null, directPve = null, vault = null, trustProxy = false, vncBroker = null, configCenter = null, reloadConfig = null, identity = null } = {}) {
   const persist = async () => {
     try { await store.persist?.(); }
     catch {
@@ -4808,7 +4782,6 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
     }
   };
   const isTrustProxy = () => typeof trustProxy === 'function' ? trustProxy() : trustProxy;
-  const currentPublicOrigin = () => typeof publicOrigin === 'function' ? publicOrigin() : publicOrigin;
   const resolveDirectPve = () => typeof directPve === 'function' ? directPve() : directPve;
   const emailVerifier = createEmailVerifier(email);
   const loginEmailVerifier = createLoginEmailVerifier(email);
@@ -4843,21 +4816,9 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
       }
       const writing = req.method !== 'GET';
       if (writing) {
-        const origin = req.headers.origin;
+        // Browser Fetch Metadata does not depend on the proxy's host or scheme.
         const fetchSite = req.headers['sec-fetch-site'];
-        if (fetchSite === 'cross-site') forbidden();
-        if (origin) {
-          let actualOrigin;
-          try { actualOrigin = new URL(origin).origin; } catch { forbidden(); }
-          const publicOrigin = currentPublicOrigin();
-          // The browser compares the real origins before a reverse proxy can rewrite them.
-          // A configured public origin still takes precedence.
-          const browserSameOrigin = !publicOrigin && fetchSite === 'same-origin' && /^https?:\/\//.test(actualOrigin);
-          if (!browserSameOrigin) {
-            const expectedOrigin = expectedRequestOrigin(req, { secureCookie, trustProxy: isTrustProxy(), publicOrigin });
-            if (!expectedOrigin || actualOrigin !== expectedOrigin) forbidden();
-          }
-        }
+        if (fetchSite === 'cross-site' || fetchSite === 'same-site') forbidden();
       }
       if (item.access === 'guest') {
         const ip = requestIp(req, isTrustProxy()), time = Date.now();
