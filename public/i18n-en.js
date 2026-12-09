@@ -489,6 +489,9 @@ export const en = {
   "已从远端同步 {count} 个字符": "Synced {count} characters from the remote side",
   "已请求切换分辨率至 {size}": "Requested resolution change to {size}",
   "{name} - 实例控制台": "{name} - Server console",
+  // 资金对账：停机后补跑
+  "停机补跑": "Backfilled after downtime",
+  "一并补跑 {count} 天：{from} 至 {to}": "Backfilled {count} days in the same run: {from} to {to}",
 };
 // 带变量的文案：按正则匹配中文原文，替换成带同样变量的英文。
 export const patterns = [

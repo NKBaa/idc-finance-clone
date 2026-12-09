@@ -107,9 +107,10 @@ test('the daily run reports the previous Beijing day once and emails an operator
   assert.deepEqual(await runDailyReconcile(store, { email, currentTime: beijing('2026-12-09', 7) }), { skipped: true, reason: 'before_hour' });
   assert.deepEqual(await runDailyReconcile(store, { email, currentTime: beijing('2026-12-09', 9), env: { DAILY_RECONCILE_ENABLED: '0' } }), { skipped: true, reason: 'disabled' });
 
-  const run = await runDailyReconcile(store, { email, currentTime: beijing('2026-12-09', 9), env: { DAILY_RECONCILE_HOUR: '9' } });
+  const run = await runDailyReconcile(store, { email, currentTime: beijing('2026-12-09', 9), env: { DAILY_RECONCILE_HOUR: '9', DAILY_RECONCILE_BACKFILL_DAYS: '1' } });
   assert.equal(run.day, '2026-12-08');
-  const again = await runDailyReconcile(store, { email, currentTime: beijing('2026-12-09', 12), env: { DAILY_RECONCILE_HOUR: '9' } });
+  assert.deepEqual(run.backfilled, []);
+  const again = await runDailyReconcile(store, { email, currentTime: beijing('2026-12-09', 12), env: { DAILY_RECONCILE_HOUR: '9', DAILY_RECONCILE_BACKFILL_DAYS: '1' } });
   assert.equal(again.reason, 'already_done');
   assert.equal(store.read().reconcileReports.length, 1);
   const jobs = store.read().emailOutbox.filter(row => row.type === 'daily_reconcile');
@@ -120,6 +121,38 @@ test('the daily run reports the previous Beijing day once and emails an operator
   assert.match(sent[0].subject, /每日资金对账/);
   assert.match(sent[0].text, /2026-12-08 资金对账报告（北京时间）\n当日订单 3 笔，合计 ¥160\.00\n钱包收入 ¥50\.00、支出 ¥30\.00\n待处理提现 1 笔，合计 ¥10\.00\n未启用支付网关查单/);
   assert.match(sent[0].text, /需要关注：\n- .*钱包支付订单/);
+});
+
+test('a run after downtime backfills the missing days and emails only the latest report', async () => {
+  const sent = [];
+  const { store } = await seed();
+  const email = { enabled: true, configured: true, operatorAddresses: ['ops@example.test'], async send(message) { sent.push(message); } };
+  const beijing = (day, hour) => Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00+08:00`);
+  const env = { DAILY_RECONCILE_HOUR: '8' };
+  // 服务从 12-09 早上停到 12-12 早上：12-08、12-09、12-10、12-11 四天都没有报告。
+  const run = await runDailyReconcile(store, { email, currentTime: beijing('2026-12-12', 9), env });
+  assert.equal(run.day, '2026-12-11');
+  assert.deepEqual(run.backfilled, ['2026-12-05', '2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10']);
+  const reports = store.read().reconcileReports;
+  assert.equal(reports.length, 7, 'yesterday plus the six preceding days');
+  assert.deepEqual(reports.map(row => row.day).sort(), ['2026-12-05', '2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11']);
+  assert.ok(reports.filter(row => row.day !== '2026-12-11').every(row => row.caughtUp === true), 'backfilled reports are marked');
+  assert.deepEqual(reports.find(row => row.day === '2026-12-11').backfilledDays, ['2026-12-05', '2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10']);
+  // 只发昨天那封，不补发历史邮件。
+  const jobs = store.read().emailOutbox.filter(row => row.type === 'daily_reconcile');
+  assert.equal(jobs.length, 2, 'one operator copy per recipient for yesterday only');
+  assert.ok(jobs.every(row => String(row.eventKey).includes('2026-12-11')));
+  await createEmailWorker(store, email).drain();
+  assert.equal(sent.length, 2);
+  assert.match(sent[0].text, /2026-12-11 资金对账报告/);
+  assert.match(sent[0].text, /一并补跑 6 天/);
+  // 补跑范围之外的日期不会无限回溯；设为 0 时只生成昨天。
+  const { store: fresh } = await seed();
+  const only = await runDailyReconcile(fresh, { email: null, currentTime: beijing('2026-12-12', 9), env: { ...env, DAILY_RECONCILE_BACKFILL_DAYS: '0' } });
+  assert.equal(fresh.read().reconcileReports.length, 1);
+  assert.equal(only.day, '2026-12-11');
+  const bounded = await runDailyReconcile(await (async () => { const s = await seed(); return s.store; })(), { email: null, currentTime: beijing('2026-12-12', 9), env: { ...env, DAILY_RECONCILE_BACKFILL_DAYS: '999' } });
+  assert.ok(bounded.backfilled.length <= 59, 'the backfill window is capped');
 });
 
 test('admins can list reports and reconcile a chosen day through the API', async t => {

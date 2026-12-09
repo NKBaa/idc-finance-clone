@@ -28,6 +28,13 @@ export function dailyReconcileHour(env = process.env) {
   return Number.isFinite(value) && value >= 0 && value <= 23 ? Math.trunc(value) : 8;
 }
 
+// 服务停机跨天后，重启时最多补跑最近这么多天的报告（含昨天）；0 表示只生成昨天的。
+export function dailyReconcileBackfillDays(env = process.env) {
+  if (env.DAILY_RECONCILE_BACKFILL_DAYS === undefined) return 7;
+  const value = Number(env.DAILY_RECONCILE_BACKFILL_DAYS);
+  return Number.isFinite(value) && value >= 0 ? Math.min(60, Math.trunc(value)) : 7;
+}
+
 export async function buildReconcileReport(db, { day, epay = null, currentTime = Date.now(), channelLimit = 200 } = {}) {
   const start = beijingDayStart(day);
   const end = start + DAY;
@@ -126,9 +133,12 @@ export async function buildReconcileReport(db, { day, epay = null, currentTime =
 }
 
 export function reconcileSummary(report) {
-  const parts = [`当日订单 ${report.orders.count} 笔，合计 ¥${yuan(report.orders.total)}`,
+  const parts = [];
+  // 服务停机后补跑时，说明这份报告一并补了哪几天，运营才知道中间几天的报告也生成了。
+  if (report.backfilledDays?.length) parts.push(`本次一并补跑 ${report.backfilledDays.length} 天（${report.backfilledDays[0]} 至 ${report.backfilledDays[report.backfilledDays.length - 1]}）`);
+  parts.push(`当日订单 ${report.orders.count} 笔，合计 ¥${yuan(report.orders.total)}`,
     `钱包收入 ¥${yuan(report.wallet.inflow.total)}、支出 ¥${yuan(Math.abs(report.wallet.outflow.total))}`,
-    `待处理提现 ${report.withdrawals.pendingCount} 笔，合计 ¥${yuan(report.withdrawals.pendingTotal)}`];
+    `待处理提现 ${report.withdrawals.pendingCount} 笔，合计 ¥${yuan(report.withdrawals.pendingTotal)}`);
   if (report.channelEnabled) parts.push(`已向支付网关核对 ${report.checks.channelChecked} 笔在线充值，其中 ${report.checks.channelMatched} 笔一致`);
   else parts.push('未启用支付网关查单，在线充值未与网关核对');
   return parts;
@@ -148,10 +158,27 @@ export function saveReconcileReport(db, report, email = null) {
 export async function runDailyReconcile(store, { email = null, epay = null, currentTime = Date.now(), env = process.env } = {}) {
   if (!dailyReconcileEnabled(env)) return { skipped: true, reason: 'disabled' };
   if (new Date(currentTime + BEIJING_OFFSET).getUTCHours() < dailyReconcileHour(env)) return { skipped: true, reason: 'before_hour' };
-  const day = beijingDay(currentTime - DAY);
-  const existing = (store.read().reconcileReports || []).find((row) => row.day === day);
-  if (existing) return { skipped: true, reason: 'already_done', day, report: existing };
-  const report = await buildReconcileReport(store.read(), { day, epay, currentTime });
-  await store.write((db) => { saveReconcileReport(db, report, email); });
-  return { day, report };
+  const yesterday = beijingDay(currentTime - DAY);
+  const existing = (store.read().reconcileReports || []).find((row) => row.day === yesterday);
+  if (existing) return { skipped: true, reason: 'already_done', day: yesterday, report: existing };
+  // 服务停机跨天后，昨天之前的几天也会缺报告：按 DAILY_RECONCILE_BACKFILL_DAYS 把缺失的日期一起补上，
+  // 由远到近逐日生成。只发昨天那封邮件，避免一次重启发一堆历史邮件；昨天那份记录一并补了哪几天。
+  const done = new Set((store.read().reconcileReports || []).map((row) => row.day));
+  const backfill = Math.max(1, dailyReconcileBackfillDays(env));
+  const missing = [];
+  for (let offset = backfill - 1; offset >= 0; offset -= 1) {
+    const day = beijingDay(currentTime - DAY * (offset + 1));
+    if (!done.has(day)) missing.push(day);
+  }
+  const backfilled = missing.filter((day) => day !== yesterday);
+  let report = null;
+  for (const day of missing) {
+    const caughtUp = day !== yesterday;
+    report = await buildReconcileReport(store.read(), { day, epay, currentTime });
+    if (caughtUp) report.caughtUp = true;
+    if (!caughtUp && backfilled.length) report.backfilledDays = backfilled;
+    await store.write((db) => { saveReconcileReport(db, report, caughtUp ? null : email); });
+  }
+  if (!report) return { skipped: true, reason: 'already_done', day: yesterday };
+  return { day: yesterday, report, backfilled };
 }

@@ -7017,6 +7017,8 @@ async function adminReconcilePage(section) {
     return `<div class="reconcile-cell">
       <strong>${e(report.day)}</strong>
       <small class="muted">${e(new Date(report.generatedAt).toLocaleString())} 生成</small>
+      ${report.caughtUp ? '<small><span class="badge">停机补跑</span></small>' : ''}
+      ${report.backfilledDays?.length ? `<small class="muted">${e(t('一并补跑 {count} 天：{from} 至 {to}', { count: report.backfilledDays.length, from: report.backfilledDays[0], to: report.backfilledDays[report.backfilledDays.length - 1] }))}</small>` : ''}
       <small>${pending ? `<span class="badge danger">${pending} 项需要关注</span>` : '<span class="badge success">核对一致</span>'}</small>
       ${report.attention.map((item) => `<small class="form-error">${e(item)}</small>`).join('')}
       <small class="muted">${e(reconcileSummaryText(report).join('；'))}</small>
