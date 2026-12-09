@@ -184,6 +184,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/:id/control` | `{ action, async? }` | `{ job }` 或 `{ result }`（宿主机重启、关机、刷新 APT、升级 PVE、重启服务） |
 | PATCH | `/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth` | `{ totalMbps?: number\|null, totalInMbps?: number\|null }` | `{ name, totalMbps, totalInMbps }`（设置单个物理网口的出口/入口总带宽，仅用于占用率显示，不修改网卡限速；入口 `null` 继承出口） |
 | PATCH | `/admin/compute-nodes/:id/bandwidth-total` | `{ totalMbps?, totalInMbps? }` | **旧版兼容接口**。全节点值只在检测到恰好一个物理网卡且没有逐网口配置时沿用；多网卡请用逐网口接口。 |
+| POST | `/admin/compute-nodes/ssh/host-key` | `{ host, port? }` | `{ fingerprint }`，只完成 SSH 握手读取宿主机公钥指纹（`SHA256:...`），不发送用户名或凭据，用于新建节点时填写主机指纹 |
 | POST | `/admin/compute-nodes/:id/ssh/test` | `{}` | SSH、Python、pvesm 可用性 |
 | POST | `/admin/compute-nodes/:id/backup-storage/test` | `{}` | 节点备份存储测试 |
 | POST | `/admin/compute-nodes/:id/backup-storage/sync` | `{}` | 注册或更新 PVE PBS/NFS/CIFS 存储 |

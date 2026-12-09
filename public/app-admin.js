@@ -1197,7 +1197,8 @@ export function nodeModal(existing, modernPreset) {
         ${field('SSH 端口', input('sshPort', { type: 'number', value: ssh.port || 22, min: 1, max: 65535 }))}
         ${field('SSH 用户名', input('sshUsername', { value: ssh.username || '', placeholder: 'root' }))}
         ${field('认证方式', select('sshAuthType', [['password','密码'],['key','私钥']], ssh.authType || 'password'))}
-        ${field('主机指纹', input('sshHostKeyFingerprint', { value: ssh.hostKeyFingerprint || '', placeholder: 'SHA256:...（推荐）' }))}
+        <label class="field"><span>SSH 主机指纹</span>${input('sshHostKeyFingerprint', { value: ssh.hostKeyFingerprint || '', placeholder: 'SHA256:...', required: ssh.enabled })}${btn('自动获取', 'text-btn', 'data-ssh-host-key', 'refresh')}</label>
+  <p class="muted" data-ssh-host-key-help style="margin:-6px 0 12px">填写 SSH 地址和端口后点击「自动获取」，程序会连接宿主机读取它的公钥指纹。</p>
         ${field('SSH 密码', input('sshPassword', { type: 'password', value: '', placeholder: existing?.hasSshAuth ? '留空不修改' : '' }))}
         ${field('SSH 私钥', area('sshPrivateKey', '仅在使用私钥认证时填写；留空不修改', '', false))}
         ${field('私钥口令', input('sshPassphrase', { type: 'password', value: '', placeholder: existing?.hasSshAuth ? '留空不修改' : '' }))}
@@ -1484,7 +1485,11 @@ export function nodeModal(existing, modernPreset) {
     if (storageMode && cloudProtocol) {
       syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches: value => Object.assign(backupSwitches, value), translate: t });
     }
-    if (sshEnabled && sshFields) sshFields.hidden = !sshEnabled.checked;
+    if (sshEnabled && sshFields) {
+      sshFields.hidden = !sshEnabled.checked;
+      // 没有可信主机指纹时 SSH 连接会被直接拒绝，所以启用 SSH 后必须填写。
+      form.elements.sshHostKeyFingerprint.required = sshEnabled.checked;
+    }
   };
 
   if (draft?.values) {
@@ -1520,6 +1525,16 @@ export function nodeModal(existing, modernPreset) {
   });
   syncConditional();
   setStep(Number.isInteger(draft?.step) ? draft.step : 0, Boolean(draft));
+  // 读取宿主机公钥指纹并填入，免得管理员还要登录宿主机查询。连接只到握手为止，不使用任何凭据。
+  form.querySelector('[data-ssh-host-key]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
+    const { fingerprint } = await api('/admin/compute-nodes/ssh/host-key', 'POST', {
+      host: form.elements.sshHost.value.trim(), port: Number(form.elements.sshPort.value || 22),
+    });
+    form.elements.sshHostKeyFingerprint.value = fingerprint;
+    persistDraft();
+    flash('已读取宿主机 SSH 主机指纹');
+  }, '正在读取…'));
+
   form.querySelector('[data-node-autofill]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
     const fd = new FormData(form);
     const pveEndpoint = String(fd.get('pveEndpoint') || '').trim();
@@ -1915,6 +1930,13 @@ export async function nodeControlModal(nodeId) {
   const networkNotice = {
     ssh_disabled: '启用节点 SSH 后可读取物理网卡。',
     unavailable: '暂无法读取物理网卡，请检查节点 SSH 连接和 Python 3。',
+    host_key_missing: '尚未设置 SSH 主机指纹，请在节点设置中填写后重试。',
+    host_key_rejected: 'SSH 主机指纹与宿主机不一致，请核对节点设置中的主机指纹。',
+    auth_missing: '节点 SSH 尚未保存登录凭据，请在节点设置中填写密码或私钥。',
+    auth_failed: '节点 SSH 登录失败，请核对 SSH 用户名和密码或私钥。',
+    timeout: '读取物理网卡超时，请检查节点 SSH 连接是否畅通。',
+    unreachable: '无法连接节点 SSH，请检查 SSH 地址、端口和防火墙。',
+    python_missing: '宿主机未安装 Python 3，请安装后重试。',
     host_mismatch: 'SSH 主机名与计算节点不一致，请检查节点 SSH 地址。',
     no_interfaces: '此节点未检测到物理网卡。',
     simulated: '模拟数据',
@@ -2029,7 +2051,8 @@ export async function nodeControlModal(nodeId) {
     const wrap = content.querySelector('[data-ctrl-network]');
     if (!wrap) return;
     const notice = wrap.querySelector('[data-network-notice]');
-    const message = networkNotice[network.status] || '';
+    // 读取失败时优先按接口给出的原因提示，处理方法更具体。
+    const message = network.status === 'unavailable' && network.reason ? (networkNotice[network.reason] || networkNotice.unavailable) : (networkNotice[network.status] || '');
     if (notice.textContent !== message) notice.textContent = message;
     notice.hidden = !message;
     const ports = network.interfaces || [];

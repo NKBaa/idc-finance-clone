@@ -103,6 +103,18 @@ export function networkInterfaceTotals(bandwidth = {}, interfaceNames, name) {
   return { totalMbps: null, totalInMbps: null };
 }
 
+// SSH 连接和命令执行抛出的错误带 code；Python 自身报错时命令以非零退出码结束。
+export const networkFailureReason = (error) => {
+  if (error?.code === 'SSH_HOST_KEY_REQUIRED') return 'host_key_missing';
+  // 指纹不匹配时 ssh2 报固定的 Host denied，共用连接函数会给它补上 code，所以这里按消息识别。
+  if (error?.code === 'HOST_DENIED' || error?.code === 'SSH_HOST_KEY_REJECTED' || /^Host denied \(verification failed\)/.test(error?.message || '')) return 'host_key_rejected';
+  if (error?.code === 'SSH_PASSWORD_MISSING' || error?.code === 'SSH_KEY_MISSING') return 'auth_missing';
+  if (error?.level === 'client-authentication' || /authentication|All configured authentication methods failed/i.test(error?.message || '')) return 'auth_failed';
+  if (error?.code === 'SSH_COMMAND_TIMEOUT') return 'timeout';
+  if (/timed out|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ECONNRESET/i.test(error?.message || '')) return 'unreachable';
+  if (/python3: (?:command )?not found|No such file or directory/i.test(error?.stderr || error?.message || '')) return 'python_missing';
+  return 'unknown';
+};
 export function createNodeNetworkMonitor({ sshRunner = runSshCommand, clock = Date.now } = {}) {
   const cache = new Map();
   return async function readNodeNetwork(node, vault) {
@@ -136,7 +148,7 @@ export function createNodeNetworkMonitor({ sshRunner = runSshCommand, clock = Da
     entry.pending = (async () => {
       try {
         const { stdout } = await sshRunner(nodeSshCredentials(node, vault), 'python3 -', {
-          input: PHYSICAL_NETWORK_SCRIPT, timeoutMs: 3000, deadlineMs: 4500,
+          input: PHYSICAL_NETWORK_SCRIPT, timeoutMs: 10000, deadlineMs: 12000,
         });
         const sample = parseSnapshot(stdout);
         if (sample.hostname.toLowerCase() !== (node.pve?.nodeName || 'pve').split('.')[0].toLowerCase()) {
@@ -148,10 +160,13 @@ export function createNodeNetworkMonitor({ sshRunner = runSshCommand, clock = Da
         return entry.result = {
           status: interfaces.length ? 'ok' : 'no_interfaces', interfaces, sampledAt: new Date(clock()).toISOString(),
         };
-      } catch {
+      } catch (error) {
         entry.previous = null;
+        // 保留失败类别，界面据此给出对应的处理方法；日志里带上具体原因便于排查。
+        console.warn('[node-network]', node.id, error.code || error.message);
         return entry.result = {
           status: 'unavailable',
+          reason: networkFailureReason(error),
           interfaces: (entry.result?.interfaces || []).map(({ name }) => ({ name, link: 'unknown', rxMbps: null, txMbps: null })),
         };
       }

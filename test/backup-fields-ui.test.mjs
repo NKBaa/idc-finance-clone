@@ -156,3 +156,17 @@ test('uploading from the node requires node SSH, matching the server-side rule',
   assert.ok(validatePane.includes("uploadRequiresSsh(storageMode.value, sshEnabled.checked)"), 'the backup step is checked');
   assert.ok(validatePane.includes('setStep(3, false)'), 'the admin is sent back to the SSH step');
 });
+
+test('the host control dialog explains why physical ports could not be read, and SSH requires a host key', () => {
+  const source = appSource;
+  const pick = source.slice(source.indexOf('const message = network.status'), source.indexOf('const ports = network.interfaces'));
+  assert.ok(pick.includes('networkNotice[network.reason] || networkNotice.unavailable'), 'the specific reason is preferred over the generic notice');
+  for (const reason of ['host_key_missing', 'host_key_rejected', 'auth_failed', 'timeout', 'unreachable', 'python_missing']) {
+    assert.ok(source.includes("    " + reason + ": '"), 'a notice exists for ' + reason);
+  }
+  // ssh2 refuses to connect without a trusted host key, so the wizard must collect one when SSH is enabled,
+  // and it offers to read the key from the host so the administrator does not have to look it up by hand.
+  const hostKeyInput = source.match(/input\('sshHostKeyFingerprint', \{[^}]*\}\)/)?.[0] || '';
+  assert.ok(hostKeyInput.includes('required: ssh.enabled'), 'the host key is required once SSH is enabled');
+  assert.ok(source.includes('data-ssh-host-key'), 'a button reads the host key from the host');
+});

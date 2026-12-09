@@ -1,6 +1,6 @@
 import { templateJobInUse, templateNodeScope } from './template-delivery.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
-import { createNodeTransfer, testSshConnection } from './node-ssh.mjs';
+import { createNodeTransfer, readSshHostFingerprint, testSshConnection } from './node-ssh.mjs';
 import { createNodeDriver, nodeBackupCredentials } from './node-management.mjs';
 import {
   cancelInstanceTask, createAndEnqueueBackup, createSnapshot, deleteSnapshot, enqueueBackup, enqueueSnapshotOperation,
@@ -165,6 +165,9 @@ export function registerBackupRoutes(addRoute, helpers) {
     if (!job) notFound();
     return job;
   });
+  addRoute('POST', '/admin/compute-nodes/ssh/host-key', 'admin', '{ host, port } → { fingerprint }', async (c) => ({
+    fingerprint: await readSshHostFingerprint(c.body?.host, c.body?.port),
+  }));
   addRoute('POST', '/admin/compute-nodes/:id/ssh/test', 'admin', '{} → NodeSshTest', async (c) => {
     const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
     if (!node) notFound();

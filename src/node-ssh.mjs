@@ -114,9 +114,49 @@ async function runSshCommandWithInput(credentials, command, input, options = {})
           stream.end(input);
         });
       });
-      connection.on('error', (error) => finish(transferError(error.message || 'SSH 连接失败', error.code || 'SSH_CONNECT_FAILED')));
+      // ssh2 的握手错误没有 code，只带 level 和 message；保留 level 供调用方区分失败原因。
+      connection.on('error', (error) => finish(transferError(error.message || 'SSH 连接失败', error.code || 'SSH_CONNECT_FAILED', { level: error.level })));
       connection.on('close', () => { if (!settled) finish(transferError('SSH 连接已关闭', 'SSH_CLOSED')); });
       try { connection.connect(prepared.options); } catch (error) { finish(error); }
+  });
+}
+
+// 只完成 SSH 握手并读取宿主机公钥，不发送用户名或密码；用于在保存节点前取得可信主机指纹。
+export async function readSshHostFingerprint(host, port, { timeoutMs = 10000 } = {}) {
+  const address = String(host || '').trim();
+  if (!address || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}$/.test(address) || /[\/\\\s]/.test(address)) throw transferError('请先填写 SSH 地址', 'SSH_HOST_INVALID');
+  const tcpPort = Number(port || 22);
+  if (!Number.isInteger(tcpPort) || tcpPort < 1 || tcpPort > 65535) throw transferError('SSH 端口须为 1–65535', 'SSH_PORT_INVALID');
+  const { default: { Client } } = await import('ssh2');
+  return new Promise((resolve, reject) => {
+    const connection = new Client();
+    let fingerprint = '';
+    let settled = false;
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { connection.destroy(); } catch { /* not connected */ }
+      // 拒绝公钥后 ssh2 以 Host denied 结束握手，这正是预期结果，此时指纹已经拿到。
+      // ssh2 的握手错误只有 message 和 level，没有 code；它固定的消息是 "Host denied (verification failed)"。
+      const denied = error?.level === 'handshake' && /^Host denied \(verification failed\)/.test(error?.message || '');
+      if (fingerprint && denied) return resolve(fingerprint);
+      reject(error || transferError('未能读取宿主机公钥', 'SSH_HOST_KEY_MISSING'));
+    };
+    const timer = setTimeout(() => finish(transferError('连接宿主机超时，请检查 SSH 地址、端口和防火墙', 'SSH_COMMAND_TIMEOUT')), timeoutMs);
+    timer.unref?.();
+    try {
+      connection.on('ready', () => finish(transferError('宿主机未提供公钥', 'SSH_HOST_KEY_MISSING')));
+      // ssh2 的握手错误没有 code，只带 level 和 message，这里把 level 一并保留。
+      connection.on('error', error => finish(transferError(error.message || 'SSH 连接失败', error.code || 'SSH_CONNECT_FAILED', { level: error.level })));
+      connection.on('close', () => finish(transferError('SSH 连接已关闭，未能读取主机指纹', 'SSH_CLOSED')));
+      connection.connect({
+        host: address, port: tcpPort, username: 'idc-host-key-probe', readyTimeout: timeoutMs,
+        // ssh2 约定：不返回布尔值时才采用回调参数。用回调拒绝公钥会让它终止握手，不进入登录。
+        // 这里不能直接返回 false，那样 ssh2 仍会继续握手并尝试登录。
+        hostVerifier: (key, deny) => { fingerprint = keyFingerprints(key).sha256; deny(false); },
+      });
+    } catch (error) { finish(transferError(error.message || 'SSH 连接失败', error.code || 'SSH_CONNECT_FAILED')); }
   });
 }
 

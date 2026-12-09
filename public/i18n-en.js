@@ -488,11 +488,25 @@ export const en = {
   // 资金对账：停机后补跑
   "停机补跑": "Backfilled after downtime",
   "一并补跑 {count} 天：{from} 至 {to}": "Backfilled {count} days in the same run: {from} to {to}",
+  // 计算节点向导：SSH 主机指纹
+  "自动获取": "Fetch automatically", "已读取宿主机 SSH 主机指纹": "The host SSH key has been read", "正在读取…": "Reading…",
+  "填写 SSH 地址和端口后点击「自动获取」，程序会连接宿主机读取它的公钥指纹。": "Enter the SSH address and port, then click \"Fetch automatically\". The host is contacted to read its public key fingerprint.",
+  "请先填写 SSH 地址": "Enter the SSH address first", "SSH 端口须为 1–65535": "The SSH port must be between 1 and 65535",
+  "连接宿主机超时，请检查 SSH 地址、端口和防火墙": "Connecting to the host timed out. Check the SSH address, port and firewall",
+  "宿主机未提供公钥": "The host did not provide a public key", "SSH 连接已关闭，未能读取主机指纹": "The SSH connection closed before the host key could be read",
+  // 宿主机节点控制：物理网卡读取失败的原因
+  "尚未设置 SSH 主机指纹，请在节点设置中填写后重试。": "No SSH host key is set yet. Fill it in under the node settings and try again.",
+  "SSH 主机指纹与宿主机不一致，请核对节点设置中的主机指纹。": "The SSH host key does not match this host. Check the host key in the node settings.",
+  "节点 SSH 尚未保存登录凭据，请在节点设置中填写密码或私钥。": "No SSH credentials are saved for this node. Enter a password or private key in the node settings.",
+  "节点 SSH 登录失败，请核对 SSH 用户名和密码或私钥。": "Node SSH login failed. Check the SSH username and password or private key.",
+  "读取物理网卡超时，请检查节点 SSH 连接是否畅通。": "Reading the physical ports timed out. Check that the node SSH connection works.",
+  "无法连接节点 SSH，请检查 SSH 地址、端口和防火墙。": "Cannot reach the node over SSH. Check the SSH address, port and firewall.",
+  "宿主机未安装 Python 3，请安装后重试。": "Python 3 is not installed on the host. Install it and try again.",
   // 计算节点向导：备份与快照
   "备份位置": "Backup location", "仅保存在节点本地": "Keep on the node only", "本地暂存后上传到云端": "Stage on the node, then upload to the cloud",
   "直接写入 PVE 已挂载的存储": "Write directly to storage mounted in PVE", "本地存储": "Local storage", "本地备份目录": "Local backup directory",
   "云端服务类型": "Cloud service type", "PBS 备份服务器": "PBS (Proxmox Backup Server)", "S3 对象存储": "S3 object storage",
-  "连接与存储位置": "Connection and storage location", "服务地址": "Service URL", "主机名": "Host", "服务端": "Server", "目录": "Directory", "导出 / 共享": "Export / share",
+  "连接与存储位置": "Connection and storage location", "服务地址": "Service URL", "主机名": "Host", "SSH 主机指纹": "SSH host key", "服务端": "Server", "目录": "Directory", "导出 / 共享": "Export / share",
   "PBS 证书指纹": "PBS certificate fingerprint", "访问凭据": "Credentials", "高级选项": "Advanced options", "压缩算法": "Compression",
   "S3 使用路径风格": "Use S3 path-style addressing", "跳过 TLS / SSH 证书校验": "Skip TLS / SSH certificate verification",
   "上传后保留本地副本": "Keep a local copy after upload", "FTP 使用 FTPS": "Use FTPS for FTP",
