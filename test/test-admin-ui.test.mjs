@@ -206,6 +206,78 @@ class MapWithStorage extends Map {
   removeItem(key) { this.delete(key); }
 }
 
+test('cloud template names can be set at binding and edited from the downloaded mapping', async () => {
+  const cloudAsset = { alias: 'Debian 13', tag: 'v1', format: 'vma.zst', bindingKey: 'release-key' };
+  const requests = [];
+  const prompts = [];
+  let binding;
+  let content, markup, downloaded = false;
+  const dialog = {
+    open: true, classList: { add() {} }, addEventListener() {},
+    querySelector: selector => selector === '.modal-content' ? content : null,
+  };
+  const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
+  const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
+  await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("pve-test")', {
+    dialog, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
+    alertBox: message => message, flash() {}, templateOsLabel: label => label, pveGiB: () => '1',
+    t: (message, params = {}) => Object.entries(params).reduce((text, [key, value]) => text.replaceAll(`{${key}}`, value), message),
+    modal(_title, html) {
+      markup = html;
+      const buttons = Array.from(html.matchAll(/data-(bind|rename|unbind|prefetch)-cloud="(\d+)"/g), ([, op, index]) => ({
+        dataset: { [`${op}Cloud`]: index },
+        hasAttribute: name => name === `data-${op}-cloud`,
+        addEventListener(_type, callback) { this.click = callback; },
+      }));
+      content = {
+        querySelector: () => null,
+        querySelectorAll: selector => selector.startsWith('[data-bind-cloud]') ? buttons : [],
+      };
+    },
+    prompt(_message, suggested) {
+      prompts.push(suggested);
+      return prompts.length === 1 ? '我的 Debian' : '生产 Debian';
+    },
+    async api(path, method, body) {
+      if (path.endsWith('/components')) return {
+        canPrefetchCloud: true,
+        cloudBindings: binding ? [{ ...binding, cachedVmid: downloaded ? '101' : '' }] : [],
+        templates: downloaded ? [{ vmid: '101', name: 'tpl-cache', aliases: [], cachedAlias: 'Debian 13' }] : [],
+      };
+      if (path.includes('/github-templates?')) return { templates: [cloudAsset] };
+      if (path.endsWith('/templates/bind-cloud')) {
+        requests.push({ method, ...body });
+        binding = { alias: cloudAsset.alias, key: body.key, bindingAlias: body.bindingAlias, tag: cloudAsset.tag };
+        return { binding, job: { id: 1 } };
+      }
+      assert.fail(path);
+    },
+  });
+  const button = op => content.querySelectorAll('[data-bind-cloud]').find(row => row.dataset[`${op}Cloud`] !== undefined);
+  await button('bind').click();
+  assert.equal(requests[0].bindingAlias, '我的 Debian');
+  downloaded = true;
+  await button('rename').click();
+  assert.deepEqual(prompts, ['Debian 13', '我的 Debian']);
+  assert.equal(requests[1].previousKey, 'release-key');
+  assert.match(markup, /云端映射：生产 Debian/);
+  assert.match(markup, /已下载 · #101/);
+  assert.doesNotMatch(markup, /data-bind-template="101"/);
+});
+
+test('node storage meters stay in name order when PVE changes the order and usage values', () => {
+  const start = source.indexOf('const buildLiveMetrics =');
+  const end = source.indexOf('const networkNotice =', start);
+  const buildLiveMetrics = vm.runInNewContext(source.slice(start, end) + 'buildLiveMetrics', {
+    formatBytes: String,
+    meterRow: (label, usedText) => `${label}: ${usedText}\n`,
+  });
+  const local = { storage: 'local', type: 'dir', total: 100, used: 7 };
+  const lvm = { storage: 'local-lvm', type: 'lvmthin', total: 800, used: 93 };
+  assert.equal(buildLiveMetrics({ storage: [lvm, local] }).storageHtml, 'local (dir): 7 / 100\nlocal-lvm (lvmthin): 93 / 800\n');
+  assert.equal(buildLiveMetrics({ storage: [{ ...local, used: 8 }, lvm] }).storageHtml, 'local (dir): 8 / 100\nlocal-lvm (lvmthin): 93 / 800\n');
+});
+
 test('global delivery settings display the saved switch and lock time outside the orders page', async () => {
   const ui = await boot('/admin/system-config?group=delivery', admin, { fixtures: {
     '/api/v1/admin/system-status': {},
@@ -261,7 +333,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   const requests = [];
   const fixtures = {
     '/admin/users': [{ id: 1, name: 'Admin', role: 'admin' }],
-    '/admin/products': [{ id: 2, name: 'Cloud VM', kind: 'cloud', bandwidth: 100 }],
+    '/admin/products': [],
     '/admin/compute-nodes': { nodes: [] },
     '/admin/pve/claim-options?nodeId=direct&vmid=108': {},
   };
@@ -276,20 +348,121 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
       return Promise.resolve(fixtures[path]);
     },
     modal(_title, fields, _label, handler) { markup = fields; submit = handler; },
-    dialog: { classList: { add() {} }, querySelector: () => null, close() {} },
+    dialog: {
+      classList: { add() {} }, close() {},
+      querySelector: selector => ({
+        '[name="expiryMode"]': { value: 'unlimited', addEventListener() {} },
+        '[data-claim-term]': {},
+        '[data-claim-billing]': {},
+      }[selector] ?? null),
+    },
     e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
-    select: () => '', input: () => '', area: () => '', info: () => '', flash() {}, rerender() {}, goTo() {}, periods: [],
+    select: (name, choices, value) => name === 'productId' ? `<select value="${value}">${choices.map(([, label]) => label)}</select>` : '',
+    input: () => '', area: () => '', info: () => '', flash() {}, rerender() {}, goTo() {}, periods: [],
   });
   assert.match(markup, /<input type="checkbox" name="applyPveBandwidth">/);
-  const values = { claimType: 'instance', userId: '1', productId: '2', months: '1', cpu: '1', memory: '1', disk: '10',
+  assert.match(markup, /<select value="0">不关联商品<\/select>/);
+  const values = { claimType: 'instance', userId: '1', productId: '0', expiryMode: 'unlimited', months: '1', cpu: '1', memory: '1', disk: '10',
     maxNatRules: '', maxSnapshots: '', maxBackups: '', ikuaiAction: 'none' };
   await submit({ ...values, bandwidth: '' });
   assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[0].productId, 0);
+  assert.equal(requests[0].expiryMode, 'unlimited');
+  assert.equal(Object.hasOwn(requests[0], 'months'), false);
+  assert.equal(Object.hasOwn(requests[0], 'monthlyPrice'), false);
   assert.equal(Object.hasOwn(requests[0], 'bandwidth'), false);
   assert.equal(requests[0].applyPveBandwidth, false);
-  await submit({ ...values, bandwidth: '200', applyPveBandwidth: 'on' });
+  await submit({ ...values, bandwidth: '200', applyPveBandwidth: 'on', deletionLocked: 'on' });
   assert.equal(requests[1].bandwidth, 200);
   assert.equal(requests[1].applyPveBandwidth, true);
+  assert.equal(requests[1].deletionLocked, true);
+  await submit({ ...values, expiryMode: 'fixed', months: '3' });
+  assert.equal(requests[2].expiryMode, 'fixed');
+  assert.equal(requests[2].months, 3);
+});
+
+test('claim form shows the iKuai IP picker only for NAT and honors the selected validity mode', async () => {
+  const control = value => ({ value, addEventListener(_type, handler) { this.change = handler; } });
+  const networkMode = control('dedicated');
+  const product = control('0');
+  const expiry = control('unlimited');
+  const term = {}, billing = {};
+  const picker = {};
+  const controls = new Map([
+    ['[name="productId"]', product],
+    ['[name="expiryMode"]', expiry],
+    ['[data-claim-term]', term],
+    ['[data-claim-billing]', billing],
+    ['[name="networkMode"]', networkMode],
+    ['[data-claim-ikuai-ip-wrap]', picker],
+  ]);
+  const products = [
+    { id: 2, name: 'Public VM', kind: 'cloud', networkMode: 'dedicated' },
+    { id: 3, name: 'NAT VM', kind: 'cloud', networkMode: 'nat' },
+  ];
+  const claimSource = source.slice(source.indexOf('async function pveClaimModal('), source.indexOf('const nodeWizardDraftKey'));
+  await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
+    api: async path => path === '/admin/products' ? products : path === '/admin/users' ? [] : {},
+    modal() {},
+    dialog: { classList: { add() {} }, querySelector: selector => controls.get(selector), querySelectorAll: () => [] },
+    e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
+    select: () => '', input: () => '', area: () => '', info: () => '', periods: [],
+  });
+  assert.equal(picker.hidden, true);
+  assert.equal(term.hidden, true);
+  networkMode.value = 'nat';
+  networkMode.change();
+  assert.equal(picker.hidden, false);
+  networkMode.value = 'dedicated';
+  networkMode.change();
+  assert.equal(picker.hidden, true);
+  product.value = '3';
+  product.change();
+  assert.equal(picker.hidden, false);
+  assert.equal(expiry.value, 'fixed');
+  assert.equal(term.hidden, false);
+  assert.equal(billing.hidden, false);
+  expiry.value = 'unlimited';
+  expiry.change();
+  assert.equal(term.hidden, true);
+  assert.equal(billing.hidden, true);
+  product.value = '2';
+  product.change();
+  assert.equal(picker.hidden, true);
+  assert.equal(expiry.value, 'unlimited');
+});
+
+test('admin VM settings only submit an explicitly entered extension for a finite term', async () => {
+  const modalSource = source.slice(source.indexOf('function adminInstanceEditModal('), source.indexOf('async function adminUserVmTransferModal('));
+  let submit, markup, draftExclude;
+  const patches = [];
+  const render = vm.runInNewContext(modalSource + '\nadminInstanceEditModal;', {
+    e: String,
+    field: (label, control) => label + control,
+    input: name => '<input name="' + name + '">',
+    info: fields => fields.map(([label, value]) => label + value).join(''),
+    expiryDate: value => value || '无限期',
+    alertBox: String,
+    modal(_title, fields, _label, handler, options) {
+      markup = fields;
+      submit = handler;
+      draftExclude = options.draftExclude;
+    },
+    api: async (path, method, body) => patches.push({ path, method, ...body }),
+    dialog: { close() {} }, flash() {}, rerender() {},
+  });
+  const instance = { id: 3, kind: 'cloud', name: 'VM', expiresAt: '2027-01-10T00:00:00.000Z' };
+  const path = '/admin/instances/3';
+  render(instance, path);
+  assert.match(markup, /当前有效期2027-01-10/);
+  assert.match(markup, /name="extendDays"/);
+  assert.ok(draftExclude.includes('extendDays'));
+  await submit({ extendDays: '' });
+  await submit({ extendDays: '4' });
+  assert.deepEqual(patches, [{ path, method: 'PATCH' }, { path, method: 'PATCH', extendDays: 4 }]);
+  render({ ...instance, expiresAt: '' }, path);
+  assert.match(markup, /当前有效期无限期/);
+  assert.doesNotMatch(markup, /name="extendDays"/);
 });
 
 test('image download progress and inventory update without rebuilding the focused form', async () => {
@@ -558,32 +731,48 @@ test('IPv4 and IPv6 pools count addresses per node and restore or clear the node
   assert.deepEqual(Array.from(refreshedRows, row => row.id), ['b'], 'the list keeps the address that became unavailable before deletion');
 });
 
-test('node discovery uses saved PVE credentials when the form only contains a mask', async () => {
+test('node discovery sends the draft SSH route without posting saved credential masks', async () => {
   const start = source.indexOf("form.querySelector('[data-node-autofill]')?.addEventListener");
   const end = source.indexOf("}, '探测中...'));", start) + "}, '探测中...'));".length;
+  const helperStart = source.indexOf('function readNodeSsh(');
+  const helperEnd = source.indexOf('function nodeModal(', helperStart);
   const existing = { id: 'node-1', driverType: 'pve', pve: { endpoint: 'https://pve.example.test:8006' } };
   const mask = '••••••••••••••••';
-  const values = new Map([['pveEndpoint', existing.pve.endpoint], ['pvePassword', mask]]);
+  const values = new Map(Object.entries({
+    pveEndpoint: existing.pve.endpoint, pvePassword: mask, pveAuthMethod: 'password', pveAccessMethod: 'ssh', pveTlsVerify: 'on',
+    sshEnabled: 'on', sshHost: 'pve-ssh.example.test', sshPort: '2222', sshUsername: 'root', sshAuthType: 'password',
+    sshHostKeyFingerprint: 'SHA256:test', sshPassword: mask,
+  }));
   const calls = [];
   let discover;
-  vm.runInNewContext(source.slice(start, end), {
-    existing, p: existing.pve, SAVED_SECRET_MASK: mask,
-    FormData: class { get(name) { return values.get(name); } },
+  vm.runInNewContext(source.slice(helperStart, helperEnd) + source.slice(start, end), {
+    existing, SAVED_SECRET_MASK: mask,
+    FormData: class { [Symbol.iterator]() { return values.entries(); } },
     form: { elements: {}, querySelector: () => ({ addEventListener(_event, action) { discover = action; } }) },
     api(path, method, body) { calls.push({ path, method, body }); return {}; },
     runAction(_el, action) { return action(); }, persistDraft() {}, flash() {},
   });
   await discover({});
-  assert.equal(calls[0].path, '/admin/compute-nodes/node-1/discover');
+  assert.equal(calls[0].path, '/admin/compute-nodes/discover');
+  assert.equal(calls[0].body.nodeId, existing.id);
+  assert.equal(calls[0].body.pve.proxyViaSsh, true);
+  assert.equal(calls[0].body.pve.tlsVerify, true);
+  assert.equal(calls[0].body.ssh.host, 'pve-ssh.example.test');
+  assert.equal(calls[0].body.ssh.port, 2222);
+  assert.equal(calls[0].body.sshPassword, undefined);
   values.set('pveEndpoint', 'https://another-pve.example.test:8006');
   await discover({});
   assert.equal(calls[1].path, '/admin/compute-nodes/discover');
   assert.equal(calls[1].body.pve.endpoint, values.get('pveEndpoint'));
-  assert.equal(Object.hasOwn(calls[1].body, 'pvePassword'), false);
+  assert.equal(calls[1].body.pvePassword, undefined);
   values.set('pveEndpoint', existing.pve.endpoint);
   values.delete('pvePassword');
   values.set('pveToken', 'root@pam!idc=test-secret');
+  values.set('pveAuthMethod', 'token');
+  values.set('pveAccessMethod', 'direct');
   await discover({});
   assert.equal(calls[2].path, '/admin/compute-nodes/discover');
   assert.equal(calls[2].body.pveToken, 'root@pam!idc=test-secret');
+  assert.equal(calls[2].body.pve.proxyViaSsh, false);
+  assert.equal(calls[2].body.ssh, undefined);
 });

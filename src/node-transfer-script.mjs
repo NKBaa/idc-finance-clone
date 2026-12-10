@@ -64,15 +64,29 @@ def ssl_context(config):
 def http_request(method, url, headers=None, data=None, timeout=180, config=None):
     request_headers = dict(headers or {})
     request = urllib.request.Request(url, data=data, headers=request_headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context(config or {})) as response:
-            body = response.read()
-            return response.status, dict(response.headers), body
-    except urllib.error.HTTPError as error:
-        body = error.read()
-        if error.code == 404:
-            return error.code, dict(error.headers), body
-        fail('HTTP ' + str(error.code) + '：' + body.decode('utf-8', 'replace')[:300], 'HTTP_ERROR')
+    retryable = method.upper() in ('GET', 'HEAD', 'PUT', 'DELETE', 'PROPFIND')
+    attempts = 4 if retryable else 1
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout, context=ssl_context(config or {})) as response:
+                body = response.read()
+                return response.status, dict(response.headers), body
+        except urllib.error.HTTPError as error:
+            body = error.read()
+            if error.code == 404:
+                return error.code, dict(error.headers), body
+            if error.code == 423 and attempt + 1 < attempts:
+                try:
+                    delay = min(5, max(0, int(error.headers.get('Retry-After', '1'))))
+                except (TypeError, ValueError):
+                    delay = 1
+                time.sleep(delay if delay else min(0.5 * (2 ** attempt), 4))
+                continue
+            detail = body.decode('utf-8', 'replace')[:300]
+            if error.code == 423:
+                path = urllib.parse.urlsplit(url).path
+                detail = '远端资源仍被锁定；请求 ' + method.upper() + ' ' + path + (('：' + detail) if detail else '')
+            fail('HTTP ' + str(error.code) + '：' + (detail or error.reason), 'HTTP_ERROR')
 
 def xml_text(root, name):
     for item in root.iter():

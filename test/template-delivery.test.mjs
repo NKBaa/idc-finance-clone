@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -15,11 +16,29 @@ import { normalizeComputeNode } from '../src/node-management.mjs';
 import { createProvisionJobHandlers } from '../src/provisioning.mjs';
 import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
-import { approvedCloudTemplates, cacheKeyFor, imageKey, importedTemplateName, rememberTemplateCatalog, resolveDeliveryTemplate } from '../src/template-delivery.mjs';
+import { approvedCloudTemplates, cacheKeyFor, imageKey, importedTemplateName, matchesTemplateNodeScope, nodeCloudBinding, rememberTemplateCatalog, resolveDeliveryTemplate, templateNodeScope, verifiedTemplateCache } from '../src/template-delivery.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { WINDOWS_RELEASE_TEMPLATES, normalizeMultipartAsset } from '../src/windows-release-templates.mjs';
 
 const digest = '2'.repeat(64);
+
+test('template snapshots and cache keys isolate direct PVE and SSH forwarding', () => {
+  const direct = { id: 'shared', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+    pve: { endpoint: 'https://192.0.2.10:8006', nodeName: 'pve' }, ssh: { host: '192.0.2.10', port: 22, hostKeyFingerprint: 'key' } };
+  const proxied = { ...direct, updatedAt: '2026-01-03T00:00:00Z', pve: { ...direct.pve, proxyViaSsh: true } };
+  const snapshot = { key: 'fixed' };
+  const originalKey = cacheKeyFor(direct, snapshot);
+  const db = { nodeTemplateCache: { [originalKey]: { nodeId: direct.id, vmid: '9010' } } };
+  assert.notEqual(originalKey, cacheKeyFor(proxied, snapshot));
+  assert.equal(verifiedTemplateCache(db, direct, snapshot).vmid, '9010');
+  assert.equal(verifiedTemplateCache(db, proxied, snapshot), null);
+  assert.equal(matchesTemplateNodeScope(proxied, templateNodeScope(direct)), false);
+  const legacy = createHash('sha256').update(JSON.stringify(
+    [direct.id, direct.pve.endpoint, direct.pve.nodeName, direct.ssh.host, direct.ssh.port, direct.ssh.hostKeyFingerprint],
+  )).digest('hex');
+  assert.equal(matchesTemplateNodeScope(direct, legacy, '2026-01-02T00:00:00Z'), true);
+  assert.equal(matchesTemplateNodeScope(proxied, legacy, '2026-01-02T00:00:00Z'), false);
+});
 const file = 'vzdump-qemu-9302-debian-13-amd64.vma.zst';
 const url = `https://github.com/${DEFAULT_GITHUB_TEMPLATE_REPO}/releases/download/v1/${file}`;
 const asset = { alias: 'debian-13', url, filename: file, ostype: 'l26', sizeBytes: 1200, sha256: digest, source: 'release', tag: 'v1' };
@@ -129,12 +148,9 @@ async function setup(t) {
   const admin = await login('admin', 'admin-password');
   const approved = approvedCloudTemplates(store.read()).find(item => item.alias === 'Debian 13');
   assert.ok(approved);
-  for (const product of products) {
-    const response = await fetchApi(`/admin/compute-nodes/${product.nodeId}/templates/bind-cloud`, { key: approved.key }, admin);
-    assert.equal(response.status, 200, JSON.stringify(response));
-    assert.deepEqual(response.data.binding, approved);
-  }
-  assert.equal(store.read().asyncJobs.length, 0, 'binding a cloud template must not trigger a download');
+  store.write(db => db.computeNodes.forEach(node => {
+    node.pve.cloudTemplateBindings = { [imageKey(approved.alias)]: approved };
+  }));
   const orderInput = (product, request, extra) => ({ productId: product.id, quantity: 1, months: 1,
     image: 'Debian 13', requestId: 'template-order-' + request, ...extra });
   const business = async () => {
@@ -162,19 +178,68 @@ test('only approved release assets enter the automatic catalog and a failure ret
   assert.equal(db.templateCatalog, saved);
 });
 
-test('cloud template bindings are node-scoped and do not download until requested', async t => {
+test('cloud template bindings are node-scoped, accept custom names, and queue a download', async t => {
   const { store, products, admin, fetchApi } = await setup(t);
   const [core] = WINDOWS_RELEASE_TEMPLATES.map(item => normalizeMultipartAsset(item));
-  const result = await fetchApi(`/admin/compute-nodes/${products[0].nodeId}/templates/bind-cloud`, { key: core.key }, admin);
+  const result = await fetchApi(`/admin/compute-nodes/${products[0].nodeId}/templates/bind-cloud`, { key: core.key, bindingAlias: 'Windows Server Custom' }, admin);
   assert.equal(result.status, 200, JSON.stringify(result));
   const nodeA = store.read().computeNodes.find(node => node.id === products[0].nodeId);
   const nodeB = store.read().computeNodes.find(node => node.id === products[1].nodeId);
   assert.equal(nodeA.pve.cloudTemplateBindings[imageKey(core.alias)].key, core.key);
+  assert.equal(nodeA.pve.cloudTemplateBindings[imageKey(core.alias)].bindingAlias, 'Windows Server Custom');
   assert.equal(nodeB.pve.cloudTemplateBindings[imageKey(core.alias)], undefined);
-  assert.deepEqual(store.read().asyncJobs, []);
+  assert.equal(result.data.job.type, 'node_template_import');
+  assert.equal(result.data.job.payload.alias, core.alias);
+  assert.equal(result.data.job.payload.cacheKey, cacheKeyFor(nodeA, core));
+  const sameJob = await fetchApi(`/admin/compute-nodes/${nodeA.id}/templates/prefetch`, { alias: 'Windows Server Custom', key: core.key }, admin);
+  assert.equal(sameJob.data?.job.id, result.data.job.id);
+  assert.equal(store.read().asyncJobs.length, 1);
   assert.deepEqual((await fetchApi(`/admin/product-template-options?nodeId=${nodeA.id}`, undefined, admin)).data.templates.map(row => row.alias).sort(),
-    ['Debian 13', core.alias].sort());
-  assert.ok(!(await fetchApi(`/admin/product-template-options?nodeId=${nodeB.id}`, undefined, admin)).data.templates.some(row => row.alias === core.alias));
+    ['Debian 13', 'Windows Server Custom'].sort());
+  assert.ok(!(await fetchApi(`/admin/product-template-options?nodeId=${nodeB.id}`, undefined, admin)).data.templates.some(row => row.alias === 'Windows Server Custom'));
+  const unbound = await fetchApi(`/admin/compute-nodes/${nodeA.id}/templates/unbind-cloud`, { alias: 'Windows Server Custom', key: core.key }, admin);
+  assert.equal(unbound.status, 200, JSON.stringify(unbound));
+  assert.equal(nodeCloudBinding(store.read().computeNodes[0], 'Windows Server Custom'), null);
+  store.write(db => { db.computeNodes[1].ssh.hostKeyFingerprint = ''; });
+  const manual = await fetchApi(`/admin/compute-nodes/${nodeB.id}/templates/bind-cloud`, { key: core.key }, admin);
+  assert.equal(manual.status, 200, JSON.stringify(manual));
+  assert.equal(manual.data.job, undefined);
+  assert.equal(store.read().asyncJobs.length, 1);
+});
+
+test('renaming a cloud binding preserves pinned orders and matches the original cached template', async t => {
+  const { store, products, admin, user, fetchApi, orderInput, runDownloads, nodeCommands, business } = await setup(t);
+  const product = products[0];
+  const nodeId = product.nodeId;
+  const endpoint = `/admin/compute-nodes/${nodeId}/templates/bind-cloud`;
+  const debian = approvedCloudTemplates(store.read()).find(asset => asset.alias === 'Debian 13');
+  const name = '自定义系统';
+  const bound = await fetchApi(endpoint, { key: debian.key, bindingAlias: name, previousKey: debian.key }, admin);
+  assert.equal(bound.status, 200, JSON.stringify(bound));
+  const listed = (await fetchApi('/products')).data.find(row => row.id === product.id);
+  assert.deepEqual(listed.images, [name]);
+  assert.equal(listed.checkout.imageOsNames[name], debian.alias);
+  const placed = await fetchApi('/orders', orderInput(product, 'custom-name', { image: name, deferPayment: true }), user);
+  assert.equal(placed.status, 200, JSON.stringify(placed));
+  const pinned = store.read().orders.find(order => order.id === placed.data.id).templateSelection;
+  assert.deepEqual(pinned.asset, debian);
+  assert.equal(pinned.bindingAlias, name);
+
+  const ubuntu = approvedCloudTemplates(store.read()).find(asset => asset.alias === 'Ubuntu 24.04');
+  assert.equal((await fetchApi(endpoint, { key: ubuntu.key, bindingAlias: name }, admin)).status, 409);
+  const renamed = await fetchApi(endpoint, { key: debian.key, bindingAlias: '系统 2', previousKey: debian.key }, admin);
+  assert.equal(renamed.data?.job.id, bound.data.job.id);
+  const node = store.read().computeNodes[0];
+  assert.equal(nodeCloudBinding(node, name), null);
+  assert.equal(nodeCloudBinding(node, name, { includePrevious: true }).key, debian.key);
+  await runDownloads();
+  const cacheKey = cacheKeyFor(node, debian);
+  assert.deepEqual(store.read().nodeTemplateCache[cacheKey].asset, debian);
+  assert.equal(nodeCommands.length, 1);
+  assert.equal((await fetchApi(`/orders/${placed.data.id}/pay`, {}, user)).data.status, 'provisioning');
+  await business();
+  assert.equal(store.read().orders.find(order => order.id === placed.data.id).status, 'fulfilled');
+  assert.equal(nodeCommands.length, 1, 'the order reuses the template prefetched before the rename');
 });
 
 test('products can select Ubuntu and Debian without cache only on their bound nodes', async t => {
@@ -204,7 +269,7 @@ test('products can select Ubuntu and Debian without cache only on their bound no
   assert.equal((await fetchApi('/admin/compute-nodes/' + nodeB + '/templates/prefetch', {
     alias: template.alias, key: template.key,
   }, admin)).status, 409);
-  assert.equal(store.read().asyncJobs.length, 0);
+  assert.equal(store.read().asyncJobs.length, 1);
   assert.equal(Object.keys(store.read().nodeTemplateCache || {}).length, 0);
 });
 
@@ -275,7 +340,7 @@ test('checkout lists a non-cached template, waits for payment, and shares target
   const unpaid = await fetchApi('/orders', orderInput(products[0], 'unpaid', { ...options, deferPayment: true, initialPassword: 'test-password-123!' }), user);
   assert.equal(unpaid.data?.status, 'unpaid', JSON.stringify(unpaid));
   assert.equal(unpaid.data.templateSelection, undefined);
-  assert.deepEqual(store.read().asyncJobs, []);
+  assert.equal(store.read().asyncJobs.length, 0, 'the fixture binds its initial template without invoking the API');
   assert.equal(nodeCommands.length, 0);
   const paid = await fetchApi(`/orders/${unpaid.data.id}/pay`, {}, user);
   assert.equal(paid.data.status, 'provisioning');
@@ -389,7 +454,7 @@ test('a failed shared import keeps its cause, survives cleanup while referenced,
   assert.notEqual(store.read().nodeTemplateCache[cacheKeyFor(savedNode, remote)].vmid, cache.vmid);
 });
 
-test('Windows checkout pins both Release variants through the queue and only restores the selected node', async t => {
+test('Windows checkout pins the selected Release variant and reuses its node-scoped prefetch', async t => {
   const { store, products, drivers, admin, user, fetchApi, orderInput, business, runDownloads, multipartCalls, observedDownloads,
     agentPasswordCalls, failAgentPassword } = await setup(t);
   const [core, desktop] = WINDOWS_RELEASE_TEMPLATES.map(item => normalizeMultipartAsset(item));
@@ -403,7 +468,7 @@ test('Windows checkout pins both Release variants through the queue and only res
     const bound = await fetchApi(`/admin/compute-nodes/${product.nodeId}/templates/bind-cloud`, { key: selected.key }, admin);
     assert.equal(bound.status, 200, JSON.stringify(bound));
   }
-  assert.equal(store.read().asyncJobs.length, 0, 'binding neither Windows version should pre-download it');
+  assert.equal(store.read().asyncJobs.length, 4, 'each node and Windows version is queued for automatic download');
   const listed = (await fetchApi('/products')).data.find(row => row.id === products[0].id);
   assert.deepEqual(listed.checkout.onDemandImages, [core.alias, desktop.alias]);
   store.write(db => { db.products.find(row => row.id === products[0].id).disk = 31; });
@@ -433,20 +498,20 @@ test('Windows checkout pins both Release variants through the queue and only res
   assert.equal(paid.data.status, 'provisioning');
   await business();
   const dependencies = store.read().asyncJobs.filter(isImport);
-  assert.equal(dependencies.length, 2, 'same version and target node must share one import');
-  assert.equal(dependencies.find(job => job.targetId === 'a').payload.manifestSha256, core.manifestSha256);
-  assert.equal(dependencies.find(job => job.targetId === 'b').payload.manifestSha256, desktop.manifestSha256);
+  assert.equal(dependencies.length, 4, 'each version is pre-downloaded once on each bound node');
+  assert.ok(dependencies.some(job => job.targetId === 'a' && job.payload.manifestSha256 === core.manifestSha256));
+  assert.ok(dependencies.some(job => job.targetId === 'b' && job.payload.manifestSha256 === desktop.manifestSha256));
   await runDownloads();
   for (const [index, selected] of [core, desktop].entries()) {
     const nodeId = products[index].nodeId;
-    const request = multipartCalls.find(row => row.nodeName === nodeId && row.op === 'import');
+    const request = multipartCalls.find(row => row.nodeName === nodeId && row.op === 'import' && row.manifestSha256 === selected.manifestSha256);
     for (const key of ['tag', 'manifestUrl', 'manifestSha256', 'sizeBytes', 'sha256']) assert.equal(request[key], selected[key]);
     const cache = store.read().nodeTemplateCache[request.cacheKey];
     assert.equal(cache.verifiedSha256, selected.sha256);
     assert.equal(cache.asset.manifestSha256, selected.manifestSha256);
     assert.equal(store.read().computeNodes[index].pve.imageSources[selected.alias], undefined);
     assert.ok(store.read().computeNodes[index].pve.cloudTemplateBindings[imageKey(selected.alias)]);
-    assert.equal(store.read().nodeTemplateCache[cacheKeyFor(store.read().computeNodes[1 - index], selected)], undefined);
+    assert.ok(store.read().nodeTemplateCache[cacheKeyFor(store.read().computeNodes[1 - index], selected)]);
   }
   assert.ok(observedDownloads.every(row => row.bytes === 123456789 && row.part === 1));
   failAgentPassword(true);

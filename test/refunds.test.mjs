@@ -78,12 +78,20 @@ test('a multi-instance purchase allocates actual payment, and a future renewal r
   assert.deepEqual(calculateServiceRefund(db, order, time).entries.map(line => [line.orderId, line.items.map(item => item.amount)]),
     [[order.id, [1001, 1000]], [renewal.id, [1500]]]);
   assert.equal(calculateServiceRefund(db, renewal, time).amount, 2501);
+  instances[1].deletionLocked = true;
+  const protectedPlan = calculateServiceRefund(db, order, time);
+  assert.equal(protectedPlan.eligible, false);
+  assert.match(protectedPlan.reason, /删除保护/);
+  delete instances[1].deletionLocked;
   const oldKey = calculateServiceRefund(db, renewal, time).key;
   renewal.total -= 1;
   db.transactions.find(row => row.orderId === renewal.id).amount = -renewal.total;
   assert.notEqual(calculateServiceRefund(db, renewal, time).key, oldKey);
   delete renewal.servicePeriod;
   assert.equal(calculateServiceRefund(db, renewal, time).amount, 2500, 'legacy date can be reconstructed');
+  const paidUntil = instances[0].expiresAt;
+  instances[0].adminExtendedUntil = instances[0].expiresAt = stamp(Date.parse(paidUntil) + halfMonth);
+  assert.equal(calculateServiceRefund(db, renewal, time).amount, 2500, 'a free extension adds no refundable amount');
   instances[0].expiresAt = stamp(time + BILLING_MONTH);
   assert.equal(calculateServiceRefund(db, renewal, time).eligible, false);
 });

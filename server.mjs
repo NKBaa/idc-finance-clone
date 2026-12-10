@@ -24,6 +24,7 @@ import { createIdentityService } from './src/identity.mjs';
 import { createNodeDriver, createIkuaiClient, resolveInstanceNode } from './src/node-management.mjs';
 import { createSnapshotBackupJobHandlers, cleanupInstanceBackups } from './src/snapshot-backup.mjs';
 import { createNodeComponentJobHandlers, refreshDeliveryTemplateCatalog } from './src/node-components.mjs';
+import { createAdminVmJobHandlers } from './src/admin-vm-creation.mjs';
 import { NODE_DOWNLOAD_TYPES } from './src/node-images.mjs';
 import { createStaticAssets } from './src/static-assets.mjs';
 
@@ -70,7 +71,12 @@ export function createApp({
   retireUpstreamJobs(store);
   const resolveDirectPve = () => typeof directPve === 'function' ? directPve() : directPve;
   const api = createApi(store, { secureCookie, trustProxy, epay, email, sessionStore, directPve: resolveDirectPve, vault, vncBroker, configCenter, reloadConfig, identity });
-  const jobHandlers = { ...createProvisionJobHandlers({ store, directPve: resolveDirectPve, vault, email }), ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }), ...createNodeComponentJobHandlers({ store, vault }) };
+  const jobHandlers = {
+    ...createProvisionJobHandlers({ store, directPve: resolveDirectPve, vault, email }),
+    ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }),
+    ...createNodeComponentJobHandlers({ store, vault }),
+    ...createAdminVmJobHandlers({ store, vault, directPve: resolveDirectPve }),
+  };
   const mail = createEmailWorker(store, email);
   mail.recover();
   const staticAssets = createStaticAssets();

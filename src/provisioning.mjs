@@ -2,10 +2,10 @@ import crypto from 'node:crypto';
 import { WINDOWS_RELEASE_MIN_DISK_GIB, guestFamily, guestUsername, validWindowsPassword } from './windows-release-templates.mjs';
 import { addRow, log, now } from './store.mjs';
 import { createNodeDriver, createIkuaiClient, nodeBandwidthLimit } from './node-management.mjs';
-import { hasDeliverySource, prepareDeliveryTemplate, resolveDeliveryTemplate, templateNodeScope } from './template-delivery.mjs';
+import { hasDeliverySource, matchesTemplateNodeScope, prepareDeliveryTemplate, resolveDeliveryTemplate, templateNodeScope } from './template-delivery.mjs';
 import { resolveNodeNetwork } from './network-bindings.mjs';
 import { allocateAddresses } from './ipam.mjs';
-import { createNatMapping } from './nat-service.mjs';
+import { NAT_SYNC_JOB, queueInstanceNat, syncInstanceNat } from './nat-service.mjs';
 import { verifyVmBinding } from './instance-guard.mjs';
 import { enqueueEmail } from './email-outbox.mjs';
 import { addPendingJob, wakeJobWorkers } from './jobs.mjs';
@@ -57,7 +57,7 @@ export function handleProvisionCancellation(db, job) {
 }
 
 export function addPveProvisionJobs(db, order, options) {
-  const { actorId, nodeId, importFrom, ipconfig0, indexes, remoteTemplate, nodeScope, automatic = false } = options;
+  const { actorId, nodeId, importFrom, ipconfig0, indexes, remoteTemplate, bindingAlias, nodeScope, automatic = false } = options;
   Object.assign(order, {
     status: 'provisioning', provisionStatus: 'queued', provisionNodeId: nodeId || 'direct',
     provisionActorId: actorId, provisionRequestedAt: now(), provisionError: '', provisionErrorCode: '',
@@ -71,7 +71,7 @@ export function addPveProvisionJobs(db, order, options) {
     return addPendingJob(db, {
       type: 'provision_instance', targetType: 'order', targetId: String(order.id),
       payload: { orderId: order.id, index, quantity: order.quantity, nodeId, importFrom,
-        ...(remoteTemplate && { template: { asset: remoteTemplate, nodeScope } }), ...(requestedIp ? { ipconfig0: requestedIp } : {}) },
+        ...(remoteTemplate && { template: { asset: remoteTemplate, bindingAlias, nodeScope } }), ...(requestedIp ? { ipconfig0: requestedIp } : {}) },
     });
   });
 }
@@ -152,10 +152,11 @@ export function createProvisionJobHandlers({ store, directPve = null, vault = nu
     } else {
       const bandwidthError = nodeBandwidthError(node, product?.bandwidth);
       if (bandwidthError) throw bandwidthError;
-      if (job.payload.template && (!node || templateNodeScope(node) !== job.payload.template.nodeScope)) {
+      if (job.payload.template && !matchesTemplateNodeScope(node, job.payload.template.nodeScope, order.createdAt)) {
         throw Object.assign(fail(409, 'PVE_PROVISION_NODE_CHANGED', '开通绑定的节点已变化，请从订单页重新排队'), { retryable: false });
       }
       const desired = resolveDeliveryTemplate(current, { image: order.image, product, node, pinned: job.payload.template || order.templateSelection,
+        pinnedAt: order.createdAt,
         overrideImportFrom: job.payload.importFrom, env });
       if (!hasDeliverySource(desired)) throw fail(503, 'PVE_SOURCE_NOT_CONFIGURED', '所选系统没有可用的节点模板');
       if (desired.fixedTemplate) {
@@ -385,6 +386,7 @@ export function createProvisionJobHandlers({ store, directPve = null, vault = nu
           maxdisk: Number(p.disk || 1) * GB, checkedAt: deliveredAt, startedAt: deliveredAt,
         },
       });
+      if (node?.ikuai?.publicHost && privateIp && networkMode !== 'dedicated') queueInstanceNat(db, instance, node);
       target.provisionResources ||= [];
       target.provisionResources[index] = { ...(target.provisionResources[index] || {}), vmid, ipEntryId: ipEntry?.id || null, instanceId: instance.id, status: 'created', updatedAt: now() };
       delete target.provisionResources[index].passwordEnc;
@@ -414,7 +416,7 @@ export function createProvisionJobHandlers({ store, directPve = null, vault = nu
         target.provisionStatus = 'partial';
         target.provisionError = '';
       }
-      return { instanceId: instance.id, order: structuredClone(target), group, privateIp, networkMode };
+      return { instanceId: instance.id, group };
     });
     if (result.group) {
       try {
@@ -427,7 +429,6 @@ export function createProvisionJobHandlers({ store, directPve = null, vault = nu
         });
       }
     }
-    if (node && result.privateIp && result.networkMode !== 'dedicated') await ensureAutomaticSsh(store, ikuaiFactory, node, result.instanceId, vault);
     return { instanceId: result.instanceId, vmid };
   }
 
@@ -464,26 +465,8 @@ export function createProvisionJobHandlers({ store, directPve = null, vault = nu
     }
   }
 
-  return { provision_instance: provisionInstance };
-}
-
-async function ensureAutomaticSsh(store, ikuaiFactory, node, instanceId, vault) {
-  const instance = store.read().instances.find(row => row.id === instanceId);
-  if (!instance || !node.ikuai?.publicHost) return null;
-  try {
-    const rule = await createNatMapping(store, target => ikuaiFactory(target, vault), node, instance, { privatePort: 22 }, { automaticSsh: true });
-    store.write(db => {
-      const row = db.instances.find(item => item.id === instanceId);
-      if (row) Object.assign(row, { sshEndpoint: rule.publicIp + ':' + rule.publicPort, updatedAt: now() });
-    });
-    return rule;
-  } catch (error) {
-    store.write(db => {
-      const row = db.instances.find(item => item.id === instanceId);
-      if (row) Object.assign(row, { natSyncStatus: 'failed', natSyncError: error.message, updatedAt: now() });
-    });
-    return null;
-  }
+  return { provision_instance: provisionInstance,
+    [NAT_SYNC_JOB]: job => syncInstanceNat(store, target => ikuaiFactory(target, vault), job, driverFor) };
 }
 
 export function automaticProvisionEnabled(product, node, env = process.env) {
@@ -510,10 +493,11 @@ export function queueAutomaticProvision(db, orderId, { actorId = null, env = pro
   }
   const bandwidthError = nodeBandwidthError(node, product?.bandwidth);
   if (bandwidthError) return { order, jobs: [], skipped: bandwidthError.code };
-  const source = resolveDeliveryTemplate(db, { image: order.image, product, node, pinned: order.templateSelection, env });
+  const source = resolveDeliveryTemplate(db, { image: order.image, product, node, pinned: order.templateSelection, pinnedAt: order.createdAt, env });
   if (!hasDeliverySource(source)) return { order, jobs: [], skipped: 'PVE_SOURCE_NOT_CONFIGURED' };
   return { order, jobs: addPveProvisionJobs(db, order, {
-    actorId, nodeId: node?.id || '', importFrom: source.importFrom, remoteTemplate: source.remoteTemplate, nodeScope: templateNodeScope(node),
+    actorId, nodeId: node?.id || '', importFrom: source.importFrom, remoteTemplate: source.remoteTemplate,
+    bindingAlias: source.bindingAlias, nodeScope: templateNodeScope(node),
     indexes: Array.from({ length: quantity }, (_, index) => index), automatic: true,
   }) };
 }

@@ -107,7 +107,7 @@ test('customer reinstall uses the mapped template and keeps the real VM network,
   const instance = store.write(db => {
     const product = { name: 'Ubuntu test', kind: 'cloud', images: ['Ubuntu-24.04'], pveImageSources: { 'Ubuntu-24.04': 'template:9000' }, cpu: 2, memory: 4, disk: 20, bandwidth: 1000 };
     return addRow(db, 'instances', {
-      userId: user.id, kind: 'cloud', name: 'cloud-test-401', status: 'active', node: 'direct',
+      userId: user.id, kind: 'cloud', name: 'cloud-test-401', status: 'active', node: 'direct', deletionLocked: true,
       product, image: 'Ubuntu-24.04', ip: '192.0.2.41', ipv6: '2001:db8::41',
       initialUser: 'root', initialPasswordEnc: vault.encrypt('OldRoot-Password123!'),
       dualNic: true, bridge1: 'vmbr1', networkProfile: { bridge: 'vmbr0', bridge1: 'vmbr1', gateway: '192.0.2.1', prefix: 24, ipv6Gateway: '2001:db8::1', ipv6Prefix: 64 },
@@ -123,6 +123,7 @@ test('customer reinstall uses the mapped template and keeps the real VM network,
     const response = await call(base, `/instances/${instance.id}/reinstall`, { method: 'POST', body: {} }, customer);
     assert.equal(response.response.status, 200, JSON.stringify(response.data));
     assert.equal(response.data.data.image, 'Ubuntu-24.04');
+    assert.equal(response.data.data.deletionLocked, true);
     assert.equal(calls[0][0], 'config');
     const [, vmid, options] = calls[1];
     assert.equal(vmid, '401');
@@ -209,7 +210,7 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
 
     const pRes = await fetch(base + `/instances/${inst.id}`, {
       method: 'PATCH', headers: { cookie: cust.cookie, 'x-csrf-token': cust.csrf, 'content-type': 'application/json' },
-      body: JSON.stringify({ remark: '主力节点', autoTrafficPurchase: true }),
+      body: JSON.stringify({ remark: '主力节点', autoTrafficPurchase: true, autoTrafficPackageGB: 10, autoTrafficCycleLimitCents: 500 }),
     });
     assert.equal(pRes.status, 200);
     const patched = (await pRes.json()).data;
@@ -406,6 +407,22 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).data.data.status, 'fulfilled');
     assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, pendingBalance);
     assert.equal(store.read().instances.find(r => r.id === inst.id).product.cpu, 4);
+
+    const gb = 1024 ** 3;
+    await call(base, `/admin/products/${product.data.data.id}`, {
+      method: 'PATCH', body: { upgradeUnitPrices: { traffic: 1, unlimitedTraffic: 1000 } },
+    }, admin);
+    store.write(db => Object.assign(db.instances.find(r => r.id === inst.id), {
+      autoTrafficAddedBytes: 5 * gb, autoTrafficBaseLimitBytes: 1000 * gb, trafficLimitBytes: 1005 * gb,
+      trafficUsedBytes: 1005 * gb, lifecycleAction: 'suspend_traffic', lifecycleActionAt: new Date().toISOString(), suspendReason: 'traffic_limit',
+    }));
+    const unlimited = await call(base, target, { method: 'POST', body: { traffic: 0 } }, customer);
+    assert.equal(unlimited.response.status, 200, JSON.stringify(unlimited.data));
+    assert.equal(unlimited.data.data.instance.trafficLimitBytes, 0);
+    assert.equal(unlimited.data.data.instance.lifecycleAction, '');
+    const finite = await call(base, target, { method: 'POST', body: { traffic: 1000 } }, customer);
+    assert.equal(finite.response.status, 200, JSON.stringify(finite.data));
+    assert.equal(finite.data.data.instance.trafficLimitBytes, 1005 * gb, 'paid quota remains available until the cycle resets');
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

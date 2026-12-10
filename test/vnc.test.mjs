@@ -125,6 +125,39 @@ test('console.html and console.js provide clipboard, shortcuts and display resol
   assert.match(js, /smartSendToRemote/);
   assert.match(js, /setDesktopSize/);
   assert.match(js, /sendCombo/);
+  assert.match(js, /new MutationObserver\(updateResolutionBadge\)/, 'the resolution badge must observe framebuffer canvas dimension changes');
+  assert.match(js, /clipViewport = false/, '1:1 mode must allow scrolling across the full framebuffer');
+  assert.match(html, /id="display-feedback"[^>]*role="status"/, 'display mode feedback must be visible and accessible');
+});
+
+test('VNC waits for the negotiated resize capability without resetting the selection', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const source = await readFile(new URL('../public/console.js', import.meta.url), 'utf8');
+  const display = source.slice(source.indexOf('let resizeNegotiationTimer;'), source.indexOf("window.addEventListener('paste'"));
+  const sizes = [];
+  const pending = new Set();
+  const rfb = { _supportsSetDesktopSize: false, _sock: {}, focus() {} };
+  const selDisplay = { value: '1280x720' };
+  const applyMode = runInNewContext(display + '\napplyDisplayMode', {
+    rfb, selDisplay, connected: true, screen: { classList: { toggle() {} } },
+    RFB: { messages: { setDesktopSize: (_socket, width, height) => sizes.push([width, height]) } },
+    setDisplayNote() {},
+    setTimeout: callback => { pending.add(callback); return callback; },
+    clearTimeout: callback => pending.delete(callback),
+  });
+  applyMode(selDisplay.value);
+  assert.equal(selDisplay.value, '1280x720');
+  assert.deepEqual(sizes, []);
+  rfb._supportsSetDesktopSize = true;
+  const [negotiate] = pending;
+  pending.delete(negotiate);
+  negotiate();
+  assert.deepEqual(sizes, [[1280, 720]]);
+  rfb._supportsSetDesktopSize = false;
+  applyMode('1920x1080');
+  applyMode('scale');
+  assert.equal(pending.size, 0);
 });
 
 test('the VNC console page follows the interface language and offers a toggle', async () => {

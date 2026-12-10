@@ -76,7 +76,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/instances?kind=cloud\|dedicated` | 可选筛选 | 当前用户实例 |
 | GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含本人活动及购买订单链接权限） |
 | GET | `/instances/:id/metrics` | `?timeframe=hour|day|week|month|year` | `{ timeframe, source, live, points }`（PVE RRD 监控曲线与实时资源状态） |
-| PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase? }` | 更新后的实例；`autoRenew` 开启后到期前自动从钱包扣款续费（受全局自动续费开关控制），购流开关仅保存偏好 |
+| PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase?, autoTrafficPackageGB?, autoTrafficCycleLimitCents? }` | 更新后的实例；自动购流需设置购买包大小（GB）和周期消费上限（分），流量达到 80% 后按流量升级单价从钱包一次性扣款并只扩展当前周期配额 |
 | POST | `/instances/:id/renew` | `{ months, requestId }` | `{ order, instance }`。已停用的历史供应商实例须人工处理 |
 | POST | `/instances/:id/power` | `{ action: start\|stop\|reboot }` | `Instance` |
 | POST | `/instances/:id/vnc` | `{}` | `{ token, wsUrl, expiresIn }` |
@@ -179,9 +179,9 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/:id/rescue-iso` | `{ osType: linux|windows, volid }` | `ComputeNode`（立即启用节点上已就绪的 Linux / Windows PE 救援 ISO） |
 | POST | `/admin/compute-nodes/:id/templates/bind` | `{ vmid, alias?, asDefault? }` | `ComputeNode`（将 PVE 已有模板绑定到节点模板映射） |
 | POST | `/admin/compute-nodes/:id/templates/unbind` | `{ vmid?, alias? }` | `ComputeNode`（解除节点的模板映射或默认模板标记） |
-| POST | `/admin/compute-nodes/:id/templates/bind-cloud` | `{ key }` | `{ binding }`（绑定节点级云端逻辑模板；只登记 Release/tag 与清单，不提前下载） |
+| POST | `/admin/compute-nodes/:id/templates/bind-cloud` | `{ key, bindingAlias?, previousKey? }` | `{ binding, job? }`（绑定或改名。自定义名称为 1–80 字符。可传旧的 `previousKey` 校验绑定版本。节点具备可信 SSH 时返回自动下载任务） |
 | POST | `/admin/compute-nodes/:id/templates/unbind-cloud` | `{ alias, key }` | `{ ok }`（解除节点级云端模板绑定；不删除节点已有缓存） |
-| POST | `/admin/compute-nodes/:id/templates/prefetch` | `{ alias, key }` | `{ job }`（可选：在目标节点预下载、校验并导入已绑定的云端模板） |
+| POST | `/admin/compute-nodes/:id/templates/prefetch` | `{ alias, key }` | `{ job }`（使用当前绑定名称手动下载。适用于旧绑定、补配 SSH 或重试） |
 | GET | `/admin/compute-nodes/:id/github-templates?repo=&branch=` | `?repo=&branch=` | `GitHubTemplateCatalog`（读取 GitHub 仓库 `templates.json` 与 Release 模板资产） |
 | POST | `/admin/compute-nodes/:id/templates/import-github` | `{ url, filename?, alias?, vmid?, asDefault?, ostype?, async? }` | `{ job }` 或 `{ result }`（节点通过 SSH 断点下载模板并还原/转换为 PVE 模板且自动绑定） |
 | GET | `/admin/compute-nodes/:id/control` | `?live=1` 可选 | `NodeHostControl`（含 `network.status` 与物理网口 `network.interfaces`：`name`、`link`、`rxMbps`、`txMbps`、`totalMbps`、`totalInMbps`） |
@@ -199,7 +199,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/backups` | 无 | 全部实例备份任务与进度 |
 | POST | `/admin/backups/:id/retry` | `{}` | `{ backup, job }`，仅失败任务可重试 |
 | DELETE | `/admin/backups/:id` | 路径 id | `{ backup, job }`，同步清理本地和云端 |
-| POST | `/admin/compute-nodes/discover` | `ComputeNodeProbeInput` | `NodeDiscovery`（新建节点保存前临时探测网桥、存储与宿主机配置） |
+| POST | `/admin/compute-nodes/discover` | `ComputeNodeProbeInput`（可选 `nodeId`，支持 `pve.proxyViaSsh` 和节点 SSH 配置） | `NodeDiscovery`（使用向导中的配置临时探测网桥、存储与宿主机配置） |
 | POST | `/admin/compute-nodes/:id/discover` | `{ applyCapacity? }` | `NodeDiscovery`，含真实网桥、存储与可选容量同步 |
 | GET | `/admin/network-bindings` | 无 | `{ bindings, nodes }` |
 | PUT | `/admin/network-bindings` | `NetworkBindingInput` | 网卡绑定 |
@@ -215,6 +215,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/admin/nat-rules/:id` | 路径 ID | `{ id }` |
 | GET | `/admin/pve/direct-status` | 无 | `PveDirectStatus`，含节点与 VM 清单 |
 | GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。可划归的行带 `canReassignUser: true`，以 `userId`、`instanceId` 调用用户下的实例转移接口；模板、基础设施与未认领项不支持此操作。 |
+| GET | `/admin/pve/create-options` | `?nodeId=` | 节点可用的 VMID、存储、网桥、ISO 与模板 |
+| POST | `/admin/pve/vms` | `{ nodeId, mode, vmid, name, ... }`。自定义模式提交 `cores, memoryMB, diskGB, storage, bridge?, iso?`，模板模式提交 `templateVmid`。 | `{ job }`（异步创建虚拟机） |
 | GET | `/admin/pve/vms/:nodeId/:vmid` | 无 | `VmDetail`（实时 PVE 状态、硬件配置、网卡与绑定实例详情） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/vnc` | 无 | `{ token, wsUrl, expiresIn }`（直接打开未认领 VM 的 VNC 控制台） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/password` | `{ password, username? }` | `{ vmid, method }`（未认领 VM 重置密码） |
@@ -231,10 +233,10 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/pve/claim-options` | `?nodeId=` | `{ ikuaiConfigured, addresses, dnatRules }`（读取节点爱快在线 IP 与现有 NAT 规则） |
 | GET | `/admin/infra-vms` | 无 | `InfraVm[]`（已认领的基础设施虚拟机列表，如爱快软路由/网关等） |
 | DELETE | `/admin/infra-vms/:id` | 路径 id | `{ id, deleted: true }`（解除基础设施认领与销毁保护） |
-| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, ... }` | `{ instance?, order?, natRule?, infra? }`，认领存量 VM（支持客户/管理员实例或爱快等基础设施） |
+| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, expiryMode?: fixed\|unlimited, months?, ... }` | `{ instance?, order?, natRule?, natJobId?, infra? }`，认领存量 VM（支持客户/管理员实例或爱快等基础设施） |
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
-| PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups? }` | `Instance` |
+| PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups?, extendDays? }` | `Instance` |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |
 | POST | `/admin/instances/:id/firewall/sync` | `{}` | 同步 PVE 防火墙后的 `Instance` |
@@ -277,7 +279,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/users/:id` | 路径 id | 管理员查看用户详情、第三方绑定与近期流水 |
 | GET | `/admin/users/:userId/instances` | 路径 userId | `{ owner, instances }`，当前归属该账户的未删除云虚拟机 |
 | GET | `/admin/users/:userId/instances/:id` | 路径 userId、id | 实例及活动记录 |
-| PATCH | `/admin/users/:userId/instances/:id` | `{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups? }` | 更新后的实例 |
+| PATCH | `/admin/users/:userId/instances/:id` | `{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups?, extendDays? }` | 更新后的实例 |
 | POST | `/admin/users/:userId/instances/:id/transfer` | `{ recipientId }` | 已完成的 `Transfer`，记录操作管理员 `actorId` |
 | POST | `/admin/users/:id/adjust-balance` | `{ mode: add\|subtract\|set, amount, note? }` | `{ user, transaction }`，支持增加/减少/覆盖调整额度 |
 | POST | `/admin/users` | `{ name, email?, username?, password, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`（管理员创建账户） |
@@ -365,7 +367,7 @@ type RechargeOrder = {
 | `addonPrices` | 数据盘以每 100GB 计价，额外 IPv4 和 IPv6 按地址计价。单价单位为整数分 |
 | `ddosProtectionLevel` | 可选防护等级，支持 `10`、`20`、`50` 或 `100` Gbps。仅用于展示 |
 
-`ResourceRule` 的 `min`、`max`、`step` 为整数，单位与上表一致，最小、最大与购买的默认规格不得超出上表范围。`step` 至少为 1。可选的 `choices` 是 1–8 个整数构成的数组，需包含 `min` 和 `max`。有 `choices` 时，默认值和购买值必须属于该数组。省略时，`max`、默认值和购买值必须符合 `min + n × step`。`unitPrice` 为每单位每月的整数分（0–100000000）。`stock` 是当前可用资源量，整数 0 至 `Number.MAX_SAFE_INTEGER`，`null` 表示不限。自选规格月价为基础月价加各资源用量乘其单价。`PATCH` 提交 `resources` 时必须提交完整规则。待处理订单依赖的资源库存限制不可取消。传 `expectedRevision` 可避免覆盖已变化的库存，旧商品版本号按 0 处理。
+`ResourceRule` 的 `min`、`max`、`step` 为整数，单位与上表一致，最小、最大与购买的默认规格不得超出上表范围。`step` 至少为 1。可选的 `choices` 是 1–8 个整数构成的数组，需包含 `min` 和 `max`。有 `choices` 时，默认值和购买值必须属于该数组。省略时，`max`、默认值和购买值必须符合 `min + n × step`。`traffic` 规则可选 `allowUnlimited: true`，让用户在配额范围之外选择不限流量（下单 `config.traffic` 为 0）；配额最小值为 0 时也自动提供此选项。无限选项按基础月价计，不计入按 GB 单价或有限流量资源库存。`unitPrice` 为每单位每月的整数分（0–100000000）。`stock` 是当前可用资源量，整数 0 至 `Number.MAX_SAFE_INTEGER`，`null` 表示不限。自选规格月价为基础月价加各资源用量乘其单价。`PATCH` 提交 `resources` 时必须提交完整规则。待处理订单依赖的资源库存限制不可取消。传 `expectedRevision` 可避免覆盖已变化的库存，旧商品版本号按 0 处理。
 
 ## 数据模型
 
@@ -444,6 +446,7 @@ type Dashboard = { user: User, instances: Instance[], tickets: Ticket[], notices
 - `options` 用于云服务器附加配置：`dataDisk` 为 0–4096GB 且按 100GB 递增；`ipv4` 为 1–6；`ipv6` 为 0、1、2、3、4、5、8 或 16；`securityGroup` 为布尔值；`discountCode` 仅接受 `SAVE10` 或 `SAVE20`。服务端重新校验并写入订单和实例快照。
 - `amount` 为 1–100000000 整数分。`destination` 为 1–120 字符。充值备注 `note` 为 1–200 字符。`requestId` 为 12–100 字符，可用 UUID。
 - 云商品的 `checkout.passwordImages` 和 `checkout.dataDiskImages` 列出支持相应选项的镜像。`initialPassword` 仅在下单时提交，配置了密钥的本地 PVE 模板商品可用，要求 12–64 位不含空格的可见 ASCII 字符。订单接口不返回凭据。附加数据盘按每台计价和预留容量，随 PVE 模板开通创建；存在附加盘的实例会阻止可能删除数据盘的重装。
+- `checkout.imageOsNames` 在使用自定义云端模板名称时提供「显示名称 → 原始系统名称」映射，供下单页判断系统类别。
 - 工单类型 `TicketCategory` 为 `售前咨询`、`技术支持`、`订单财务` 或 `服务投诉`。标题为 1–120 字符，正文或回复为 1–10000 字符。关联实例 ID 必须属于当前账户。
 - 安全组名称和 SSH 密钥名称为 1–120 字符，安全组描述最多 300 字符。`rules` 一次替换整组规则，最多 50 条。`port` 最多 24 字符，可传空字符串。`source` 为 1–80 字符。本地记录安全组规则，未连接防火墙。
 - `publicKey` 为 16–12000 字符的单行 OpenSSH 公钥，支持 Ed25519、RSA 和 ECDSA NIST P-256、P-384、P-521。返回 `SHA256:` 指纹，同账户重复指纹返回 `409`。
@@ -513,7 +516,9 @@ SSH 凭据只通过 SSH stdin 注入节点，不写入命令行参数、日志�
 
 ## 已有 VM 认领与手工登记
 
-- `POST /admin/pve/claim` 将指定节点的存量 VM 认领给账户，生成独立的人工订单及实例。此操作不冲抵已有购买订单。管理员需核对 VMID、登录信息、网络和实际规格，模板不能认领为普通实例。
+- `POST /admin/pve/claim` 将指定节点的存量 VM 认领给账户。关联商品时生成独立的人工订单。业务实例的 `expiryMode` 可选 `fixed`（`months` 为 1～36，每月 30 天）或 `unlimited`（`expiresAt` 为空字符串）。省略时，有商品默认固定期限，无商品默认无限期。无限期实例跳过到期停机、回收与续费。管理员需核对 VMID、登录信息、网络和实际规格，模板不能认领为普通实例。
+- 认领时请求新建 NAT 映射会返回 `natJobId`。映射任务失败时仍返回已认领的实例，后台可按任务编号查看重试状态。
+- 管理员可用实例编辑接口的 `extendDays` 字段给有限期虚拟机免费延期。值为 1～36500 的整数，从当前到期时间与操作时间中较晚的一项起算。已到期且处于宽限期的实例可恢复服务状态，已停机的实例需手动开机。正在退款或回收的实例不可延期。
 - `POST /admin/orders/:id/decision` 的 `fulfill` 仅登记管理员已在外部交付的服务，不创建或绑定节点虚拟机。不适用于有上游、预留资源、自定义初始密码或附加数据盘的订单。
 
 ## PowerShell 7 调用示例

@@ -9,11 +9,19 @@ test('node-side protocol cleanup requires confirmation and leaves a retryable ma
   const checks = String.raw`
 from ftplib import error_perm
 from types import SimpleNamespace
+import io
+import urllib.error
 class FakeFtp:
     def __init__(self, names): self.names = names
     def delete(self, path): raise error_perm('550 action not performed')
     def mlsd(self, directory): return [(name, {}) for name in self.names]
     def quit(self): pass
+class FakeResponse:
+    status = 204
+    headers = {}
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def read(self): return b''
 
 def expect_failure(run, error_type, code=None):
     try:
@@ -56,6 +64,36 @@ seen.clear()
 assert remove_dav()['removed']
 assert [name for method,name in seen if method == 'DELETE'] == ['test.vma.part-000000','test.vma.part-000001','test.vma.part-000002','test.vma.manifest.json']
 expect_failure(lambda: webdav_put('https://backup.invalid/test.vma.part-000000', b'raw', {}, {}), TransferError, 'WEBDAV_UPLOAD_UNCONFIRMED')
+
+http_request = original_http_request
+original_urlopen = urllib.request.urlopen
+original_sleep = time.sleep
+attempts = []
+def locked_once(request, **kwargs):
+    attempts.append(request.get_method())
+    if len(attempts) == 1:
+        raise urllib.error.HTTPError(request.full_url, 423, 'Locked', {'Retry-After': '0'}, io.BytesIO(b'Locked'))
+    return FakeResponse()
+urllib.request.urlopen = locked_once
+time.sleep = lambda _delay: None
+assert http_request('PUT', 'https://backup.invalid/archive/part', data=b'part')[0] == 204
+assert attempts == ['PUT', 'PUT'], attempts
+attempts.clear()
+def locked_post(request, **kwargs):
+    attempts.append(request.get_method())
+    raise urllib.error.HTTPError(request.full_url, 423, 'Locked', {}, io.BytesIO(b'Locked'))
+urllib.request.urlopen = locked_post
+expect_failure(lambda: http_request('POST', 'https://backup.invalid/archive?uploads'), TransferError, 'HTTP_ERROR')
+assert attempts == ['POST']
+attempts.clear()
+try:
+    http_request('PUT', 'https://backup.invalid/archive/part')
+except TransferError as error:
+    assert 'PUT /archive/part' in str(error), error
+else:
+    raise AssertionError('persistent resource lock was accepted')
+urllib.request.urlopen = original_urlopen
+time.sleep = original_sleep
 
 ftp_connect = lambda *_: FakeFtp(['test.vma'])
 expect_failure(lambda: remove_generic('ftp', 'test.vma', {}, {}), error_perm)

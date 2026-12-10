@@ -38,9 +38,9 @@ async function provision(server, store, app, directPve) {
   return { base, admin, customer, instance: (await call(base, '/instances', {}, customer)).data.data[0] };
 }
 
-test('the serial proxy reuses the PVE websocket endpoint and carries raw bytes both ways', async () => {
+test('the serial proxy authenticates with the PVE ticket and translates data and size frames', { timeout: 5000 }, async () => {
   const fakeClient = Object.assign(Object.create(PveClient.prototype), {
-    createTermProxy: async () => ({ port: '5901', ticket: 'PVEVNC:term', type: 'term' }),
+    createTermProxy: async () => ({ port: '5901', user: 'user@pam!token', ticket: 'PVEVNC:term' }),
     websocketInfo: PveClient.prototype.websocketInfo,
   });
   Object.defineProperty(fakeClient, 'endpoint', { value: 'https://192.0.2.1:8006', configurable: true });
@@ -53,17 +53,28 @@ test('the serial proxy reuses the PVE websocket endpoint and carries raw bytes b
   const info = driver.websocketInfo(proxy);
   assert.match(info.url, /^wss:\/\/192\.0\.2\.1:8006\/api2\/json\/nodes\/pve\/qemu\/101\/vncwebsocket\?port=5901&vncticket=/);
   assert.ok(!info.url.includes('PVEVNC:term'), 'the ticket is percent-encoded');
+  assert.equal(info.options.headers.Authorization, 'PVEAPIToken=user@pam!token=secret');
+  Object.defineProperty(fakeClient, 'apiToken', { value: '', configurable: true });
+  Object.defineProperty(fakeClient, 'ticket', { value: 'login-ticket' });
+  assert.equal(driver.websocketInfo(proxy).options.headers.Cookie, 'PVEAuthCookie=login-ticket');
 
-  // 模拟 PVE 的串口 WebSocket：收到什么字节就回显什么字节。
   const upstreamServer = new WebSocketServer({ port: 0, host: '127.0.0.1' });
   await once(upstreamServer, 'listening');
   const received = [];
-  upstreamServer.on('connection', (socket) => {
-    socket.on('message', (data) => received.push(Buffer.from(data).toString('utf8')));
-    socket.send(Buffer.from('串口登录提示 login:', 'utf8'), { binary: true });
+  let upstreamReady;
+  const framed = new Promise(resolve => { upstreamReady = resolve; });
+  upstreamServer.on('connection', socket => {
+    socket.on('message', data => {
+      received.push(data.toString());
+      if (received.length === 1 && received[0] === 'user@pam!token:PVEVNC:term\n') {
+        socket.send(Buffer.from('O'));
+        socket.send(Buffer.from('K串口登录提示 login:'));
+      }
+      if (received.length === 3) upstreamReady();
+    });
   });
   const broker = new VncSessionBroker();
-  const token = broker.issue({ userId: 7, instanceId: 1, driver: { websocketInfo: () => ({ url: `ws://127.0.0.1:${upstreamServer.address().port}`, options: {} }) }, proxy: {} });
+  const token = broker.issue({ userId: 7, instanceId: 1, driver: { websocketInfo: () => ({ url: `ws://127.0.0.1:${upstreamServer.address().port}`, options: {} }) }, proxy, serial: true });
   const http = createServer();
   const tunnel = attachVncWebSocket(http, { broker, sessionStore: { get: async () => ({ userId: 7 }) } });
   http.listen(0, '127.0.0.1'); await once(http, 'listening');
@@ -71,13 +82,17 @@ test('the serial proxy reuses the PVE websocket endpoint and carries raw bytes b
   try {
     client = new WebSocket(`ws://127.0.0.1:${http.address().port}/api/pve/ws?token=${token}`);
     client.binaryType = 'arraybuffer';
-    const texts = [];
-    client.on('message', (data) => texts.push(Buffer.from(data).toString('utf8')));
-    await once(client, 'open');
-    client.send(new TextEncoder().encode('root\r\n'));
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.equal(texts.join(''), '串口登录提示 login:');
-    assert.deepEqual(received, ['root\r\n']);
+    const messages = [];
+    client.on('message', (data, isBinary) => {
+      messages.push([Buffer.from(data).toString('utf8'), isBinary]);
+      if (!isBinary && data.toString() === 'ready') {
+        client.send('100:32');
+        client.send(new TextEncoder().encode('中文\r\n'));
+      }
+    });
+    await framed;
+    assert.deepEqual(messages, [['ready', false], ['串口登录提示 login:', true]]);
+    assert.deepEqual(received, ['user@pam!token:PVEVNC:term\n', '1:100:32:', '0:8:中文\r\n']);
     assert.equal(broker.consume(token, 7), null, 'the token is single use');
     client.close();
   } finally {
@@ -115,6 +130,7 @@ test('customers get a one-time serial terminal ticket for their own instance', a
     assert.match(result.data.data.wsUrl, /^\/api\/pve\/ws\?token=/);
     assert.equal(result.data.data.expiresIn, 60);
     assert.equal(result.data.data.password, undefined, 'a serial ticket is not a password');
+    assert.equal(broker.get(result.data.data.token).serial, true);
     const proxy = broker.get(result.data.data.token).proxy;
     assert.deepEqual({ port: proxy.port, ticket: proxy.ticket }, { port: 5901, ticket: 'serial-ticket' });
 
@@ -161,6 +177,8 @@ test('the terminal page and its components are served from the project itself', 
   const js = await readFile(new URL('../public/terminal.js', import.meta.url), 'utf8');
   assert.match(js, /\/serial'/);
   assert.match(js, /binaryType = 'arraybuffer'/);
+  assert.match(js, /setStatus\('已连接'\)/);
+  assert.doesNotMatch(js, /term\.writeln\(t\('正在连接串口终端…'\)\)/, 'the live connection state belongs in the header, not a permanent terminal line');
   assert.doesNotMatch(js, /https?:\/\//, 'the page must not load anything from another origin');
   assert.match(js, /setLanguage\(language\(\) === 'en' \? 'zh' : 'en'\)/, 'the language button toggles the interface language');
   const appJs = appSource;

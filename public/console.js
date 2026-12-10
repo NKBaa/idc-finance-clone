@@ -11,6 +11,7 @@ const btnKeys = document.querySelector('#btn-keys');
 const btnCad = document.querySelector('#btn-cad');
 const btnFullscreen = document.querySelector('#btn-fullscreen');
 const selDisplay = document.querySelector('#sel-display');
+const displayFeedback = document.querySelector('#display-feedback');
 const drawerClipboard = document.querySelector('#drawer-clipboard');
 const drawerKeys = document.querySelector('#drawer-keys');
 const clipText = document.querySelector('#clip-text');
@@ -73,6 +74,13 @@ const COMBOS = {
 // 状态和剪贴板提示在连接过程中动态写入；记住中文原文，切换语言后按新语言重新显示。
 // 传入的 text 是中文原文（或带 {name} 占位符的整句），params 用于替换占位符。
 let statusSource = '', clipSource = '', clipParams, clipTimer, titleSource = '实例控制台', titleParams;
+let displaySource = '', displayParams;
+function setDisplayNote(text, params) {
+  displaySource = text;
+  displayParams = params;
+  displayFeedback.textContent = t(text, params);
+  displayFeedback.hidden = !text;
+}
 function setStatus(text, tone = '') {
   statusSource = text;
   status.textContent = t(text);
@@ -91,6 +99,7 @@ document.querySelector('#btn-language')?.addEventListener('click', () => void se
 window.addEventListener('idc-language-change', () => {
   if (statusSource) status.textContent = t(statusSource);
   if (clipSource) clipFeedback.textContent = t(clipSource, clipParams);
+  if (displaySource) displayFeedback.textContent = t(displaySource, displayParams);
   document.title = t(titleSource, titleParams);
 });
 
@@ -223,8 +232,12 @@ function updateResolutionBadge() {
   }
 }
 
+let resizeNegotiationTimer;
 function applyDisplayMode(mode) {
+  clearTimeout(resizeNegotiationTimer);
   if (!rfb) return;
+  setDisplayNote('');
+  const size = /^(\d+)x(\d+)$/.exec(mode);
   screen.classList.toggle('is-1to1', mode === '1:1');
   if (mode === 'scale') {
     rfb.resizeSession = false;
@@ -234,22 +247,36 @@ function applyDisplayMode(mode) {
     rfb.clipViewport = false;
     rfb.scaleViewport = true;
     rfb.resizeSession = true;
-    rfb._requestRemoteResize?.();
   } else if (mode === '1:1') {
     rfb.resizeSession = false;
     rfb.scaleViewport = false;
-    rfb.clipViewport = true;
-  } else if (/^(\d+)x(\d+)$/.test(mode)) {
-    const m = mode.match(/^(\d+)x(\d+)$/);
-    const w = Number(m[1]);
-    const h = Number(m[2]);
+    rfb.clipViewport = false;
+  } else if (size) {
     rfb.resizeSession = false;
     rfb.clipViewport = false;
     rfb.scaleViewport = true;
-    if (rfb._supportsSetDesktopSize && rfb._sock) {
-      RFB.messages.setDesktopSize(rfb._sock, w, h, rfb._screenID || 0, rfb._screenFlags || 0);
-      setClipNote('已请求切换分辨率至 {size}', { size: w + '×' + h });
-    }
+  }
+  if (connected && (size || mode === 'remote')) {
+    const client = rfb;
+    const started = Date.now();
+    let notified = false;
+    const negotiate = () => {
+      if (rfb !== client || !connected) return;
+      if (client._supportsSetDesktopSize) {
+        if (size && client._sock) {
+          const [, w, h] = size;
+          RFB.messages.setDesktopSize(client._sock, Number(w), Number(h), client._screenID || 0, client._screenFlags || 0);
+          setDisplayNote('已请求切换分辨率至 {size}', { size: w + '×' + h });
+        } else setDisplayNote('');
+        return;
+      }
+      if (!notified && Date.now() - started >= 3000) {
+        notified = true;
+        setDisplayNote('远端尚未确认支持分辨率切换，当前按比例缩放');
+      }
+      resizeNegotiationTimer = setTimeout(negotiate, notified ? 1000 : 100);
+    };
+    negotiate();
   }
   if (connected) rfb.focus();
 }
@@ -408,10 +435,12 @@ async function connect() {
     });
     client.addEventListener('disconnect', () => {
       clearTimeout(timeout);
+      clearTimeout(resizeNegotiationTimer);
       connected = false;
       releaseAllMods();
       rfb = null;
       resBadge.hidden = true;
+      setDisplayNote('');
       scheduleReconnect();
     });
   } catch (error) {
@@ -426,6 +455,10 @@ async function connect() {
 
 btnReconnect.addEventListener('click', () => void connect());
 window.addEventListener('online', () => { if (endpoint && !btnReconnect.hidden) void connect(); });
-if (typeof ResizeObserver === 'function') new ResizeObserver(updateResolutionBadge).observe(screen);
+// noVNC updates the canvas dimensions when the guest changes its display mode.
+// The outer screen can stay the same size throughout that change.
+new MutationObserver(updateResolutionBadge).observe(screen, {
+  childList: true, subtree: true, attributes: true, attributeFilter: ['width', 'height'],
+});
 if (endpoint || initialTicket) void connect();
 else setStatus('缺少控制台连接信息', 'err');

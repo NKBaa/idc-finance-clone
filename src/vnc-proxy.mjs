@@ -8,9 +8,9 @@ export class VncSessionBroker {
     this.active = new Set();
   }
 
-  issue({ userId, instanceId, driver, proxy }) {
+  issue({ userId, instanceId, driver, proxy, serial = false }) {
     const token = crypto.randomBytes(32).toString('hex');
-    this.sessions.set(token, { userId, instanceId, driver, proxy, expiresAt: Date.now() + this.ttlMs });
+    this.sessions.set(token, { userId, instanceId, driver, proxy, serial, expiresAt: Date.now() + this.ttlMs });
     this.cleanup();
     return token;
   }
@@ -63,6 +63,67 @@ function sessionToken(req) {
   return /(?:^|;\s*)idc_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1] || '';
 }
 
+function bridgeSerial(client, upstream, { user, ticket }, connection) {
+  let ready = false;
+  let ackBytes = 0;
+  let keepalive;
+  const timeout = setTimeout(() => fail(), 24000);
+  function cleanup() {
+    clearTimeout(timeout);
+    clearInterval(keepalive);
+    connection.abort();
+  }
+  function fail() {
+    cleanup();
+    if (client.readyState === WebSocket.OPEN) client.close(1011, 'PVE serial terminal unavailable');
+    upstream.terminate();
+  }
+  upstream.on('open', () => {
+    if (typeof user !== 'string' || !user || /[:\r\n]/.test(user)
+      || typeof ticket !== 'string' || !ticket || /[\r\n]/.test(ticket)) return fail();
+    upstream.send(Buffer.from(user + ':' + ticket + '\n'));
+  });
+  upstream.on('message', data => {
+    if (client.readyState !== WebSocket.OPEN) return;
+    let output = data;
+    if (!ready) {
+      let offset = 0;
+      while (offset < data.length && ackBytes < 2) {
+        if (data[offset++] !== [79, 75][ackBytes++]) return fail();
+      }
+      if (ackBytes < 2) return;
+      ready = true;
+      clearTimeout(timeout);
+      client.send('ready');
+      keepalive = setInterval(() => {
+        if (upstream.readyState === WebSocket.OPEN) upstream.send(Buffer.from('2'));
+      }, 30000);
+      output = data.subarray(offset);
+    }
+    if (output.length) client.send(output, { binary: true });
+  });
+  client.on('message', (data, isBinary) => {
+    if (!ready || upstream.readyState !== WebSocket.OPEN) return;
+    if (isBinary) {
+      // Keep each input frame within termproxy's input buffer, including pasted text.
+      for (let offset = 0; offset < data.length; offset += 4096) {
+        const part = data.subarray(offset, offset + 4096);
+        upstream.send(Buffer.concat([Buffer.from('0:' + part.length + ':'), part]));
+      }
+    } else {
+      const size = /^(\d{1,4}):(\d{1,4})$/.exec(data.toString());
+      if (size && Number(size[1]) > 0 && Number(size[2]) > 0) upstream.send(Buffer.from('1:' + size[1] + ':' + size[2] + ':'));
+    }
+  });
+  upstream.once('close', code => {
+    cleanup();
+    if (client.readyState === WebSocket.OPEN) client.close(ready && code === 1000 ? 1000 : 1011);
+  });
+  upstream.on('error', fail);
+  client.on('error', fail);
+  client.once('close', () => { cleanup(); upstream.terminate(); });
+}
+
 export function attachVncWebSocket(server, { broker, sessionStore }) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
   server.on('upgrade', async (req, socket, head) => {
@@ -81,12 +142,21 @@ export function attachVncWebSocket(server, { broker, sessionStore }) {
     const item = session && broker.consume(token, session.userId);
     if (!item) { rejectUpgrade(socket, 401, 'Console session expired'); return; }
     wss.handleUpgrade(req, socket, head, (client) => {
+      const connection = new AbortController();
       let upstream;
       try {
-        const info = item.driver.websocketInfo(item.proxy);
-        upstream = new WebSocket(info.url, { ...info.options, handshakeTimeout: 20000 });
+        const info = item.driver.websocketInfo(item.proxy, { signal: connection.signal });
+        upstream = item.serial
+          ? new WebSocket(info.url, 'binary', { ...info.options, handshakeTimeout: 20000 })
+          : new WebSocket(info.url, { ...info.options, handshakeTimeout: 20000 });
       } catch {
+        connection.abort();
         client.close(1011, 'PVE console unavailable');
+        return;
+      }
+      broker.track(item, client, upstream);
+      if (item.serial) {
+        bridgeSerial(client, upstream, item.proxy, connection);
         return;
       }
       const queued = [];
@@ -101,8 +171,14 @@ export function attachVncWebSocket(server, { broker, sessionStore }) {
         for (const [data, isBinary] of queued.splice(0)) upstream.send(data, { binary: isBinary });
       });
       upstream.on('message', (data, isBinary) => { if (client.readyState === WebSocket.OPEN) client.send(data, { binary: isBinary }); });
-      upstream.on('close', (code) => { if (client.readyState === WebSocket.OPEN) client.close(code === 1000 ? 1000 : 1011); });
-      upstream.on('error', () => { if (client.readyState === WebSocket.OPEN) client.close(1011, 'PVE console unavailable'); });
+      upstream.on('close', (code) => {
+        connection.abort();
+        if (client.readyState === WebSocket.OPEN) client.close(code === 1000 ? 1000 : 1011);
+      });
+      upstream.on('error', () => {
+        connection.abort();
+        if (client.readyState === WebSocket.OPEN) client.close(1011, 'PVE console unavailable');
+      });
       client.on('message', (data, isBinary) => {
         if (ready && upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary: isBinary });
         else if (upstream.readyState === WebSocket.CONNECTING) {
@@ -111,9 +187,14 @@ export function attachVncWebSocket(server, { broker, sessionStore }) {
           else queued.push([data, isBinary]);
         }
       });
-      client.on('close', () => closeBoth(1000, 'client closed'));
-      client.on('error', () => closeBoth(1011, 'client error'));
-      broker.track(item, client, upstream);
+      client.on('close', () => {
+        closeBoth(1000, 'client closed');
+        if (!ready) connection.abort();
+      });
+      client.on('error', () => {
+        closeBoth(1011, 'client error');
+        connection.abort();
+      });
     });
   });
   return wss;

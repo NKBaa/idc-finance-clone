@@ -73,6 +73,12 @@ export function snapshotTable(snapshots, { managed = false } = {}) {
     emptyMarkup: '<span class="muted">暂无快照</span>',
   };
 }
+export function instanceTraffic(item) {
+  return {
+    totalGB: Math.max(0, Number(item.trafficLimitBytes ?? Number(item.product?.traffic || 0) * 1024 ** 3) / 1024 ** 3),
+    usedGB: Math.max(0, Number(item.trafficUsedBytes ?? Number(item.trafficUsedGB || 0) * 1024 ** 3) / 1024 ** 3),
+  };
+}
 export function listTrafficHtml(usedGB, totalGB) {
   const used = Math.max(0, Number(usedGB || 0));
   const total = Math.max(0, Number(totalGB || 0));
@@ -422,10 +428,12 @@ export function modal(title, fields, submitTitle, onSubmit, options = {}) {
   footer.insertBefore(clearBtn, footer.firstChild);
 
   const saved = loadModalDraft(draftKey);
+  const excluded = new Set(options.draftExclude);
+  const canDraft = el => el.name && !excluded.has(el.name) && !MODAL_SECRET_NAMES.has(el.name) && el.type !== 'password';
   if (saved && saved.values) {
     let restoredAny = false;
     for (const el of form.elements) {
-      if (!el.name || MODAL_SECRET_NAMES.has(el.name) || el.type === 'password' || !Object.hasOwn(saved.values, el.name)) continue;
+      if (!canDraft(el) || !Object.hasOwn(saved.values, el.name)) continue;
       if (el.type === 'checkbox') el.checked = Boolean(saved.values[el.name]);
       else el.value = String(saved.values[el.name] ?? '');
       restoredAny = true;
@@ -443,7 +451,7 @@ export function modal(title, fields, submitTitle, onSubmit, options = {}) {
   const persist = () => {
     const values = {};
     for (const el of form.elements) {
-      if (!el.name || MODAL_SECRET_NAMES.has(el.name) || el.type === 'password') continue;
+      if (!canDraft(el)) continue;
       values[el.name] = el.type === 'checkbox' ? el.checked : el.value;
     }
     saveModalDraft(draftKey, { values, updatedAt: Date.now() });

@@ -1,5 +1,5 @@
-import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instancesLink, list, localAction, loginStep, modal, orderBadge, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, shell, snapshotSection, snapshotTable, status, theme, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
-import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
+import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, shell, snapshotSection, snapshotTable, status, theme, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
 import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
 import { withdrawModal } from './app-home.js';
 import { render } from './app-router.js';
@@ -151,7 +151,8 @@ export async function logbookPage() {
 export const ipChangeStates = { pending:'待处理', approved:'已更换', rejected:'已拒绝', cancelled:'已取消' };
 export const ipChangeBadge = row => statusBadge(row.status, ipChangeStates[row.status] ?? row.status);
 export async function ipChangesPage() {
-  const [changes, instances] = await Promise.all([api('/ip-changes'), api('/instances?kind=cloud')]);
+  const [changes, allInstances] = await Promise.all([api('/ip-changes'), api('/instances?kind=cloud')]);
+  const instances = allInstances.filter(item => !(item.productId === 0 && item.deliveryMode === 'pve'));
   const rows = changes.map(row => record(row, [date(row.createdAt), e(row.requestNumber || `IP${String(row.id).padStart(6,'0')}`), e(row.instanceName || `#${row.instanceId}`), row.orderAccessible ? aId(`/orders/order?id=${row.orderId}`, row.orderId) : '—', ipChangeBadge(row), e(row.refundProgress || '—'), formatMoney(row.amount || 0)], { status: row.status, search: `${row.requestNumber} ${row.instanceName} ${row.orderId} ${row.status}` }));
   return list({
     title: '我的更换记录', tableClass: 'ip-changes-table', pageSize: 15,
@@ -179,7 +180,7 @@ export async function transferPage() {
   const active = new URLSearchParams(location.search).get('tab') || 'available';
   const available = active === 'available';
   const incoming = row => row.recipientId === session.user.id && row.status === 'pending';
-  const rows = available ? instances.map(row => record(row, [`#${row.id}`,e(row.name),e(row.ip || '待分配'),formatMoney(row.monthlyPrice),date(row.expiresAt),'—',btn('转移','text-btn',`data-start-transfer="${row.id}" data-transfer-name="${e(row.name)}"`)])) : data.transfers.filter(row=>active !== 'incoming' || incoming(row)).map(row=>record(row,[`#${row.instanceId}`,e(row.name),statusBadge(row.status),date(row.createdAt),incoming(row) ? btn('接收','text-btn',`data-transfer-id="${row.id}" data-decision="accept"`) + btn('拒绝','text-btn',`data-transfer-id="${row.id}" data-decision="reject"`) : row.status === 'pending' ? btn('取消','text-btn',`data-transfer-id="${row.id}" data-decision="cancel"`) : '—']));
+  const rows = available ? instances.map(row => record(row, [`#${row.id}`,e(row.name),e(row.ip || '待分配'),formatMoney(row.monthlyPrice),expiryDate(row.expiresAt),'—',btn('转移','text-btn',`data-start-transfer="${row.id}" data-transfer-name="${e(row.name)}"`)])) : data.transfers.filter(row=>active !== 'incoming' || incoming(row)).map(row=>record(row,[`#${row.instanceId}`,e(row.name),statusBadge(row.status),date(row.createdAt),incoming(row) ? btn('接收','text-btn',`data-transfer-id="${row.id}" data-decision="accept"`) + btn('拒绝','text-btn',`data-transfer-id="${row.id}" data-decision="reject"`) : row.status === 'pending' ? btn('取消','text-btn',`data-transfer-id="${row.id}" data-decision="cancel"`) : '—']));
   const codeBanner = `<div class="transfer-code-bar"><div class="transfer-code-left">${icon('info')}<span class="muted">您的转移码</span><code class="transfer-code-pill">${e(data.code)}</code></div><div class="transfer-code-actions">${btn('复制转移码', 'secondary', 'data-copy-code', 'copy')}</div></div>`;
   return view('实例转移', `${pageHead('实例转移')}${tabs([['available','可转移实例','/transfer'],['incoming','待接收实例','/transfer?tab=incoming'],['history','转移记录','/transfer?tab=history']], active)}${codeBanner}<div id="transfer-list"></div>`, () => {
     attachTable(document.querySelector('#transfer-list'), { columns: available ? ['ID','实例名称','IP地址','续费价格','到期时间','转移手续费','操作'] : ['ID','实例名称','状态','提交时间','操作'], rows, emptyMarkup:empty(available?'暂无可转移实例':'暂无转移记录') });
@@ -699,25 +700,39 @@ export async function productPage(kind) {
     return { productId: chosen?.id, months, quantity, image, ...(dynamic() ? { config: { ...config } } : {}), options: { ...restOpts, ...(options.securityGroup && securityGroupId ? { securityGroupId: Number(securityGroupId) } : {}) } };
   };
   const quoteSignature = () => JSON.stringify(quoteInput());
+  const checkoutOsName = image => {
+    const names = chosen?.checkout?.imageOsNames;
+    return names && Object.hasOwn(names, image) ? names[image] : image;
+  };
+  const checkoutImageGroup = image => imageGroup(checkoutOsName(image));
   const setProduct = product => {
     chosen = product;
     image = chosen?.images[0] || '';
-    group = imageGroup(image);
+    group = checkoutImageGroup(image);
     config = Object.fromEntries(resourceFields.map(([key]) => [key, chosen?.[key]]));
     options = { dataDisk: 0, ipv4: 1, ipv6: 0, securityGroup: false, securityGroupId: sgList[0]?.id ?? null, discountCode: options.discountCode };
     dataDiskOpen = false;
     accessPassword = '';
     passwordVisible = false;
   };
-  const resourceText = key => chosen && Number.isSafeInteger(config[key]) ? `${config[key]}${resourceFields.find(([id]) => id === key)[2]}` : '—';
+  const resourceText = key => {
+    if (!chosen || !Number.isSafeInteger(config[key])) return '—';
+    return key === 'traffic' && config.traffic === 0 ? '不限流量' : `${config[key]}${resourceFields.find(([id]) => id === key)[2]}`;
+  };
   const specText = () => chosen && Number.isSafeInteger(config.cpu) && Number.isSafeInteger(config.memory) ? `${config.cpu}vCPU | ${config.memory}GB` : '—';
   const priceFor = product => product.monthlyPrice + (product.billingMode === 'dynamic'
-    ? resourceFields.reduce((sum, [key]) => sum + product[key] * product.resources[key].unitPrice, 0) : 0);
+    ? Object.values(product.resources).reduce((sum, rule) => sum + (rule.allowUnlimited ? 0 : rule.min) * rule.unitPrice, 0) : 0);
+  const productTrafficText = product => {
+    const rule = product.resources?.traffic;
+    if (rule && (rule.min < rule.max || (rule.allowUnlimited && rule.max > 0))) return '流量可选';
+    return product.traffic ? `含 ${product.traffic}GB 流量` : '不限流量';
+  };
   const estimate = () => {
     if (!chosen || !Number.isInteger(quantity) || quantity < 1 || quantity > 20) return '—';
     let price = chosen.monthlyPrice;
     if (chosen.billingMode === 'dynamic') for (const [key] of resourceFields) {
       const rule = chosen.resources[key], amount = config[key];
+      if (key === 'traffic' && amount === 0 && rule.allowUnlimited) continue;
       if (!Number.isSafeInteger(amount) || amount < rule.min || amount > rule.max) return '—';
       if (rule.choices ? !rule.choices.includes(amount) : (amount - rule.min) % rule.step) return '—';
       price += amount * rule.unitPrice;
@@ -727,16 +742,27 @@ export async function productPage(kind) {
     return formatMoney(price * months * quantity);
   };
   const resourceForm = fields => fields.map(([key,label,unit]) => {
-    const { min, max, step, unitPrice, choices } = chosen.resources[key];
+    const { min, max, step, unitPrice, choices, allowUnlimited } = chosen.resources[key];
     const count = (max - min) / step + 1;
     const values = choices || (key !== 'disk' && count <= 8 ? Array.from({length:count}, (_, i) => min + step * i) : null);
     const price = unitPrice ? `<small class="muted cvm-resource-price">${formatMoney(unitPrice)} / ${unit} / 月</small>` : '';
     if (values) {
-      const options = values.map(value => {
+      const trafficValues = key === 'traffic' && allowUnlimited && min > 0 ? [0, ...values] : values;
+      const options = trafficValues.map(value => {
         const selected = config[key] === value;
         return btn(key === 'traffic' && value === 0 ? '无限' : `${value}${unit}`, `option ${selected ? 'selected' : ''}`, `data-resource="${key}" data-resource-value="${value}" aria-pressed="${selected}"`);
       }).join('');
       return fieldGroup(label, `<div class="option-row">${options}</div>${input(`config-${key}`,{type:'hidden',value:config[key]})}${price}`);
+    }
+    if (key === 'traffic' && (min === 0 || allowUnlimited)) {
+      const unlimited = config.traffic === 0;
+      const minimum = min || step;
+      return fieldGroup('流量配额', `<div class="cvm-traffic-inputs">
+        ${field('配额类型', select('config-traffic-mode', [['limited', '限额'], ['unlimited', '无限']], unlimited ? 'unlimited' : 'limited'))}
+        <fieldset class="config-field" data-traffic-limit ${unlimited ? 'hidden disabled' : ''}>
+          ${field('配额（GB）', input('config-traffic', { type: 'number', value: unlimited ? minimum : config.traffic, min: minimum, max, step, required: true }))}
+          <small class="muted">${minimum}–${max}${unit} · 步长 ${step}</small>${price}
+        </fieldset></div>`);
     }
     const number = input(`config-${key}`, { type:'number', value:config[key], min, max, step, required:true });
     const slider = key === 'disk' && max > min ? `<input type="range" aria-label="调整系统盘" data-disk-slider min="${min}" max="${max}" step="${step}" value="${config[key]}">` : '';
@@ -754,8 +780,10 @@ export async function productPage(kind) {
     function updateSummary() {
       root.querySelector('[data-summary-spec]').textContent = chosen && cloud ? `${familyTitle(chosen.family)} | ${specText()}` : specText();
       root.querySelector('[data-summary-disk]').textContent = chosen && cloud ? `SSD | ${resourceText('disk')}` : resourceText('disk');
-      root.querySelector('[data-summary-bandwidth]').textContent = chosen && cloud ? `${config.traffic ? '按流量配额计费 | ' : ''}${resourceText('bandwidth')}` : resourceText('bandwidth');
-      root.querySelector('[data-summary-traffic]').textContent = chosen && config.traffic === 0 ? '不限流量' : resourceText('traffic');
+      root.querySelector('[data-summary-bandwidth]').textContent = resourceText('bandwidth');
+      root.querySelector('[data-summary-traffic]').textContent = resourceText('traffic');
+      const billing = root.querySelector('[data-billing-mode]');
+      if (billing) billing.textContent = config.traffic === 0 ? '不限流量' : config.traffic > 0 ? '按流量配额计费' : '—';
       root.querySelector('[data-summary-ip]').textContent = chosen ? `${chosen.networkMode === 'dedicated' ? `${options.ipv4}IPv4` : 'NAT'}${options.ipv6 ? ` | ${options.ipv6}IPv6` : ''}` : '—';
       root.querySelector('[data-summary-data-disk]').textContent = options.dataDisk ? `${options.dataDisk}GB` : '未添加';
       const ddBadge = root.querySelector('[data-data-disk-badge]'); if (ddBadge) { ddBadge.textContent = options.dataDisk ? `${options.dataDisk}GB` : '未添加'; ddBadge.className = 'badge ' + (options.dataDisk ? 'info' : ''); }
@@ -815,14 +843,13 @@ export async function productPage(kind) {
       const regionBtns = regions.map((r,i) => card('region', regionLabel(r), i, r === region,
         `<span class="region-flag" aria-hidden="true">${cvmFlag(regionMeta.get(r.toUpperCase())?.[0])}</span>`)).join('');
       const familyBtns = availableFamilies.map(f => card('family', familyTitle(f), families.indexOf(f), f === family, '', familyHelp(f))).join('');
-      const billingMode = chosen?.traffic === 0 && !chosen?.resources?.traffic?.max ? '不限流量' : '按流量配额计费';
       const catalog = currentFilter.map(p => `<button type="button" class="product-option ${chosen?.id === p.id ? 'selected' : ''}" data-product="${p.id}" aria-pressed="${chosen?.id === p.id}" ${p.stock > 0 ? '' : 'disabled'}><span class="product-option-body">
         <strong class="product-option-heading">${e(p.name)}</strong>
         <span class="product-option-copy"><span>${e(p.description || `${regionLabel(p.region)} · ${familyTitle(p.family)}`)}</span><small>${icon('server')} ${e([p.cpuVendor, p.cpuFrequency].filter(Boolean).join(' ') || `${p.cpu} vCPU | ${p.memory} GB`)}</small></span>
-        <span class="product-option-price"><strong>${formatMoney(priceFor(p))}<small> 起</small></strong><small>${p.traffic ? `含 ${p.traffic}GB 流量` : '不限流量'}</small></span>
+        <span class="product-option-price"><strong>${formatMoney(priceFor(p))}${p.billingMode === 'dynamic' ? '<small> 起</small>' : ''}</strong><small>${productTrafficText(p)}</small></span>
       </span>${p.stock > 0 ? '' : '<span class="product-sold-out">库存不足</span>'}</button>`).join('');
-      groups = [...new Set((chosen?.images || []).map(imageGroup))];
-      const images = (chosen?.images || []).filter(name => imageGroup(name) === group);
+      groups = [...new Set((chosen?.images || []).map(checkoutImageGroup))];
+      const images = (chosen?.images || []).filter(name => checkoutImageGroup(name) === group);
       const imageOptions = groups.map((name, i) => {
         const osIcon = matchOsIcon(name);
         const graphic = osIcon ? osIconImage(osIcon, 42, 'cvm-os') : `<span class="cvm-os cvm-os-fallback" aria-hidden="true">${icon('desktop')}</span>`;
@@ -868,15 +895,15 @@ export async function productPage(kind) {
         </div>`);
       const passwordAvailable = chosen?.checkout?.passwordImages?.includes(image);
       if (passwordAvailable && !accessPassword) accessPassword = newPassword();
-      const windowsImage = osFamily(osName(image))?.asset === 'Windows';
+      const windowsImage = osFamily(osName(checkoutOsName(image)))?.asset === 'Windows';
       const passwordField = passwordAvailable ? `<div class="field"><label for="cvm-password">登录密码</label><div class="purchase-password"><input id="cvm-password" name="initialPassword" type="${passwordVisible ? 'text' : 'password'}" placeholder="输入密码" minlength="12" maxlength="64" autocomplete="new-password" required><button class="btn secondary" type="button" data-password-visibility aria-label="${passwordVisible ? '隐藏密码' : '显示密码'}">${icon('eye')}</button><button class="btn primary" type="button" data-password-generate>自动生成密码</button></div><small>${windowsImage ? 'Administrator · 12–64 位，至少含大写字母、小写字母、数字、符号中的三类' : 'root · 12–64 位可见 ASCII 字符'}</small></div>` : '';
       const resources = keys => dynamic() ? resourceForm(keys) : keys.map(([key,label]) => fieldGroup(label, `<div class="option-row"><span class="btn option selected cvm-static-option">${resourceText(key)}</span></div>`)).join('');
       const emptyCatalog = empty('暂无可订购产品', '', '', 'server');
       root.innerHTML = `<form class="product-grid" id="buy-form">
         <div class="product-main">
-          ${productBlock(cloud ? '选择线路' : '选择产品', products.length ? fieldGroup('区域', `<div class="cvm-choice-grid">${regionBtns}</div>`) +
-            fieldGroup('类型', `<div class="cvm-choice-grid">${familyBtns}</div>`) +
-            (cloud ? fieldGroup('计费方式', `<div class="cvm-choice-grid"><span class="billing-card selected"><strong>${billingMode}</strong></span></div>`) : '') +
+          ${productBlock(cloud ? '选择线路' : '选择产品', products.length ? fieldGroup('区域', `<div class="cvm-route-options">${regionBtns}</div>`) +
+            fieldGroup('类型', `<div class="cvm-route-options">${familyBtns}</div>`) +
+            (cloud && chosen ? '<div class="billing-card"><span>计费方式</span><strong data-billing-mode></strong></div>' : '') +
             fieldGroup('产品', `<div class="catalog">${catalog}</div>`) : emptyCatalog)}
           ${chosen && cloud ? productBlock('计算资源', resources(resourceFields.slice(0, 3)) + fieldGroup('数据盘', dataDisk)) + productBlock('网络与安全', resources(resourceFields.slice(3).toReversed()) + networkOptions) : ''}
           ${chosen ? productBlock('选择镜像', imageControls) + productBlock('其他设置', field('主机名（选填）', input('hostname',{value:hostname,placeholder:'输入主机名',maxlength:63})) + passwordField) : ''}
@@ -962,7 +989,7 @@ export async function productPage(kind) {
 
     function changeImage(next) {
       if (!next || next === image) return;
-      image = next; group = imageGroup(next);
+      image = next; group = checkoutImageGroup(next);
       accessPassword = ''; passwordVisible = false;
       display();
     }
@@ -972,7 +999,7 @@ export async function productPage(kind) {
       config = restored.config;
       for (const key of Object.keys(options)) if (Object.hasOwn(restored.options, key)) options[key] = restored.options[key];
       image = initialProduct.images.includes(restored.image) ? restored.image : image;
-      group = imageGroup(image);
+      group = checkoutImageGroup(image);
       couponOpen = cloud || Boolean(couponDraft);
     }
     root.addEventListener('click', event => {
@@ -1026,7 +1053,7 @@ export async function productPage(kind) {
         couponMessage = ''; couponError = false;
         checkCoupon();
       } else if (d.imageGroup !== undefined) {
-        changeImage(chosen.images.find(name => imageGroup(name) === groups[Number(d.imageGroup)]));
+        changeImage(chosen.images.find(name => checkoutImageGroup(name) === groups[Number(d.imageGroup)]));
         root.querySelector(`[data-image-group="${d.imageGroup}"]`)?.focus({ preventScroll:true });
       } else if (d.product || d.region !== undefined || d.family !== undefined) {
         if (d.product && Number(d.product) !== chosen?.id) setProduct(currentFilter.find(p => p.id === Number(d.product) && p.stock > 0) || chosen);
@@ -1066,6 +1093,11 @@ export async function productPage(kind) {
         else if (target.matches('[data-disk-slider]')) {
           config.disk = Number(value);
           root.querySelector('[name="config-disk"]').value = value;
+        } else if (name === 'config-traffic-mode') {
+          const limit = root.querySelector('[data-traffic-limit]');
+          limit.hidden = limit.disabled = value === 'unlimited';
+          const quota = limit.querySelector('input');
+          config.traffic = limit.disabled ? 0 : quota.value === '' ? null : quota.valueAsNumber;
         } else if (dynamic() && name?.startsWith('config-')) {
           const key = name.slice('config-'.length);
           config[key] = value === '' ? null : Number(value);
@@ -1119,10 +1151,13 @@ export async function orderDetail(id) {
   return view('订单详情', pageHead(`订单 #${order.id}`, link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
     ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
     ['订单类型', e(order.type)], ['订单状态', `<div data-delivery-status>${deliveryStatus(order)}</div><div data-template-progress>${deliveryProgressHtml(order)}</div>`], ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
-    ...resourceFields.map(([key,label,unit]) => [label, e(`${order.product[key]} ${unit}`)]),
+    ...resourceFields.map(([key,label,unit]) => {
+      const value = order.config?.[key] ?? order.product[key];
+      return [label, key === 'traffic' && Number(value) === 0 ? '不限流量' : e(`${value} ${unit}`)];
+    }),
     ...(order.options ? [['数据盘', order.options.dataDisk ? `${order.options.dataDisk}GB` : '未添加'], ['公网 IP', `${order.options.ipv4}IPv4`], ['IPv6', `${order.options.ipv6}IPv6`], ['安全组', order.options.securityGroup ? '已启用' : '未启用'], ['优惠码', order.options.discountCode || '未使用']] : []),
     ...ddosGradeRow(ddosGradeFromSnapshot(order), order.legacyDdosRefundRequired),
-    ['购买时长', `${order.months}个月`], ['购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)],
+    ['购买时长', order.type === '人工订单' && order.months === 0 ? t('无限期') : `${order.months}个月`], ['购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)],
     ['创建时间', date(order.createdAt)], ['总价', `<strong style="font-size:18px;color:var(--blue)">${formatMoney(order.total)}</strong>`],
     ['关联服务', `<span data-delivery-instances>${instanceLinks(order)}</span>`],
     ...(unpaidActions ? [['操作', unpaidActions]] : [])
@@ -1231,9 +1266,14 @@ export async function serviceDetail(id) {
     reinstall: item.deliveryMode === 'pve', renew: true,
   };
   const isOwner = Number(item.userId) === Number(session.user.id);
-  const [metricsData, securityGroupsList] = await Promise.all([
+  const canEditConfig = cap.config !== false;
+  const unlimitedTerm = item.expiresAt === '';
+  const termBillingText = item.productless ? '未关联商品的虚拟机不参与在线计费'
+    : unlimitedTerm ? '无限期实例无需续费，按剩余有效期计费的配置变更请联系管理员' : '';
+  const [metricsData, securityGroupsList, helpData] = await Promise.all([
     api(`/instances/${id}/metrics?timeframe=${encodeURIComponent(timeframe)}`).catch(error => ({ source: 'none', points: [], error: error.message })),
     search.get('tab') === 'network' && cap.nodeControls ? api(`/instances/${id}/security-groups`).catch(error => ({ error: error.message })) : [],
+    api('/help-docs').catch(() => ({ enabled: false, docs: [] })),
   ]);
   const sgList = Array.isArray(securityGroupsList) ? securityGroupsList : [];
   const groupLoadError = securityGroupsList?.error;
@@ -1246,9 +1286,10 @@ export async function serviceDetail(id) {
   const activeInstance = cap.nodeControls;
   const liveStatus = metricsData?.live?.status || (item.status === 'active' ? 'running' : item.status);
   const isRunning = liveStatus === 'running';
-  const totalTrafficGB = Number(item.product?.traffic || 0), usedTrafficGB = Number(item.trafficUsedGB || 0), remainTrafficGB = Math.max(0, totalTrafficGB - usedTrafficGB);
+  const { totalGB: totalTrafficGB, usedGB: usedTrafficGB } = instanceTraffic(item);
+  const remainTrafficGB = Math.max(0, totalTrafficGB - usedTrafficGB);
   const trafficPct = totalTrafficGB > 0 ? Math.min(100, (usedTrafficGB / totalTrafficGB) * 100) : 0;
-  const resetText = item.trafficResetAt ? date(item.trafficResetAt) : date(new Date(Date.now() + 28 * 86400000).toISOString());
+  const resetText = item.trafficResetAt ? date(item.trafficResetAt) : '—';
   const pts = Array.isArray(metricsData?.points) ? metricsData.points : [];
   const cpuPct = metricsData?.live?.cpu != null ? Math.round(Number(metricsData.live.cpu) * 100) : (pts.length ? Math.round(pts[pts.length - 1].cpu || 0) : 0);
   const totalMemGB = Number(item.product?.memory || 1);
@@ -1269,7 +1310,7 @@ export async function serviceDetail(id) {
       <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}" title="${isRunning ? '运行中' : '已停止'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
       <div class="z-hero-main">
         <div class="z-hero-title-row"><h1>${e(item.name)}</h1><span class="z-hero-id">#${e(item.id)} <button type="button" class="z-inline-icon-btn" data-copy-id="${e(item.id)}" title="复制实例编号" aria-label="复制实例编号">${icon('copy')}</button></span></div>
-        <div class="z-hero-sub-row"><span>${e(item.product.family || 'KVM')} | ${e(item.remark || '备注')}</span><button type="button" class="z-inline-icon-btn" data-instance-edit title="编辑名称与备注" aria-label="编辑名称与备注">${icon('pencil')}</button></div>
+        <div class="z-hero-sub-row"><span>${e(item.product.family || 'KVM')} | ${e(item.remark || '备注')}</span>${canEditConfig ? `<button type="button" class="z-inline-icon-btn" data-instance-edit title="编辑名称与备注" aria-label="编辑名称与备注">${icon('pencil')}</button>` : ''}${item.deletionLocked ? statusBadge('', '已开启删除保护') : ''}</div>
         <div class="z-hero-facts">
           <div class="z-fact"><span>地区线路</span><strong>${e(item.region)} · ${e(item.product.name)}</strong></div>
           <div class="z-fact"><span>IP 地址</span><strong>${e(ipDisplay)}${item.ipv6 ? ` · ${e(item.ipv6)}` : ''}</strong></div>
@@ -1278,21 +1319,22 @@ export async function serviceDetail(id) {
         </div>
       </div>
     </div>
-    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${cap.console ? `<details class="z-more-menu"><summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary><div class="z-more-dropdown">${btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop')}${cap.serial && !/^windows/i.test(item.image || '') ? btn('串口终端', 'text-btn', 'data-serial', 'desktop') : ''}</div></details>` : ''}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${btn('编辑实例设置', 'text-btn', 'data-instance-edit')}</div></details></div>` : ''}
+    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${cap.console ? `<details class="z-more-menu"><summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary><div class="z-more-dropdown">${btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop')}${cap.serial && !/^windows/i.test(item.image || '') ? btn('串口终端', 'text-btn', 'data-serial', 'desktop') : ''}</div></details>` : ''}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${canEditConfig ? btn('编辑实例设置', 'text-btn', 'data-instance-edit') : ''}</div></details></div>` : ''}
   </header>`;
   const navTabs = `<div class="z-server-tabs">${tabs(sections.map(([value, label]) => [value, label, instancesLink(item) + (value === 'overview' ? '' : `&tab=${value}`) + detailContext]), active)}</div>`;
   const rescueBanner = item.rescueMode
     ? `<div class="z-rescue-banner" role="status"><div class="z-rescue-banner-left">${icon('info')}<span>该实例当前处于救援模式中${item.rescueOs === 'windows' ? '（Windows PE）' : item.rescueOs === 'linux' ? '（Linux 救援）' : ''}，可通过 VNC 控制台进行系统修复。</span></div>${activeInstance ? btn('退出救援模式', 'secondary', 'data-rescue') : ''}</div>`
     : '';
-  const helpDocsLinks = [['云服务器控制台操作指南','/help'],['云服务器计费详情介绍','/help'],['云服务器常见问题解答','/help'],['端口映射与防火墙排查方法','/help'],['无法连接服务器公网IP排查方法','/help']];
+  const helpDocsLinks = (helpData.enabled ? helpData.docs || [] : []).slice(0, 5)
+    .map(doc => [doc.title, `/help#help-doc-${encodeURIComponent(doc.id)}`]);
   const overviewBento = `<div class="z-bento-grid">
-    <section class="tile z-card z-span-8"><div class="z-card-head"><strong>流量</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-meter"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${icon('transfer')} 已用流量 ${usedTrafficGB.toFixed(2)}GB (${trafficPct.toFixed(0)}%)</span></div></div><div class="z-kv-list"><div class="z-kv"><span>总流量</span><div>${totalTrafficGB}GB</div></div><div class="z-kv"><span>剩余流量</span><div><strong>${remainTrafficGB.toFixed(0)}GB</strong></div></div><div class="z-kv"><span>重置时间</span><div>${e(resetText)}</div></div><div class="z-kv"><span>购流偏好</span><div><label class="check switch-check" style="margin:0;min-height:auto"><input type="checkbox" data-toggle-auto-traffic aria-label="购流偏好（不会自动扣款）" ${item.autoTrafficPurchase ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label></div></div></div></div>${cap.upgrade ? btn('购买流量 / 升级配额', 'primary w-full', 'data-upgrade-open', 'plus') : ''}</div></section>
+    <section class="tile z-card z-span-8"><div class="z-card-head"><strong>流量</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-meter"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${icon('transfer')} 已用流量 ${usedTrafficGB.toFixed(2)}GB (${totalTrafficGB > 0 ? trafficPct.toFixed(0) + '%' : '不限'})</span></div></div><div class="z-kv-list"><div class="z-kv"><span>总流量</span><div>${totalTrafficGB > 0 ? totalTrafficGB + 'GB' : '不限'}</div></div><div class="z-kv"><span>剩余流量</span><div><strong>${totalTrafficGB > 0 ? remainTrafficGB.toFixed(2) + 'GB' : '不限'}</strong></div></div><div class="z-kv"><span>重置时间</span><div>${e(resetText)}</div></div><div class="z-kv"><span>自动购流</span><div>${item.autoTrafficPurchase ? '已开启' : '已关闭'}</div></div></div></div>${cap.upgrade ? btn('购买流量 / 升级配额', 'primary w-full', 'data-upgrade-open', 'plus') : ''}</div></section>
     <section class="tile z-card z-span-8"><div class="z-card-head"><strong>访问</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=access${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div style="display:flex;flex-direction:column;align-items:center;gap:10px;margin-bottom:14px"><div class="z-hero-icon-wrap" style="width:52px;height:52px;border-radius:12px"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div></div><strong>${e(imageLabel)}</strong></div><div class="z-kv-list"><div class="z-kv"><span>IP 地址</span><div class="z-kv-inline"><span>${e(ipDisplay)}</span><button type="button" class="z-inline-icon-btn" data-copy-text="${e(ipDisplay)}" aria-label="复制 IP">${icon('copy')}</button></div></div><div class="z-kv"><span>用户名</span><div class="z-kv-inline"><span>${e(loginUser || '未同步')}</span>${loginUser ? `<button type="button" class="z-inline-icon-btn" data-copy-text="${e(loginUser)}" aria-label="复制用户名">${icon('copy')}</button>` : ''}</div></div><div class="z-kv"><span>密码</span><div class="z-kv-inline">${item.hasInitialPassword ? `<span data-ov-pwd>********</span><button type="button" class="z-inline-icon-btn" data-ov-toggle-pwd aria-label="显示或隐藏密码">${icon('eye')}</button><button type="button" class="z-inline-icon-btn" data-ov-copy-pwd aria-label="复制密码">${icon('copy')}</button>` : '未保存'}</div></div></div></div><div class="z-help-actions">${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', item.rescueMode ? 'primary' : 'secondary', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'primary', 'data-reinstall', 'hammer') : (cap.password ? btn('重置密码', 'primary', 'data-password', 'key') : '')}</div></div></section>
-    <section class="tile z-card z-span-7"><div class="z-card-head"><strong>计费</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=billing${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div class="z-kv-list"><div class="z-kv"><span>计费方式</span><div>${totalTrafficGB > 0 ? '按流量配额计费' : '按月固定计费'}</div></div><div class="z-kv"><span>计费状态</span><div>${statusBadge(serviceState(item))}</div></div><div class="z-kv"><span>续费金额</span><div><strong>${formatMoney(item.monthlyPrice)}</strong></div></div><div class="z-kv"><span>到期时间</span><div>${date(item.expiresAt)}</div></div><div class="z-kv"><span>自动续费</span><div><label class="check switch-check" style="margin:0;min-height:auto" title="${e(autoRenewHint())}"><input type="checkbox" data-toggle-auto-renew aria-label="${e(autoRenewLabel())}" ${item.autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label></div></div></div>${cap.renew ? btn('￥ 续费', 'primary w-full', 'data-renew') : ''}</div></section>
+    <section class="tile z-card z-span-7"><div class="z-card-head"><strong>计费</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=billing${detailContext}">${icon('next')}</a></div><div class="z-card-body">${termBillingText ? `<p>${expiryDate(item.expiresAt)}</p><p class="muted">${e(t(termBillingText))}</p>` : `<div class="z-kv-list"><div class="z-kv"><span>计费方式</span><div>${totalTrafficGB > 0 ? '按流量配额计费' : '按月固定计费'}</div></div><div class="z-kv"><span>计费状态</span><div>${statusBadge(serviceState(item))}</div></div><div class="z-kv"><span>续费金额</span><div><strong>${formatMoney(item.monthlyPrice)}</strong></div></div><div class="z-kv"><span>到期时间</span><div>${expiryDate(item.expiresAt)}</div></div><div class="z-kv"><span>自动续费</span><div><label class="check switch-check" style="margin:0;min-height:auto" title="${e(autoRenewHint())}"><input type="checkbox" data-toggle-auto-renew aria-label="${e(autoRenewLabel())}" ${item.autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label></div></div></div>${cap.renew ? btn('￥ 续费', 'primary w-full', 'data-renew') : ''}`}</div></section>
     <section class="tile z-card z-span-11"><div class="z-card-head"><strong>网络</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-kv-list"><div class="z-kv"><span>带宽上限</span><div>${item.product.bandwidth}Mbps</div></div><div class="z-kv"><span>${item.networkMode === 'dedicated' ? 'IPv4 地址' : '内网 / 入口'}</span><div><span class="z-ip-pill">${e(ipDisplay)}</span></div></div>${item.sshEndpoint ? `<div class="z-kv"><span>SSH 入口</span><div><span class="z-ip-pill">${e(item.sshEndpoint)}</span></div></div>` : ''}${item.ipv6 ? `<div class="z-kv"><span>IPv6 地址</span><div><span class="z-ip-pill">${e(item.ipv6)}</span></div></div>` : ''}</div><div class="z-divider"></div><div class="z-mini-chart-title"><span>实时网络吞吐</span><small class="muted">Mbps</small></div>${renderSparklineSvg(netSeries, '#38bdf8', ' Mbps')}</div>${link(`${instancesLink(item)}&tab=network${detailContext}`, '网络管理', 'secondary w-full', 'next')}</div></section>
     <section class="tile z-card z-span-12"><div class="z-card-head"><strong>资源</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=monitor${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-res-chip"><span>${icon('pulse')} CPU</span><strong>${item.product.cpu}核</strong></div><div class="z-res-row">${renderDonutSvg(cpuPct, 'CPU')}${renderSparklineSvg(cpuSeries, '#60a5fa', '%')}</div><div class="z-divider"></div><div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${item.product.memory}GB</strong></div><div class="z-res-row">${renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`)}${renderSparklineSvg(memSeries, '#4ade80', ' GB')}</div></div>${cap.upgrade ? btn('升降级', 'primary w-full', 'data-upgrade-open') : ''}</div></section>
     <section class="tile z-card z-span-5"><div class="z-card-head"><strong>硬盘</strong><a class="z-card-jump" href="${e(instancesLink(item))}&tab=disks${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-res-chip"><span>${icon('server')} system</span><strong>${item.product.disk}GB</strong></div>${item.options?.dataDisk ? `<div class="z-res-chip" style="margin-top:8px"><span>${icon('server')} data</span><strong>${item.options.dataDisk}GB</strong></div>` : ''}</div>${link(`${instancesLink(item)}&tab=disks${detailContext}`, '硬盘管理', 'secondary w-full', 'next')}</div></section>
-    <section class="tile z-card z-span-8"><div class="z-card-head"><strong>帮助文档</strong><a class="z-card-jump" href="/help">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-help-links">${helpDocsLinks.map(([t, href]) => `<a href="${href}">${e(t)} ${icon('external')}</a>`).join('')}</div><p class="muted" style="margin:10px 0">如果问题仍然存在，请通过提交工单与我们联系。</p></div><div class="z-help-actions">${link(`/tickets/create?instance=${id}`, '提交工单', 'secondary', 'tickets')}${link('/help', '浏览文档', 'primary', 'book')}</div></div></section>
+    <section class="tile z-card z-span-8"><div class="z-card-head"><strong>帮助文档</strong><a class="z-card-jump" href="/help">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-help-links">${helpDocsLinks.map(([t, href]) => `<a href="${e(href)}">${e(t)} ${icon('external')}</a>`).join('')}</div><p class="muted" style="margin:10px 0">如果问题仍然存在，请通过提交工单与我们联系。</p></div><div class="z-help-actions">${link(`/tickets/create?instance=${id}`, '提交工单', 'secondary', 'tickets')}${link('/help', '浏览文档', 'primary', 'book')}</div></div></section>
   </div>`;
   const tfBar = `<div class="z-tf-bar"><div class="segments">${[['hour','1小时'],['day','24小时'],['week','7天'],['month','1个月'],['year','1年']].map(([v, lbl]) => `<a class="btn segment${timeframe === v ? ' is-selected' : ''}" href="${e(instancesLink(item))}&tab=monitor&tf=${v}${detailContext}" aria-pressed="${timeframe === v}">${lbl}</a>`).join('')}</div>${statusBadge(metricsData?.source === 'pve' ? 'active' : 'pending', metricsData.error || (metricsData.source === 'pve' ? '实时监控数据' : metricsData.source === 'upstream' ? '上游仅提供实例状态' : '暂无采样数据'))}</div>`;
   const isDedicated = item.networkMode === 'dedicated';
@@ -1353,21 +1395,22 @@ export async function serviceDetail(id) {
         </div>
         <div class="z-setting-panel">
           ${zSettingRow('带宽上限', `<strong>${item.product.bandwidth}Mbps</strong>`)}
-          ${isOwner && activeInstance && item.networkMode === 'nat' && item.dualNic && item.product.bandwidth > 0 ? zSettingRow('多网卡带宽分配', `<div class="action-row" style="margin-top:0">${btn('分配各网卡限速', 'secondary', 'data-nic-bandwidth', 'settings')}<span class="muted">${e(t('各网卡限额合计不超过套餐 {bandwidth} Mbps', { bandwidth: item.product.bandwidth }))}</span></div>`) : ''}
+          ${canEditConfig && isOwner && activeInstance && item.networkMode === 'nat' && item.dualNic && item.product.bandwidth > 0 ? zSettingRow('多网卡带宽分配', `<div class="action-row" style="margin-top:0">${btn('分配各网卡限速', 'secondary', 'data-nic-bandwidth', 'settings')}<span class="muted">${e(t('各网卡限额合计不超过套餐 {bandwidth} Mbps', { bandwidth: item.product.bandwidth }))}</span></div>`) : ''}
           ${ddosGradeRow(ddosGradeFromSnapshot(item), item.legacyDdosRenewalReview).map(([label, value]) => zSettingRow(label, `<strong>${e(value)}</strong>`)).join('')}
-          ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center">${item.dualNic ? `<strong>双网卡 (NAT + IPv6)</strong> <span class="z-ip-pill">NAT: ${e(item.bridge || 'vmbr1')}</span> <span class="z-ip-pill">IPv6 公网: ${e(item.bridge1 || 'vmbr0')}</span>` : (isDedicated ? '<strong>独立公网直连</strong>' : (item.networkMode === 'nat' ? '<strong>NAT 内网映射</strong>' : '<strong>未记录</strong>'))}${!isDedicated && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`, isDedicated ? '当前实例为独立公网 IPv4 模式，已隐藏 NAT 端口映射相关配置。' : (item.allowDedicatedSwitch ? '当前为 NAT 模式，不可增购独立 IPv4；如需独立公网 IP，可一键切换为独立 IP 模式。' : '当前商品仅支持 NAT 内网映射模式，不可添加独立 IPv4。'))}
-          ${isDedicated ? zSettingRow('IPv4 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IP 地址</th><th>子网掩码</th><th>网关</th></tr></thead><tbody>${v4Rows}</tbody></table></div></div></div>${activeInstance && !v4List.length ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
-          ${zSettingRow('IPv6 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IPv6 地址</th><th>前缀</th><th>网关</th></tr></thead><tbody>${v6Rows}</tbody></table></div></div></div>${activeInstance && !v6List.length ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
+          ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center">${item.dualNic ? `<strong>双网卡 (NAT + IPv6)</strong> <span class="z-ip-pill">NAT: ${e(item.bridge || 'vmbr1')}</span> <span class="z-ip-pill">IPv6 公网: ${e(item.bridge1 || 'vmbr0')}</span>` : (isDedicated ? '<strong>独立公网直连</strong>' : (item.networkMode === 'nat' ? '<strong>NAT 内网映射</strong>' : '<strong>未记录</strong>'))}${canEditConfig && !isDedicated && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`, isDedicated ? '当前实例为独立公网 IPv4 模式，已隐藏 NAT 端口映射相关配置。' : (item.allowDedicatedSwitch ? '当前为 NAT 模式，不可增购独立 IPv4；如需独立公网 IP，可一键切换为独立 IP 模式。' : '当前商品仅支持 NAT 内网映射模式，不可添加独立 IPv4。'))}
+          ${isDedicated ? zSettingRow('IPv4 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IP 地址</th><th>子网掩码</th><th>网关</th></tr></thead><tbody>${v4Rows}</tbody></table></div></div></div>${canEditConfig && activeInstance && !v4List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv4) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
+          ${zSettingRow('IPv6 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IPv6 地址</th><th>前缀</th><th>网关</th></tr></thead><tbody>${v6Rows}</tbody></table></div></div></div>${canEditConfig && activeInstance && !v6List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv6) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
         </div>
       </section>
       ${isDedicated || !activeInstance ? '' : `<section class="z-section-block">
         <div class="z-section-head">
           <h2>NAT 端口映射</h2>
+          ${item.natSyncStatus === 'pending' ? '<p class="muted">正在同步 NAT 映射</p>' : item.natSyncStatus === 'failed' ? '<p class="muted">NAT 映射尚未确认</p>' : ''}
           <p class="muted">通过节点边缘网关将公网端口转发到本实例内网端口（内网地址：${e(ipDisplay)} · SSH 默认入口：${e(item.sshEndpoint || '待分配')}）。</p>
         </div>
         <div class="z-setting-panel">
           ${zSettingRow('计数 / 上限', '<strong id="nat-quota-text">—</strong>')}
-          ${zSettingRow('访问控制', `<div id="instance-nat"></div>${activeInstance ? `<div class="action-row" style="margin-top:10px">${btn('新增端口映射', 'primary', 'data-nat-add', 'plus')}</div>` : ''}`)}
+          ${zSettingRow('访问控制', `<div id="instance-nat"></div>${canEditConfig && activeInstance ? `<div class="action-row" style="margin-top:10px">${btn('新增端口映射', 'primary', 'data-nat-add', 'plus')}</div>` : ''}`)}
         </div>
       </section>`}
       <section class="z-section-block">
@@ -1376,15 +1419,15 @@ export async function serviceDetail(id) {
           
         </div>
         <div class="z-setting-panel">
-          ${activeInstance && item.securityGroupId ? zSettingRow('安全组', `<div class="z-sg-current"><strong>${e(currentSg?.name || `安全组 #${item.securityGroupId}`)}</strong> ${statusBadge(item.firewallSyncStatus === 'synced' ? 'active' : 'pending', item.firewallSyncStatus === 'synced' ? '已同步' : (item.firewallSyncStatus === 'failed' ? '同步失败' : '待同步'))}</div><div class="action-row" style="margin-top:6px">${btn('解除关联', 'danger-solid', 'data-sg-unbind', 'close')}${isOwner ? link(`/security/groups/group?id=${item.securityGroupId}`, '管理此安全组', 'primary', 'external') : ''}${btn('同步安全组', 'secondary', 'data-firewall-sync', 'refresh')}</div>`) : ''}
-          ${!activeInstance ? zSettingRow('绑定状态', '<span class="muted">当前实例不支持安全组同步</span>') : (groupLoadError ? zSettingRow('可选安全组', alertBox(e(groupLoadError), 'warning')) : zSettingRow(item.securityGroupId ? '修改安全组' : '加入安全组', `<div class="z-sg-join-row">${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ? String(item.securityGroupId) : '', '选择安全组')}${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}${btn('确认', 'primary', 'data-sg-join', 'check')}</div><p class="muted z-setting-desc" style="margin-top:4px">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>`))}
+          ${activeInstance && item.securityGroupId ? zSettingRow('安全组', `<div class="z-sg-current"><strong>${e(currentSg?.name || `安全组 #${item.securityGroupId}`)}</strong> ${statusBadge(item.firewallSyncStatus === 'synced' ? 'active' : 'pending', item.firewallSyncStatus === 'synced' ? '已同步' : (item.firewallSyncStatus === 'failed' ? '同步失败' : '待同步'))}</div>${canEditConfig ? `<div class="action-row" style="margin-top:6px">${btn('解除关联', 'danger-solid', 'data-sg-unbind', 'close')}${isOwner ? link(`/security/groups/group?id=${item.securityGroupId}`, '管理此安全组', 'primary', 'external') : ''}${btn('同步安全组', 'secondary', 'data-firewall-sync', 'refresh')}</div>` : ''}`) : ''}
+          ${!canEditConfig ? '' : !activeInstance ? zSettingRow('绑定状态', '<span class="muted">当前实例不支持安全组同步</span>') : (groupLoadError ? zSettingRow('可选安全组', alertBox(e(groupLoadError), 'warning')) : zSettingRow(item.securityGroupId ? '修改安全组' : '加入安全组', `<div class="z-sg-join-row">${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ? String(item.securityGroupId) : '', '选择安全组')}${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}${btn('确认', 'primary', 'data-sg-join', 'check')}</div><p class="muted z-setting-desc" style="margin-top:4px">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>`))}
         </div>
       </section>
       <section class="z-section-block">
         <div class="z-section-head"><h2>网络流量</h2><p class="muted">当前周期已用流量 <strong>${usedTrafficGB.toFixed(2)} GB</strong> / 总配额 <strong>${totalTrafficGB} GB</strong>（剩余 ${remainTrafficGB.toFixed(0)} GB）。</p></div>
         <div class="z-setting-panel">
-          ${zSettingRow('流量进度', `<div class="z-meter" style="margin:0"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>已用 ${trafficPct.toFixed(1)}% · 重置时间：${e(resetText)}</span></div></div>`)}
-          ${zSettingRow('购流偏好', `<label class="check switch-check" style="margin:0"><input type="checkbox" data-toggle-auto-traffic aria-label="购流偏好（不会自动扣款）" ${item.autoTrafficPurchase ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>仅保存偏好，不会自动购流或扣款</span></label>`)}
+          ${zSettingRow('流量进度', `<div class="z-meter" style="margin:0"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${totalTrafficGB > 0 ? `已用 ${trafficPct.toFixed(1)}%` : `已用流量 ${usedTrafficGB.toFixed(2)}GB (不限)`} · 重置时间：${e(resetText)}</span></div></div>`)}
+          ${!item.productless ? zSettingRow('自动购买流量包', `<form data-auto-traffic-form class="z-auto-traffic-form"><label class="check switch-check" style="margin:0"><input type="checkbox" name="enabled" ${item.autoTrafficPurchase ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>流量达到 80% 时自动购买</span></label><div class="form-grid"><label>每次购买（GB）${input('packageGB', { type: 'number', min: 1, max: 10000, value: item.autoTrafficPackageGB ?? '', placeholder: '例如 10' })}</label><label>周期消费上限（元）${input('cycleLimitYuan', { type: 'number', min: 0.01, max: 1000000, step: 0.01, value: item.autoTrafficCycleLimitCents ? (item.autoTrafficCycleLimitCents / 100).toFixed(2) : '', placeholder: '例如 50' })}</label></div><p class="muted">预计每包扣款 <strong data-traffic-package-price>${item.autoTrafficPackagePriceCents != null ? formatMoney(item.autoTrafficPackagePriceCents) : '—'}</strong>，按实例套餐流量单价一次性扣款。每个流量周期达到消费上限后停止购买。${item.trafficPurchaseSpentCents ? `本周期已消费 ${formatMoney(item.trafficPurchaseSpentCents)}。` : ''}</p>${item.trafficPurchaseError ? alertBox(e(item.trafficPurchaseError), 'warning') : ''}<button class="btn secondary" type="submit">保存购流设置</button></form>`, '80% 阈值触发，购买包大小和每周期最高支出由您设置。') : ''}
         </div>
       </section>
     </div>`,
@@ -1405,11 +1448,11 @@ export async function serviceDetail(id) {
           <p class="muted">备份与快照任务会自动按顺序排队执行；尚未开始执行（排队中）的任务可随时取消。</p>
         </div>
         <div class="z-setting-panel">
-          ${zSettingRow('队列任务', `<div id="instance-task-list"></div>`)}
+          ${zSettingRow('队列任务', `<div id="instance-task-list" class="z-instance-task-list"></div>`)}
         </div>
       </section>
     </div>`,
-    billing: `<div class="z-section-stack">
+    billing: termBillingText ? `${info([['到期时间', expiryDate(item.expiresAt)]])}${alertBox(e(t(termBillingText)), 'info')}` : `<div class="z-section-stack">
       <section class="z-section-block">
         <div class="z-section-head"><h2>计费与续费</h2></div>
         <div class="z-setting-panel">
@@ -1417,7 +1460,7 @@ export async function serviceDetail(id) {
           ${zSettingRow('计费方式', totalTrafficGB > 0 ? '按流量配额计费' : '按月固定计费')}
           ${zSettingRow('计费状态', statusBadge(serviceState(item)))}
           ${zSettingRow('续费单价', `<strong>${formatMoney(item.monthlyPrice)} / 月</strong>`)}
-          ${zSettingRow('到期时间', date(item.expiresAt))}
+          ${zSettingRow('到期时间', expiryDate(item.expiresAt))}
           ${zSettingRow('自动续费', `<label class="check switch-check" style="margin:0" title="${e(autoRenewHint())}"><input type="checkbox" data-toggle-auto-renew aria-label="${e(autoRenewLabel())}" ${item.autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>${e(autoRenewLabel())}</span></label>`, e(autoRenewHint()))}
           ${item.autoRenewedAt ? zSettingRow('上次自动续费', date(item.autoRenewedAt)) : ''}
           ${item.autoRenewError ? zSettingRow('自动续费未执行', alertBox(e(item.autoRenewError), 'error')) : ''}
@@ -1474,11 +1517,34 @@ export async function serviceDetail(id) {
         flash(ev.target.checked ? (autoRenewPolicy().enabled ? '已开启自动续费：到期前将从钱包自动扣款' : '已记录续费偏好：站点当前未启用自动续费，不会扣款') : '已关闭自动续费');
       } catch (err) { ev.target.checked = !ev.target.checked; flash(err.message, true); }
     });
-    document.querySelector('[data-toggle-auto-traffic]')?.addEventListener('change', async ev => {
+    document.querySelector('[data-auto-traffic-form]')?.querySelector('[name="packageGB"]')?.addEventListener('input', ev => {
+      const packageSize = Number(ev.target.value);
+      const amount = packageSize > 0 ? Number(item.autoTrafficUnitPriceCents) * packageSize : 0;
+      const price = ev.currentTarget.form.querySelector('[data-traffic-package-price]');
+      if (price) price.textContent = Number.isSafeInteger(amount) ? formatMoney(amount) : '—';
+    });
+    document.querySelector('[data-auto-traffic-form]')?.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const form = new FormData(ev.currentTarget);
+      const enabled = form.get('enabled') === 'on';
+      const packageGB = Number(form.get('packageGB'));
+      const cycleLimitYuan = Number(form.get('cycleLimitYuan'));
+      if (enabled && (!Number.isInteger(packageGB) || packageGB < 1 || packageGB > 10000)) {
+        flash('每次购买流量需设置为 1–10000 GB 的整数', true);
+        return;
+      }
+      if (enabled && (!Number.isFinite(cycleLimitYuan) || cycleLimitYuan <= 0 || !Number.isSafeInteger(Math.round(cycleLimitYuan * 100)))) {
+        flash('请输入有效的周期消费上限', true);
+        return;
+      }
       try {
-        await api(`/instances/${id}`, 'PATCH', { autoTrafficPurchase: ev.target.checked });
-        flash(ev.target.checked ? '已开启自动购流偏好' : '已关闭自动购流偏好');
-      } catch (err) { ev.target.checked = !ev.target.checked; flash(err.message, true); }
+        await api(`/instances/${id}`, 'PATCH', {
+          ...(enabled ? { autoTrafficPackageGB: packageGB, autoTrafficCycleLimitCents: Math.round(cycleLimitYuan * 100) } : {}),
+          autoTrafficPurchase: enabled,
+        });
+        flash(enabled ? '自动购流设置已保存并启用' : '自动购流设置已关闭');
+        await rerender();
+      } catch (err) { flash(err.message, true); }
     });
     document.querySelectorAll('[data-renew]').forEach(btnEl => btnEl.addEventListener('click', () => {
       const key = requestId();
@@ -1498,8 +1564,8 @@ export async function serviceDetail(id) {
         dialog.querySelectorAll('[data-renew-months]').forEach(c => c.classList.toggle('selected', Number(c.dataset.renewMonths) === renewMonths));
       }));
     }));
-    document.querySelectorAll('[data-instance-edit]').forEach(elBtn => elBtn.addEventListener('click', () => modal('实例设置',field('名称',input('name',{value:item.name,required:true})) + field('备注', input('remark', { value: item.remark || '', maxlength: 120, placeholder: '可选备注' })) + field('自动续费',select('autoRenew',[[false,'关闭'],[true,autoRenewLabel()]],item.autoRenew)),'保存',async values => {
-      await api(`/instances/${id}`, 'PATCH', { name:values.name, remark: values.remark || '', autoRenew:values.autoRenew === 'true' });
+    document.querySelectorAll('[data-instance-edit]').forEach(elBtn => elBtn.addEventListener('click', () => modal('实例设置',field('名称',input('name',{value:item.name,required:true})) + field('备注', input('remark', { value: item.remark || '', maxlength: 120, placeholder: '可选备注' })) + (termBillingText ? '' : field('自动续费',select('autoRenew',[[false,'关闭'],[true,autoRenewLabel()]],item.autoRenew))),'保存',async values => {
+      await api(`/instances/${id}`, 'PATCH', { name:values.name, remark: values.remark || '', ...(values.autoRenew !== undefined && { autoRenew: values.autoRenew === 'true' }) });
       dialog.close(); flash('实例设置已保存'); await rerender();
     })));
     document.querySelectorAll('[data-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ instance: id })));
@@ -1540,6 +1606,24 @@ export async function serviceDetail(id) {
       const sel = { cpu: cur.cpu, memory: cur.memory, bandwidth: cur.bandwidth, traffic: cur.traffic };
       const reqKey = `upg-${id}-${requestId()}`;
       const bwRule = opts.bandwidth || { type: 'step', min: 10, max: 1000, step: 10 };
+      const bwMin = Number(bwRule.min);
+      const bwMax = Number(bwRule.max);
+      const bwStep = Math.max(1, Number(bwRule.step) || 1);
+      const bwBase = Number(bwRule.base ?? bwMin);
+      const bwLogScale = bwMin > 0 && bwMax / bwMin > 20;
+      const bandwidthToSlider = value => {
+        const bounded = Math.min(bwMax, Math.max(bwMin, Number(value)));
+        if (bwLogScale) return Math.round(Math.log(bounded / bwMin) / Math.log(bwMax / bwMin) * 1000);
+        return bounded;
+      };
+      const sliderToBandwidth = value => {
+        const position = Number(value);
+        const raw = bwLogScale
+          ? bwMin * Math.pow(bwMax / bwMin, position / 1000)
+          : position;
+        const stepped = bwBase + Math.round((raw - bwBase) / bwStep) * bwStep;
+        return Math.min(bwMax, Math.max(bwMin, stepped));
+      };
 
       const fmtUpgVal = (key, v, unit) => key === 'traffic' && Number(v) === 0 ? '无限' : `${v}${unit}`;
       const changeTag = (key, oldV, newV, unit = '') => {
@@ -1551,7 +1635,7 @@ export async function serviceDetail(id) {
       const optBtns = (key, list, unit) => list.map(v => btn(fmtUpgVal(key, v, unit), `option ${sel[key] === v ? 'selected' : ''}`, `data-upg-key="${key}" data-upg-val="${v}"`)).join('');
       const bwControl = bwRule.choices
         ? `<div class="option-row">${optBtns('bandwidth', bwRule.choices, 'Mbps')}</div>`
-        : `<div class="z-upg-bw-wrap"><div class="z-kv-inline"><input type="number" name="upgBandwidthNum" value="${sel.bandwidth}" step="1" style="width:130px"> <strong>Mbps</strong></div><input type="range" name="upgBandwidthRange" min="${bwRule.min}" max="${bwRule.max}" step="${bwRule.step}" value="${sel.bandwidth}" style="width:100%;accent-color:var(--blue)"><small class="muted">可调整至 ${bwRule.min}–${bwRule.max} Mbps，每档 ${bwRule.step} Mbps</small></div>`;
+        : `<div class="z-upg-bw-wrap"><div class="z-kv-inline"><input type="number" name="upgBandwidthNum" value="${sel.bandwidth}" step="1" style="width:130px"> <strong>Mbps</strong></div><input type="range" name="upgBandwidthRange" min="${bwLogScale ? 0 : bwMin}" max="${bwLogScale ? 1000 : bwMax}" step="${bwLogScale ? 1 : bwStep}" value="${bandwidthToSlider(sel.bandwidth)}" style="width:100%;accent-color:var(--blue)" aria-label="带宽上限"><small class="muted">可调整至 ${bwRule.min}–${bwRule.max} Mbps，每档 ${bwRule.step} Mbps</small></div>`;
 
       const bodyHtml = `
         ${zNoticeCard('升降级配置计费说明', [
@@ -1620,11 +1704,11 @@ export async function serviceDetail(id) {
       bwNum?.addEventListener('input', () => {
         const v = Number(bwNum.value || cur.bandwidth);
         sel.bandwidth = v;
-        if (bwRange) bwRange.value = String(v);
+        if (bwRange) bwRange.value = String(bandwidthToSlider(v));
         refreshQuote();
       });
       bwRange?.addEventListener('input', () => {
-        const v = Number(bwRange.value);
+        const v = sliderToBandwidth(bwRange.value);
         sel.bandwidth = v;
         if (bwNum) bwNum.value = String(v);
         refreshQuote();
@@ -1698,8 +1782,8 @@ export async function serviceDetail(id) {
       updatePrice();
     }));
     document.querySelectorAll('[data-reinstall]').forEach(btnEl => btnEl.addEventListener('click', async () => {
-      const choices = item.product?.images?.filter(Boolean) || [];
-      if (!choices.length && item.image) choices.push(item.image);
+      const choices = (item.reinstallImages ?? item.product?.images)?.filter(Boolean) || [];
+      if (!choices.length && !item.productless && item.image) choices.push(item.image);
       const sshKeys = await api('/security/ssh-keys').catch(() => []);
       const groupList = [...new Set(choices.map(imageGroup))];
       const currentImage = choices.includes(item.image) ? item.image : (choices[0] || '');
@@ -1834,8 +1918,8 @@ export async function serviceDetail(id) {
         }
         updateNatTable({
           simple: true,
-          columns: ['公网地址', '私网地址', '协议', '状态', '操作'],
-          rows: natRules.map(rule => record(rule, [e(`${rule.publicIp}:${rule.publicPort}`), e(`${rule.privateIp}:${rule.privatePort}`), e(rule.protocol.toUpperCase()), statusBadge(rule.status), btn('删除', 'text-btn danger', `data-nat-delete="${rule.id}"`)])),
+          columns: ['公网地址', '私网地址', '协议', '状态', ...(canEditConfig ? ['操作'] : [])],
+          rows: natRules.map(rule => record(rule, [e(`${rule.publicIp}:${rule.publicPort}`), e(`${rule.privateIp}:${rule.privatePort}`), e(rule.protocol.toUpperCase()), statusBadge(rule.status), ...(canEditConfig ? [btn('删除', 'text-btn danger', `data-nat-delete="${rule.id}"`)] : [])])),
           emptyMarkup: '<span class="muted">暂无数据</span>',
         });
       };

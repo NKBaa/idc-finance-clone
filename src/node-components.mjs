@@ -406,7 +406,7 @@ export function selectNodeRescueIso({ store, nodeId, osType = 'linux', volid = '
   return updatedNode;
 }
 
-export function bindNodeTemplate({ store, nodeId, vmid, alias = '', asDefault = false } = {}) {
+export function bindNodeTemplate({ store, nodeId, vmid, alias = '', asDefault = false, nodeScope } = {}) {
   const safeVmid = String(vmid || '').trim();
   if (!/^[1-9]\d{2,8}$/.test(safeVmid)) throw Object.assign(new Error('模板 VMID 无效'), { status: 400, code: 'TEMPLATE_VMID_INVALID' });
   const cleanAlias = String(alias || '').trim().slice(0, 80);
@@ -415,6 +415,9 @@ export function bindNodeTemplate({ store, nodeId, vmid, alias = '', asDefault = 
   store.write((db) => {
     const row = (db.computeNodes || []).find((n) => n.id === nodeId);
     if (!row) throw Object.assign(new Error('计算节点不存在'), { status: 404, code: 'NODE_NOT_FOUND' });
+    if (nodeScope && (!row.enabled || templateNodeScope(row) !== nodeScope)) {
+      throw Object.assign(new Error('确认模板：计算节点配置已变更'), { retryable: false });
+    }
     row.pve ||= {};
     if (cleanAlias) {
       row.pve.imageSources ||= {};
@@ -862,6 +865,7 @@ export async function importGitHubTemplate({
       vmid: importedVmid,
       alias: cleanAlias,
       asDefault,
+      nodeScope: templateNodeScope(node),
     });
   }
 
@@ -894,7 +898,8 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
       const cacheKey = job.payload?.cacheKey || '';
       if (job.targetId !== job.payload?.nodeId) throw Object.assign(new Error('任务计算节点不匹配'), { retryable: false });
       if (cacheKey && !job.payload?.manual && !templateJobInUse(store.read(), job.id)) return { skipped: true };
-      if (cacheKey && (!node.enabled || templateNodeScope(node) !== job.payload.nodeScope)) {
+      const scope = job.payload.nodeScope;
+      if ((cacheKey || scope) && (!node.enabled || templateNodeScope(node) !== scope)) {
         throw Object.assign(new Error('模板任务绑定的节点连接已变更或停用'), { retryable: false });
       }
       const onProgress = createJobProgressUpdater(store, job.id);

@@ -186,7 +186,7 @@ test('checkout encrypts the template password, reserves attached disk space and 
   }
 });
 
-test('node-scoped provisioning allocates IPAM, uses node bridge and creates SSH NAT', async () => {
+test('node-scoped provisioning keeps SSH NAT pending until the router confirms the original rule', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-node-provision-'));
   const store = await createTestStore();
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
@@ -208,8 +208,27 @@ test('node-scoped provisioning allocates IPAM, uses node bridge and creates SSH 
     const order = await call(base, '/orders', { method: 'POST', body: { productId: product.data.data.id, months: 1, quantity: 1, image: 'Ubuntu', requestId: 'node-order-1234' } }, customer);
     const queued = await call(base, `/admin/orders/${order.data.data.id}/pve-provision`, { method: 'POST', body: { importFrom: '/tmp/ubuntu.img' } }, admin);
     assert.equal(queued.response.status, 200);
-    const jobs = await runJobs(store, app.jobHandlers);
-    assert.equal(jobs[0].status, 'completed');
+    const rules = [];
+    let submissions = 0;
+    const handlers = createProvisionJobHandlers({ store, vault: app.vault, ikuaiFactory: () => ({
+      addDnat: async rule => {
+        submissions += 1;
+        rules.push({ ...rule, id: 401 });
+        throw new Error('router response lost');
+      },
+      getDnatRules: async () => rules,
+    }) });
+    const jobs = await runJobs(store, { ...app.jobHandlers, instance_nat_sync: handlers.instance_nat_sync });
+    assert.equal(jobs[0].status, 'completed', jobs[0].error);
+    const queuedRule = store.read().natRules[0];
+    assert.equal(queuedRule.status, 'failed');
+    assert.equal(store.read().instances[0].natSyncStatus, 'failed');
+    assert.equal(store.read().orders.find(row => row.id === order.data.data.id).status, 'fulfilled');
+    store.write(db => { db.asyncJobs.find(job => job.id === queuedRule.natJobId).nextRunAt = new Date(0).toISOString(); });
+    assert.equal((await runJobs(store, handlers))[0].status, 'completed');
+    assert.equal(submissions, 1);
+    assert.equal(store.read().natRules[0].id, queuedRule.id);
+    assert.equal(store.read().natRules[0].ikuaiRuleId, 401);
     const instance = store.read().instances[0];
     assert.equal(instance.node, 'hk-1');
     assert.equal(instance.bridge, 'vmbr9');
@@ -218,6 +237,11 @@ test('node-scoped provisioning allocates IPAM, uses node bridge and creates SSH 
     assert.equal(store.read().ipAddresses.find((row) => row.poolType === 'nat').status, 'allocated');
     assert.equal(store.read().natRules[0].automaticSsh, true);
     assert.equal(store.read().natRules[0].status, 'active');
+    const natList = await call(base, `/instances/${instance.id}/nat-rules`, {}, customer);
+    assert.equal(natList.response.status, 200);
+    assert.equal(natList.data.data.rules.length, 1);
+    assert.equal(natList.data.data.rules[0].automaticSsh, true);
+    assert.equal(natList.data.data.rules[0].privatePort, 22);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

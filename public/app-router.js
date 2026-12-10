@@ -316,6 +316,14 @@ document.addEventListener('click', async event => {
       await render();
     });
     if (el.matches('[data-vm-detail]')) { const [nodeId, vmid] = el.dataset.vmDetail.split(':'); const instId = el.dataset.vmInstance; await navigate(instId ? `/cloud-servers/server?id=${encodeURIComponent(instId)}&from=vms` : `/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(vmid)}&from=vms`); }
+    if (el.matches('[data-vm-deletion-lock]')) {
+      const deletionLocked = el.dataset.locked !== 'true';
+      await runAction(el, async () => {
+        await api(`/admin/instances/${encodeURIComponent(el.dataset.vmDeletionLock)}`, 'PATCH', { deletionLocked });
+        flash(deletionLocked ? '已开启删除保护' : '已解除删除保护');
+        await render();
+      });
+    }
     if (el.matches('[data-vm-delete]')) {
       const [nodeId, vmid] = el.dataset.vmDelete.split(':');
       vmDeletionModal({ nodeId, vmid, name: el.dataset.vmName, instanceId: el.dataset.vmInst, template: el.hasAttribute('data-vm-template') });

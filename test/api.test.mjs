@@ -156,6 +156,22 @@ try {
   await request('/quote', {}, 'POST', { productId:edgeProduct.id, months:36, quantity:20, image:'边界镜像', config:{traffic:1000000}, options:{ipv6:1} }, 400);
   const edgeQuote = await request('/quote', {}, 'POST', { productId:edgeProduct.id, months:1, quantity:1, image:'边界镜像', options:{ddos:100} });
   assert.equal(edgeQuote.options.ddosProtectionLevel, undefined);
+  const trafficRule = { min:100, max:500, step:100, unitPrice:2, stock:500, choices:[100, 300, 500] };
+  const trafficProduct = await request('/admin/products', admin, 'POST', {
+    name:'不限流量自选套餐', kind:'cloud', region:'测试区', family:'弹性', monthlyPrice:500, stock:8, active:true,
+    cpu:1, memory:2, disk:20, bandwidth:10, traffic:0, images:['测试镜像'], billingMode:'dynamic',
+    resources:{ ...resources, traffic:{ ...trafficRule, allowUnlimited:true } },
+  });
+  const trafficQuoteInput = { ...quoteInput, productId:trafficProduct.id, quantity:1 };
+  const unlimited = await request('/quote', {}, 'POST', trafficQuoteInput);
+  const limited = await request('/quote', {}, 'POST', { ...trafficQuoteInput, config:{ ...trafficQuoteInput.config, traffic:300 } });
+  assert.equal(unlimited.config.traffic, 0);
+  assert.equal(unlimited.resourceReservation.traffic, undefined);
+  assert.equal(limited.monthlyPrice, unlimited.monthlyPrice + 600);
+  assert.equal(limited.resourceReservation.traffic, 300);
+  await request('/quote', {}, 'POST', { ...trafficQuoteInput, config:{ traffic:200 } }, 400);
+  await request(`/admin/products/${trafficProduct.id}`, admin, 'PATCH', { traffic:100, resources:{ ...resources, traffic:trafficRule } });
+  await request('/quote', {}, 'POST', { ...trafficQuoteInput, config:{ traffic:0 } }, 400);
   const dynamicPath = `/admin/products/${dynamic.id}`;
   await request(dynamicPath, admin, 'PATCH', { monthlyPrice:600, expectedRevision:dynamic.revision });
   const key = 'dynamic-order-abc123';

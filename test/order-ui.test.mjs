@@ -22,6 +22,13 @@ test('order UI exposes advanced cloud options, bulk selection and stable paginat
   assert.match(css, /\.cvm-disk-head/);
   assert.match(css, /\.product-summary-card h3/);
   assert.match(app, /couponOpen = cloud/);
+  assert.match(app, /config-traffic-mode/);
+  assert.match(app, /data-billing-mode/);
+  assert.match(css, /\.cvm-route-options/);
+  assert.match(css, /\.cvm-traffic-inputs/);
+  assert.match(css, /\.catalog\{grid-template-columns:minmax\(0,1fr\)\}/);
+  assert.match(app, /id="instance-task-list" class="z-instance-task-list"/);
+  assert.match(css, /\.z-setting-content>\.z-instance-task-list\{width:100%;min-width:0\}/);
 });
 
 
@@ -31,6 +38,14 @@ test('order UI exposes deferred payment, unpaid filters and instance traffic', (
   assert.match(app, /\['unpaid','待支付'\]/);
   assert.match(app, /\['provisioning','开通中'\]/);
   assert.match(app, /trafficUsedGB/);
+});
+
+test('instance help links use published documents and target their entries in the help center', () => {
+  assert.match(app, /api\('\/help-docs'\)\.catch\(\(\) => \(\{ enabled: false, docs: \[\] \}\)\)/);
+  assert.match(app, /\(helpData\.enabled \? helpData\.docs \|\| \[\] : \[\]\)\.slice\(0, 5\)/);
+  assert.match(app, /`\/help#help-doc-\$\{encodeURIComponent\(doc\.id\)\}`/);
+  assert.match(app, /class="tile help-doc-entry" id="help-doc-\$\{e\(doc\.id\)\}"/);
+  assert.match(app, /getElementById\(location\.hash\.slice\(1\)\).*scrollIntoView/);
 });
 
 test('server delivery uses measured download progress and waits for actual instance delivery', () => {

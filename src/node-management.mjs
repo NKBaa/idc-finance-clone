@@ -236,7 +236,7 @@ function validateBackup(ssh, sshAuthEnc, backup, backupAuthEnc) {
 const MONITOR_FIELDS = ['monitorStatus', 'monitorSince', 'monitorCheckedAt', 'monitorLatencyMs', 'monitorFailures', 'monitorError', 'monitorAlertedAt'];
 const monitorState = existing => Object.fromEntries(MONITOR_FIELDS.filter(key => existing?.[key] !== undefined).map(key => [key, existing[key]]));
 
-export function normalizeComputeNode(input = {}, existing = null, { vault = null } = {}) {
+export function normalizeComputeNode(input = {}, existing = null, { vault = null, preview = false } = {}) {
   const id = text(input.id ?? existing?.id).toLowerCase();
   if (!NODE_ID.test(id)) throw invalid('节点编号需为小写字母、数字或短横线，1-64 位');
   const pve = { ...(existing?.pve || {}), ...(input.pve || {}) };
@@ -255,9 +255,24 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
   const driverType = text(input.driverType ?? existing?.driverType, 'pve').toLowerCase();
   if (!['pve', 'mock', 'manual', 'zmf'].includes(driverType)) throw invalid('驱动类型无效');
 
-  const oldPveAuth = existing?.pveAuthEnc ? decryptAuth(existing.pveAuthEnc, vault) : {};
-  const oldIkuaiAuth = existing?.ikuaiAuthEnc ? decryptAuth(existing.ikuaiAuthEnc, vault) : {};
-  const oldSshAuth = existing?.sshAuthEnc ? decryptAuth(existing.sshAuthEnc, vault) : {};
+  const ssh = {
+    enabled: bool(sshInput.enabled, false),
+    host: host(sshInput.host, 'SSH 地址'),
+    port: num(sshInput.port, 22, 1, 65535),
+    username: text(sshInput.username).slice(0, 120),
+    authType: ['key', 'password'].includes(text(sshInput.authType, 'password')) ? text(sshInput.authType, 'password') : 'password',
+    hostKeyFingerprint: hostKeyFingerprint(sshInput.hostKeyFingerprint),
+  };
+  if (ssh.enabled && (!ssh.host || !ssh.username)) throw invalid('启用 SSH 时必须填写地址和用户名');
+  const ikuaiEndpoint = normalizeIkuaiEndpoint(ikuai.endpoint);
+  const samePve = pveEndpoint === existing?.pve?.endpoint;
+  const sameIkuai = ikuaiEndpoint === existing?.ikuai?.endpoint;
+  const sameSsh = ['host', 'port', 'username', 'authType', 'hostKeyFingerprint'].every(key => ssh[key] === existing?.ssh?.[key]);
+  const oldPveAuth = existing?.pveAuthEnc && (!preview || samePve) ? decryptAuth(existing.pveAuthEnc, vault) : {};
+  const oldIkuaiAuth = existing?.ikuaiAuthEnc && (!preview || sameIkuai) ? decryptAuth(existing.ikuaiAuthEnc, vault) : {};
+  const oldSshAuth = existing?.sshAuthEnc && (!preview || sameSsh) ? decryptAuth(existing.sshAuthEnc, vault) : {};
+  if (preview && text(pve.username, 'root@pam') !== text(existing?.pve?.username, 'root@pam')) delete oldPveAuth.password;
+  if (preview && text(input.ikuaiUsername, oldIkuaiAuth.username || 'admin') !== (oldIkuaiAuth.username || 'admin')) delete oldIkuaiAuth.password;
   const oldBackupAuth = existing?.backupAuthEnc ? decryptAuth(existing.backupAuthEnc, vault) : {};
   // 选了认证方式时只保留该方式的凭据，另一种清空，避免切换后旧凭据仍被使用。
   const pveMethod = input.pveAuthMethod === 'password' ? 'password' : input.pveAuthMethod === 'token' ? 'token' : '';
@@ -274,26 +289,20 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
   };
   const sshAuth = mergeAuth(input, input.sshAuth, oldSshAuth, 'ssh', SSH_AUTH_KEYS);
   const backupAuth = mergeAuth(input, input.backupAuth, oldBackupAuth, 'backup', BACKUP_AUTH_KEYS);
-  const pveAuthEnc = encryptAuth(pveMethod || input.pveToken !== undefined || input.pvePassword !== undefined ? pveAuth : undefined, vault, existing?.pveAuthEnc);
-  const ikuaiAuthEnc = encryptAuth(ikuaiMethod || input.ikuaiToken !== undefined || input.ikuaiUsername !== undefined || input.ikuaiPassword !== undefined ? ikuaiAuth : undefined, vault, existing?.ikuaiAuthEnc);
-  const sshAuthEnc = encryptAuth(authTouched(input, input.sshAuth, 'ssh', SSH_AUTH_KEYS) ? sshAuth : undefined, vault, existing?.sshAuthEnc);
+  const pveAuthEnc = encryptAuth(preview || pveMethod || input.pveToken !== undefined || input.pvePassword !== undefined ? pveAuth : undefined, vault, existing?.pveAuthEnc);
+  const ikuaiAuthEnc = encryptAuth(preview || ikuaiMethod || input.ikuaiToken !== undefined || input.ikuaiUsername !== undefined || input.ikuaiPassword !== undefined ? ikuaiAuth : undefined, vault, existing?.ikuaiAuthEnc);
+  const sshAuthEnc = encryptAuth(preview || authTouched(input, input.sshAuth, 'ssh', SSH_AUTH_KEYS) ? sshAuth : undefined, vault, existing?.sshAuthEnc);
   const backupAuthEnc = encryptAuth(authTouched(input, input.backupAuth, 'backup', BACKUP_AUTH_KEYS) ? backupAuth : undefined, vault, existing?.backupAuthEnc);
 
-  const ssh = {
-    enabled: bool(sshInput.enabled, false),
-    host: host(sshInput.host, 'SSH 地址'),
-    port: num(sshInput.port, 22, 1, 65535),
-    username: text(sshInput.username).slice(0, 120),
-    authType: ['key', 'password'].includes(text(sshInput.authType, 'password')) ? text(sshInput.authType, 'password') : 'password',
-    hostKeyFingerprint: hostKeyFingerprint(sshInput.hostKeyFingerprint),
-  };
-  if (ssh.enabled && (!ssh.host || !ssh.username)) throw invalid('启用 SSH 时必须填写地址和用户名');
   const ikuaiMode = ikuaiMethod === 'token' ? 'v4' : ikuaiMethod === 'password' ? 'legacy' : ikuaiMethod === 'mock' ? 'mock'
     : ['mock', 'v4', 'legacy'].includes(text(ikuai.mode)) ? text(ikuai.mode) : 'mock';
-  const ikuaiEndpoint = normalizeIkuaiEndpoint(ikuai.endpoint);
   const proxyViaSsh = ikuaiMode !== 'mock' && ikuai.proxyViaSsh === true;
-  if (proxyViaSsh && (!ikuaiEndpoint || !ssh.enabled || !ssh.hostKeyFingerprint
-      || !(ssh.authType === 'key' ? sshAuth.privateKey : sshAuth.password))) {
+  const pveProxyViaSsh = driverType === 'pve' && pve.proxyViaSsh === true;
+  const sshReady = ssh.enabled && ssh.hostKeyFingerprint && (ssh.authType === 'key' ? sshAuth.privateKey : sshAuth.password);
+  if (pveProxyViaSsh && (!pveEndpoint || !sshReady)) {
+    throw invalid('通过 SSH 访问 PVE 需要填写 PVE 地址，并启用节点 SSH、配置主机指纹和登录凭据', 'PVE_SSH_NOT_CONFIGURED');
+  }
+  if (proxyViaSsh && (!ikuaiEndpoint || !sshReady)) {
     throw invalid('通过 PVE 主机访问爱快需要填写爱快地址，并启用节点 SSH、配置主机指纹和登录凭据', 'IKUAI_SSH_NOT_CONFIGURED');
   }
 
@@ -326,6 +335,7 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
     enabled: input.enabled === undefined ? existing?.enabled !== false : input.enabled === true,
     pve: {
       endpoint: pveEndpoint,
+      proxyViaSsh: pveProxyViaSsh,
       username: text(pve.username, 'root@pam'),
       nodeName: text(pve.nodeName, 'pve'),
       storage: text(pve.storage, 'local-lvm'),
@@ -432,6 +442,14 @@ export function nodeBackupCredentials(node, vault) {
 
 // A simulated node must preserve its state across separate API calls.
 const mockNodes = new Map();
+
+function nodeSshForward(node, vault, target) {
+  return async (host, port, options) => {
+    const { openNodeSshForward } = await import('./node-ssh.mjs');
+    return openNodeSshForward(nodeSshCredentials(node, vault), host, port, { ...options, target });
+  };
+}
+
 export function createNodeDriver(node, vault) {
   if (!node) throw new Error('节点不存在');
   if (node.driverType === 'mock') {
@@ -451,6 +469,7 @@ export function createNodeDriver(node, vault) {
     password: auth.password,
     apiToken: auth.token,
     tlsVerify: node.pve.tlsVerify,
+    openForward: node.pve.proxyViaSsh === true ? nodeSshForward(node, vault, 'pve') : undefined,
     timeoutMs: Number(node.pve.timeoutMs || process.env.PVE_TIMEOUT_MS || 30000),
     vmPreferences: normalizeVmPreferences(node.pve.vmPreferences),
   });
@@ -477,12 +496,7 @@ export function createIkuaiClient(node, vault) {
     srcAddr: node.ikuai.srcAddr,
     timeoutMs: 8000,
     tlsInsecure: node.ikuai.tlsInsecure === true,
-    ...(proxyViaSsh ? {
-      openForward: async (host, port, options) => {
-        const { openNodeSshForward } = await import('./node-ssh.mjs');
-        return openNodeSshForward(nodeSshCredentials(node, vault), host, port, options);
-      },
-    } : {}),
+    openForward: proxyViaSsh ? nodeSshForward(node, vault, 'ikuai') : undefined,
   });
 }
 

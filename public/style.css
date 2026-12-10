@@ -265,7 +265,6 @@ dialog.wizard-dialog .modal-content{max-height:66vh;overflow-y:auto;padding-righ
 .wizard-step{padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;text-align:center;transition:border-color .15s,background-color .15s,color .15s}
 .wizard-step:hover{color:var(--text)}
 .wizard-step.is-active{background:var(--tint);color:var(--blue);border-color:color-mix(in srgb,var(--blue) 45%,var(--line));font-weight:600}
-.wizard-hint{margin-bottom:12px;font-size:12px}
 .wizard-pane{display:grid;gap:12px}
 .wizard-checks{display:flex;flex-wrap:wrap;gap:10px 18px;margin-top:8px}
 .node-vm-preset{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:12px}
@@ -447,6 +446,7 @@ main.console{padding:16px}
 .z-setting-label{padding:16px}
 .z-setting-label strong{font-weight:700;color:var(--muted)}
 .z-setting-content{padding:16px;display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0}.z-setting-content>.z-box,.z-setting-content>.table-wrap,.z-setting-content>#instance-nat,.z-setting-content>#backup-list,.z-setting-content>#snapshot-list,.z-setting-content>.z-meter,.z-setting-content>.z-inline-create-form{width:100%}
+.z-setting-content>.z-instance-task-list{width:100%;min-width:0}
 .z-setting-desc{display:block;line-height:1.5;color:var(--muted);font-size:13px}
 @media(max-width:1023px){.z-setting-row{grid-template-columns:1fr}.z-setting-label{padding:14px 16px;border-bottom:1px solid var(--line)}.z-setting-content{padding:14px 16px}}
 
@@ -634,16 +634,20 @@ dialog.wizard-dialog:has(.network-binding-form) .modal-content{min-height:0;max-
 .z-upg-group{display:grid;gap:8px}
 .z-upg-head{display:flex;align-items:center;gap:10px}
 .z-upg-bw-wrap{display:grid;gap:8px}
+.help-doc-entry{scroll-margin-top:24px}
 
 /* Cloud-server checkout: desktop summary column and compact mobile controls. */
 .cvm-purchase{max-width:1280px}
 .cvm-purchase>.page-head{min-height:28px;margin:0 0 28px}
 .cvm-purchase .product-grid{gap:21px}
 .cvm-purchase .product-main{gap:0}
-.cvm-purchase .product-block{margin:0 0 32px;min-width:0}
-.cvm-purchase .product-block h2,.cvm-purchase .product-summary>h2{box-sizing:border-box;margin:7px 0 0;padding:0 0 20px;border-bottom:1px solid var(--line);font-size:14px;line-height:21px;font-weight:400}
-.cvm-purchase .product-block .config-field{margin:7px 0 14px}
-.cvm-purchase .config-field legend{margin-bottom:7px;padding-top:7px;font-weight:400}
+.cvm-purchase .product-block{margin:0 0 24px;min-width:0}
+.cvm-purchase .product-block h2,.cvm-purchase .product-summary>h2{box-sizing:border-box;margin:7px 0 0;padding:0 0 12px;border-bottom:1px solid var(--line);font-size:14px;line-height:21px;font-weight:400}
+.cvm-purchase .product-block .config-field{margin:6px 0 12px}
+.cvm-purchase .config-field legend{margin-bottom:6px;padding-top:5px;font-weight:400}
+.cvm-purchase .cvm-traffic-inputs{display:flex;align-items:flex-start;gap:8px 12px;flex-wrap:wrap}
+.cvm-purchase .cvm-traffic-inputs .field,.cvm-purchase .cvm-traffic-inputs .config-field{margin:0;max-width:100%}
+.cvm-purchase .cvm-traffic-inputs input{max-width:160px}
 .cvm-purchase .cvm-choice{background:var(--card)}
 .cvm-purchase .config-field>.option-row:not(.cvm-disk-options){display:flex;flex-wrap:wrap;gap:0}
 .cvm-purchase .config-field>.option-row:not(.cvm-disk-options)>.option{min-width:clamp(68px,9vw,119px);min-height:35px;border-radius:0;background:var(--card)}
@@ -677,28 +681,31 @@ dialog.wizard-dialog:has(.network-binding-form) .modal-content{min-height:0;max-
 /* Refined cloud virtual-machine configurator. */
 .topbar:has(+.shell main.product .cvm-purchase),.topbar:has(+.shell main.product .cvm-purchase) .topbar-inner{height:56px}
 .cvm-purchase .cvm-choice-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.cvm-purchase .cvm-route-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,165px),1fr));gap:9px}
+.cvm-purchase .cvm-route-options .cvm-choice{min-height:48px;padding:9px 12px}
+.cvm-purchase .cvm-route-options .cvm-choice.selected{padding:8px 11px}
+.cvm-purchase .billing-card{display:flex;align-items:center;gap:12px;padding:6px 0;border:0;background:transparent;color:var(--muted);font-size:12px}
+.cvm-purchase .billing-card strong{font-size:12px;color:var(--text)}
 .cvm-purchase .cvm-choice{width:100%;min-width:0;min-height:60px;height:auto;display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:12px 14px;text-align:left;white-space:normal;color:var(--text)}
 .cvm-purchase .cvm-choice.selected{border:2px solid var(--blue);padding:11px 13px;background:color-mix(in srgb,var(--blue) 22%,var(--card));box-shadow:0 2px 10px color-mix(in srgb,var(--blue) 14%,transparent)}
 .cvm-purchase .region-flag{font-size:20px;line-height:1;flex:none}
 .cvm-purchase .region-flag .icon{width:20px;height:20px;color:var(--muted)}
 .region-flag svg:not(.icon){display:block;border-radius:3px;box-shadow:0 0 0 1px var(--line)}
-.cvm-purchase .family-option{min-height:84px;flex-direction:column;align-items:flex-start;justify-content:space-between}
+.cvm-purchase .family-option{flex-direction:column;align-items:flex-start;justify-content:center;gap:5px}
 .cvm-purchase .family-option small{display:block;color:var(--muted);font-size:12px;font-weight:400}
-.cvm-purchase .billing-card{width:min(100%,228px);min-height:54px;display:flex;align-items:flex-start;padding:12px 14px;border:2px solid var(--blue);border-radius:7px;background:color-mix(in srgb,var(--blue) 22%,var(--card))}
-.cvm-purchase .billing-card strong{font-size:13px;font-weight:600}
 .cvm-purchase .cvm-billing-note{display:flex;align-items:center;gap:7px;margin:8px 0;padding:10px 12px;border-radius:6px;background:color-mix(in srgb,var(--blue) 10%,var(--card));color:var(--muted);font-size:12px}
 .cvm-purchase .cvm-billing-note .icon{color:var(--blue)}
 .cvm-purchase .catalog{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-.cvm-purchase .product-option{position:relative;min-width:0;min-height:147px;display:block;padding:0;border-radius:12px;overflow:hidden}
+.cvm-purchase .product-option{position:relative;min-width:0;min-height:116px;display:block;padding:0;border-radius:10px;overflow:hidden}
 .cvm-purchase .product-option.selected{border:2px solid var(--blue);background:color-mix(in srgb,var(--blue) 17%,var(--card));box-shadow:0 2px 10px color-mix(in srgb,var(--blue) 14%,transparent)}
 .cvm-purchase .product-option:disabled{cursor:not-allowed;opacity:.6}
 .cvm-purchase .product-option-body{height:100%;min-height:inherit;display:flex;flex-direction:column;justify-content:space-between}
-.cvm-purchase .product-option-heading{display:block;padding:11px 13px 9px;background:color-mix(in srgb,var(--blue) 11%,var(--card));font-size:14px;line-height:20px;text-align:left}
-.cvm-purchase .product-option-copy{display:grid;gap:6px;padding:8px 13px 9px;text-align:left}
+.cvm-purchase .product-option-heading{display:block;padding:8px 11px 7px;background:color-mix(in srgb,var(--blue) 11%,var(--card));font-size:13px;line-height:18px;text-align:left}
+.cvm-purchase .product-option-copy{display:grid;gap:4px;padding:6px 11px;text-align:left}
 .cvm-purchase .product-option-copy>span{font-size:12px;line-height:17px}
 .cvm-purchase .product-option-copy>small{display:flex;align-items:center;gap:5px;color:var(--text);font-size:11px;line-height:16px}
 .cvm-purchase .product-option-copy>small .icon{width:13px;height:13px;color:var(--muted)}
-.cvm-purchase .product-option-price{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px 8px;border-top:1px solid var(--line);color:var(--blue)}
+.cvm-purchase .product-option-price{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px 6px;border-top:1px solid var(--line);color:var(--blue)}
 .cvm-purchase .product-option-price>strong{font-size:15px;white-space:nowrap}
 .cvm-purchase .product-option-price>strong small{display:inline;font-size:11px;font-weight:400}
 .cvm-purchase .product-option-price>small{display:block;color:var(--muted);text-align:right;font-size:11px}
@@ -785,7 +792,7 @@ dialog.wizard-dialog:has(.network-binding-form) .modal-content{min-height:0;max-
 }
 @media(max-width:560px){
  .cvm-purchase .cvm-choice-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
- .cvm-purchase .product-option{min-height:146px}
+ .cvm-purchase .catalog{grid-template-columns:minmax(0,1fr)}
  .cvm-purchase .product-option-heading,.cvm-purchase .product-option-copy{padding-inline:10px}
  .cvm-purchase .product-option-price{padding-inline:9px}
  .cvm-purchase .product-option-price>strong{font-size:13px}

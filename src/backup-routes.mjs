@@ -1,4 +1,5 @@
 import { templateJobInUse, templateNodeScope } from './template-delivery.mjs';
+import { VM_CREATE_JOB } from './admin-vm-creation.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
 import { createNodeTransfer, readSshHostFingerprint, testSshConnection } from './node-ssh.mjs';
 import { createIkuaiClient, createNodeDriver, nodeBackupCredentials, normalizeComputeNode, normalizeIkuaiEndpoint } from './node-management.mjs';
@@ -140,6 +141,9 @@ export function registerBackupRoutes(addRoute, helpers) {
   });
   addRoute('POST', '/admin/jobs/:id/cancel', 'admin', '{} → AsyncJob', async (c) => {
     const current = c.db.asyncJobs.find(row => row.id === c.params.id);
+    if (current?.type === VM_CREATE_JOB && current.submissionStarted) {
+      throw fail(409, 'JOB_NOT_CANCELLABLE', 'PVE 已接收创建请求，请在 PVE 中管理任务');
+    }
     if (current && (current.status === 'running' || (current.status === 'pending' && current.attempts > 0)) && current.type === 'node_template_import' && current.payload?.archiveKind === 'multipart') {
       if (templateJobInUse(c.db, current.id)) throw fail(409, 'TEMPLATE_JOB_IN_USE', '请先取消等待此模板的开通任务');
       const node = c.db.computeNodes.find(row => row.id === current.targetId);
@@ -155,6 +159,10 @@ export function registerBackupRoutes(addRoute, helpers) {
       });
     }
     const job = cancelJob(c.store, c.params.id, { reason: '管理员取消', onCancel: (db, row) => {
+      if (row.type === 'instance_nat_sync') {
+        const instance = db.instances.find(item => item.id === Number(row.targetId));
+        if (instance && instance.natSyncStatus !== 'active') instance.natSyncStatus = 'cancelled';
+      }
       if (row.targetType === 'order_refund') throw fail(409, 'JOB_NOT_CANCELLABLE', '退款已受理，不能从任务列表取消');
       if (row.type === 'node_template_import' && templateJobInUse(db, row.id)) {
         throw fail(409, 'TEMPLATE_JOB_IN_USE', '有开通订单正在等待此模板，请先取消相关开通任务');
@@ -192,8 +200,10 @@ export function registerBackupRoutes(addRoute, helpers) {
         id: existing?.id || 'ikuai-probe',
         ikuai: { endpoint: address, tlsInsecure: config.tlsInsecure, proxyViaSsh },
         ikuaiAuthMethod: method, ikuaiToken: body.apiToken, ikuaiPassword: body.password, ikuaiUsername: body.username,
-        ...(proxyViaSsh === true ? { ssh: body.ssh, sshAuth: body.sshAuth } : {}),
-      }, existing, { vault: c.vault }), c.vault)
+        ...(proxyViaSsh === true ? { ssh: body.ssh, sshAuth: body.sshAuth, sshPassword: body.sshPassword,
+          sshPrivateKey: body.sshPrivateKey, sshPassphrase: body.sshPassphrase } : {}),
+      }, existing && { id: existing.id, ikuai: existing.ikuai, ikuaiAuthEnc: existing.ikuaiAuthEnc, ssh: existing.ssh, sshAuthEnc: existing.sshAuthEnc },
+      { vault: c.vault, preview: true }), c.vault)
       : new IKuaiClient(config);
     if (!client.configured) throw fail(400, 'IKUAI_CREDENTIALS_REQUIRED', method === 'token' ? '请先填写爱快 API Token' : '请先填写爱快登录密码');
     const interfaces = await client.getWanInterfaces();
@@ -262,7 +272,7 @@ export function registerBackupRoutes(addRoute, helpers) {
         backup: body.backup || {}, backupAccessKey: body.backupAccessKey, backupSecretKey: body.backupSecretKey,
         backupUsername: body.backupUsername, backupPassword: body.backupPassword,
         backupPrivateKey: body.backupPrivateKey, backupPassphrase: body.backupPassphrase,
-      }, existing, { vault: c.vault });
+      }, existing && { ...existing, ikuai: undefined, ikuaiAuthEnc: undefined }, { vault: c.vault, preview: true });
       const { storageMode: mode, cloudProtocol: protocol } = node.backup;
       if (mode === 'local_staging_cloud') {
         await createNodeTransfer(node, c.vault).test();

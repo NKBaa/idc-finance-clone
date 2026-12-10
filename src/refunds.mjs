@@ -42,6 +42,7 @@ export function calculateServiceRefund(db, order, currentTime = Date.now()) {
   for (const id of targets) {
     const instance = db.instances.find(row => row.id === id);
     if (!instance || instance.userId !== order.userId) return no('服务归属已变更，请联系管理员核对');
+    if (instance.deletionLocked === true) return no('关联虚拟机已开启删除保护，请联系管理员');
     if (!instance.pve?.vmid || !instance.pve?.identity || isLegacyUpstreamInstance(instance)) return no('此服务需要由管理员确认终止后退款');
     if (!['active', 'running', 'stopped', 'suspended'].includes(instance.status) || instance.lifecycleAction
       || instance.pendingBillingChange || instance.pendingNetworkChange) return no('关联服务已停用或有操作待核对，请联系管理员');
@@ -84,7 +85,10 @@ export function calculateServiceRefund(db, order, currentTime = Date.now()) {
       line.amount += amount;
       lines.set(row.id, line);
     }
-    if (end !== dates(instance.expiresAt)) return no('历史计费周期与实际到期时间不一致，请联系管理员核对');
+    // 管理员免费延长的时段不产生退款金额，但会影响实例实际到期时间。
+    if (Math.max(end, dates(instance.adminExtendedUntil) ?? end) !== dates(instance.expiresAt)) {
+      return no('历史计费周期与实际到期时间不一致，请联系管理员核对');
+    }
     bindings.push([id, instance.pve.nodeId || instance.node || instance.pve.node, instance.pve.vmid, instance.pve.identity]);
   }
   const entries = [...lines.values()].sort((a,b)=>a.orderId-b.orderId);

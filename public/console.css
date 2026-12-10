@@ -28,7 +28,10 @@ html, body { margin: 0; height: 100%; background: #0b1020; color: #e6edf7; overf
 .key-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 .sticky-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid #1d2742; }
 .screen { flex: 1; min-height: 0; background: #000; position: relative; overflow: auto; }
+.screen canvas { flex: none; }
 .screen.is-1to1 > div { overflow: auto !important; }
+.display-feedback { flex: none; margin: 0; padding: 8px 14px; color: #9fb0cf; background: #11182c; border-bottom: 1px solid #25304b; font-size: 12px; }
+.display-feedback[hidden] { display: none; }
 
 select option, select optgroup { background-color: #11182c; color: #e6edf7; }
 @supports (appearance: base-select) {

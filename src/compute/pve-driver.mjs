@@ -205,6 +205,54 @@ export class PveDriver {
     return String(await this.client.nextVmId());
   }
 
+  async vmCreationOptions({ isos = true } = {}) {
+    const [storages, networks, vms] = await Promise.all([
+      this.listNodeStorages(),
+      this.client.nodeNetwork(this.nodeName),
+      this.listVms(),
+    ]);
+    const active = storages.filter(row => Number(row.active) === 1 && Number(row.enabled ?? 1) === 1);
+    const supports = (row, type) => String(row.content || '').split(',').includes(type);
+    const disks = active.filter(row => supports(row, 'images')).map(row => row.storage);
+    const bridges = networks.filter(row => ['bridge', 'OVSBridge', 'vnet'].includes(row.type) && !row.pending)
+      .map(row => row.iface);
+    const templates = vms.filter(row => row.template).map(({ vmid, name }) => ({ vmid, name }));
+    const isoStorages = isos ? active.filter(row => supports(row, 'iso')) : [];
+    const images = await Promise.allSettled(isoStorages.map(async row => {
+      const volumes = await this.backupContent(row.storage, 'iso');
+      return volumes.filter(volume => volume.content === 'iso'
+        && volume.volid.startsWith(row.storage + ':iso/') && /\.iso$/i.test(volume.volid)
+        && !/[,\r\n\0]/.test(volume.volid)).map(volume => volume.volid);
+    }));
+    return {
+      storages: disks, bridges, templates,
+      isos: images.flatMap(item => item.status === 'fulfilled' ? item.value : []),
+      isoListIncomplete: images.some(item => item.status === 'rejected'),
+      defaultStorage: this.storage, defaultBridge: this.bridge,
+      vmids: vms.map(row => row.vmid),
+    };
+  }
+
+  submitVmCreation({ vmid, name, mode, templateVmid, cores, memoryMB, diskGB, storage, bridge, iso }) {
+    const description = 'Created from the IDC administration console';
+    if (mode === 'template') {
+      return this.client.cloneVm(this.nodeName, templateVmid, { vmid, name, full: true, target: this.nodeName, description });
+    }
+    return this.client.request(`/nodes/${encodeURIComponent(this.nodeName)}/qemu`, {
+      method: 'POST',
+      body: {
+        vmid, name, description, cores, memory: memoryMB,
+        ostype: 'other', vga: 'std', scsihw: 'virtio-scsi-single', serial0: 'socket',
+        scsi0: `${storage}:${diskGB}`,
+        ...(bridge ? { net0: nicConfig({ bridge }) } : {}),
+        ...(iso ? { ide2: `${iso},media=cdrom` } : {}),
+        boot: iso ? 'order=ide2;scsi0' : 'order=scsi0',
+      },
+    });
+  }
+
+  vmCreationTask(upid) { return this.client.taskStatus(this.nodeName, upid); }
+
   #prefs(options = {}) {
     return normalizeVmPreferences({ ...this.vmPreferences, ...options.vmPreferences }, undefined, { partial: true });
   }
@@ -704,7 +752,7 @@ export class PveDriver {
     const proxy = await this.client.createTermProxy(this.nodeName, vmid);
     return { ...proxy, node: this.nodeName, vmid: String(proxy?.vmid || vmid) };
   }
-  websocketInfo(proxy) { return this.client.websocketInfo(proxy); }
+  websocketInfo(proxy, options) { return this.client.websocketInfo(proxy, options); }
   async metrics(vmid, timeframe = 'hour') { return this.client.rrdData(this.nodeName, vmid, timeframe); }
   async firewallRules(vmid) { return this.client.firewallRules(this.nodeName, vmid); }
   async setFirewallOptions(vmid, options) { return this.client.updateFirewallOptions(this.nodeName, vmid, options); }

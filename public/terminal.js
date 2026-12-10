@@ -76,10 +76,12 @@ function scheduleReconnect() {
 }
 
 async function connect() {
+  if (connecting || (socket && socket.readyState < WebSocket.CLOSING)) return;
   if (!endpoint) { setStatus('缺少实例参数', 'error'); setHint('请从实例详情页打开串口终端。'); return; }
   clearTimeout(retryTimer);
   setStatus('正在连接…');
   let ticket;
+  connecting = true;
   try { ticket = await requestTicket(); }
   catch (error) {
     setStatus('连接失败', 'error');
@@ -87,31 +89,53 @@ async function connect() {
     setHint(error.message);
     if (!error.terminal) scheduleReconnect();
     return;
-  }
-  socket = new WebSocket((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + ticket.wsUrl);
+  } finally { connecting = false; }
+  if (stopped) return;
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + ticket.wsUrl);
+  socket = ws;
+  ready = false;
   // 串口数据是原始字节流，按 UTF-8 解码；跨帧的多字节字符用流式解码处理。
   socket.binaryType = 'arraybuffer';
   const decoder = new TextDecoder();
-  const timeout = setTimeout(() => { if (socket?.readyState === WebSocket.CONNECTING) socket.close(); }, 25000);
-  socket.onopen = () => {
+  const timeout = setTimeout(() => ws.close(), 25000);
+  ws.onmessage = (event) => {
+    if (event.data !== 'ready' || ready) {
+      if (ready && typeof event.data !== 'string') term.write(decoder.decode(new Uint8Array(event.data), { stream: true }));
+      return;
+    }
     clearTimeout(timeout);
     retryCount = 0;
     btnReconnect.hidden = true;
     setStatus('已连接');
     hintEl.hidden = true;
     fit.fit();
+    ready = true;
+    sendSize(term);
     term.focus();
   };
-  socket.onmessage = (event) => {
-    term.write(typeof event.data === 'string' ? event.data : decoder.decode(new Uint8Array(event.data), { stream: true }));
+  ws.onclose = (event) => {
+    clearTimeout(timeout);
+    if (socket !== ws) return;
+    socket = null;
+    ready = false;
+    setStatus('连接已断开', 'error');
+    if (event.reason === 'PVE serial terminal unavailable') {
+      hintEl.hidden = false;
+      setHint('PVE 串口终端连接失败，请检查节点与虚拟机串口配置。');
+    }
+    scheduleReconnect();
   };
-  socket.onclose = () => { clearTimeout(timeout); setStatus('连接已断开', 'error'); scheduleReconnect(); };
-  socket.onerror = () => { try { socket?.close(); } catch { /* 由 onclose 统一处理 */ } };
+  ws.onerror = () => ws.close();
 }
 
+let connecting = false;
+let ready = false;
+function sendSize({ cols, rows }) {
+  if (ready && socket?.readyState === WebSocket.OPEN) socket.send(cols + ':' + rows);
+}
 const encoder = new TextEncoder();
-term.onData((data) => { if (socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data)); });
-term.writeln(t('正在连接串口终端…'));
+term.onResize(sendSize);
+term.onData((data) => { if (ready && socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data)); });
 btnReconnect.addEventListener('click', () => { stopped = false; retryCount = 0; void connect(); });
 btnClear.addEventListener('click', () => term.clear());
 // 页面上有语言切换入口；i18n.js 会改写标题栏、状态和按钮文字，终端屏幕区域标记为跳过，不会被翻译。

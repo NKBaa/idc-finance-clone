@@ -35,10 +35,12 @@ export function approvedCloudTemplates(db) {
     && verifiedReleaseAsset(item)?.key === item.key)];
 }
 
-export function nodeCloudBinding(node, image) {
-  const bindings = node?.pve?.cloudTemplateBindings;
+export const cloudBindingName = asset => asset.bindingAlias || asset.alias;
+
+export function nodeCloudBinding(node, image, { includePrevious = false } = {}) {
   const key = imageKey(image);
-  return bindings && Object.hasOwn(bindings, key) ? bindings[key] : null;
+  return Object.values(node?.pve?.cloudTemplateBindings || {}).find(asset => imageKey(cloudBindingName(asset)) === key
+    || (includePrevious && asset.previousAliases?.some(alias => imageKey(alias) === key))) || null;
 }
 
 export const canDownloadTemplate = node => Boolean(node?.ssh?.enabled && node.ssh.hostKeyFingerprint && node.sshAuthEnc);
@@ -49,7 +51,7 @@ export function nodeProductTemplates(node) {
   const local = Object.entries(node.pve?.imageSources || {})
     .filter(([alias, ref]) => /^(?:template:)?[1-9]\d{2,8}$/i.test(ref) && !nodeCloudBinding(node, alias))
     .map(([alias]) => ({ alias, source: 'local' }));
-  return [...cloud.map(asset => ({ alias: asset.alias, source: 'cloud', tag: asset.tag })), ...local];
+  return [...cloud.map(asset => ({ alias: cloudBindingName(asset), source: 'cloud', tag: asset.tag })), ...local];
 }
 
 export function verifiedTemplateCache(db, node, asset) {
@@ -84,23 +86,35 @@ export function rememberTemplateCatalog(store, catalog) {
 }
 
 export function templateNodeScope(node) {
-  return hash([node?.id, node?.pve?.endpoint, node?.pve?.nodeName, node?.ssh?.host, node?.ssh?.port, node?.ssh?.hostKeyFingerprint]);
+  // Old scopes are ambiguous because they did not record the transport.
+  return hash([node?.id, node?.createdAt, node?.pve?.endpoint, node?.pve?.nodeName,
+    node?.pve?.proxyViaSsh === true, node?.ssh?.host, node?.ssh?.port, node?.ssh?.hostKeyFingerprint]);
 }
 
-export function resolveDeliveryTemplate(db, { image, product, node, pinned, overrideImportFrom, env = process.env }) {
+export function matchesTemplateNodeScope(node, scope, recordedAt) {
+  if (!node) return false;
+  if (scope === templateNodeScope(node)) return true;
+  // Legacy snapshots lack the transport. Only reuse them when the node record predates the snapshot.
+  if (!(Date.parse(node.updatedAt) < Date.parse(recordedAt))) return false;
+  return scope === hash([node.id, node.pve?.endpoint, node.pve?.nodeName,
+    node.ssh?.host, node.ssh?.port, node.ssh?.hostKeyFingerprint]);
+}
+
+export function resolveDeliveryTemplate(db, { image, product, node, pinned, pinnedAt, overrideImportFrom, env = process.env }) {
   const binding = nodeCloudBinding(node, image);
   const snapshot = pinned?.asset || binding;
   if (snapshot) {
+    const bindingAlias = pinned?.asset ? pinned.bindingAlias : snapshot.bindingAlias;
     const fixedTemplate = snapshot.archiveKind === 'multipart';
     const required = { cloudTemplate: true, fixedTemplate };
     if (!node?.enabled || node.driverType !== 'pve' || product?.providerId
       || (pinned?.nodeId && pinned.nodeId !== node.id)
-      || (pinned?.nodeScope && pinned.nodeScope !== templateNodeScope(node))
-      || imageKey(snapshot.alias) !== imageKey(image)) return required;
+      || (pinned?.nodeScope && !matchesTemplateNodeScope(node, pinned.nodeScope, pinnedAt))
+      || imageKey(bindingAlias || snapshot.alias) !== imageKey(image)) return required;
     const asset = snapshot.archiveKind ? verifiedReleaseAsset(snapshot) : snapshot;
     if (!asset || snapshot.key !== asset.key) return required;
     const canDownload = canDownloadTemplate(node);
-    return { ...required, canDownload, remoteTemplate: (canDownload || verifiedTemplateCache(db, node, asset)) ? asset : null };
+    return { ...required, bindingAlias, canDownload, remoteTemplate: (canDownload || verifiedTemplateCache(db, node, asset)) ? asset : null };
   }
   const knownCloud = Boolean(image && !product?.providerId
     && approvedCloudTemplates(db).some(item => imageKey(item.alias) === imageKey(image)));

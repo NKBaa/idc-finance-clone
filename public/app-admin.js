@@ -1,6 +1,6 @@
 import { activeModalDraftKey, api, attachTable, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, sidebar, status, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, canManageUserVms, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, userVmsPath, vmAccountLabel } from './app-customer.js';
-import { alertBox, area, backupProgressHtml, btn, categories, date, e, empty, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, optionalBoolean, overrideSelect, pageHead, pillToggle, requestId, select, statusBadge, tile, zNoticeCard, zPanel } from './ui.js';
+import { alertBox, area, backupProgressHtml, btn, categories, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, optionalBoolean, overrideSelect, pageHead, pillToggle, requestId, select, statusBadge, tile, zNoticeCard, zPanel } from './ui.js';
 import { adminNav, adminSections, periods } from './admin-nav.js';
 import { imageGroup, osFamily, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
@@ -24,7 +24,7 @@ export async function adminUserVmsPage(userId) {
         row.cpu ? `${e(row.cpu)} vCPU / ${e(row.memory)} GB / ${e(row.disk)} GB` : '—',
         [row.ip, row.ipv6].filter(Boolean).map(e).join('<br>') || '—',
         statusBadge(serviceState(row)),
-        date(row.expiresAt),
+        expiryDate(row.expiresAt),
         link(detail, '查看详情', 'text-btn')
           + btn('修改', 'text-btn', `data-user-vm-edit="${e(path)}"`)
           + (row.diskIoAvailable ? diskIoButton(row.id) : '')
@@ -70,15 +70,19 @@ export async function adminPage(section = 'overview') {
       ],
       onBulk: async (action, picked) => {
         if (!picked.length) { flash('请先勾选要操作的虚拟机', true); return; }
-        const targets = picked.map(v => ({ nodeId: v.nodeId, vmid: String(v.vmid), name: v.name }));
+        const targets = picked.filter(v => action !== 'delete' || (!v.deletionLocked && !v.infraId))
+          .map(v => ({ nodeId: v.nodeId, vmid: String(v.vmid), name: v.name }));
         if (action === 'delete') {
+          const skipped = picked.length - targets.length;
+          if (!targets.length) { flash('所选虚拟机均受删除保护或已认领为基础设施', true); return; }
           modal('批量销毁虚拟机（高危操作）', alertBox(`即将永久销毁 ${targets.length} 台虚拟机（${targets.map(t => '#' + t.vmid).join('、')}）及其磁盘、快照、绑定实例和 NAT/IP，无法恢复！`, 'warning') + field('请输入 DELETE 以确认', input('confirmText', { required: true, placeholder: '输入 DELETE 确认批量删除' })), '确认销毁', async (values, form) => {
             const sub = form?.querySelector?.('[type="submit"]');
             if (sub) sub.dataset.loadingText = '正在批量销毁...';
             if (String(values.confirmText || '').trim().toUpperCase() !== 'DELETE') throw new Error('请输入 DELETE 确认批量删除');
             const res = await api('/admin/pve/vms/batch-delete', 'POST', { targets });
             dialog.close();
-            flash(`已销毁 ${res.count} / ${targets.length} 台虚拟机`);
+            const errors = res.results.filter(row => !row.ok).map(row => `#${row.vmid} ${row.error}`);
+            flash([`已销毁 ${res.count} / ${targets.length} 台虚拟机`, skipped ? `已跳过 ${skipped} 台受保护或基础设施虚拟机` : '', ...errors].filter(Boolean).join(' · '), errors.length > 0);
             await rerender();
           }, { draft: false });
           return;
@@ -87,7 +91,13 @@ export async function adminPage(section = 'overview') {
         flash(`已对 ${res.count} / ${targets.length} 台虚拟机执行 ${action}`);
         await rerender();
       },
-      action: link('/admin/vms', '刷新列表', 'secondary', 'pulse'),
+      action: link('/admin/vms', '刷新列表', 'secondary', 'pulse')
+        + (nodes.some(node => node.canCreate) ? btn('创建虚拟机', 'primary', 'data-create-admin-vm', 'plus') : ''),
+      afterMount: root => {
+        root.addEventListener('click', event => {
+          if (event.target.closest('[data-create-admin-vm]')) adminVmCreationModal(nodes.filter(node => node.canCreate));
+        });
+      },
       afterNavigation: summaryCard,
       afterList: templateSection,
       placeholder: '搜索 VMID、名称、节点、IP 或客户',
@@ -120,13 +130,14 @@ export async function adminPage(section = 'overview') {
             : btn('开机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:start"`),
           claimed ? '' : btn('认领', 'text-btn', `data-claim-node="${e(vm.nodeId)}" data-claim-vmid="${e(vm.vmid)}" data-claim-name="${e(vm.name)}"`),
           vm.infraId ? btn('解除设施', 'text-btn', `data-unclaim-infra="${e(vm.infraId)}" data-infra-name="${e(vm.infraName || vm.name)}"`) : '',
-          vm.infraId ? '' : btn('删除', 'text-btn danger', `data-vm-delete="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-name="${e(vm.name)}" data-vm-inst="${e(vm.instanceId || '')}"`),
+          vm.canSetDeletionLock ? btn(vm.deletionLocked ? '解除删除保护' : '开启删除保护', 'text-btn', `data-vm-deletion-lock="${e(vm.instanceId)}" data-locked="${vm.deletionLocked}"`) : '',
+          vm.infraId || vm.deletionLocked ? '' : btn('删除', 'text-btn danger', `data-vm-delete="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-name="${e(vm.name)}" data-vm-inst="${e(vm.instanceId || '')}"`),
         ].filter(Boolean).join('');
         return record({ ...vm, id: `${vm.nodeId}:${vm.vmid}` }, [
           e(vm.nodeName),
           '#' + e(vm.vmid),
           btn(vm.name, 'text-btn', `data-vm-detail="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-instance="${e(vm.instanceId || '')}"`),
-          pvePowerBadge(vm.status),
+          pvePowerBadge(vm.status) + (vm.deletionLocked ? ' ' + statusBadge('', '已开启删除保护') : ''),
           `${vm.cpus} vCPU / ${pveGiB(vm.maxmem)} GiB / ${pveGiB(vm.maxdisk)} GiB`,
           e(up),
           networkCell,
@@ -203,8 +214,8 @@ export async function adminPage(section = 'overview') {
         const natMax = row.effectiveLimits?.maxNatRules;
         const natLabel = row.networkMode === 'dedicated' ? '独立 IP' : (natMax === 0 ? 'NAT 不限' : `NAT ${natMax ?? '—'} 条`);
         const bwLabel = `${row.product?.bandwidth ?? '—'} Mbps · ${natLabel}`;
-        return record(row, [`#${row.id}`, e(row.name), `${e(row.ownerName)} #${row.userId}`, e(row.region), e(row.ip || '待登记'), e(bwLabel), date(row.expiresAt), statusBadge(serviceState(row)), row.pve ? e(`${row.pve.node} / ${row.pve.vmid}`) : '—',
-          btn('网络与上限', 'text-btn', `data-register-ip="${row.id}"`) + (row.diskIoAvailable ? diskIoButton(row.id) : '')]);
+        return record(row, [`#${row.id}`, e(row.name), `${e(row.ownerName)} #${row.userId}`, e(row.region), e(row.ip || '待登记'), e(bwLabel), expiryDate(row.expiresAt), statusBadge(serviceState(row)), row.pve ? e(`${row.pve.node} / ${row.pve.vmid}`) : '—',
+          btn('实例设置', 'text-btn', `data-register-ip="${row.id}"`) + (row.diskIoAvailable ? diskIoButton(row.id) : '')]);
       }),
       emptyMarkup:empty('暂无实例','','','server')
     });
@@ -246,14 +257,25 @@ export async function adminPage(section = 'overview') {
     const jobRow = job => {
       const legacy = job.type === 'provision_upstream_order';
       const refund = job.targetType === 'order_refund';
-      const label = legacy ? '历史供应商任务' : refund ? '订单退款' : job.payload?.archiveKind === 'multipart' ? job.payload.alias : job.type;
+      const vmCreation = job.type === 'admin_vm_create';
+      const label = legacy ? '历史供应商任务' : refund ? '订单退款' : vmCreation ? '创建虚拟机'
+        : job.type === 'instance_nat_sync' ? '同步实例 NAT 映射'
+        : job.payload?.archiveKind === 'multipart' ? job.payload.alias : job.type;
       let action = '—';
-      if (!legacy && job.status === 'failed') action = btn('重试', 'text-btn', 'data-retry-job="' + job.id + '"');
-      if (!legacy && !refund && job.status === 'pending') action = btn('取消', 'text-btn danger', 'data-cancel-admin-job="' + job.id + '"');
+      if (!legacy && job.status === 'failed' && (!vmCreation || !job.submissionStarted || job.remoteUpid)) {
+        action = btn('重试', 'text-btn', 'data-retry-job="' + job.id + '"');
+      }
+      if (!legacy && !refund && job.status === 'pending' && (!vmCreation || !job.submissionStarted)) {
+        action = btn('取消', 'text-btn danger', 'data-cancel-admin-job="' + job.id + '"');
+      }
+      if (vmCreation && job.status === 'completed' && job.result?.nodeId && job.result?.vmid) {
+        action = btn('查看详情', 'text-btn', `data-vm-detail="${e(job.result.nodeId)}:${e(job.result.vmid)}"`);
+      }
       if (job.payload?.archiveKind === 'multipart') action = multipartJobActions(job) || '—';
-      return record(job, ['#' + job.id, e(label),
+      const waitingForPve = vmCreation && job.status === 'pending' && job.result?.deferred && job.error === job.result.message;
+      return record(job, ['#' + job.id, e(label) + (vmCreation ? `<small>${e(job.targetId)} / #${e(job.payload?.vmid)} · ${e(job.payload?.name)}</small>` : ''),
         statusBadge(job.status === 'completed' ? 'active' : job.status === 'failed' ? 'pending' : job.status === 'cancelled' ? 'cancelled' : 'warning', jobStateLabel(job.status)),
-        jobProgressHtml(job) || '—', job.attempts || 0, e(job.error || '—'), date(job.createdAt), action]);
+        waitingForPve ? e(job.result.message) : jobProgressHtml(job) || '—', job.attempts || 0, e(waitingForPve ? '—' : job.error || '—'), date(job.createdAt), action]);
     };
     return adminTab(section, {
       title: '异步任务',
@@ -694,6 +716,94 @@ export async function adminEmailLogsPage(section) {
 }
 export const pvePowerBadge = status => status === 'running' ? statusBadge('active','运行中') : statusBadge('stopped','已停止');
 export const pveGiB = bytes => (bytes / 2 ** 30).toFixed(1);
+function adminVmCreationModal(nodes) {
+  modal('创建虚拟机', `
+    <div class="modal-grid">
+      ${field('计算节点', select('nodeId', nodes.map(node => [node.nodeId, node.nodeId === node.nodeName ? node.nodeName : `${node.nodeName} · ${node.nodeId}`]), nodes[0].nodeId, '', { id: 'create-vm-node' }))}
+      ${field('创建方式', select('mode', [['custom', '自定义'], ['template', '从模板创建']], 'custom', '', { id: 'create-vm-mode' }))}
+      ${field('虚拟机名称', input('name', { required: true, maxlength: 63, placeholder: 'vm-01', pattern: '[A-Za-z0-9](?:[A-Za-z0-9\\-]*[A-Za-z0-9])?' }))}
+      ${field('VMID', input('vmid', { type: 'number', min: 100, max: 999999999, required: true }))}
+    </div>
+    <fieldset class="config-field" data-create-vm-custom>
+      <legend>虚拟机规格</legend>
+      <div class="modal-grid">
+        ${field('CPU 核心数', input('cores', { type: 'number', value: 2, min: 1, max: 128, required: true }))}
+        ${field('内存 (MiB)', input('memoryMB', { type: 'number', value: 2048, min: 256, max: 1048576, required: true }))}
+        ${field('系统盘 (GiB)', input('diskGB', { type: 'number', value: 32, min: 1, max: 4096, required: true }))}
+        ${field('磁盘存储', select('storage', [], '', '', { id: 'create-vm-storage' }))}
+        ${field('网桥', select('bridge', [], '', '', { id: 'create-vm-bridge' }))}
+        ${field('安装 ISO', select('iso', [], '', '', { id: 'create-vm-iso' }))}
+      </div>
+    </fieldset>
+    <fieldset class="config-field" data-create-vm-template hidden disabled>
+      <legend>PVE 模板</legend>
+      ${field('源模板', select('templateVmid', [], '', '', { id: 'create-vm-source' }))}
+    </fieldset>
+    <p class="muted" role="status" data-create-vm-status hidden></p>
+  `, '提交创建', async values => {
+    const { nodeId, mode, vmid, name } = values;
+    const spec = mode === 'template' ? { templateVmid: values.templateVmid } : {
+      cores: Number(values.cores), memoryMB: Number(values.memoryMB), diskGB: Number(values.diskGB),
+      storage: values.storage, bridge: values.bridge, iso: values.iso,
+    };
+    await api('/admin/pve/vms', 'POST', { nodeId, mode, vmid, name, ...spec });
+    dialog.close();
+    flash('虚拟机创建任务已提交');
+    await goTo('/admin/jobs');
+  }, { draft: false });
+
+  const form = dialog.querySelector('form');
+  const { nodeId, mode, vmid, storage, bridge, iso, templateVmid } = form.elements;
+  const submit = form.querySelector('[type=submit]');
+  const statusBox = form.querySelector('[data-create-vm-status]');
+  const customFields = form.querySelector('[data-create-vm-custom]');
+  const templateFields = form.querySelector('[data-create-vm-template]');
+  let revision = 0;
+  let options;
+  let loadError = '';
+  const setOptions = (control, rows, selected) => {
+    control.replaceChildren(...rows.map(([value, label]) => new Option(label, value)));
+    if (rows.some(([value]) => String(value) === String(selected))) control.value = selected;
+  };
+  const syncMode = () => {
+    const useTemplate = mode.value === 'template';
+    customFields.disabled = customFields.hidden = useTemplate;
+    templateFields.disabled = templateFields.hidden = !useTemplate;
+    const available = Boolean(options && (useTemplate ? options.templates.length : options.storages.length));
+    submit.disabled = !available;
+    const message = loadError || (!options ? '正在读取节点配置…'
+      : !available ? (useTemplate ? '此节点没有可用的 PVE 模板' : '此节点没有可用的磁盘存储')
+      : !useTemplate && options.isoListIncomplete ? '部分 ISO 存储读取失败' : '');
+    statusBox.textContent = message ? t(message) : '';
+    statusBox.hidden = !message;
+  };
+  const loadOptions = async () => {
+    const request = ++revision;
+    options = undefined;
+    loadError = '';
+    vmid.value = '';
+    for (const control of [storage, bridge, iso, templateVmid]) control.replaceChildren();
+    syncMode();
+    try {
+      const result = await api('/admin/pve/create-options?nodeId=' + encodeURIComponent(nodeId.value));
+      if (request !== revision || !form.isConnected || !dialog.open) return;
+      options = result;
+      vmid.value = options.vmid;
+      setOptions(storage, options.storages.map(id => [id, id]), options.defaultStorage);
+      setOptions(bridge, [['', t('不添加网卡')], ...options.bridges.map(id => [id, id])], options.defaultBridge);
+      setOptions(iso, [['', t('不挂载 ISO')], ...options.isos.map(id => [id, id])]);
+      setOptions(templateVmid, options.templates.map(row => [row.vmid, `#${row.vmid} · ${row.name}`]));
+    } catch (cause) {
+      if (request !== revision || !form.isConnected || !dialog.open) return;
+      loadError = cause.message || '无法读取节点配置';
+    }
+    syncMode();
+  };
+  mode.addEventListener('change', syncMode);
+  nodeId.addEventListener('change', loadOptions);
+  void loadOptions();
+}
+
 export async function pveClaimModal(nodeId, vmid, name) {
   const [users, products, nodesData, ikuaiOpts] = await Promise.all([
     api('/admin/users'),
@@ -705,7 +815,6 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const cloudProducts = products.filter(product => product.kind === 'cloud');
   const allNodes = nodesData.nodes || [];
   const d = ikuaiOpts.detectedSpecs || {};
-  const prod0 = cloudProducts[0] || { id: '', cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 0, monthlyPrice: 0, networkMode: 'nat', images: [] };
   const roleTag = role => role === 'super_admin' ? '超管' : role === 'admin' ? '管理员' : '客户';
   const ipChoices = [['', '手动输入或留空'], ...(ikuaiOpts.addresses || []).map(a => [a.ip, `${a.ip}（${a.label}${a.mac ? ' · ' + a.mac : ''}）`])];
   const ruleChoices = [['', '请选择爱快现有 DNAT 规则'], ...(ikuaiOpts.dnatRules || []).map(r => [String(r.id), `#${r.id} ${r.interfaceName || 'wan'}:${r.wanPort} → ${r.lanAddr}:${r.lanPort} (${(r.protocol || 'tcp').toUpperCase()})`])];
@@ -717,35 +826,35 @@ export async function pveClaimModal(nodeId, vmid, name) {
   ];
   const guessInfraRole = /ikuai|爱快/i.test(d.name || name || '') ? 'ikuai' : /ros|router|openwrt|vyos|opnsense|pfsense/i.test(d.name || name || '') ? 'router' : 'gateway';
 
-  const instancePane = cloudProducts.length
-    ? '<div class="modal-grid">'
+  const instancePane = '<div class="modal-grid">'
       + field('归属账户（含管理员）', select('userId', eligibleUsers.map(user => [String(user.id), `${user.name} #${user.id} [${roleTag(user.role)}]`]), String(eligibleUsers[0]?.id || '')))
-      + field('关联商品', select('productId', cloudProducts.map(product => [String(product.id), product.name]), String(prod0.id)))
-      + field('服务周期', select('months', periods, '1'))
-      + field('网络模式', select('networkMode', [['nat', 'NAT 内网映射（爱快）'], ['dedicated', '独立公网直连']], prod0.networkMode || 'nat'))
-      + field('从爱快选择在线 IP', select('ikuaiIpPick', ipChoices, ''))
+      + field('关联商品', select('productId', [['0', '不关联商品'], ...cloudProducts.map(product => [String(product.id), product.name])], '0'))
+      + field('有效期', select('expiryMode', [['fixed', '固定期限'], ['unlimited', '无限期']], 'unlimited'))
+      + `<div data-claim-term hidden>${field('服务周期', select('months', periods, '1'))}</div>`
+      + field('网络模式', select('networkMode', [['nat', 'NAT 内网映射（爱快）'], ['dedicated', '独立公网直连']], 'nat'))
+      + `<div data-claim-ikuai-ip-wrap>${field('从爱快选择在线 IP', select('ikuaiIpPick', ipChoices, ''))}</div>`
       + field('实例 IP（优先识别 Cloud-Init）', input('ip', { value: d.ip || '', placeholder: '192.168.x.x 或公网 IP' }))
       + field('网关（选填）', input('gateway', { value: d.gateway || '', placeholder: '例如 192.168.9.1' }))
       + field('IPv6 地址（识别或手填）', input('ipv6', { value: d.ipv6 || '', placeholder: '例如 240e::10' }))
       + '</div>'
       + fieldGroup('实例实际配置（已自动填入 PVE 识别值，缺失项可手动补充）', `<div class="modal-grid">
-        ${field('CPU（核）', input('cpu', { type: 'number', min: 1, max: 1024, value: d.cpus || prod0.cpu }))}
-        ${field('内存（GB）', input('memory', { type: 'number', min: 1, max: 1048576, value: d.memoryGB || prod0.memory }))}
-        ${field('系统盘（GB）', input('disk', { type: 'number', min: 1, max: 1048576, value: d.diskGB || prod0.disk }))}
+        ${field('CPU（核）', input('cpu', { type: 'number', min: 1, max: 1024, value: d.cpus || 1 }))}
+        ${field('内存（GB）', input('memory', { type: 'number', min: 1, max: 1048576, value: d.memoryGB || 1 }))}
+        ${field('系统盘（GB）', input('disk', { type: 'number', min: 1, max: 1048576, value: d.diskGB || 10 }))}
         ${field('带宽上限（Mbps，选填）', input('bandwidth', { type: 'number', min: 1, max: 1000000, value: d.bandwidthMbps || '', placeholder: '留空沿用识别值或所选商品的带宽' }))}
-        ${field('流量配额（GB，0 为不限）', input('traffic', { type: 'number', min: 0, max: 100000000, value: prod0.traffic ?? 0 }))}
-        ${field('续费月价（元）', input('monthlyPrice', { type: 'number', min: 0, step: 0.01, value: ((prod0.monthlyPrice || 0) / 100).toFixed(2) }))}
-        ${field('操作系统名称（选填）', input('image', { value: prod0.images?.[0] || '', placeholder: '例如 Debian-13 / Ubuntu-22.04' }))}
+        ${field('流量配额（GB，0 为不限）', input('traffic', { type: 'number', min: 0, max: 100000000, value: 0 }))}
+        <div data-claim-billing hidden>${field('续费月价（元）', input('monthlyPrice', { type: 'number', min: 0, step: 0.01, value: '0.00' }))}</div>
+        ${field('操作系统名称（选填）', input('image', { placeholder: '例如 Debian-13 / Ubuntu-22.04' }))}
         ${field('端口映射上限（0 不限）', input('maxNatRules', { type: 'number', min: 0, max: 1000, placeholder: '跟随商品、节点或全局' }))}
         ${field('快照上限（0 不限）', input('maxSnapshots', { type: 'number', min: 0, max: 1000, placeholder: '跟随商品、节点或全局' }))}
         ${field('备份上限（0 不限）', input('maxBackups', { type: 'number', min: 0, max: 1000, placeholder: '跟随商品、节点或全局' }))}
       </div><label class="check switch-check" style="margin-top:8px"><input type="checkbox" name="applyPveBandwidth"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>将生效的带宽上限同步到虚拟网卡限速（rate）</span></label>`)
+      + '<label class="check switch-check"><input type="checkbox" name="deletionLocked"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>开启删除保护</span></label>'
       + fieldGroup('爱快 NAT 联动', `<div class="modal-grid">
         ${field('联动方式', select('ikuaiAction', [['none', '暂不操作爱快'], ['bind_existing', '绑定爱快已有 DNAT 规则'], ['create_nat', '在爱快新建 SSH 端口映射']], 'none'))}
         <div data-claim-bind-wrap hidden>${field('爱快已有规则', select('ikuaiRuleId', ruleChoices, ''))}</div>
         <div data-claim-create-wrap hidden>${field('公网端口（留空自动分配）', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '自动' }))}${field('内网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22 }))}</div>
-      </div>`)
-    : alertBox('尚未创建云服务器商品，无法认领为业务实例（仍可认领为「基础设施」）。', 'warning');
+      </div>`);
 
   const infraPane = `
     <div class="z-modal-notice is-info">
@@ -768,7 +877,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       <label class="check switch-check"><input type="checkbox" name="syncToNode" ${guessInfraRole === 'ikuai' ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>若为爱快且填写了管理地址，同步更新所选节点的爱快接入地址</span></label>
     </div>`;
 
-  const defaultClaimType = guessInfraRole === 'ikuai' ? 'infra' : (cloudProducts.length ? 'instance' : 'infra');
+  const defaultClaimType = guessInfraRole === 'ikuai' ? 'infra' : 'instance';
   modal(`认领 PVE 虚拟机 #${vmid}`, info(detectedSummary)
     + field('认领类型', select('claimType', [['instance', '业务实例（分配给客户或管理员账户）'], ['infra', '基础设施（爱快软路由 / 网关 / 管控节点等）']], defaultClaimType))
     + `<div data-claim-pane="instance">${instancePane}</div>`
@@ -794,14 +903,17 @@ export async function pveClaimModal(nodeId, vmid, name) {
       return;
     }
     if (!eligibleUsers.length) throw new Error('没有可用的归属账户');
-    if (!cloudProducts.length) throw new Error('请先创建云服务器商品');
+    const productId = Number(values.productId || 0);
     const result = await api('/admin/pve/claim', 'POST', {
       claimType: 'instance',
       nodeId,
       vmid,
       userId: Number(values.userId),
-      productId: Number(values.productId),
-      months: Number(values.months),
+      productId,
+      expiryMode: values.expiryMode,
+      ...(values.expiryMode === 'fixed' ? { months: Number(values.months) } : {}),
+      ...(productId && values.expiryMode === 'fixed' ? { monthlyPrice: Math.round(Number(values.monthlyPrice || 0) * 100) } : {}),
+      deletionLocked: values.deletionLocked === 'on',
       name: d.name || name,
       networkMode: values.networkMode,
       ip: values.ip || '',
@@ -812,7 +924,6 @@ export async function pveClaimModal(nodeId, vmid, name) {
       disk: Number(values.disk),
       ...(values.bandwidth ? { bandwidth: Number(values.bandwidth) } : {}),
       traffic: Number(values.traffic || 0),
-      monthlyPrice: Math.round(Number(values.monthlyPrice || 0) * 100),
       image: values.image || '',
       ...(values.maxNatRules !== '' ? { maxNatRules: Number(values.maxNatRules) } : {}),
       ...(values.maxSnapshots !== '' ? { maxSnapshots: Number(values.maxSnapshots) } : {}),
@@ -822,7 +933,11 @@ export async function pveClaimModal(nodeId, vmid, name) {
       ...(values.ikuaiAction === 'bind_existing' && values.ikuaiRuleId ? { ikuaiRuleId: Number(values.ikuaiRuleId) } : {}),
       ...(values.ikuaiAction === 'create_nat' ? { ...(values.publicPort ? { publicPort: Number(values.publicPort) } : {}), privatePort: Number(values.privatePort || 22) } : {}),
     });
-    dialog.close(); flash(`已认领为实例 #${result.instance.id}`); await rerender();
+    dialog.close();
+    flash(result.natJobId && result.natRule?.status !== 'active'
+      ? t('已认领为实例 #{instanceId}，NAT 映射尚未确认。请查看任务 #{jobId}', { instanceId: result.instance.id, jobId: result.natJobId })
+      : `已认领为实例 #${result.instance.id}`);
+    await rerender();
   }, { draft: false });
   dialog.classList.add('wizard-dialog');
 
@@ -838,17 +953,41 @@ export async function pveClaimModal(nodeId, vmid, name) {
   syncClaimType();
 
   const productSelect = dialog.querySelector('[name="productId"]');
+  const expiryModeSelect = dialog.querySelector('[name="expiryMode"]');
+  const termWrap = dialog.querySelector('[data-claim-term]');
+  const billingWrap = dialog.querySelector('[data-claim-billing]');
+  let expiryModeChosen = false;
+  const syncClaimTerm = () => {
+    const fixed = expiryModeSelect.value === 'fixed';
+    termWrap.hidden = !fixed;
+    billingWrap.hidden = !fixed || productSelect.value === '0';
+  };
+  expiryModeSelect.addEventListener('change', () => {
+    expiryModeChosen = true;
+    syncClaimTerm();
+  });
+  syncClaimTerm();
+  const networkModeSelect = dialog.querySelector('[name="networkMode"]');
+  const ikuaiIpWrap = dialog.querySelector('[data-claim-ikuai-ip-wrap]');
   const ipSelect = dialog.querySelector('[name="ikuaiIpPick"]');
   const ipInput = dialog.querySelector('[name="ip"]');
   const actionSelect = dialog.querySelector('[name="ikuaiAction"]');
   const bindWrap = dialog.querySelector('[data-claim-bind-wrap]');
   const createWrap = dialog.querySelector('[data-claim-create-wrap]');
   const ruleSelect = dialog.querySelector('[name="ikuaiRuleId"]');
+  const syncIkuaiIpPicker = () => {
+    if (!ikuaiIpWrap) return;
+    ikuaiIpWrap.hidden = networkModeSelect?.value !== 'nat';
+  };
+  networkModeSelect?.addEventListener('change', syncIkuaiIpPicker);
+  syncIkuaiIpPicker();
   productSelect?.addEventListener('change', () => {
     const selProd = cloudProducts.find(p => String(p.id) === productSelect.value);
+    if (!expiryModeChosen) expiryModeSelect.value = selProd ? 'fixed' : 'unlimited';
+    syncClaimTerm();
     if (!selProd) return;
-    const nmEl = dialog.querySelector('[name="networkMode"]');
-    if (nmEl) nmEl.value = selProd.networkMode || 'nat';
+    if (networkModeSelect) networkModeSelect.value = selProd.networkMode || 'nat';
+    syncIkuaiIpPicker();
     const trEl = dialog.querySelector('[name="traffic"]');
     if (trEl) trEl.value = String(selProd.traffic ?? 0);
     const mpEl = dialog.querySelector('[name="monthlyPrice"]');
@@ -945,7 +1084,6 @@ export function nodeVmPreferenceFields() {
   const prefToggle = (key, label, title) => toggle(VM_PREFERENCE_FIELDS[key], label, title);
   const inherit = ['inherit', '跟随模板'];
   return `<div class="node-vm-preset">
-    <span>仅用于后续创建。自动模式保留模板的启动硬件。</span>
     ${btn('应用现代预设', 'secondary', 'data-vm-pref-preset', 'refresh')}
   </div>
   ${fieldGroup('主板与启动', `<div class="modal-grid">
@@ -1144,6 +1282,38 @@ function readNodeSsh(values) {
   };
 }
 
+const nodeAccessMethods = [['direct', '直接连接'], ['ssh', '通过节点 SSH 转发']];
+
+function nodeWizardCredential(values, name) {
+  const value = values[name];
+  return value && value !== SAVED_SECRET_MASK ? value : undefined;
+}
+
+function readNodeSshConnection(values) {
+  return {
+    ssh: readNodeSsh(values),
+    sshPassword: nodeWizardCredential(values, 'sshPassword'),
+    sshPrivateKey: nodeWizardCredential(values, 'sshPrivateKey'),
+    sshPassphrase: nodeWizardCredential(values, 'sshPassphrase'),
+  };
+}
+
+function readNodePveConnection(values) {
+  const proxyViaSsh = values.pveAccessMethod === 'ssh';
+  return {
+    pve: {
+      endpoint: values.pveEndpoint, username: values.pveUsername, nodeName: values.pveNodeName,
+      storage: values.pveStorage, bridge: values.pveBridge,
+      timeoutMs: Number(values.pveTimeoutMs || 30000), tlsVerify: values.pveTlsVerify === 'on',
+      proxyViaSsh,
+    },
+    pveAuthMethod: values.pveAuthMethod === 'keep' ? undefined : values.pveAuthMethod,
+    pveToken: nodeWizardCredential(values, 'pveToken'),
+    pvePassword: nodeWizardCredential(values, 'pvePassword'),
+    ...(proxyViaSsh ? readNodeSshConnection(values) : {}),
+  };
+}
+
 export function nodeModal(existing, modernPreset) {
   const preset = { ...MODERN_VM_PREFERENCES, ...modernPreset };
   const draft = loadNodeWizardDraft(existing?.id);
@@ -1174,17 +1344,15 @@ export function nodeModal(existing, modernPreset) {
 
   modal(existing ? '编辑计算节点 · ' + existing.id : '添加计算节点（向导）', `
     <div class="wizard-steps" role="tablist">${steps.map(([key, label], idx) => `<button type="button" class="wizard-step${idx === 0 ? ' is-active' : ''}" data-wizard-step="${idx}" role="tab" aria-selected="${idx === 0}">${e(label)}</button>`).join('')}</div>
-    <p class="muted wizard-hint" data-wizard-hint></p>
 
     <section class="wizard-pane" data-wizard-pane="0">
       <div class="modal-grid">${idField}
         ${field('节点名称', input('name', { value: existing?.name || '', required: true, placeholder: '香港节点 1' }))}
         ${field('驱动类型', select('driverType', [['pve','PVE'],['mock','Mock'],['manual','人工'],['zmf','ZMF']], existing?.driverType || 'pve'))}
       </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px"><span class="muted">填写地址与凭据后，可实时拉取节点存储池、网桥与物理机资源基数：</span>${btn('从节点自动获取配置', 'secondary', 'data-node-autofill', 'refresh')}</div>
-    <p class="muted" style="margin:-6px 0 12px">凭据显示为 •••••••••••••••• 表示已保存。不修改直接保存会继续使用原来的凭据；输入新值才会替换。</p>
-  ${fieldGroup('PVE 连接与默认参数', `<div class="modal-grid" data-pve-fields>
+      ${fieldGroup('PVE 连接与默认参数', `<div class="modal-grid" data-pve-fields>
         ${field('PVE 地址', input('pveEndpoint', { value: p.endpoint || '', placeholder: 'https://192.168.9.100:8006' }))}
+        ${field('PVE 连接方式', select('pveAccessMethod', nodeAccessMethods, p.proxyViaSsh ? 'ssh' : 'direct'))}
         ${field('PVE 用户名', input('pveUsername', { value: p.username || 'root@pam', placeholder: 'root@pam' }))}
         ${field('PVE 节点名', input('pveNodeName', { value: p.nodeName || 'pve', required: true }))}
         ${field('存储池', input('pveStorage', { value: p.storage || 'local-lvm', required: true }))}
@@ -1198,6 +1366,7 @@ export function nodeModal(existing, modernPreset) {
         ${field('请求超时 (ms)', input('pveTimeoutMs', { type: 'number', value: p.timeoutMs || 30000, min: 1000, max: 600000 }))}
       </div>
       <label class="check switch-check"><input type="checkbox" name="pveTlsVerify" ${p.tlsVerify !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>校验 PVE 证书</span></label>`)}
+      ${btn('从节点自动获取配置', 'secondary', 'data-node-autofill', 'refresh')}
     </section>
 
     <section class="wizard-pane" data-wizard-pane="1" hidden>
@@ -1216,12 +1385,13 @@ export function nodeModal(existing, modernPreset) {
     <section class="wizard-pane" data-wizard-pane="2" hidden>
   <div class="modal-grid">
   ${field('爱快管理地址', input('ikuaiEndpoint', { value: k.endpoint || '', placeholder: '192.168.9.1 或 http://192.168.9.1' }))}
+  ${field('爱快连接方式', select('ikuaiAccessMethod', nodeAccessMethods, k.proxyViaSsh ? 'ssh' : 'direct'))}
   ${field('认证方式', select('ikuaiAuthMethod', [['password','用户名和密码'], ['token','API Token（爱快 4.0）'], ['mock','模拟（测试用）']], k.mode === 'v4' ? 'token' : k.mode === 'legacy' ? 'password' : 'mock'))}
   <label class="field" data-auth="ikuai" data-auth-value="password"><span>登录用户名</span>${input('ikuaiUsername', { value: mask('ikuaiUsername'), placeholder: 'admin' })}</label>
   <label class="field" data-auth="ikuai" data-auth-value="password"><span>登录密码</span>${input('ikuaiPassword', { type: 'password', value: mask('ikuaiPassword'), required: existing?.hasIkuaiAuth && !saved.ikuaiPassword })}</label>
   <label class="field" data-auth="ikuai" data-auth-value="token"><span>API Token</span>${input('ikuaiToken', { type: 'password', value: mask('ikuaiToken'), required: existing?.hasIkuaiAuth && !saved.ikuaiToken })}</label>
   </div>
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px"><span class="muted">填写地址和登录信息后，可从爱快读取 WAN 口，多 WAN 环境可直接选择线路：</span>${btn('自动获取 WAN 口', 'secondary', 'data-ikuai-wan', 'refresh')}</div>
+  <div style="margin-bottom:12px">${btn('自动获取 WAN 口', 'secondary', 'data-ikuai-wan', 'refresh')}</div>
   ${fieldGroup('爱快（iKuai）联动配置', `<div class="modal-grid">
   ${field('WAN 接口', select('ikuaiWanInterface', [[k.wanInterface || 'wan1', `${k.wanInterface || 'wan1'}（当前保存的接口）`], ['__manual__', '手动填写接口名…']], k.wanInterface || 'wan1'))}
   <label class="field" data-ikuai-wan-manual hidden><span>WAN 接口名称</span>${input('ikuaiWanInterfaceManual', { value: '', placeholder: '例如 wan2' })}</label>
@@ -1233,8 +1403,6 @@ export function nodeModal(existing, modernPreset) {
   ${field('端口范围', input('ikuaiPortRanges', { value: k.portRanges || '', placeholder: '30000-30100,32000-32200' }))}
   ${field('来源地址限制', input('ikuaiSrcAddr', { value: k.srcAddr || '', placeholder: '留空允许任意来源' }))}
   </div>
-  <label class="check switch-check"><input type="checkbox" name="ikuaiProxyViaSsh" ${k.proxyViaSsh ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>通过 PVE 主机 SSH 访问爱快内网地址</span></label>
-  <p class="muted">适用于爱快管理网段仅能由 PVE 主机访问的情况。需要在「节点 SSH」中启用连接并设置可信指纹。</p>
   <label class="check switch-check"><input type="checkbox" name="ikuaiTlsInsecure" ${k.tlsInsecure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>跳过爱快证书校验</span></label>
   </details>`)}
       ${fieldGroup('网络配额', `<div class="modal-grid">
@@ -1359,6 +1527,7 @@ export function nodeModal(existing, modernPreset) {
         winRescueIso: p.winRescueIso || '',
         timeoutMs: Number(values.pveTimeoutMs || 30000),
         tlsVerify: values.pveTlsVerify === 'on',
+        proxyViaSsh: values.pveAccessMethod === 'ssh',
         cloudInit: true,
         ...(values.driverType === 'pve' ? {
           natDiskIoLimits: readDiskIoFields(values),
@@ -1374,7 +1543,7 @@ export function nodeModal(existing, modernPreset) {
         wanInterface: values.ikuaiWanInterface === '__manual__' ? (values.ikuaiWanInterfaceManual || '').trim() : values.ikuaiWanInterface,
         srcAddr: values.ikuaiSrcAddr,
         tlsInsecure: values.ikuaiTlsInsecure === 'on',
-        proxyViaSsh: values.ikuaiProxyViaSsh === 'on',
+        proxyViaSsh: values.ikuaiAccessMethod === 'ssh',
         publicHost: values.ikuaiPublicHost,
         portRanges: values.ikuaiPortRanges
       },
@@ -1432,15 +1601,6 @@ export function nodeModal(existing, modernPreset) {
   footer.insertBefore(prevBtn, submitBtn);
   footer.insertBefore(nextBtn, submitBtn);
 
-  const hints = [
-    '第 1 步：设置节点识别信息及这台 PVE 宿主机的 :8006 API 连接、存储与默认网桥。',
-    '第 2 步：虚拟机偏好',
-    '第 3 步：填写爱快地址和登录信息后点击「自动获取 WAN 口」，多 WAN 环境可直接选择线路；端口范围等在「高级选项」里。',
-    '第 4 步：按需开启节点 SSH，用于物理网卡实时采样、模板和救援镜像传输、在线升级与断点续传。',
-    '第 5 步：选择备份位置和云端服务类型，只需填写与所选服务相关的参数；不常用的选项在「高级选项」里。',
-    '第 6 步：设置物理机总容量基数与超开比；保存后可在列表点击「连通性测试」验证。',
-  ];
-  const hintBox = form.querySelector('[data-wizard-hint]');
   const panes = [...form.querySelectorAll('[data-wizard-pane]')];
   const stepBtns = [...form.querySelectorAll('[data-wizard-step]')];
 
@@ -1491,7 +1651,6 @@ export function nodeModal(existing, modernPreset) {
       btnEl.classList.toggle('is-active', i === currentStep);
       btnEl.setAttribute('aria-selected', String(i === currentStep));
     });
-    if (hintBox) hintBox.textContent = hints[currentStep];
     if (cancelBtn) cancelBtn.hidden = false;
     prevBtn.hidden = currentStep === 0;
     nextBtn.hidden = currentStep === steps.length - 1;
@@ -1536,6 +1695,8 @@ export function nodeModal(existing, modernPreset) {
     // 模拟模式不连接真实爱快，不需要任何凭据。
     const ikuaiMock = form.elements.ikuaiAuthMethod.value === 'mock';
     form.querySelector('[data-ikuai-wan]').disabled = ikuaiMock;
+    form.elements.ikuaiAccessMethod.disabled = ikuaiMock;
+    form.elements.pveAccessMethod.disabled = form.elements.driverType.value !== 'pve';
   };
   for (const name of ['pveAuthMethod', 'sshAuthType', 'ikuaiAuthMethod']) form.elements[name].addEventListener('change', syncAuthFields);
 
@@ -1575,6 +1736,9 @@ export function nodeModal(existing, modernPreset) {
       // 草稿不保留凭据，旧版节点的认证方式也需要重新确认，避免恢复「Token」默认值时清掉旧密码。
       else if (el.name !== 'pveAuthMethod' || !keepPveAuth) el.value = String(draft.values[el.name] ?? '');
     }
+    if (!Object.hasOwn(draft.values, 'ikuaiAccessMethod') && Object.hasOwn(draft.values, 'ikuaiProxyViaSsh')) {
+      form.elements.ikuaiAccessMethod.value = draft.values.ikuaiProxyViaSsh ? 'ssh' : 'direct';
+    }
     if (!ikuaiWanSelect.value && draft.values.ikuaiWanInterface) {
       ikuaiWanSelect.value = '__manual__';
       ikuaiWanName.value = draft.values.ikuaiWanInterface;
@@ -1600,28 +1764,17 @@ export function nodeModal(existing, modernPreset) {
     if (!validatePane(currentStep)) return;
     const revision = storageTestRevision;
     const values = Object.fromEntries(new FormData(form));
-    const credential = name => {
-      const value = values[name];
-      return value && value !== SAVED_SECRET_MASK ? value : undefined;
-    };
+    const credential = name => nodeWizardCredential(values, name);
     const staged = values.storageMode === 'local_staging_cloud';
     const result = await api('/admin/compute-nodes/backup-storage/test-config', 'POST', {
       nodeId: existing?.id, driverType: values.driverType,
       backup: readNodeBackup(values, backupSwitches),
       ...(staged ? {
-        ssh: readNodeSsh(values),
-        sshPassword: credential('sshPassword'), sshPrivateKey: credential('sshPrivateKey'), sshPassphrase: credential('sshPassphrase'),
+        ...readNodeSshConnection(values),
         backupAccessKey: credential('backupAccessKey'), backupSecretKey: credential('backupSecretKey'),
         backupUsername: credential('backupUsername'), backupPassword: credential('backupPassword'),
         backupPrivateKey: credential('backupPrivateKey'), backupPassphrase: credential('backupPassphrase'),
-      } : {
-        pve: {
-          endpoint: values.pveEndpoint, username: values.pveUsername, nodeName: values.pveNodeName,
-          timeoutMs: Number(values.pveTimeoutMs || 30000), tlsVerify: values.pveTlsVerify === 'on',
-        },
-        pveAuthMethod: values.pveAuthMethod === 'keep' ? undefined : values.pveAuthMethod,
-        pveToken: credential('pveToken'), pvePassword: credential('pvePassword'),
-      }),
+      } : readNodePveConnection(values)),
     }).catch(error => ({ ok: false, message: error.message }));
     if (storageTestRevision !== revision) return;
     storageTestResult.className = result.ok ? 'positive' : 'form-error';
@@ -1662,12 +1815,10 @@ export function nodeModal(existing, modernPreset) {
   };
   ikuaiWanSelect.addEventListener('change', syncWanSelection);
   form.querySelector('[data-ikuai-wan]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
-    const credential = name => {
-      const value = form.elements[name].value;
-      return value && value !== SAVED_SECRET_MASK ? value : undefined;
-    };
-    const authMethod = form.elements.ikuaiAuthMethod.value;
-    const proxyViaSsh = form.elements.ikuaiProxyViaSsh.checked;
+    const values = Object.fromEntries(new FormData(form));
+    const credential = name => nodeWizardCredential(values, name);
+    const authMethod = values.ikuaiAuthMethod;
+    const proxyViaSsh = values.ikuaiAccessMethod === 'ssh';
     const { interfaces } = await api('/admin/compute-nodes/ikuai/wan-interfaces', 'POST', {
       endpoint: form.elements.ikuaiEndpoint.value.trim(),
       authMethod,
@@ -1676,17 +1827,7 @@ export function nodeModal(existing, modernPreset) {
       tlsInsecure: form.elements.ikuaiTlsInsecure.checked,
       proxyViaSsh,
       ...(existing ? { nodeId: existing.id } : {}),
-      ...(proxyViaSsh ? {
-        ssh: {
-          enabled: form.elements.sshEnabled.checked,
-          host: form.elements.sshHost.value.trim(), port: Number(form.elements.sshPort.value || 22),
-          username: form.elements.sshUsername.value.trim(), authType: form.elements.sshAuthType.value,
-          hostKeyFingerprint: form.elements.sshHostKeyFingerprint.value.trim(),
-        },
-        sshAuth: form.elements.sshAuthType.value === 'key'
-          ? { privateKey: credential('sshPrivateKey'), passphrase: credential('sshPassphrase') }
-          : { password: credential('sshPassword') },
-      } : {}),
+      ...(proxyViaSsh ? readNodeSshConnection(values) : {}),
     });
     const current = ikuaiWanSelect.value === '__manual__' ? ikuaiWanName.value : ikuaiWanSelect.value;
     const picked = interfaces.find(item => item.name === current && item.enabled)
@@ -1709,36 +1850,13 @@ export function nodeModal(existing, modernPreset) {
   }, '正在读取…'));
 
   form.querySelector('[data-node-autofill]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
-    const fd = new FormData(form);
-    const pveEndpoint = String(fd.get('pveEndpoint') || '').trim();
-    const pveNodeName = String(fd.get('pveNodeName') || '').trim() || 'pve';
-    const pveUsername = String(fd.get('pveUsername') || '').trim() || 'root@pam';
-    const credential = name => {
-      const value = String(fd.get(name) || '').trim();
-      return value === SAVED_SECRET_MASK ? '' : value;
-    };
-    const pveToken = credential('pveToken');
-    const pvePassword = credential('pvePassword');
-    const driverType = String(fd.get('driverType') || existing?.driverType || 'pve');
-    const useFormCreds = !existing || Boolean(pveToken || pvePassword || (pveEndpoint && pveEndpoint !== (p.endpoint || '')));
-    const d = useFormCreds
-      ? await api('/admin/compute-nodes/discover', 'POST', {
-          id: existing?.id || String(fd.get('id') || 'probe-preview').trim() || 'probe-preview',
-          name: String(fd.get('name') || existing?.name || 'probe').trim() || 'probe',
-          driverType,
-          pve: {
-            endpoint: pveEndpoint,
-            username: pveUsername,
-            nodeName: pveNodeName,
-            storage: String(fd.get('pveStorage') || '').trim() || 'local-lvm',
-            bridge: String(fd.get('pveBridge') || '').trim() || 'vmbr0',
-            timeoutMs: Number(fd.get('pveTimeoutMs') || 30000),
-            tlsVerify: form.elements.pveTlsVerify?.checked !== false,
-          },
-          ...(pveToken ? { pveToken } : {}),
-          ...(pvePassword ? { pvePassword } : {}),
-        })
-      : await api('/admin/compute-nodes/' + encodeURIComponent(existing.id) + '/discover', 'POST', {});
+    const values = Object.fromEntries(new FormData(form));
+    const d = await api('/admin/compute-nodes/discover', 'POST', {
+      ...(existing ? { nodeId: existing.id } : { id: values.id?.trim() || 'probe-preview' }),
+      name: values.name?.trim() || existing?.name || 'probe',
+      driverType: values.driverType || existing?.driverType || 'pve',
+      ...readNodePveConnection(values),
+    });
     const nets = (d.networks || []).filter(n => ['bridge', 'OVSBridge', 'vnet'].includes(String(n.type || '')) || /^vmbr\d+/i.test(String(n.iface || '')));
     const stores = (d.storage || []).filter(s => s.active !== false);
     const cpuCount = Number(d.status?.cpuinfo?.cpus || 0);
@@ -2010,6 +2128,7 @@ export function adminInstanceEditModal(instance, path, { userScoped = false } = 
     type: 'number', min: 0, max: 1000, value: instance[name] ?? '', placeholder: '跟随商品、节点或全局',
   }));
   const nat = (instance.networkMode || instance.product?.networkMode) !== 'dedicated';
+  const canExtend = (instance.kind === 'cloud' || instance.pve?.vmid) && Number.isFinite(Date.parse(instance.expiresAt));
   const fields = [
     ...(userScoped ? [field('名称', input('name', { value: instance.name, required: true, maxlength: 120 })),
       field('备注', input('remark', { value: instance.remark || '', maxlength: 120 }))] : []),
@@ -2018,9 +2137,10 @@ export function adminInstanceEditModal(instance, path, { userScoped = false } = 
     ...(nat ? [limitField('maxNatRules', '端口映射上限（0 不限）')] : []),
     limitField('maxSnapshots', '快照上限（0 不限）'),
     limitField('maxBackups', '备份上限（0 不限）'),
+    ...(canExtend ? [field('延长有效期（天）', input('extendDays', { type: 'number', min: 1, max: 36500, step: 1, placeholder: '留空则不延期' }))] : []),
   ];
-  modal(userScoped ? `修改虚拟机 · #${instance.id}` : '实例网络、带宽与上限设置',
-    info([['实例', e(instance.name)], ['模式', nat ? 'NAT 映射' : '独立公网']])
+  modal(userScoped ? `修改虚拟机 · #${instance.id}` : '实例设置',
+    info([['实例', e(instance.name)], ['模式', nat ? 'NAT 映射' : '独立公网'], ['当前有效期', expiryDate(instance.expiresAt)]])
       + `<div class="modal-grid">${fields.join('')}</div>`
       + alertBox('登记 IP 用于更新台账。修改带宽会同步虚拟网卡限速。'),
     '保存', async values => {
@@ -2029,11 +2149,13 @@ export function adminInstanceEditModal(instance, path, { userScoped = false } = 
         if (Object.hasOwn(values, key)) patch[key] = values[key] === '' ? null : Number(values[key]);
       }
       if (!instance.ip && !patch.ip) delete patch.ip;
+      if (values.extendDays) patch.extendDays = Number(values.extendDays);
+      else delete patch.extendDays;
       await api(path, 'PATCH', patch);
       dialog.close();
       flash('虚拟机设置已保存');
       await rerender({ preserveScroll: true });
-    }, { draftKey: path });
+    }, { draftKey: path, draftExclude: ['extendDays'] });
 }
 
 export async function adminUserVmTransferModal(path, trigger) {
@@ -2128,7 +2250,9 @@ export async function nodeControlModal(nodeId) {
     const memTotal = Number(st.memory?.total || 0);
     const memPct = memTotal > 0 ? (memUsed / memTotal) * 100 : null;
     const memText = memTotal > 0 ? `${formatBytes(memUsed)} / ${formatBytes(memTotal)}` : '—';
-    const storageRows = Array.isArray(data.storage) && data.storage.length ? data.storage.filter(s => s.total > 0) : [];
+    const storageRows = Array.isArray(data.storage)
+      ? data.storage.filter(s => s.total > 0).sort((a, b) => String(a.storage).localeCompare(String(b.storage), 'en'))
+      : [];
     const rootfs = st.rootfs && Number(st.rootfs.total || 0) > 0 ? { storage: 'rootfs (宿主机根分区)', total: Number(st.rootfs.total), used: Number(st.rootfs.used || 0) } : null;
     const diskItems = storageRows.length ? storageRows : (rootfs ? [rootfs] : []);
     const storageHtml = diskItems.length
@@ -2573,35 +2697,48 @@ export async function nodeComponentsModal(nodeId) {
       </div>
     </div>`;
 
+    const cloudBindings = data.cloudBindings || [];
+    const cloudName = asset => asset.bindingAlias || asset.alias;
     const templates = data.templates || [];
     const tplRows = templates.length
       ? `<div class="comp-list">${templates.map(tpl => `<div class="comp-row">
           <div class="comp-info">
             <div class="comp-title">${templateOsLabel("#" + tpl.vmid + " · " + (tpl.cachedAlias || tpl.name), [...tpl.aliases, tpl.cachedAlias, tpl.name])} ${tpl.isDefault ? statusBadge('active', '默认模板') : ''} ${tpl.cachedAlias ? statusBadge('active', '按需缓存') : ''}</div>
             ${tpl.aliases.length ? `<div class="tpl-alias-list">${tpl.aliases.map(a => `<span class="badge success tpl-alias-chip">映射: ${e(a)} <button type="button" class="tpl-alias-remove" data-unbind-alias="${e(a)}" aria-label="解除映射 ${e(a)}" title="解除此系统映射">×</button></span>`).join('')}</div>` : ''}
+            ${cloudBindings.filter(asset => asset.cachedVmid === tpl.vmid).map(asset => `<small>${e(t('云端映射：{name}', { name: cloudName(asset) }))}</small>`).join('')}
             <small>${tpl.cpus} vCPU / ${pveGiB(tpl.maxmem)} GiB / ${pveGiB(tpl.maxdisk)} GiB</small>
           </div>
           <div class="action-row tpl-row-actions" style="margin-top:0">
-            ${btn(tpl.aliases.length ? '重新绑定' : '一键绑定系统映射', 'primary', `data-bind-template="${e(tpl.vmid)}" data-bind-name="${e(templateMappingSuggestion(tpl))}"`)}
+            ${cloudBindings.some(asset => asset.cachedVmid === tpl.vmid) ? '' : btn(tpl.aliases.length ? '重新绑定' : '一键绑定系统映射', 'primary', `data-bind-template="${e(tpl.vmid)}" data-bind-name="${e(templateMappingSuggestion(tpl))}"`)}
             ${tpl.isDefault ? '' : btn('设为默认', 'secondary', `data-default-template="${e(tpl.vmid)}"`)}
             ${btn('删除模板', 'text-btn danger', `data-delete-node-template="${e(tpl.vmid)}"`)}
           </div>
         </div>`).join('')}</div>`
       : '<p class="muted">节点尚无模板。使用仓库中已发布的系统开通时，节点会自动下载并导入。</p>';
 
-    const cloudBindings = data.cloudBindings || [];
-    const systemKey = name => name.toLowerCase().replace(/[\s_.-]+/g, '-');
+    const systemKey = name => String(name || '').trim().toLowerCase().replace(/[\s_.-]+/g, '-');
     const ghList = ghData?.templates || [];
-    const boundRows = cloudBindings.map((asset, idx) => `<div class="comp-row">
+    const boundRows = cloudBindings.map((asset, idx) => {
+      const job = (data.jobs || []).find(j => j.type === 'node_template_import' && j.payload?.cacheKey === asset.cacheKey);
+      const downloading = job && ['pending', 'running'].includes(job.status);
+      let downloadState = '开通时自动下载';
+      if (asset.cachedVmid) downloadState = t('已下载 · #{vmid}', { vmid: asset.cachedVmid });
+      else if (downloading) downloadState = jobStateLabel(job.status);
+      else if (!data.canPrefetchCloud) downloadState = '需启用节点并配置可信 SSH 凭据';
+      else if (job?.status === 'failed' || job?.status === 'cancelled') downloadState = jobStateLabel(job.status);
+      return `<div class="comp-row">
       <div class="comp-info">
-        <div class="comp-title">${templateOsLabel(asset.alias, [asset.alias])} ${statusBadge('', asset.tag)}</div>
-        <small>${asset.cachedVmid ? `已下载 · #${e(asset.cachedVmid)}` : '开通时自动下载'}</small>
+        <div class="comp-title">${templateOsLabel(cloudName(asset), [asset.alias])} ${statusBadge('', asset.tag)}</div>
+        <small>${e(downloadState)}</small>
+        ${downloading ? `<div data-node-job-progress="${job.id}">${jobProgressHtml(job)}</div>` : ''}
       </div>
       <div class="comp-actions">
-        ${!asset.cachedVmid && data.ssh?.enabled ? btn('提前下载', 'secondary', `data-prefetch-cloud="${idx}"`) : ''}
+        ${!asset.cachedVmid && !downloading && data.canPrefetchCloud ? btn('提前下载', 'secondary', `data-prefetch-cloud="${idx}"`) : ''}
+        ${btn('改名', 'secondary', `data-rename-cloud="${idx}"`)}
         ${btn('解除绑定', 'text-btn danger', `data-unbind-cloud="${idx}"`)}
       </div>
-    </div>`).join('');
+    </div>`;
+    }).join('');
     const ghRows = ghLoading
       ? '<p class="muted">正在从 GitHub 获取模板清单与 Release 资产…</p>'
       : ghError
@@ -2922,24 +3059,39 @@ export async function nodeComponentsModal(nodeId) {
       await loadGithubCatalog(repoEl ? repoEl.value : ghRepo);
       await renderModal({ refreshComponents: false });
     });
-    content.querySelectorAll('[data-bind-cloud], [data-unbind-cloud], [data-prefetch-cloud]').forEach(button => button.addEventListener('click', async () => {
-      const op = button.hasAttribute('data-bind-cloud') ? 'bind-cloud' : button.hasAttribute('data-unbind-cloud') ? 'unbind-cloud' : 'prefetch';
-      const idx = Number(button.dataset.bindCloud ?? button.dataset.unbindCloud ?? button.dataset.prefetchCloud);
-      const item = op === 'bind-cloud' ? ghList[idx] : cloudBindings[idx];
-      const key = op === 'bind-cloud' ? item?.bindingKey : item?.key;
+    content.querySelectorAll('[data-bind-cloud], [data-rename-cloud], [data-unbind-cloud], [data-prefetch-cloud]').forEach(button => button.addEventListener('click', async () => {
+      const fromCatalog = button.hasAttribute('data-bind-cloud');
+      const renaming = button.hasAttribute('data-rename-cloud');
+      const op = fromCatalog || renaming ? 'bind-cloud' : button.hasAttribute('data-unbind-cloud') ? 'unbind-cloud' : 'prefetch';
+      const idx = Number(button.dataset.bindCloud ?? button.dataset.renameCloud ?? button.dataset.unbindCloud ?? button.dataset.prefetchCloud);
+      const item = fromCatalog ? ghList[idx] : cloudBindings[idx];
+      const key = fromCatalog ? item?.bindingKey : item?.key;
       if (!key) return;
-      if (op === 'unbind-cloud' && !confirm(`解除「${item.alias}」的云端映射？`)) return;
-      const rebind = op === 'bind-cloud' && cloudBindings.some(row => systemKey(row.alias) === systemKey(item.alias));
-      if (rebind && !confirm(`将「${item.alias}」切换到 ${item.tag}？`)) return;
+      const alias = cloudName(item);
+      if (op === 'unbind-cloud' && !confirm(t('解除「{name}」的云端映射？', { name: alias }))) return;
+      const previous = fromCatalog ? cloudBindings.find(row => systemKey(row.alias) === systemKey(item.alias)) : item;
+      const body = { key, alias };
+      if (op === 'bind-cloud') {
+        if (fromCatalog && previous && !confirm(t('将「{name}」切换到 {tag}？', { name: cloudName(previous), tag: item.tag }))) return;
+        const name = prompt(t('设置云端模板的自定义名称（用于商品系统选项）'), previous ? cloudName(previous) : alias)?.trim();
+        if (name === undefined) return;
+        if (!name || name.length > 80) { flash('自定义名称须为 1–80 个字符', true); return; }
+        if (renaming && name === alias) return;
+        body.bindingAlias = name;
+        if (previous) body.previousKey = previous.key;
+      }
       button.disabled = true;
       try {
         const path = `/admin/compute-nodes/${encodeURIComponent(nodeId)}/templates/${op}`;
-        const result = await api(path, 'POST', { key, alias: item.alias });
+        const result = await api(path, 'POST', body);
         if (op === 'prefetch') {
           activeTab = 'jobs';
           flash(`已提交节点模板下载任务 #${result.job.id}`);
+        } else if (op === 'bind-cloud') {
+          if (result.job) flash(t('已绑定「{name}」，下载任务 #{id}', { name: cloudName(result.binding), id: result.job.id }));
+          else flash(t('已绑定「{name}」', { name: cloudName(result.binding) }));
         } else {
-          flash(op === 'bind-cloud' ? `已${rebind ? '重新' : ''}绑定 ${item.alias}` : `已解除 ${item.alias} 的映射`);
+          flash(t('已解除「{name}」的云端映射', { name: alias }));
         }
         await renderModal();
       } catch (error) { flash(error.message, true); }
@@ -3143,7 +3295,7 @@ export async function nodeComponentsModal(nodeId) {
             return;
           }
           if (newDownloads) imageData = null;
-          if (prevActive && !nextActive) await fetchComponents();
+          if (newDownloads || (prevActive && !nextActive)) await fetchComponents();
           const activeEl = document.activeElement;
           if (activeEl && currentContent.contains(activeEl) && activeEl.matches('input, textarea, select')) {
             patchJobProgress(currentContent, nextJobs);
@@ -4481,18 +4633,20 @@ export async function productModal(existing, onSaved, trigger) {
   const mode = p.billingMode || 'fixed';
   const priceInput = name => input(name, { type: 'number', value: (p.monthlyPrice || 0) / 100, min: 0.01, step: 0.01, required: true });
   const resourceInput = (key, name = key) => input(name, { type: 'number', value: p[key], min: key === 'traffic' ? 0 : 1, required: true });
+  const trafficMode = field('流量配额', select('trafficMode', [['limited', '限额'], ['unlimited', '无限']], p.traffic === 0 ? 'unlimited' : 'limited'));
   const dynamicResources = resourceFields.map(([key, label, unit]) => {
     const minimum = key === 'traffic' ? 0 : 1;
     const initial = Math.max(minimum, Number(p[key]) || 0);
     const rule = p.resources?.[key] ?? { min: initial, max: initial, step: 1, unitPrice: 0, stock: null };
     return `<fieldset class="config-field product-resource"><legend>${e(label)}（${unit}）</legend><div class="modal-grid">
-      ${field('下单默认值', resourceInput(key, `${key}-default`))}
+      ${field(key === 'traffic' ? '下单默认值（0 为无限）' : '下单默认值', resourceInput(key, `${key}-default`))}
       ${field('单价（元 / 单位 / 月）', input(`${key}-unitPrice`, { type: 'number', value: (rule.unitPrice ?? 0) / 100, min: 0, step: 0.01, required: true }))}
       ${field('最小值', input(`${key}-min`, { type: 'number', value: rule.min, min: minimum, required: true }))}
       ${field('最大值', input(`${key}-max`, { type: 'number', value: rule.max, min: minimum, required: true }))}
       ${field('步长', input(`${key}-step`, { type: 'number', value: rule.step, min: 1, required: true }))}
       ${field('可用资源库存（空为不限）', input(`${key}-stock`, { type: 'number', value: rule.stock ?? '', min: 0 }))}
       <div class="product-editor-wide">${field('离散选项（逗号分隔，可选）', input(`${key}-choices`, { value: (rule.choices || []).join(',') }))}</div>
+      ${key === 'traffic' ? `<div class="product-editor-wide"><label class="check"><input type="checkbox" name="traffic-allowUnlimited" ${rule.allowUnlimited ? 'checked' : ''}>允许在配额范围外选择无限流量</label><small class="muted">最小值为 0 时已包含无限选项。</small></div>` : ''}
     </div></fieldset>`;
   }).join('');
   modal(existing ? '编辑商品' : '新增商品', `<div class="product-editor"><div class="modal-grid">
@@ -4511,7 +4665,9 @@ export async function productModal(existing, onSaved, trigger) {
   <fieldset class="config-field product-pricing" data-product-billing="fixed" ${mode === 'fixed' ? '' : 'hidden disabled'}>
     <legend>固定规格</legend><div class="modal-grid">
       ${field('固定月价（元）', priceInput('monthlyPrice'))}
-      ${resourceFields.map(([key, label, unit]) => field(`${label}（${unit}）`, resourceInput(key))).join('')}
+      ${resourceFields.map(([key, label, unit]) => key === 'traffic'
+        ? `<div>${trafficMode}<div data-fixed-traffic-limit>${field('配额（GB）', input('traffic', { type: 'number', value: p.traffic || '', min: 1, max: 100000000, required: true }))}</div></div>`
+        : field(`${label}（${unit}）`, resourceInput(key))).join('')}
     </div>
   </fieldset>
   <fieldset class="config-field product-pricing" data-product-billing="dynamic" ${mode === 'dynamic' ? '' : 'hidden disabled'}>
@@ -4552,6 +4708,7 @@ export async function productModal(existing, onSaved, trigger) {
     if (kind === 'cloud' && !selectedImages.length) throw new Error('请至少选择一个系统模板');
     const body = { name, kind, region, family, billingMode, description, nodeId:values.nodeId || null, networkMode:values.networkMode || 'nat', allowDedicatedSwitch: values.allowDedicatedSwitch === 'true', maxNatRules: values.maxNatRules === '' ? null : Number(values.maxNatRules), maxSnapshots: values.maxSnapshots === '' ? null : Number(values.maxSnapshots), maxBackups: values.maxBackups === '' ? null : Number(values.maxBackups), monthlyPrice, stock:Number(values.stock), images: selectedImages,active:values.active==='on', cpuVendor:values.cpuVendor, cpuFrequency:values.cpuFrequency, ssd:Number(values.ssd), hdd:Number(values.hdd), deliveryTime:values.deliveryTime, addonPrices:{ dataDisk:Math.round(Number(values['addon-dataDisk']) * 100), ipv4:Math.round(Number(values['addon-ipv4']) * 100), ipv6:Math.round(Number(values['addon-ipv6'] || 0) * 100) } };
     for (const [key] of resourceFields) body[key] = Number(values[dynamic ? `${key}-default` : key]);
+    if (!dynamic && values.trafficMode === 'unlimited') body.traffic = 0;
     body.ddosProtectionLevel = values.ddosProtectionLevel === '' ? null : Number(values.ddosProtectionLevel);
     if (kind === 'cloud') body.diskIoLimits = readDiskIoFields(values);
     body.upgradeUnitPrices = Object.fromEntries(['cpu','memory','bandwidth','traffic','unlimitedTraffic'].map(key => {
@@ -4562,6 +4719,7 @@ export async function productModal(existing, onSaved, trigger) {
       const value = values[`${key}-${prop}`];
       return [prop, prop === 'stock' && value === '' ? null : prop === 'unitPrice' ? Math.round(Number(value) * 100) : Number(value)];
     }).concat(values[`${key}-choices`] ? [['choices', values[`${key}-choices`].split(',').map(value => /^\d+$/.test(value.trim()) ? Number(value.trim()) : null)]] : []))]));
+    if (dynamic && values['traffic-allowUnlimited'] === 'on') body.resources.traffic.allowUnlimited = true;
     if (existing) body.expectedRevision = p.revision ?? 0;
     const saved = await api(existing ? `/admin/products/${existing.id}` : '/admin/products', existing ? 'PATCH' : 'POST', body);
     dialog.close(); onSaved(saved); flash('商品已保存');
@@ -4576,6 +4734,17 @@ export async function productModal(existing, onSaved, trigger) {
       if (Object.hasOwn(draft, legacyName)) form.elements[name].value = draft[legacyName];
     }
   }
+  const { traffic, trafficMode: fixedTrafficMode } = form.elements;
+  if (draft?.billingMode !== 'dynamic' && draft && Object.hasOwn(draft, 'traffic') && !Object.hasOwn(draft, 'trafficMode')) {
+    fixedTrafficMode.value = draft.traffic === '0' ? 'unlimited' : 'limited';
+    if (draft.traffic === '0') traffic.value = '';
+  }
+  const fixedTrafficLimit = form.querySelector('[data-fixed-traffic-limit]');
+  const updateTrafficMode = () => {
+    fixedTrafficLimit.hidden = traffic.disabled = fixedTrafficMode.value === 'unlimited';
+  };
+  updateTrafficMode();
+  fixedTrafficMode.addEventListener('change', updateTrafficMode);
   // Reveal collapsed fields before the browser tries to focus an invalid input.
   form.addEventListener('invalid', event => {
     const section = event.target.closest('details');
@@ -4685,7 +4854,10 @@ export async function helpPage() {
     ? tile('接口与开发文档', `<p class="muted">接口文档覆盖客户、管理员、鉴权、错误码与幂等请求。</p><div class="action-row"><a class="btn primary" href="${e(data.docsUrl || '/api-docs.md')}" target="_blank" rel="noopener">${icon('book')}查看接口文档</a>${link('/tickets/create', '提交工单咨询', 'secondary', 'tickets')}</div>`)
     : '';
   const docsCards = (data.docs || []).length
-    ? `<div class="comp-list">${data.docs.map(doc => `<section class="tile"><div class="tile-head"><strong>${e(doc.icon || '📘')} ${e(doc.title)}</strong><span class="badge">${e(doc.category)}</span></div>${doc.summary ? `<p class="muted" style="margin-bottom:10px">${e(doc.summary)}</p>` : ''}<div class="prose">${e(doc.content)}</div></section>`).join('')}</div>`
+    ? `<div class="comp-list">${data.docs.map(doc => `<section class="tile help-doc-entry" id="help-doc-${e(doc.id)}"><div class="tile-head"><strong>${e(doc.icon || '📘')} ${e(doc.title)}</strong><span class="badge">${e(doc.category)}</span></div>${doc.summary ? `<p class="muted" style="margin-bottom:10px">${e(doc.summary)}</p>` : ''}<div class="prose">${e(doc.content)}</div></section>`).join('')}</div>`
     : empty('暂无帮助文档', '', '', 'book');
-  return view('帮助文档', pageHead('帮助文档') + (data.intro ? alertBox(e(data.intro)) : '') + apiTile + docsCards);
+  return view('帮助文档', pageHead('帮助文档') + (data.intro ? alertBox(e(data.intro)) : '') + apiTile + docsCards, () => {
+    if (!location.hash.startsWith('#help-doc-')) return;
+    requestAnimationFrame(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  });
 }

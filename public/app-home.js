@@ -1,5 +1,5 @@
-import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, status, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
-import { aId, alertBox, area, btn, categories, date, e, empty, feedLink, field, formatMoney, icon, info, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
+import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, status, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, info, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
 import { rechargeModal, renderDonutSvg, renderSparklineSvg, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
@@ -20,7 +20,7 @@ export async function homePage() {
       href: instancesLink(instance),
       title: instance.product.name,
       sub: `#${instance.id} / ${instance.ip || '待分配'}`,
-      dateText: date(instance.expiresAt),
+      dateText: expiryDate(instance.expiresAt),
       badge: statusBadge(instance.status),
     })),
   ].slice(0, 5);
@@ -85,8 +85,7 @@ export async function serviceList(kind) {
     const ipText = item.sshEndpoint || item.ipv4 || item.ip || '待分配';
     const prodCode = productCodeOf(item, item.productId);
     const displayName = item.product?.name || item.name;
-    const totalTrafficGB = Number(item.product?.traffic || 0);
-    const usedTrafficGB = Number(item.trafficUsedGB || 0);
+    const { totalGB: totalTrafficGB, usedGB: usedTrafficGB } = instanceTraffic(item);
     return record(item, [
       `<span class="status-dot ${e(state)}" title="${e(labels[state] || state)}"></span>`,
       aId(instancesLink(item), item.id),
@@ -94,7 +93,7 @@ export async function serviceList(kind) {
       e(prodCode),
       link(instancesLink(item), displayName),
       listTrafficHtml(usedTrafficGB, totalTrafficGB),
-      date(item.expiresAt),
+      expiryDate(item.expiresAt),
       osLogoHtml(item.provisionMode === 'upstream' ? upstreamSystemLabel : item.image),
       item.lifecycleAction === 'refund_destroy' ? statusBadge('warning', '退款处理中') : statusBadge(state),
     ], {

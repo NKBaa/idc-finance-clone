@@ -101,6 +101,7 @@ export function runAutoRenew(store, opts = {}) {
       if (instance.status === 'expired') {
         instance.status = instance.stoppedAt ? 'stopped' : 'active';
         Object.assign(instance, { expiredAt: '', graceUntil: '', lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0 });
+        delete instance.statusBeforeExpiry;
       }
       instance.expiryWarningAt = '';
       instance.autoRenewedAt = createdAt;

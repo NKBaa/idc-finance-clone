@@ -1,5 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
+import { connect as connectTls } from 'node:tls';
+import { isIP } from 'node:net';
 import { URL } from 'node:url';
 
 const LOCAL_PVE_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -78,6 +80,11 @@ function safeVolume(value) {
   if (!volume || volume.length > 500 || /[\r\n\0]/.test(volume)) throw new PveError('存储卷 ID 不合法', { status: 400, code: 'PVE_VOLUME_INVALID' });
   return volume;
 }
+
+function requestTimeout() {
+  return new PveError('PVE 请求超时', { status: 504, code: 'PVE_TIMEOUT' });
+}
+
 export class PveClient {
   constructor(config = {}) {
     this.config = config;
@@ -103,6 +110,7 @@ export class PveClient {
       username: this.username,
       authType: this.apiToken ? 'api-token' : this.password ? 'password-ticket' : 'none',
       tlsVerify: this.tlsVerify,
+      proxyViaSsh: Boolean(this.config.openForward),
       configured: this.configured,
     };
   }
@@ -135,6 +143,35 @@ export class PveClient {
     return headers;
   }
 
+  #forwardOptions(url, signal, timeoutMs = this.timeoutMs) {
+    if (!this.config.openForward) return {};
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
+    const secure = url.protocol === 'https:' || url.protocol === 'wss:';
+    const port = Number(url.port || (secure ? 443 : 80));
+    return {
+      createConnection: (_options, callback) => {
+        const deadline = new AbortController();
+        const timeout = setTimeout(() => deadline.abort(requestTimeout()), timeoutMs);
+        const forwardSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+        this.config.openForward(hostname, port, { signal: forwardSignal, timeoutMs })
+          .then(socket => {
+            try {
+              forwardSignal.throwIfAborted();
+              return secure ? connectTls({
+                socket, host: hostname, servername: isIP(hostname) ? undefined : hostname,
+                rejectUnauthorized: this.tlsVerify,
+              }) : socket;
+            } catch (error) {
+              socket.destroy();
+              throw error;
+            }
+          })
+          .then(socket => callback(null, socket), error => callback(forwardSignal.reason || error))
+          .finally(() => clearTimeout(timeout));
+      },
+    };
+  }
+
   async #request(pathname, { method = 'GET', body, auth = true, retry = true } = {}) {
     if (!this.endpoint) throw new PveError('PVE 地址未配置', { status: 503, code: 'PVE_NOT_CONFIGURED' });
     let url;
@@ -146,22 +183,35 @@ export class PveClient {
       headers['Content-Length'] = Buffer.byteLength(payload);
     }
     const transport = url.protocol === 'https:' ? https : http;
+    const proxy = this.config.openForward ? new AbortController() : null;
+    let deadline;
     const response = await new Promise((resolve, reject) => {
       const req = transport.request(url, {
         method,
         headers,
-        timeout: this.timeoutMs,
+        ...(proxy ? {} : { timeout: this.timeoutMs }),
         rejectUnauthorized: this.tlsVerify,
+        ...this.#forwardOptions(url, proxy?.signal),
       }, (res) => {
         const chunks = [];
         res.on('data', chunk => chunks.push(chunk));
         res.on('error', error => reject(new PveError(error.message || 'PVE 响应中断', { status: 502, code: 'PVE_RESPONSE_INTERRUPTED' })));
         res.on('end', () => resolve({ statusCode: res.statusCode || 500, statusMessage: res.statusMessage, text: Buffer.concat(chunks).toString('utf8') }));
       });
-      req.on('timeout', () => req.destroy(new PveError('PVE 请求超时', { status: 504, code: 'PVE_TIMEOUT' })));
-      req.on('error', (error) => reject(error instanceof PveError ? error : new PveError(error.message || '无法连接 PVE', { code: 'PVE_CONNECT_FAILED' })));
+      if (proxy) deadline = setTimeout(() => {
+        const error = requestTimeout();
+        proxy.abort(error);
+        req.destroy(error);
+        reject(error);
+      }, this.timeoutMs);
+      else req.on('timeout', () => req.destroy(requestTimeout()));
+      req.on('error', (error) => reject(error instanceof PveError ? error
+        : new PveError(error.message || '无法连接 PVE', { code: error.code === 'PVE_SSH_FORWARD_FAILED' ? error.code : 'PVE_CONNECT_FAILED' })));
       if (payload !== null) req.write(payload);
       req.end();
+    }).finally(() => {
+      clearTimeout(deadline);
+      proxy?.abort();
     });
     const parsed = parsePayload(response.text);
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -290,14 +340,17 @@ export class PveClient {
   restoreVm(node, options = {}) {
     return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu`, { method: 'POST', body: options });
   }
-  websocketInfo(proxy) {
+  websocketInfo(proxy, { signal, handshakeTimeout = 20000 } = {}) {
     if (!proxy?.node || !proxy?.vmid || !proxy?.port || !proxy?.ticket) throw new PveError('VNC 代理信息不完整', { status: 400, code: 'PVE_VNC_INVALID' });
     const url = new URL(this.endpoint);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.pathname = `/api2/json/nodes/${encodeURIComponent(proxy.node)}/qemu/${encodeURIComponent(proxy.vmid)}/vncwebsocket`;
     url.search = new URLSearchParams({ port: String(proxy.port), vncticket: String(proxy.ticket) }).toString();
     const headers = this.apiToken ? { Authorization: `PVEAPIToken=${this.apiToken}` } : { Cookie: `PVEAuthCookie=${this.ticket}` };
-    return { url: url.toString(), options: { rejectUnauthorized: this.tlsVerify, headers, origin: this.endpoint, perMessageDeflate: false } };
+    return { url: url.toString(), options: {
+      rejectUnauthorized: this.tlsVerify, headers, origin: this.endpoint, perMessageDeflate: false, handshakeTimeout,
+      ...(this.config?.openForward ? this.#forwardOptions(url, signal, Math.min(this.timeoutMs, handshakeTimeout)) : {}),
+    } };
   }
 
   async waitForTask(node, upid, { timeoutMs = 300000, intervalMs = 1500 } = {}) {

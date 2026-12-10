@@ -6,6 +6,8 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
+import { runLifecycle, processLifecycleActions } from '../src/lifecycle.mjs';
+import { runAutoRenew } from '../src/auto-renew.mjs';
 import { addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
 
@@ -18,6 +20,73 @@ async function call(base, path, options = {}, state = {}) {
   if (data.data?.csrf) state.csrf = data.data.csrf;
   return { response, data };
 }
+
+test('claim without a product preserves customer access and enforces deletion protection', async t => {
+  const store = await createTestStore();
+  const owner = store.write(db => {
+    addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    return addUser(db, { email: 'owner@example.test', name: 'Owner', password: 'owner-password-123' });
+  });
+  const destroyed = [];
+  const config = { name: 'claimed-vm', cores: 4, memory: 4096, scsi0: 'local:vm-103-disk-0,size=32G' };
+  const directPve = {
+    nodeName: 'pve',
+    listVms: async () => [{ node: 'pve', vmid: '103', name: 'claimed-vm', status: 'stopped' }],
+    status: async () => ({ status: 'stopped' }),
+    config: async () => ({ ...config }),
+    configure: async (_vmid, patch) => Object.assign(config, patch),
+    destroy: async vmid => destroyed.push(vmid),
+  };
+  const app = createApp({ store, directPve, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app);
+  t.after(() => server.close());
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const admin = {}, customer = {};
+  await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+  await call(base, '/login', { method: 'POST', body: { email: owner.email, password: 'owner-password-123' } }, customer);
+
+  const claimed = await call(base, '/admin/pve/claim', { method: 'POST', body: { vmid: '103', nodeId: 'direct', userId: owner.id, deletionLocked: true } }, admin);
+  assert.equal(claimed.response.status, 200, JSON.stringify(claimed.data));
+  const { instance, order } = claimed.data.data;
+  assert.equal(order, null);
+  assert.equal(instance.orderId, null);
+  assert.equal(instance.productId, 0);
+  assert.equal(instance.expiresAt, '');
+  assert.equal(instance.product.cpu, 4);
+  assert.equal(store.read().orders.length, 0);
+
+  const path = `/instances/${instance.id}`;
+  const detail = (await call(base, path, {}, customer)).data.data;
+  assert.equal(detail.capabilities.config, false);
+  assert.equal(detail.capabilities.nodeControls, true);
+  assert.equal(detail.capabilities.renew, false);
+  assert.equal((await call(base, `${path}/backups`, {}, customer)).response.status, 200);
+  for (const [method, suffix, body] of [['PATCH', '', { name: 'New name', deletionLocked: false }], ['POST', '/nat-rules', {}], ['POST', '/ipv6', {}]]) {
+    const response = await call(base, path + suffix, { method, body }, customer);
+    assert.equal(response.response.status, 403);
+    assert.equal(response.data.error.code, 'INSTANCE_CONFIG_ADMIN_ONLY');
+  }
+  const adminPath = `/admin${path}`;
+  assert.equal((await call(base, adminPath, { method: 'PATCH', body: { deletionLocked: false } }, customer)).response.status, 403);
+  assert.equal((await call(base, adminPath, { method: 'PATCH', body: { name: 'Admin rename' } }, admin)).response.status, 200);
+
+  const deletePath = '/admin/pve/vms/direct/103';
+  const single = await call(base, deletePath, { method: 'DELETE' }, admin);
+  assert.equal(single.response.status, 409);
+  assert.equal(single.data.error.code, 'VM_DELETION_LOCKED');
+  const batch = await call(base, '/admin/pve/vms/batch-delete', { method: 'POST', body: { targets: [{ nodeId: 'direct', vmid: '103' }] } }, admin);
+  assert.equal(batch.data.data.count, 0);
+  assert.equal(batch.data.data.results[0].code, 'VM_DELETION_LOCKED');
+  assert.deepEqual(destroyed, []);
+
+  const cleared = await call(base, adminPath, { method: 'PATCH', body: { deletionLocked: false } }, admin);
+  assert.equal(cleared.data.data.deletionLocked, false);
+  const deleted = await call(base, deletePath, { method: 'DELETE' }, admin);
+  assert.equal(deleted.response.status, 200, JSON.stringify(deleted.data));
+  assert.deepEqual(destroyed, ['103']);
+});
 
 test('admin can scan and claim an existing PVE VM once', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-pve-claim-'));
@@ -48,6 +117,97 @@ test('admin can scan and claim an existing PVE VM once', async () => {
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('admins can extend finite claims without billing, while unlimited claims keep their product and do not expire', async t => {
+  const store = await createTestStore();
+  const owner = store.write(db => {
+    addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    return addUser(db, { email: 'owner@example.test', name: 'Owner', password: 'owner-password-123' });
+  });
+  const vmids = ['101', '102'];
+  const directPve = {
+    nodeName: 'pve',
+    listVms: async () => vmids.map(vmid => ({ vmid, node: 'pve', name: 'vm-' + vmid, status: 'running' })),
+    configure: async () => assert.fail('Changing the expiry must not send PVE configuration writes'),
+    resizeOrAttachDataDisk: async () => assert.fail('Unlimited terms do not support prorated data disk purchases'),
+  };
+  const app = createApp({ store, directPve, secureCookie: false, email: { enabled: false, configured: false } });
+  const server = createServer(app);
+  t.after(() => server.close());
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const admin = {}, customer = {};
+  const post = (path, body, actor = admin) => call(base, path, { method: 'POST', body }, actor);
+  await post('/login', { email: 'admin@example.test', password: 'admin-password-123' });
+  await post('/login', { email: owner.email, password: 'owner-password-123' }, customer);
+  const product = await post('/admin/products', { name: 'Claimed VM', kind: 'cloud', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 0, cpu: 4, memory: 4, disk: 32, bandwidth: 100, traffic: 0, images: ['Ubuntu'], active: true });
+  assert.equal(product.response.status, 200, JSON.stringify(product.data));
+  const claim = { nodeId: 'direct', userId: owner.id };
+  const fixed = await post('/admin/pve/claim', { ...claim, vmid: '101', expiryMode: 'fixed', months: 2 });
+  assert.equal(fixed.response.status, 200, JSON.stringify(fixed.data));
+  assert.equal(fixed.data.data.order, null);
+  const finite = fixed.data.data.instance;
+  const day = 86400000;
+  assert.equal(Date.parse(finite.expiresAt) - Date.parse(finite.pve.checkedAt), 60 * day);
+  const id = finite.id;
+  const patch = (path, body, actor = admin) => call(base, path, { method: 'PATCH', body }, actor);
+  const adminPath = `/admin/users/${owner.id}/instances/${id}`;
+  assert.equal((await patch(adminPath, { extendDays: 1 }, customer)).response.status, 403);
+  for (const extendDays of [0, -1, 1.5, '2', 36501]) {
+    assert.equal((await patch(adminPath, { extendDays })).response.status, 400);
+  }
+  const beforeExtension = store.read();
+  const extended = await patch(adminPath, { extendDays: 7 });
+  assert.equal(extended.response.status, 200, JSON.stringify(extended.data));
+  assert.equal(Date.parse(extended.data.data.expiresAt), Date.parse(finite.expiresAt) + 7 * day);
+  assert.deepEqual(store.read().orders, beforeExtension.orders);
+  assert.deepEqual(store.read().transactions, beforeExtension.transactions);
+  assert.equal(store.read().users.find(row => row.id === owner.id).balance, owner.balance);
+  assert.equal(store.read().logs.filter(row => row.instanceId === id && row.description.includes('手动延长 7 天')).length, 2);
+
+  store.write(db => {
+    const row = db.instances.find(item => item.id === id);
+    row.expiresAt = new Date(Date.now() - day).toISOString();
+    row.status = 'stopped';
+  });
+  runLifecycle(store);
+  assert.equal(store.read().instances.find(row => row.id === id).lifecycleAction, 'stop');
+  const before = Date.now();
+  const recovered = await patch(`/admin/instances/${id}`, { extendDays: 3 });
+  assert.equal(recovered.response.status, 200, JSON.stringify(recovered.data));
+  assert.ok(Date.parse(recovered.data.data.expiresAt) >= before + 3 * day);
+  assert.equal(recovered.data.data.status, 'stopped');
+  assert.equal(recovered.data.data.graceUntil, '');
+  assert.equal(recovered.data.data.lifecycleAction, '');
+  assert.deepEqual(await processLifecycleActions(store, directPve), []);
+  for (const lifecycleAction of ['destroy', 'refund_destroy']) {
+    store.write(db => { db.instances.find(row => row.id === id).lifecycleAction = lifecycleAction; });
+    assert.equal((await patch(adminPath, { extendDays: 1 })).response.status, 409);
+  }
+  store.write(db => { db.instances.find(row => row.id === id).lifecycleAction = ''; });
+
+  const unlimited = await post('/admin/pve/claim', { ...claim, vmid: '102', productId: product.data.data.id, expiryMode: 'unlimited' });
+  assert.equal(unlimited.response.status, 200, JSON.stringify(unlimited.data));
+  const { instance, order } = unlimited.data.data;
+  assert.equal(instance.expiresAt, '');
+  assert.equal(instance.productId, product.data.data.id);
+  assert.equal(order.months, 0);
+  const path = `/instances/${instance.id}`;
+  const detail = await call(base, path, {}, customer);
+  assert.equal(detail.data.data.capabilities.renew, false);
+  assert.equal(detail.data.data.capabilities.upgrade, false);
+  assert.equal(detail.data.data.capabilities.dataDisk, false);
+  assert.equal((await patch(path, { autoRenew: true }, customer)).response.status, 409);
+  assert.equal((await patch(`/admin${path}`, { extendDays: 1 })).response.status, 409);
+  assert.equal((await post(path + '/renew', { months: 1, requestId: 'unlimited-renew-test' }, customer)).response.status, 409);
+  assert.equal((await post(path + '/upgrade/quote', { cpu: 2 }, customer)).response.status, 409);
+  const future = Date.now() + 365 * day;
+  runLifecycle(store, { currentTime: future });
+  assert.equal(store.read().instances.find(row => row.id === instance.id).status, 'active');
+  assert.equal(runAutoRenew(store, { currentTime: future }).renewed, 0);
+  assert.equal(store.read().instances.find(row => row.id === instance.id).expiresAt, '');
 });
 
 test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT rules', async () => {
@@ -109,18 +269,21 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
     assert.equal(opts.response.status, 200);
     assert.equal(opts.data.data.ikuaiMode, 'mock');
 
-    const claimed = await call(base, '/admin/pve/claim', {
-      method: 'POST',
-      body: {
-        nodeId: 'hk-ikuai', vmid: '104', userId: adminUser.id, productId: product.data.data.id,
-        months: 1, networkMode: 'nat', ip: '192.168.9.104', ikuaiAction: 'create_nat', privatePort: 22,
-      },
-    }, admin);
+    const claim = body => call(base, '/admin/pve/claim', { method: 'POST', body: {
+      nodeId: 'hk-ikuai', vmid: '104', userId: adminUser.id, productId: product.data.data.id,
+      months: 1, networkMode: 'nat', ip: '192.168.9.104', ikuaiAction: 'create_nat', privatePort: 22, ...body,
+    } }, admin);
+    assert.equal((await claim({ privatePort: 65536 })).response.status, 400);
+    assert.equal(vmDescription, '');
+    assert.equal(store.read().instances.length, 0);
+    const claimed = await claim({ publicPort: 23000 });
     assert.equal(claimed.response.status, 200);
     assert.equal(claimed.data.data.instance.userId, adminUser.id);
     assert.equal(claimed.data.data.instance.ip, '192.168.9.104');
-    assert.equal(claimed.data.data.instance.sshEndpoint, '203.0.113.10:22000');
-    assert.equal(claimed.data.data.natRule.status, 'active');
+    assert.equal(Date.parse(claimed.data.data.instance.trafficResetAt) - Date.parse(claimed.data.data.instance.serviceStartedAt), 30 * 86400000);
+    assert.equal(claimed.data.data.instance.natSyncStatus, 'failed');
+    assert.equal(claimed.data.data.natRule, null);
+    assert.equal(store.read().asyncJobs.find(job => job.id === claimed.data.data.natJobId).status, 'pending');
 
     const vmDetail = await call(base, '/admin/pve/vms/hk-ikuai/104', {}, admin);
     assert.equal(vmDetail.response.status, 200);

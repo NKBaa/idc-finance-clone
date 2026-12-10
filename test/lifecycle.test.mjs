@@ -6,6 +6,23 @@ import test from 'node:test';
 import { createTestStore } from './test-store.mjs';
 import { runLifecycle, collectPveTraffic, processLifecycleActions } from '../src/lifecycle.mjs';
 
+test('deletion protection skips elapsed grace periods and stops already queued destruction', async () => {
+  const store = await createTestStore();
+  const past = new Date(Date.now() - 86400000).toISOString();
+  store.write(db => {
+    db.instances.push({ id: 1, userId: 1, status: 'expired', graceUntil: past, deletionLocked: true, pve: { vmid: '301' } });
+  });
+  runLifecycle(store);
+  assert.equal(store.read().instances[0].lifecycleAction, undefined);
+  store.write(db => Object.assign(db.instances[0], { lifecycleAction: 'destroy', lifecycleActionAt: past }));
+  await processLifecycleActions(store, { driverFor: () => assert.fail('protected VM should never reach its driver') });
+  assert.equal(store.read().instances[0].status, 'expired');
+  assert.equal(store.read().instances[0].lifecycleAction, '');
+  store.write(db => { db.instances[0].deletionLocked = false; });
+  runLifecycle(store);
+  assert.equal(store.read().instances[0].lifecycleAction, 'destroy');
+});
+
 test('lifecycle expires services, warns before expiry and resets traffic', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-life-'));
   const store = await createTestStore();
@@ -28,6 +45,53 @@ test('lifecycle expires services, warns before expiry and resets traffic', async
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('automatic traffic purchases debit once, extend only the current quota, and stop at the cycle cap', async () => {
+  const store = await createTestStore();
+  store.write(db => {
+    db.users.push({ id: 1, role: 'customer', balance: 1000, name: 'User' });
+    db.products.push({ id: 9, upgradeUnitPrices: { traffic: 100 }, resources: { traffic: { unitPrice: 50 } } });
+    db.instances.push({ id: 1, userId: 1, productId: 9, product: {}, status: 'active', trafficLimitBytes: 10 * 1024 ** 3,
+      trafficUsedBytes: 8 * 1024 ** 3, trafficResetAt: new Date(Date.now() + 86400000).toISOString(),
+      autoTrafficPurchase: true, autoTrafficPackageGB: 5, autoTrafficCycleLimitCents: 1000, trafficPurchaseSpentCents: 0 });
+  });
+
+  assert.equal(runLifecycle(store).trafficPurchases, 1);
+  let state = store.read();
+  assert.equal(state.instances[0].trafficLimitBytes, 15 * 1024 ** 3);
+  assert.equal(state.instances[0].autoTrafficAddedBytes, 5 * 1024 ** 3);
+  assert.equal(state.instances[0].autoTrafficBaseLimitBytes, 10 * 1024 ** 3);
+  assert.equal(state.instances[0].trafficPurchaseSpentCents, 500);
+  assert.equal(state.users[0].balance, 500);
+  assert.equal(state.orders[0].type, '流量包订单');
+  assert.equal(state.transactions[0].amount, -500);
+  assert.equal(runLifecycle(store).trafficPurchases, 0);
+
+  store.write(db => { db.instances[0].trafficUsedBytes = 12 * 1024 ** 3; });
+  assert.equal(runLifecycle(store).trafficPurchases, 1);
+  state = store.read();
+  assert.equal(state.instances[0].trafficPurchaseSpentCents, 1000);
+  assert.equal(state.users[0].balance, 0);
+  assert.equal(state.orders.length, 2);
+
+  store.write(db => { db.instances[0].trafficUsedBytes = 16 * 1024 ** 3; });
+  assert.equal(runLifecycle(store).trafficPurchases, 0);
+  assert.equal(store.read().instances[0].trafficPurchaseError, '已达到本周期自动购流消费上限');
+  assert.equal(store.read().orders.length, 2);
+
+  store.write(db => {
+    db.instances[0].trafficResetAt = new Date(Date.now() - 1).toISOString();
+    db.instances[0].trafficUsedBytes = 16 * 1024 ** 3;
+    db.instances[0].autoTrafficBaseLimitBytes = 20 * 1024 ** 3;
+    db.instances[0].trafficLimitBytes = 30 * 1024 ** 3;
+  });
+  runLifecycle(store);
+  state = store.read();
+  assert.equal(state.instances[0].trafficLimitBytes, 20 * 1024 ** 3);
+  assert.equal(state.instances[0].autoTrafficAddedBytes, 0);
+  assert.equal(state.instances[0].trafficPurchaseSpentCents, 0);
+  assert.equal(state.instances[0].trafficPurchaseError, '');
+});
+
 test('PVE traffic collection accumulates deltas and handles reset to zero', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-traffic-'));
   const store = await createTestStore();
@@ -41,6 +105,30 @@ test('PVE traffic collection accumulates deltas and handles reset to zero', asyn
     assert.equal(store.read().instances[0].trafficUsedBytes, 15);
     assert.equal(store.read().instances[0].lastRawIn, 10);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('older claims initialize a missing flow cycle and reset expired purchases and spend', async () => {
+  const store = await createTestStore();
+  const gb = 1024 ** 3;
+  const currentTime = Date.now();
+  store.write(db => db.instances.push({ id: 42, status: 'active', createdAt: new Date(currentTime - 31 * 86400000).toISOString(),
+    trafficLimitBytes: 15 * gb, trafficUsedBytes: 12 * gb, autoTrafficBaseLimitBytes: 10 * gb,
+    autoTrafficAddedBytes: 5 * gb, trafficPurchaseSpentCents: 500 }));
+  runLifecycle(store, { currentTime });
+  const [instance] = store.read().instances;
+  assert.equal(instance.trafficLimitBytes, 10 * gb);
+  assert.equal(instance.trafficUsedBytes, 0);
+  assert.equal(instance.trafficPurchaseSpentCents, 0);
+  assert.equal(Date.parse(instance.trafficResetAt), currentTime + 30 * 86400000);
+});
+
+test('a stale traffic suspension for an unlimited instance never reaches the driver', async () => {
+  const store = await createTestStore();
+  store.write(db => db.instances.push({ id: 42, status: 'active', pve: { vmid: '342' }, trafficLimitBytes: 0, trafficUsedBytes: 1000,
+    lifecycleAction: 'suspend_traffic', lifecycleActionAt: new Date().toISOString(), suspendReason: 'traffic_limit' }));
+  await processLifecycleActions(store, { driverFor: () => assert.fail('unlimited instance must not be stopped') });
+  assert.equal(store.read().instances[0].lifecycleAction, '');
+  assert.equal(store.read().instances[0].status, 'active');
 });
 
 test('upstream expiry preserves the instance for remote reconciliation', async t => {

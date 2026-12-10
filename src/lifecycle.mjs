@@ -1,10 +1,11 @@
-import { log, now } from './store.mjs';
+import { addRow, log, now } from './store.mjs';
 import { releaseAddressesForInstance } from './ipam.mjs';
 import { deleteRemoteNatRule } from './nat-service.mjs';
 import { requireLiveInstance, sameVmBinding, verifyVmBinding } from './instance-guard.mjs';
 import { cancelPendingInstanceOperations, instanceBusy, withInstanceLock } from './snapshot-backup.mjs';
 import { ensureManagedDiskIo } from './disk-io.mjs';
 import { settleServiceRefund, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
+import { priceEnvStrict, upgradeUnitPrice } from './pricing.mjs';
 
 const trafficStatuses = new Set(['active', 'running', 'stopped']);
 
@@ -13,6 +14,16 @@ const DAY = 86400000;
 function dateValue(value) {
   const time = Date.parse(value || '');
   return Number.isFinite(time) ? time : null;
+}
+
+export function reconcileTrafficSuspension(instance) {
+  const limit = Number(instance.trafficLimitBytes ?? Number(instance.product?.traffic || 0) * 1024 ** 3);
+  if (limit > 0 && Number(instance.trafficUsedBytes || 0) >= limit) return;
+  if (instance.lifecycleAction === 'suspend_traffic') {
+    Object.assign(instance, { lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0, suspendReason: '' });
+  } else if (!instance.lifecycleAction && instance.pve?.vmid && instance.status === 'suspended' && instance.suspendReason === 'traffic_limit') {
+    Object.assign(instance, { lifecycleAction: 'start_traffic', lifecycleActionAt: now(), lifecycleError: '', lifecycleAttempts: 0 });
+  }
 }
 
 export function runLifecycle(store, opts = {}) {
@@ -30,6 +41,7 @@ export function runLifecycle(store, opts = {}) {
     let expiredOrders = 0;
     let graceExpired = 0;
     let trafficWarnings = 0;
+    let trafficPurchases = 0;
     for (const order of db.orders || []) {
       if (order.status !== 'unpaid' || !order.lockedUntil || Date.parse(order.lockedUntil) > currentTime) continue;
       const product = (db.products || []).find((row) => row.id === order.productId);
@@ -55,6 +67,7 @@ export function runLifecycle(store, opts = {}) {
       if (instanceBusy(store, instance.id, { includePending: false })) continue;
       const expires = dateValue(instance.expiresAt);
       if (['active', 'running', 'stopped', 'suspended'].includes(instance.status) && expires !== null && expires <= currentTime && !instance.lifecycleAction) {
+        instance.statusBeforeExpiry = instance.status;
         instance.status = 'expired';
         instance.expiredAt = now();
         instance.graceUntil = new Date(currentTime + graceDays * DAY).toISOString();
@@ -66,9 +79,9 @@ export function runLifecycle(store, opts = {}) {
         expired += 1;
         continue;
       }
-      if (instance.status === 'expired' && !instance.lifecycleAction) {
+      if (instance.status === 'expired' && instance.expiresAt !== '' && !instance.lifecycleAction) {
         const grace = dateValue(instance.graceUntil) ?? ((dateValue(instance.expiredAt) ?? expires ?? currentTime) + graceDays * DAY);
-        if (grace <= currentTime && !isLegacyUpstreamInstance(instance) && !instance.pendingBillingChange && !instance.pendingNetworkChange) {
+        if (grace <= currentTime && instance.deletionLocked !== true && !isLegacyUpstreamInstance(instance) && !instance.pendingBillingChange && !instance.pendingNetworkChange) {
           instance.lifecycleAction = 'destroy';
           instance.lifecycleActionAt = now();
           instance.updatedAt = now();
@@ -81,26 +94,82 @@ export function runLifecycle(store, opts = {}) {
         instance.updatedAt = now();
         warned += 1;
       }
-      const reset = dateValue(instance.trafficResetAt);
+      if (!trafficStatuses.has(instance.status) && !(instance.status === 'suspended' && instance.suspendReason === 'traffic_limit')) continue;
+      if (instance.trafficLimitBytes == null && instance.product?.traffic != null) {
+        instance.trafficLimitBytes = Number(instance.product.traffic) * 1024 ** 3;
+      }
+      if (instance.autoTrafficBaseLimitBytes === 0) instance.trafficLimitBytes = 0;
+      let reset = dateValue(instance.trafficResetAt);
+      if (reset === null && instance.trafficLimitBytes != null) {
+        reset = (dateValue(instance.serviceStartedAt) ?? dateValue(instance.createdAt) ?? currentTime) + 30 * DAY;
+        instance.trafficResetAt = new Date(reset).toISOString();
+        instance.updatedAt = now();
+      }
       if (reset !== null && reset <= currentTime) {
         instance.trafficUsedGB = 0;
         instance.trafficUsedBytes = 0;
+        const purchasedTrafficBytes = Number(instance.autoTrafficAddedBytes || 0);
+        if (Number.isSafeInteger(purchasedTrafficBytes) && purchasedTrafficBytes > 0) {
+          const baseLimit = Number(instance.autoTrafficBaseLimitBytes);
+          instance.trafficLimitBytes = Number.isSafeInteger(baseLimit)
+            ? Math.max(0, baseLimit)
+            : Math.max(0, Number(instance.trafficLimitBytes || 0) - purchasedTrafficBytes);
+          instance.autoTrafficAddedBytes = 0;
+          delete instance.autoTrafficBaseLimitBytes;
+        }
         instance.trafficResetAt = new Date(currentTime + 30 * DAY).toISOString();
         instance.trafficWarningAt = '';
-        if (instance.status === 'suspended' && instance.suspendReason === 'traffic_limit' && !instance.lifecycleAction) {
-          instance.lifecycleAction = 'start_traffic';
-          instance.lifecycleActionAt = now();
-        }
-        if (instance.lifecycleAction === 'suspend_traffic') {
-          instance.lifecycleAction = '';
-          instance.lifecycleActionAt = '';
-          instance.suspendReason = '';
-        }
+        instance.trafficPurchaseSpentCents = 0;
+        instance.trafficPurchaseError = '';
         instance.updatedAt = now();
         trafficReset += 1;
       }
+      reconcileTrafficSuspension(instance);
       const trafficLimit = Number(instance.trafficLimitBytes || 0);
       const trafficUsed = Number(instance.trafficUsedBytes || 0);
+      if (trafficStatuses.has(instance.status) && trafficLimit > 0 && trafficUsed >= trafficLimit * trafficWarnRatio
+        && instance.autoTrafficPurchase && Number.isSafeInteger(instance.autoTrafficPackageGB) && instance.autoTrafficPackageGB > 0
+        && Number.isSafeInteger(instance.autoTrafficCycleLimitCents) && instance.autoTrafficCycleLimitCents > 0) {
+        const product = (db.products || []).find(row => row.id === instance.productId) || instance.product;
+        const unitPrice = upgradeUnitPrice(product, 'traffic',
+          priceEnvStrict(process.env, 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1));
+        const price = unitPrice * instance.autoTrafficPackageGB;
+        const spent = Number(instance.trafficPurchaseSpentCents || 0);
+        const user = db.users.find(row => row.id === instance.userId);
+        const packageBytes = instance.autoTrafficPackageGB * 1024 ** 3;
+        if (Number.isSafeInteger(price) && price >= 0 && Number.isSafeInteger(instance.trafficLimitBytes + packageBytes)
+          && Number.isSafeInteger(Number(instance.autoTrafficAddedBytes || 0) + packageBytes)
+          && spent + price <= instance.autoTrafficCycleLimitCents
+          && user && Number.isSafeInteger(user.balance) && user.balance >= price) {
+          user.balance -= price;
+          const order = addRow(db, 'orders', {
+            userId: user.id, type: '流量包订单', status: 'fulfilled', productId: instance.productId,
+            product: { name: `${instance.autoTrafficPackageGB}GB 流量包`, traffic: instance.autoTrafficPackageGB },
+            quantity: 1, months: 0, total: price, payment: '钱包', instanceIds: [instance.id],
+            trafficPurchase: { instanceId: instance.id, packageGB: instance.autoTrafficPackageGB },
+            createdAt: now(), deliveredAt: now(),
+          });
+          addRow(db, 'transactions', {
+            userId: user.id, amount: -price, balance: user.balance, type: '流量包订单',
+            note: `实例 #${instance.id} 自动购买 ${instance.autoTrafficPackageGB}GB 流量包`, orderId: order.id, actorId: user.id,
+          });
+          if (!Number.isSafeInteger(Number(instance.autoTrafficAddedBytes || 0)) || !Number(instance.autoTrafficAddedBytes || 0)) {
+            instance.autoTrafficBaseLimitBytes = instance.trafficLimitBytes;
+          }
+          instance.trafficLimitBytes += packageBytes;
+          instance.autoTrafficAddedBytes = Number(instance.autoTrafficAddedBytes || 0) + packageBytes;
+          instance.trafficPurchaseSpentCents = spent + price;
+          instance.trafficPurchaseError = '';
+          instance.trafficWarningAt = now();
+          instance.updatedAt = now();
+          reconcileTrafficSuspension(instance);
+          log(db, user, `实例 #${instance.id} 自动购买 ${instance.autoTrafficPackageGB}GB 流量包`, { instanceId: instance.id, orderId: order.id, source: 'lifecycle' });
+          trafficPurchases += 1;
+          continue;
+        }
+        if (Number.isSafeInteger(price) && spent + price > instance.autoTrafficCycleLimitCents) instance.trafficPurchaseError = '已达到本周期自动购流消费上限';
+        else if (user && Number.isSafeInteger(price) && user.balance < price) instance.trafficPurchaseError = '钱包余额不足';
+      }
       if (trafficStatuses.has(instance.status) && instance.pve?.vmid && trafficLimit > 0 && trafficUsed >= trafficLimit && !instance.lifecycleAction) {
         instance.lifecycleAction = 'suspend_traffic';
         instance.lifecycleActionAt = now();
@@ -116,7 +185,7 @@ export function runLifecycle(store, opts = {}) {
         if (owner) log(db, owner, `实例 #${instance.id} 流量已达到 ${Math.round(trafficUsed / trafficLimit * 100)}%`, { instanceId: instance.id, source: 'lifecycle' });
       }
     }
-    return { expired, warned, trafficReset, expiredOrders, graceExpired, trafficWarnings };
+    return { expired, warned, trafficReset, expiredOrders, graceExpired, trafficWarnings, trafficPurchases };
   });
 }
 
@@ -181,7 +250,7 @@ function recordLifecycleFailure(store, candidate, error) {
 async function inspectRefundTarget(db, instance, order, driverFor) {
   if (order?.refundStatus !== 'processing' || order.id !== instance?.refundOrderId || order.userId !== instance.userId
     || !order.refundPlan?.instanceIds.includes(instance.id) || !instance.pve?.identity
-    || instance.lifecycleAction !== 'refund_destroy' || isLegacyUpstreamInstance(instance)
+    || instance.lifecycleAction !== 'refund_destroy' || isLegacyUpstreamInstance(instance) || instance.deletionLocked === true
     || instance.pendingBillingChange || instance.pendingNetworkChange) {
     throw new Error('退款目标的申请、身份或配置变更需要人工核对');
   }
@@ -246,8 +315,12 @@ export async function processLifecycleActions(store, { driverFor, ikuaiFor = nul
         const db = store.read();
         const instance = db.instances.find(row => row.id === candidate.id);
         if (instance?.lifecycleAction !== action || instance.lifecycleActionAt !== candidate.lifecycleActionAt) return;
+        if (action === 'suspend_traffic') {
+          store.write(next => reconcileTrafficSuspension(next.instances.find(row => row.id === instance.id)));
+          if (store.read().instances.find(row => row.id === instance.id)?.lifecycleAction !== action) return;
+        }
         const refunding = action === 'refund_destroy';
-        if (!refunding && isLegacyUpstreamInstance(instance)) {
+        if (!refunding && (isLegacyUpstreamInstance(instance) || (action === 'destroy' && instance.deletionLocked === true))) {
           store.write(next => {
             const row = next.instances.find(item => item.id === instance.id);
             Object.assign(row, { lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0, updatedAt: now() });

@@ -1,6 +1,58 @@
 import { now } from './store.mjs';
 import { normalizeNatRule } from './ipam.mjs';
 import { isIPv4 } from 'node:net';
+import { createHash } from 'node:crypto';
+import { addPendingJob } from './jobs.mjs';
+import { withInstanceLock } from './snapshot-backup.mjs';
+import { verifyVmBinding } from './instance-guard.mjs';
+
+export const NAT_SYNC_JOB = 'instance_nat_sync';
+
+export function queueInstanceNat(db, instance, node, input = {}, automaticSsh = true) {
+  instance.natSyncStatus = 'pending';
+  return addPendingJob(db, { type: NAT_SYNC_JOB, targetType: 'instance', targetId: String(instance.id),
+    payload: { nodeId: node.id, input, automaticSsh } });
+}
+
+function routerScope(node) {
+  const { mode, endpoint, proxyViaSsh, srcAddr } = node.ikuai || {};
+  const ssh = proxyViaSsh ? node.ssh : null;
+  return createHash('sha256').update(JSON.stringify([node.id, node.createdAt, mode, endpoint,
+    proxyViaSsh === true, ssh?.host, ssh?.port, ssh?.hostKeyFingerprint, srcAddr || ''])).digest('hex');
+}
+
+const sourceAddresses = value => String(value || '').split(',').map(item => item.trim()).filter(Boolean).sort().join(',');
+
+export async function syncInstanceNat(store, ikuaiFactory, job, driverFor) {
+  const instanceId = Number(job.targetId);
+  return withInstanceLock(store, instanceId, async () => {
+    const db = store.read();
+    const instance = db.instances.find(row => row.id === instanceId);
+    const node = db.computeNodes.find(row => row.id === job.payload.nodeId);
+    if (!instance?.pve?.vmid || instance.status === 'deleted' || instance.networkMode === 'dedicated'
+      || instance.lifecycleAction === 'refund_destroy' || instance.lifecycleAction === 'destroy'
+      || (instance.pve?.nodeId || instance.node) !== job.payload.nodeId) return { skipped: true };
+    if (job.payload.ruleId && !db.natRules.some(row => row.id === job.payload.ruleId)) return { skipped: true };
+    try {
+      if (!node?.enabled || instance.pendingNetworkChange) throw new Error('实例节点或网络状态与映射不匹配');
+      await verifyVmBinding(db, instance, driverFor(node));
+      const rule = await createNatMapping(store, ikuaiFactory, node, instance, job.payload.input,
+        { automaticSsh: job.payload.automaticSsh, jobId: job.id });
+      store.write(next => {
+        const row = next.instances.find(item => item.id === instanceId);
+        Object.assign(row, { natSyncStatus: 'active', natSyncError: '', updatedAt: now() });
+        if (rule.automaticSsh) row.sshEndpoint = rule.publicIp + ':' + rule.publicPort;
+      });
+      return { ruleId: rule.id };
+    } catch (error) {
+      store.write(next => {
+        const row = next.instances.find(item => item.id === instanceId);
+        Object.assign(row, { natSyncStatus: 'failed', natSyncError: String(error.message).slice(0, 1000), updatedAt: now() });
+      });
+      throw error;
+    }
+  }, { includePending: false });
+}
 
 function portRanges(value) {
   const input = String(value || '22000-22999').split(/[\s,，;；]+/).filter(Boolean);
@@ -49,40 +101,70 @@ export function resolveNatRuleLimit(instance = null, env = process.env, node = n
   return 10;
 }
 
-export async function createNatMapping(store, ikuaiFactory, node, instance, input = {}, { automaticSsh = false } = {}) {
+export async function createNatMapping(store, ikuaiFactory, node, instance, input = {}, { automaticSsh = false, jobId = null } = {}) {
   const protocol = input.protocol === 'udp' ? 'udp' : 'tcp';
   const privatePort = Number(input.privatePort ?? 22);
   if (!Number.isInteger(privatePort) || privatePort < 1 || privatePort > 65535) {
     throw Object.assign(new Error('内部端口必须在 1 至 65535 之间'), { status: 400, code: 'NAT_PRIVATE_PORT_INVALID' });
   }
   const state = store.read();
-  const natLimit = resolveNatRuleLimit(instance, process.env, node, state);
-  const existingNatCount = (state.natRules || []).filter((row) => row.instanceId === instance.id).length;
-  if (natLimit > 0 && existingNatCount >= natLimit) {
-    throw Object.assign(new Error(`每个实例最多创建 ${natLimit} 条 NAT 端口转发规则`), { status: 409, code: 'NAT_LIMIT_REACHED' });
-  }
   const privateIp = instance.ip || instance.ipv4;
   const publicIp = node.ikuai?.publicHost;
   if (!isIPv4(publicIp || '')) throw Object.assign(new Error('请先配置节点的 NAT 公网入口 IPv4'), { status: 409, code: 'PUBLIC_IP_UNAVAILABLE' });
   if (instance.networkMode === 'dedicated' || !isIPv4(privateIp || '') || (input.privateIp && input.privateIp !== privateIp) || (input.publicIp && input.publicIp !== publicIp)) {
     throw Object.assign(new Error('映射地址必须使用该节点的 NAT 公网入口和当前实例的 NAT IPv4'), { status: 400, code: 'NAT_ADDRESS_INVALID' });
   }
-  const publicPort = nextPort(state, node, protocol, input.publicPort == null ? null : Number(input.publicPort));
-  if (!publicPort) throw Object.assign(new Error('节点没有可用的公网端口'), { status: 409, code: 'PUBLIC_PORT_UNAVAILABLE' });
-  const rule = normalizeNatRule({
-    nodeId: node.id, instanceId: instance.id, userId: instance.userId, wanInterface: node.ikuai?.wanInterface || 'wan1',
-    publicIp, publicPort, privateIp, privatePort, protocol, automaticSsh, status: 'pending',
-  });
-  const routerComment = rule.automaticSsh ? 'AUTO-SSH-' + instance.id : 'NATP-' + rule.id.slice(0, 8);
-  store.write(db => db.natRules.push({ ...rule, routerComment }));
+  const existing = jobId != null && state.natRules.find(row => row.natJobId === jobId);
+  const wanInterface = node.ikuai?.wanInterface || 'wan1';
+  const scope = routerScope(node);
+  if (existing && (existing.routerScope !== scope || existing.instanceId !== instance.id || existing.userId !== instance.userId
+    || existing.wanInterface !== wanInterface || existing.publicIp !== publicIp || existing.privateIp !== privateIp)) {
+    throw Object.assign(new Error('NAT 映射的路由配置已变更，请核对原规则'), { retryable: false });
+  }
+  if (existing?.status === 'active') return existing;
+  let rule = existing;
+  if (!rule) {
+    const natLimit = resolveNatRuleLimit(instance, process.env, node, state);
+    const existingNatCount = state.natRules.filter(row => row.instanceId === instance.id).length;
+    if (natLimit > 0 && existingNatCount >= natLimit) {
+      throw Object.assign(new Error(`每个实例最多创建 ${natLimit} 条 NAT 端口转发规则`), { status: 409, code: 'NAT_LIMIT_REACHED' });
+    }
+    const publicPort = nextPort(state, node, protocol, input.publicPort == null ? null : Number(input.publicPort));
+    if (!publicPort) throw Object.assign(new Error('节点没有可用的公网端口'), { status: 409, code: 'PUBLIC_PORT_UNAVAILABLE' });
+    rule = normalizeNatRule({ nodeId: node.id, instanceId: instance.id, userId: instance.userId, wanInterface,
+      publicIp, publicPort, privateIp, privatePort, protocol, automaticSsh, status: 'pending' });
+    rule.routerComment = automaticSsh ? 'AUTO-SSH-' + instance.id : 'NATP-' + rule.id.slice(0, 8);
+    if (jobId != null) Object.assign(rule, { natJobId: jobId, routerScope: scope });
+    store.write(db => {
+      db.natRules.push(rule);
+      if (jobId != null) db.asyncJobs.find(row => row.id === jobId).payload.ruleId = rule.id;
+    });
+  }
   try {
     await store.persist?.();
     const client = ikuaiFactory(node);
-    const created = await client.addDnat({
+    let created;
+    if (existing) {
+      const expected = client.ruleComment?.(rule.routerComment) ?? rule.routerComment;
+      const matchesComment = remote => String(remote.comment).toLowerCase() === expected.toLowerCase();
+      const matchesPort = remote => remote.interfaceName === rule.wanInterface && Number(remote.wanPort) === rule.publicPort
+        && String(remote.protocol).toLowerCase() === rule.protocol;
+      const candidates = (await client.getDnatRules()).filter(remote => matchesComment(remote) || matchesPort(remote));
+      if (candidates.length) {
+        const [remote] = candidates;
+        if (candidates.length !== 1 || !remote.id || !matchesComment(remote) || !matchesPort(remote)
+          || remote.lanAddr !== rule.privateIp || Number(remote.lanPort) !== rule.privatePort
+          || sourceAddresses(remote.srcAddr) !== sourceAddresses(node.ikuai?.srcAddr)
+          || remote.enabled === 'no') throw new Error('无法确认路由映射的归属，请核对路由配置');
+        created = remote;
+      }
+    }
+    created ||= await client.addDnat({
       interfaceName: rule.wanInterface, srcAddr: node.ikuai?.srcAddr || '', lanAddr: rule.privateIp,
-      lanPort: rule.privatePort, wanPort: rule.publicPort, protocol: rule.protocol, comment: routerComment,
+      lanPort: rule.privatePort, wanPort: rule.publicPort, protocol: rule.protocol, comment: rule.routerComment,
     });
-    store.write((db) => { const row = db.natRules.find((item) => item.id === rule.id); if (row) Object.assign(row, { ikuaiRuleId: created.id, status: 'active', updatedAt: now() }); });
+    if (!created?.id) throw new Error('节点未确认映射创建结果');
+    store.write((db) => { const row = db.natRules.find((item) => item.id === rule.id); if (row) Object.assign(row, { ikuaiRuleId: created.id, status: 'active', error: '', updatedAt: now() }); });
     return store.read().natRules.find((item) => item.id === rule.id);
   } catch (error) {
     store.write((db) => { const row = db.natRules.find((item) => item.id === rule.id); if (row) Object.assign(row, { status: 'failed', error: error.message, updatedAt: now() }); });
@@ -126,7 +208,15 @@ export async function removeNatMapping(store, ikuaiFactory, rule) {
   } catch (error) {
     throw Object.assign(new Error('路由映射删除失败：' + error.message), { status: 502, code: 'IKUAI_DELETE_FAILED' });
   }
-  store.write(db => { db.natRules = db.natRules.filter(row => row.id !== rule.id); });
+  store.write(db => {
+    db.natRules = db.natRules.filter(row => row.id !== rule.id);
+    const instance = db.instances.find(row => row.id === rule.instanceId);
+    if (instance && rule.natJobId != null) {
+      delete instance.natSyncStatus;
+      delete instance.natSyncError;
+    }
+    if (instance && rule.automaticSsh && instance.sshEndpoint === rule.publicIp + ':' + rule.publicPort) delete instance.sshEndpoint;
+  });
   await store.persist?.();
   return { id: rule.id };
 }

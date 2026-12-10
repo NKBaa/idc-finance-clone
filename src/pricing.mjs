@@ -2,6 +2,14 @@ const RESOURCE_FIELDS = Object.freeze({ cpu: 1024, memory: 1048576, disk: 104857
 const resourceKeys = Object.keys(RESOURCE_FIELDS);
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 
+export function upgradeUnitPrice(product, key, fallback) {
+  const custom = product?.upgradeUnitPrices?.[key];
+  if (Number.isSafeInteger(custom) && custom >= 0) return custom;
+  const dynamic = product?.resources?.[key]?.unitPrice;
+  if (product?.billingMode === 'dynamic' && Number.isSafeInteger(dynamic) && dynamic >= 0) return dynamic;
+  return fallback;
+}
+
 export function normalizePricing(value, mode, integer, invalid) {
   if (mode === 'fixed') return null;
   if (!record(value) || Object.keys(value).length !== resourceKeys.length) invalid('resources');
@@ -11,6 +19,7 @@ export function normalizePricing(value, mode, integer, invalid) {
     const min = integer(rule.min, `${key}.min`, key === 'traffic' ? 0 : 1, RESOURCE_FIELDS[key]);
     const max = integer(rule.max, `${key}.max`, min, RESOURCE_FIELDS[key]);
     const step = integer(rule.step, `${key}.step`, 1, RESOURCE_FIELDS[key]);
+    if (rule.allowUnlimited != null && (key !== 'traffic' || typeof rule.allowUnlimited !== 'boolean')) invalid(`${key}.allowUnlimited`);
     let choices;
     if (rule.choices != null) {
       if (!Array.isArray(rule.choices) || !rule.choices.length || rule.choices.length > 8) invalid(`${key}.choices`);
@@ -20,7 +29,8 @@ export function normalizePricing(value, mode, integer, invalid) {
     return [key, {
       min, max, step, unitPrice: integer(rule.unitPrice, `${key}.unitPrice`, 0, 100000000),
       stock: rule.stock == null ? null : integer(rule.stock, `${key}.stock`, 0, Number.MAX_SAFE_INTEGER),
-      ...(choices ? { choices } : {})
+      ...(choices ? { choices } : {}),
+      ...(rule.allowUnlimited ? { allowUnlimited: true } : {})
     }];
   }));
 }
@@ -34,6 +44,7 @@ export function configuration(product, input, integer, invalid) {
     if (product.billingMode !== 'dynamic') return [key, product[key]];
     const rule = product.resources[key];
     const supplied = input && Object.hasOwn(input, key) ? input[key] : product[key];
+    if (key === 'traffic' && supplied === 0 && rule.allowUnlimited) return [key, 0];
     const amount = integer(supplied, `config.${key}`, rule.min, rule.max);
     if (rule.choices ? !rule.choices.includes(amount) : (amount - rule.min) % rule.step) invalid(`config.${key}`);
     monthlyPrice += amount * rule.unitPrice;
