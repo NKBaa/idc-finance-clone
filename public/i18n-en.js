@@ -429,6 +429,8 @@ export const en = {
   "磁盘 I/O 限制": "Disk I/O limit",
   "云服务器附加项单价（元 / 单位 / 月）": "Cloud server add-on price (yuan / unit / month)",
   "默认规格": "Default specs",
+  "固定规格": "Fixed specs", "自选规格": "Custom specs", "固定月价（元）": "Fixed monthly price (CNY)", "下单默认值": "Default at checkout",
+  "网络限制、硬件信息、附加项及升降级价格": "Network limits, hardware, add-ons and upgrade pricing", "网络与服务限制": "Network and service limits", "硬件与交付": "Hardware and delivery",
   "流量配额（GB）": "Traffic quota (GB)",
   "升降级单价（元 / 单位 / 月）": "Resize price (yuan / unit / month)",
   "自选规格规则": "Custom spec rules",
