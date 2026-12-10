@@ -619,11 +619,11 @@ export async function dedicatedCatalog() {
     let selected = products.find(product => product.stock > 0) || products[0] || null;
     function renderSummary() {
       if (!selected) { summary.innerHTML = empty('未选择机型', '', '', 'server'); return; }
-      summary.innerHTML = `<div class="dedicated-selected"><strong>${e(selected.name)}</strong><small>${e(selected.region)} · ${e(selected.family)}</small></div><dl class="info-grid"><dt>CPU</dt><dd>${e(selected.cpuVendor || '未指定')} · ${selected.cpu} 核</dd><dt>加速频率</dt><dd>${e(selected.cpuFrequency || '—')}</dd><dt>内存</dt><dd>${selected.memory} GB</dd><dt>SSD</dt><dd>${selected.ssd ? `${selected.ssd} GB` : '—'}</dd><dt>HDD</dt><dd>${selected.hdd ? `${selected.hdd} GB` : '—'}</dd><dt>流量</dt><dd>${selected.traffic} GB</dd><dt>带宽</dt><dd>${selected.bandwidth} Mbps</dd><dt>交付</dt><dd>${e(selected.deliveryTime || '—')}</dd><dt>价格</dt><dd>${formatMoney(selected.monthlyPrice)} / 月</dd></dl>${selected.stock ? link(`/products/dedicated-server/configure?id=${selected.id}`, '立即订购', 'primary', 'cart') : statusBadge('pending','库存不足')}`;
+      summary.innerHTML = `<div class="dedicated-selected"><strong>${e(selected.name)}</strong><small>${e(selected.region)} · ${e(selected.family)}</small></div><dl class="info-grid"><dt>CPU</dt><dd>${e(selected.cpuModel || selected.cpuVendor || '未指定')} · ${selected.cpu} 核</dd><dt>加速频率</dt><dd>${e(selected.cpuFrequency || '—')}</dd><dt>内存</dt><dd>${selected.memory} GB</dd><dt>SSD</dt><dd>${selected.ssd ? `${selected.ssd} GB` : '—'}</dd><dt>HDD</dt><dd>${selected.hdd ? `${selected.hdd} GB` : '—'}</dd><dt>流量</dt><dd>${selected.traffic} GB</dd><dt>带宽</dt><dd>${selected.bandwidth} Mbps</dd><dt>交付</dt><dd>${e(selected.deliveryTime || '—')}</dd><dt>价格</dt><dd>${formatMoney(selected.monthlyPrice)} / 月</dd></dl>${selected.stock ? link(`/products/dedicated-server/configure?id=${selected.id}`, '立即订购', 'primary', 'cart') : statusBadge('pending','库存不足')}`;
     }
     function renderResults(matches) {
       results.querySelector('h2').textContent = `${matches.length} 款机型`;
-      results.querySelector('.dedicated-items').innerHTML = matches.length ? matches.map(product => `<button class="dedicated-card ${selected?.id === product.id ? 'selected' : ''}" type="button" data-dedicated-product="${product.id}" ${product.stock ? '' : 'disabled'}><div class="dedicated-card-head"><strong>${e(product.name)}</strong>${product.stock ? statusBadge('active','可订购') : statusBadge('pending','库存不足')}</div><p class="muted">${e(product.description || '按需选择线路与配置。')}</p><div class="dedicated-card-specs"><span>${e(product.cpuVendor || 'CPU')} ${product.cpu} 核</span>${product.cpuFrequency ? `<span>${e(product.cpuFrequency)}</span>` : ''}<span>内存 ${product.memory} GB</span>${product.ssd ? `<span>SSD ${product.ssd} GB</span>` : ''}${product.hdd ? `<span>HDD ${product.hdd} GB</span>` : ''}<span>流量 ${product.traffic} GB</span></div><div class="dedicated-card-foot"><strong>${formatMoney(product.monthlyPrice)} / 月</strong><small>${e(product.deliveryTime || `${product.region} · ${product.family}`)}</small></div></button>`).join('') : empty('暂无可订购产品','','','server');
+      results.querySelector('.dedicated-items').innerHTML = matches.length ? matches.map(product => `<button class="dedicated-card ${selected?.id === product.id ? 'selected' : ''}" type="button" data-dedicated-product="${product.id}" ${product.stock ? '' : 'disabled'}><div class="dedicated-card-head"><strong>${e(product.name)}</strong>${product.stock ? statusBadge('active','可订购') : statusBadge('pending','库存不足')}</div><p class="muted">${e(product.description || '按需选择线路与配置。')}</p><div class="dedicated-card-specs"><span>${e(product.cpuModel || product.cpuVendor || 'CPU')} ${product.cpu} 核</span>${product.cpuFrequency ? `<span>${e(product.cpuFrequency)}</span>` : ''}<span>内存 ${product.memory} GB</span>${product.ssd ? `<span>SSD ${product.ssd} GB</span>` : ''}${product.hdd ? `<span>HDD ${product.hdd} GB</span>` : ''}<span>流量 ${product.traffic} GB</span></div><div class="dedicated-card-foot"><strong>${formatMoney(product.monthlyPrice)} / 月</strong><small>${e(product.deliveryTime || `${product.region} · ${product.family}`)}</small></div></button>`).join('') : empty('暂无可订购产品','','','server');
     }
     function update() {
       const { min,max,region,family,cpuVendor,frequency,cpu,memory,disk,ssd,hdd } = Object.fromEntries(new FormData(form));
@@ -742,33 +742,37 @@ export async function productPage(kind) {
     return formatMoney(price * months * quantity);
   };
   const resourceForm = fields => fields.map(([key,label,unit]) => {
-    const { min, max, step, unitPrice, choices, allowUnlimited } = chosen.resources[key];
+    const { min, max, step, choices, allowUnlimited } = chosen.resources[key];
     const count = (max - min) / step + 1;
-    const values = choices || (key !== 'disk' && count <= 8 ? Array.from({length:count}, (_, i) => min + step * i) : null);
-    const price = unitPrice ? `<small class="muted cvm-resource-price">${formatMoney(unitPrice)} / ${unit} / 月</small>` : '';
+    const computeSlider = key === 'cpu' || key === 'memory';
+    const values = choices || (!computeSlider && key !== 'disk' && count <= 8 ? Array.from({length:count}, (_, i) => min + step * i) : null);
     if (values) {
       const trafficValues = key === 'traffic' && allowUnlimited && min > 0 ? [0, ...values] : values;
       const options = trafficValues.map(value => {
         const selected = config[key] === value;
         return btn(key === 'traffic' && value === 0 ? '无限' : `${value}${unit}`, `option ${selected ? 'selected' : ''}`, `data-resource="${key}" data-resource-value="${value}" aria-pressed="${selected}"`);
       }).join('');
-      return fieldGroup(label, `<div class="option-row">${options}</div>${input(`config-${key}`,{type:'hidden',value:config[key]})}${price}`);
+      return fieldGroup(label, `<div class="option-row">${options}</div>`);
     }
-    if (key === 'traffic' && (min === 0 || allowUnlimited)) {
-      const unlimited = config.traffic === 0;
+    if (key === 'traffic') {
+      const canChooseUnlimited = min === 0 || allowUnlimited;
+      const unlimited = canChooseUnlimited && config.traffic === 0;
       const minimum = min || step;
-      return fieldGroup('流量配额', `<div class="cvm-traffic-inputs">
-        ${field('配额类型', select('config-traffic-mode', [['limited', '限额'], ['unlimited', '无限']], unlimited ? 'unlimited' : 'limited'))}
-        <fieldset class="config-field" data-traffic-limit ${unlimited ? 'hidden disabled' : ''}>
-          ${field('配额（GB）', input('config-traffic', { type: 'number', value: unlimited ? minimum : config.traffic, min: minimum, max, step, required: true }))}
-          <small class="muted">${minimum}–${max}${unit} · 步长 ${step}</small>${price}
+      const current = unlimited ? minimum : config.traffic;
+      return fieldGroup(label, `<div class="cvm-traffic-inputs">
+        ${canChooseUnlimited ? field('配额类型', select('config-traffic-mode', [['limited', '限额'], ['unlimited', '无限']], unlimited ? 'unlimited' : 'limited', '', { id: 'config-traffic-mode' })) : ''}
+        <fieldset data-traffic-limit ${unlimited ? 'hidden disabled' : ''}>
+          ${field('配额（GB）', input('config-traffic', { type: 'number', value: current, min: minimum, max, step, required: true }))}
+          ${max > minimum ? `<input type="range" aria-label="流量配额（GB）" data-resource-slider="traffic" min="${minimum}" max="${max}" step="${step}" value="${current}">` : ''}
         </fieldset></div>`);
     }
     const number = input(`config-${key}`, { type:'number', value:config[key], min, max, step, required:true });
-    const slider = key === 'disk' && max > min ? `<input type="range" aria-label="调整系统盘" data-disk-slider min="${min}" max="${max}" step="${step}" value="${config[key]}">` : '';
-    if (key === 'disk' && cloud) return fieldGroup(label, `<div class="cvm-system-disk"><div class="cvm-disk-head"><strong>系统盘存储</strong><label class="cvm-disk-size"><span class="sr-only">系统盘容量</span>${number}<span>${unit}</span></label></div>${slider}<small class="muted">${min}–${max}${unit} · 步长 ${step}</small>${price}</div>`);
-    const control = `${field(`${label}（${unit}）`, number)}${slider}<small class="muted">${min}–${max}${unit} · 步长 ${step}</small>${price}`;
-    return fieldGroup(label, control);
+    if (!(computeSlider || key === 'disk')) return fieldGroup(label, field(`${label}（${unit}）`, number));
+
+    const disk = key === 'disk';
+    const slider = max > min ? `<input type="range" aria-label="${e(disk ? '调整系统盘' : label)}" data-resource-slider="${key}" min="${min}" max="${max}" step="${step}" value="${config[key]}">` : '';
+    const size = `<label class="cvm-resource-size"><span class="sr-only">${e(disk ? '系统盘容量' : label)}</span>${number}<span>${e(unit)}</span></label>`;
+    return fieldGroup(label, `<div class="cvm-compute-resource">${disk ? `<div class="cvm-disk-head"><strong>系统盘存储</strong>${size}</div>` : size}${slider}</div>`);
   }).join('');
   const optionChoices = (key, values, unit = '', labels = {}) => values.map(value => {
     const selected = options[key] === value;
@@ -845,7 +849,7 @@ export async function productPage(kind) {
       const familyBtns = availableFamilies.map(f => card('family', familyTitle(f), families.indexOf(f), f === family, '', familyHelp(f))).join('');
       const catalog = currentFilter.map(p => `<button type="button" class="product-option ${chosen?.id === p.id ? 'selected' : ''}" data-product="${p.id}" aria-pressed="${chosen?.id === p.id}" ${p.stock > 0 ? '' : 'disabled'}><span class="product-option-body">
         <strong class="product-option-heading">${e(p.name)}</strong>
-        <span class="product-option-copy"><span>${e(p.description || `${regionLabel(p.region)} · ${familyTitle(p.family)}`)}</span><small>${icon('server')} ${e([p.cpuVendor, p.cpuFrequency].filter(Boolean).join(' ') || `${p.cpu} vCPU | ${p.memory} GB`)}</small></span>
+        <span class="product-option-copy"><span>${e(p.description || `${regionLabel(p.region)} · ${familyTitle(p.family)}`)}</span><small>${icon('server')} ${e([p.cpuModel || p.cpuVendor, p.cpuFrequency].filter(Boolean).join(' ') || `${p.cpu} vCPU | ${p.memory} GB`)}</small></span>
         <span class="product-option-price"><strong>${formatMoney(priceFor(p))}${p.billingMode === 'dynamic' ? '<small> 起</small>' : ''}</strong><small>${productTrafficText(p)}</small></span>
       </span>${p.stock > 0 ? '' : '<span class="product-sold-out">库存不足</span>'}</button>`).join('');
       groups = [...new Set((chosen?.images || []).map(checkoutImageGroup))];
@@ -861,6 +865,7 @@ export async function productPage(kind) {
       const summaryValue = (key, value = '—') => `<span data-summary-${key}>${value}</span>`;
       const summary = info([
         ['线路', e(regionLabel(chosen?.region))], ['规格', summaryValue('spec')], ['镜像', summaryValue('image', e(image || '—'))],
+        ...(chosen?.cpuModel ? [['CPU 型号', e(chosen.cpuModel)]] : []),
         ['系统盘', summaryValue('disk')], ['数据盘', summaryValue('data-disk')], ['公网 IP', summaryValue('ip')],
         ['带宽', summaryValue('bandwidth')], ['流量', summaryValue('traffic')], ['安全组', summaryValue('security')],
         ...ddosGradeRow(chosen?.ddosProtectionLevel),
@@ -948,6 +953,7 @@ export async function productPage(kind) {
       const netLabel = product.networkMode === 'dedicated' ? `独立 IP (${quote.options.ipv4} IPv4${quote.options.ipv6 ? ` / ${quote.options.ipv6} IPv6` : ''})` : `NAT${quote.options.ipv6 ? ` + ${quote.options.ipv6} IPv6` : ''}`;
       const specPairs = [
         ['CPU / 内存', `${quote.config.cpu} 核 / ${quote.config.memory} GB`],
+        ...(product.cpuModel ? [['CPU 型号', product.cpuModel]] : []),
         ['系统盘', `SSD ${quote.config.disk} GB`],
         ...(cloud ? [['数据盘', quote.options.dataDisk ? `${quote.options.dataDisk} GB` : '未添加']] : []),
         ['带宽 / 流量', `${quote.config.bandwidth} Mbps · ${Number(quote.config.traffic) === 0 ? '不限流量' : `${quote.config.traffic} GB/月`}`],
@@ -997,6 +1003,10 @@ export async function productPage(kind) {
       setProduct(initialProduct);
       ({ months, quantity, hostname, autoRenew, couponDraft } = restored);
       config = restored.config;
+      for (const key of ['cpu', 'memory']) {
+        const choices = chosen.resources?.[key]?.choices;
+        if (choices && !choices.includes(config[key])) config[key] = chosen[key];
+      }
       for (const key of Object.keys(options)) if (Object.hasOwn(restored.options, key)) options[key] = restored.options[key];
       image = initialProduct.images.includes(restored.image) ? restored.image : image;
       group = checkoutImageGroup(image);
@@ -1090,19 +1100,20 @@ export async function productPage(kind) {
           if (lbl) lbl.textContent = checked ? '开启（开通时自动绑定所选安全组）' : '关闭';
         }
         else if (name === 'securityGroupId') options.securityGroupId = value ? Number(value) : null;
-        else if (target.matches('[data-disk-slider]')) {
-          config.disk = Number(value);
-          root.querySelector('[name="config-disk"]').value = value;
+        else if (target.matches('[data-resource-slider]')) {
+          const key = target.dataset.resourceSlider;
+          config[key] = Number(value);
+          root.querySelector(`[name="config-${key}"]`).value = value;
         } else if (name === 'config-traffic-mode') {
           const limit = root.querySelector('[data-traffic-limit]');
           limit.hidden = limit.disabled = value === 'unlimited';
-          const quota = limit.querySelector('input');
+          const quota = limit.querySelector('[name="config-traffic"]');
           config.traffic = limit.disabled ? 0 : quota.value === '' ? null : quota.valueAsNumber;
         } else if (dynamic() && name?.startsWith('config-')) {
           const key = name.slice('config-'.length);
           config[key] = value === '' ? null : Number(value);
-          const slider = key === 'disk' && root.querySelector('[data-disk-slider]');
-          if (slider && value !== '') slider.value = value;
+          const slider = root.querySelector(`[data-resource-slider="${key}"]`);
+          if (slider && target.validity.valid) slider.value = value;
         } else return;
         checkCoupon();
       }
@@ -1150,6 +1161,7 @@ export async function orderDetail(id) {
   const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn('立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
   return view('订单详情', pageHead(`订单 #${order.id}`, link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
     ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
+    ...(order.product.cpuModel ? [['CPU 型号', e(order.product.cpuModel)]] : []),
     ['订单类型', e(order.type)], ['订单状态', `<div data-delivery-status>${deliveryStatus(order)}</div><div data-template-progress>${deliveryProgressHtml(order)}</div>`], ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
     ...resourceFields.map(([key,label,unit]) => {
       const value = order.config?.[key] ?? order.product[key];
@@ -1310,7 +1322,7 @@ export async function serviceDetail(id) {
       <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}" title="${isRunning ? '运行中' : '已停止'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
       <div class="z-hero-main">
         <div class="z-hero-title-row"><h1>${e(item.name)}</h1><span class="z-hero-id">#${e(item.id)} <button type="button" class="z-inline-icon-btn" data-copy-id="${e(item.id)}" title="复制实例编号" aria-label="复制实例编号">${icon('copy')}</button></span></div>
-        <div class="z-hero-sub-row"><span>${e(item.product.family || 'KVM')} | ${e(item.remark || '备注')}</span>${canEditConfig ? `<button type="button" class="z-inline-icon-btn" data-instance-edit title="编辑名称与备注" aria-label="编辑名称与备注">${icon('pencil')}</button>` : ''}${item.deletionLocked ? statusBadge('', '已开启删除保护') : ''}</div>
+        <div class="z-hero-sub-row"><span>${e(item.product.family || 'KVM')} | ${e(item.remark || '备注')}</span>${canEditConfig ? `<button type="button" class="z-inline-icon-btn" data-instance-edit title="编辑名称与备注" aria-label="编辑名称与备注">${icon('pencil')}</button>` : ''}${item.deletionLocked ? statusBadge('', '已开启销毁保护') : ''}</div>
         <div class="z-hero-facts">
           <div class="z-fact"><span>地区线路</span><strong>${e(item.region)} · ${e(item.product.name)}</strong></div>
           <div class="z-fact"><span>IP 地址</span><strong>${e(ipDisplay)}${item.ipv6 ? ` · ${e(item.ipv6)}` : ''}</strong></div>
@@ -1339,10 +1351,29 @@ export async function serviceDetail(id) {
   const tfBar = `<div class="z-tf-bar"><div class="segments">${[['hour','1小时'],['day','24小时'],['week','7天'],['month','1个月'],['year','1年']].map(([v, lbl]) => `<a class="btn segment${timeframe === v ? ' is-selected' : ''}" href="${e(instancesLink(item))}&tab=monitor&tf=${v}${detailContext}" aria-pressed="${timeframe === v}">${lbl}</a>`).join('')}</div>${statusBadge(metricsData?.source === 'pve' ? 'active' : 'pending', metricsData.error || (metricsData.source === 'pve' ? '实时监控数据' : metricsData.source === 'upstream' ? '上游仅提供实例状态' : '暂无采样数据'))}</div>`;
   const isDedicated = item.networkMode === 'dedicated';
   const v4List = Array.isArray(item.ipv4Addresses) && item.ipv4Addresses.length ? item.ipv4Addresses : ((item.ipv4 || item.ip) ? [item.ipv4 || item.ip] : []);
+  const rawIpv4Prefix = item.networkProfile?.prefix;
+  const ipv4Prefix = /^\d{1,2}$/.test(String(rawIpv4Prefix)) ? Number(rawIpv4Prefix) : NaN;
+  const ipv4Mask = ipv4Prefix >= 0 && ipv4Prefix <= 32
+    ? `${Array.from({ length: 4 }, (_, index) => {
+      const bits = Math.max(0, Math.min(8, ipv4Prefix - index * 8));
+      return 256 - 2 ** (8 - bits);
+    }).join('.')} /${ipv4Prefix}`
+    : '—';
   const v4Rows = v4List.length
-    ? v4List.map(ip4 => `<tr><td><span class="z-ip-pill">${e(ip4)}</span></td><td>${e(item.networkProfile?.prefix ? ('255.255.255.0 /' + item.networkProfile.prefix) : '255.255.255.0')}</td><td>${e(item.networkProfile?.gateway || '—')}</td></tr>`).join('')
+    ? v4List.map(ip4 => `<tr><td><span class="z-ip-pill">${e(ip4)}</span></td><td>${ipv4Mask}</td><td>${e(item.networkProfile?.gateway || '—')}</td></tr>`).join('')
     : `<tr><td colspan="3" class="empty-cell muted">暂未分配 IPv4 地址</td></tr>`;
   const v6List = item.ipv6Addresses?.length ? item.ipv6Addresses : (item.ipv6 ? [item.ipv6] : []);
+  const isNat = item.networkMode === 'nat';
+  let networkModeLabel = isDedicated ? '独立公网直连' : isNat ? 'NAT 内网映射' : '未记录';
+  if (item.dualNic && isDedicated) {
+    networkModeLabel = v4List.length && v6List.length ? '独立公网双网卡 (IPv4 + IPv6)' : '独立公网双网卡';
+  } else if (item.dualNic && isNat && v6List.length) {
+    networkModeLabel = '双网卡 (NAT + IPv6)';
+  }
+  const networkBridgeBadges = item.dualNic ? [
+    [isNat ? 'NAT' : '主网桥', item.bridge || item.networkProfile?.bridge],
+    [isNat && v6List.length ? 'IPv6 公网' : '第二网桥', item.bridge1 || item.networkProfile?.bridge1],
+  ].filter(([, bridge]) => bridge).map(([label, bridge]) => `<span class="z-ip-pill">${e(t(label))}: ${e(bridge)}</span>`).join(' ') : '';
   const v6Rows = v6List.length
     ? v6List.map(ip6 => `<tr><td><span class="z-ip-pill">${e(ip6)}</span></td><td>/${e(item.networkProfile?.ipv6Prefix || 64)}</td><td>${e(item.networkProfile?.ipv6Gateway || 'SLAAC / 自动')}</td></tr>`).join('')
     : `<tr><td colspan="3" class="empty-cell muted">暂未配置 IPv6 地址</td></tr>`;
@@ -1397,7 +1428,7 @@ export async function serviceDetail(id) {
           ${zSettingRow('带宽上限', `<strong>${item.product.bandwidth}Mbps</strong>`)}
           ${canEditConfig && isOwner && activeInstance && item.networkMode === 'nat' && item.dualNic && item.product.bandwidth > 0 ? zSettingRow('多网卡带宽分配', `<div class="action-row" style="margin-top:0">${btn('分配各网卡限速', 'secondary', 'data-nic-bandwidth', 'settings')}<span class="muted">${e(t('各网卡限额合计不超过套餐 {bandwidth} Mbps', { bandwidth: item.product.bandwidth }))}</span></div>`) : ''}
           ${ddosGradeRow(ddosGradeFromSnapshot(item), item.legacyDdosRenewalReview).map(([label, value]) => zSettingRow(label, `<strong>${e(value)}</strong>`)).join('')}
-          ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center">${item.dualNic ? `<strong>双网卡 (NAT + IPv6)</strong> <span class="z-ip-pill">NAT: ${e(item.bridge || 'vmbr1')}</span> <span class="z-ip-pill">IPv6 公网: ${e(item.bridge1 || 'vmbr0')}</span>` : (isDedicated ? '<strong>独立公网直连</strong>' : (item.networkMode === 'nat' ? '<strong>NAT 内网映射</strong>' : '<strong>未记录</strong>'))}${canEditConfig && !isDedicated && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`, isDedicated ? '当前实例为独立公网 IPv4 模式，已隐藏 NAT 端口映射相关配置。' : (item.allowDedicatedSwitch ? '当前为 NAT 模式，不可增购独立 IPv4；如需独立公网 IP，可一键切换为独立 IP 模式。' : '当前商品仅支持 NAT 内网映射模式，不可添加独立 IPv4。'))}
+          ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center"><strong>${e(networkModeLabel)}</strong> ${networkBridgeBadges}${canEditConfig && !isDedicated && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`, isDedicated ? '当前实例为独立公网 IPv4 模式，已隐藏 NAT 端口映射相关配置。' : (item.allowDedicatedSwitch ? '当前为 NAT 模式，不可增购独立 IPv4；如需独立公网 IP，可一键切换为独立 IP 模式。' : '当前商品仅支持 NAT 内网映射模式，不可添加独立 IPv4。'))}
           ${isDedicated ? zSettingRow('IPv4 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IP 地址</th><th>子网掩码</th><th>网关</th></tr></thead><tbody>${v4Rows}</tbody></table></div></div></div>${canEditConfig && activeInstance && !v4List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv4) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
           ${zSettingRow('IPv6 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IPv6 地址</th><th>前缀</th><th>网关</th></tr></thead><tbody>${v6Rows}</tbody></table></div></div></div>${canEditConfig && activeInstance && !v6List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv6) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
         </div>

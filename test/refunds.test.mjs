@@ -81,7 +81,7 @@ test('a multi-instance purchase allocates actual payment, and a future renewal r
   instances[1].deletionLocked = true;
   const protectedPlan = calculateServiceRefund(db, order, time);
   assert.equal(protectedPlan.eligible, false);
-  assert.match(protectedPlan.reason, /删除保护/);
+  assert.match(protectedPlan.reason, /销毁保护/);
   delete instances[1].deletionLocked;
   const oldKey = calculateServiceRefund(db, renewal, time).key;
   renewal.total -= 1;

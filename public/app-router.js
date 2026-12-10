@@ -127,10 +127,10 @@ function dialogEvents() {
   dialog.addEventListener('click', event => {
     const isBackdrop = event.target === dialog;
     if (isBackdrop && guardAccidentalClose()) return;
-    if ((event.target.closest('[data-close-dialog]') || isBackdrop) && !dialog.querySelector('[type=submit]:disabled')) dialog.close();
+    if ((event.target.closest('[data-close-dialog]') || isBackdrop) && !dialog.querySelector('[type=submit][aria-busy="true"]')) dialog.close();
   });
   dialog.addEventListener('cancel', event => {
-    if (dialog.querySelector('[type=submit]:disabled') || guardAccidentalClose()) event.preventDefault();
+    if (dialog.querySelector('[type=submit][aria-busy="true"]') || guardAccidentalClose()) event.preventDefault();
   });
   dialog.addEventListener('submit', async event => {
     const handler = formHandler;
@@ -320,13 +320,13 @@ document.addEventListener('click', async event => {
       const deletionLocked = el.dataset.locked !== 'true';
       await runAction(el, async () => {
         await api(`/admin/instances/${encodeURIComponent(el.dataset.vmDeletionLock)}`, 'PATCH', { deletionLocked });
-        flash(deletionLocked ? '已开启删除保护' : '已解除删除保护');
+        flash(deletionLocked ? '已开启销毁保护' : '已解除销毁保护');
         await render();
       });
     }
     if (el.matches('[data-vm-delete]')) {
       const [nodeId, vmid] = el.dataset.vmDelete.split(':');
-      vmDeletionModal({ nodeId, vmid, name: el.dataset.vmName, instanceId: el.dataset.vmInst, template: el.hasAttribute('data-vm-template') });
+      vmDeletionModal({ nodeId, vmid, name: el.dataset.vmName, instanceId: el.dataset.vmInst });
       return;
     }
     if (el.matches('[data-vm-power]')) {
@@ -488,7 +488,7 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-new-user]')) userAdminModal();
     if (el.matches('[data-resource-limits]')) {
       const [nodeId, vmid] = el.dataset.resourceLimits.split(':');
-      await runAction(el, () => adminResourceLimitsModal(nodeId, vmid, el.dataset.resourceLimitsName || vmid, el), '读取配置…');
+      await runAction(el, () => adminResourceLimitsModal(nodeId, vmid, el.dataset.resourceLimitsName || vmid, el, el.dataset.resourceLimitsInstance), '读取配置…');
       return;
     }
     if (el.matches('[data-disk-io-instance]')) {

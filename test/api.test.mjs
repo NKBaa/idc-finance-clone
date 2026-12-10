@@ -44,6 +44,17 @@ try {
   if (product.data.data.stock !== 1) throw new Error('商品创建失败');
   await call(env.base, '/login', { method:'POST', body:{ email:'user@example.test', password:'user-password-123' } }, customer);
   await call(env.base, '/admin/products', { expect:403 }, customer);
+  const spare = (await call(env.base, '/admin/products', { method: 'POST', expect: 200, body: {
+    name: '可删除商品', kind: 'cloud', region: '香港', family: '通用', monthlyPrice: 1000,
+    stock: 1, cpu: 1, memory: 1, disk: 15, bandwidth: 100, traffic: 100, images: ['Debian-13'], active: true,
+  } }, admin)).data.data;
+  const sparePath = '/admin/products/' + spare.id;
+  await call(env.base, sparePath, { method: 'DELETE', expect: 403 }, customer);
+  await call(env.base, sparePath, { method: 'DELETE', expect: 403 }, { cookie: admin.cookie });
+  assert.deepEqual((await call(env.base, sparePath, { method: 'DELETE', expect: 200 }, admin)).data.data, { id: spare.id });
+  assert.ok(!(await call(env.base, '/admin/products', {}, admin)).data.data.some(row => row.id === spare.id));
+  assert.ok(!(await call(env.base, '/products')).data.data.some(row => row.id === spare.id));
+  await call(env.base, sparePath, { method: 'DELETE', expect: 404 }, admin);
   await call(env.base, '/account', { method:'PATCH', body:{}, headers:{ origin:env.base }, expect:200 }, customer);
   await call(env.base, '/account', { method:'PATCH', body:{}, headers:{ 'sec-fetch-site':'cross-site' }, expect:403 }, customer);
   const order = await call(env.base, '/orders', { method:'POST', body:{ productId:product.data.data.id, months:1, quantity:1, image:'Debian-13', requestId:'order-request-1234' } }, customer);
@@ -54,6 +65,8 @@ try {
   await call(env.base, '/orders', { method:'POST', expect:403, body:{} }, { cookie:customer.cookie });
   const bought = await call(env.base, '/orders', { method:'POST', body:{ productId:product.data.data.id, months:1, quantity:1, image:'Debian-13', requestId:'order-request-1235' } }, customer);
   if (bought.data.data.status !== 'pending') throw new Error('订单未进入待处理');
+  const deletion = await call(env.base, '/admin/products/' + product.data.data.id, { method: 'DELETE', expect: 409 }, admin);
+  assert.equal(deletion.data.error.code, 'PRODUCT_IN_USE');
   const fulfilled = await call(env.base, `/admin/orders/${bought.data.data.id}/decision`, { method:'POST', body:{ action:'fulfill' } }, admin);
   if (fulfilled.data.data.status !== 'fulfilled') throw new Error('订单未交付');
   const instances = await call(env.base, '/instances', {}, customer);
@@ -297,12 +310,14 @@ try {
   const imported = await request('/admin/products/import', admin, 'POST', {
     mode: 'create',
     products: [
-      { name: 'JSON导入主机A', kind: 'cloud', region: '香港', family: '标准', monthlyPrice: 1200, stock: 5, cpu: 1, memory: 1, disk: 10, bandwidth: 50, traffic: 500, images: ['Ubuntu-24.04'], active: true },
+      { name: 'JSON导入主机A', kind: 'cloud', region: '香港', family: '标准', monthlyPrice: 1200, stock: 5, cpu: 1, cpuModel: ' AMD EPYC 9654 ', memory: 1, disk: 10, bandwidth: 50, traffic: 500, images: ['Ubuntu-24.04'], active: true },
       { name: 'JSON导入主机B', kind: 'cloud', region: '日本', family: '高频', monthlyPrice: 2400, stock: 8, cpu: 2, memory: 2, disk: 20, bandwidth: 100, traffic: 1024, images: ['Debian-12'], active: false },
     ],
   });
   assert.equal(imported.created, 2);
   assert.equal(imported.updated, 0);
+  assert.equal(imported.products[0].cpuModel, 'AMD EPYC 9654');
+  assert.equal(imported.products[1].cpuModel, '');
   const upserted = await request('/admin/products/import', admin, 'POST', {
     mode: 'upsert',
     products: [
@@ -312,6 +327,13 @@ try {
   assert.equal(upserted.created, 0);
   assert.equal(upserted.updated, 1);
   assert.equal(upserted.products[0].monthlyPrice, 1500);
+  assert.equal(upserted.products[0].cpuModel, 'AMD EPYC 9654');
+  const importedProductPath = `/admin/products/${upserted.products[0].id}`;
+  await request(importedProductPath, admin, 'PATCH', { cpuModel: 'x'.repeat(121) }, 400);
+  const changedProduct = await request(importedProductPath, admin, 'PATCH', { cpuModel: ' Intel Xeon Gold 6430 ' });
+  assert.equal(changedProduct.cpuModel, 'Intel Xeon Gold 6430');
+  assert.equal((await request('/products?kind=cloud')).find(row => row.id === changedProduct.id).cpuModel, changedProduct.cpuModel);
+  assert.equal((await request(importedProductPath, admin, 'PATCH', { cpuModel: '' })).cpuModel, '');
 
   const delivery = env.store.write(db => {
     const order = addRow(db, 'orders', {

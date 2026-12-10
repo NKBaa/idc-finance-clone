@@ -158,7 +158,11 @@ test('uploading from the node requires node SSH, matching the server-side rule',
   const source = appSource.slice(appSource.indexOf('function nodeModal('));
   const validatePane = source.slice(source.indexOf('const validatePane = idx => {'), source.indexOf('const draftKeyId'));
   assert.ok(validatePane.includes("uploadRequiresSsh(storageMode.value, sshEnabled.checked)"), 'the backup step is checked');
-  assert.ok(validatePane.includes('setStep(3, false)'), 'the admin is sent back to the SSH step');
+  assert.ok(validatePane.includes("setStep(steps.findIndex(([key]) => key === 'ssh'), false)"), 'the admin is sent back to the SSH step');
+  assert.match(source, /\['ssh', '3\. 节点 SSH'\],\s*\['network', '4\. 爱快与网络'\]/);
+  const panes = [...source.matchAll(/<section class="wizard-pane" data-wizard-pane="(\d)"(?: hidden)?>([\s\S]*?)<\/section>/g)];
+  assert.match(panes[2][2], /name="sshEnabled"/, 'step 3 renders SSH settings');
+  assert.match(panes[3][2], /select\('ikuaiAccessMethod'/, 'step 4 renders iKuai settings');
 });
 
 test('the backup wizard tests current cloud settings without requiring an initial save', () => {

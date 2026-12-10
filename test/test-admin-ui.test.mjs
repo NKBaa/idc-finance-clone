@@ -8,6 +8,40 @@ const guest = { user: null, csrf: null };
 const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin', role: 'admin', mustChangePassword: true }, csrf: 'initial-csrf' };
 const admin = { user: { ...restricted.user, mustChangePassword: false }, csrf: 'changed-csrf' };
 
+test('the instance ledger removes an archived record only after confirmation', async () => {
+  const start = source.indexOf("  if (section === 'instances') {");
+  const end = source.indexOf("  if (section === 'backups') {", start);
+  assert.ok(start >= 0 && end > start);
+  const calls = [];
+  let onClick, submit, displayed;
+  const ledger = await vm.runInNewContext(`(async () => { const section = 'instances'; ${source.slice(start, end)} })()`, {
+    api(path, method) {
+      if (method === 'DELETE') { calls.push(path); return { id: 2 }; }
+      return [
+        { id: 1, status: 'active' },
+        { id: 2, status: 'deleted', canRemoveRecord: true, name: '历史实例' },
+        { id: 3, status: 'deleted', canRemoveRecord: false },
+      ];
+    },
+    adminTab: (_section, spec) => spec,
+    btn: (_label, _style, attrs) => attrs,
+    record: (row, cells) => ({ ...row, cells }),
+    e: String, expiryDate: String, empty: String, statusBadge: String, serviceState: row => row.status,
+    t: (message, { name, id }) => message.replace('{name}', name).replace('{id}', id),
+    dialog: { close() {} }, flash() {},
+    modal(_title, html, _button, confirm) { assert.match(html, /历史实例.*#2/); submit = confirm; },
+  });
+  assert.match(ledger.rows[0].cells.at(-1), /data-register-ip=/);
+  assert.match(ledger.rows[1].cells.at(-1), /data-remove-instance-record="2"/);
+  assert.equal(ledger.rows[2].cells.at(-1), '—');
+  ledger.afterMount({ isConnected: true, addEventListener(_type, handler) { onClick = handler; } }, rows => { displayed = rows; });
+  onClick({ target: { closest: selector => selector === '[data-remove-instance-record]' ? { dataset: { removeInstanceRecord: '2' } } : null } });
+  assert.deepEqual(calls, []);
+  await submit();
+  assert.deepEqual(calls, ['/admin/instances/2']);
+  assert.deepEqual(Array.from(displayed, row => row.id), [1, 3]);
+});
+
 test('PVE template bindings suggest a canonical OS and release name', () => {
   const start = source.indexOf('const OS_FAMILIES = [');
   const end = source.indexOf('\nconst osIconImage =', start);
@@ -210,6 +244,7 @@ test('cloud template names can be set at binding and edited from the downloaded 
   const cloudAsset = { alias: 'Debian 13', tag: 'v1', format: 'vma.zst', bindingKey: 'release-key' };
   const requests = [];
   const prompts = [];
+  const messages = [];
   let binding;
   let content, markup, downloaded = false;
   const dialog = {
@@ -220,7 +255,7 @@ test('cloud template names can be set at binding and edited from the downloaded 
   const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
   await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("pve-test")', {
     dialog, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
-    alertBox: message => message, flash() {}, templateOsLabel: label => label, pveGiB: () => '1',
+    alertBox: message => message, flash: message => messages.push(message), templateOsLabel: label => label, pveGiB: () => '1',
     t: (message, params = {}) => Object.entries(params).reduce((text, [key, value]) => text.replaceAll(`{${key}}`, value), message),
     modal(_title, html) {
       markup = html;
@@ -248,7 +283,7 @@ test('cloud template names can be set at binding and edited from the downloaded 
       if (path.endsWith('/templates/bind-cloud')) {
         requests.push({ method, ...body });
         binding = { alias: cloudAsset.alias, key: body.key, bindingAlias: body.bindingAlias, tag: cloudAsset.tag };
-        return { binding, job: { id: 1 } };
+        return { binding, ...(!body.previousKey && { job: { id: 1 } }) };
       }
       assert.fail(path);
     },
@@ -260,6 +295,7 @@ test('cloud template names can be set at binding and edited from the downloaded 
   await button('rename').click();
   assert.deepEqual(prompts, ['Debian 13', '我的 Debian']);
   assert.equal(requests[1].previousKey, 'release-key');
+  assert.deepEqual(messages, ['已绑定「我的 Debian」，下载任务 #1', '云端模板已改名为「生产 Debian」']);
   assert.match(markup, /云端映射：生产 Debian/);
   assert.match(markup, /已下载 · #101/);
   assert.doesNotMatch(markup, /data-bind-template="101"/);
@@ -362,7 +398,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   });
   assert.match(markup, /<input type="checkbox" name="applyPveBandwidth">/);
   assert.match(markup, /<select value="0">不关联商品<\/select>/);
-  const values = { claimType: 'instance', userId: '1', productId: '0', expiryMode: 'unlimited', months: '1', cpu: '1', memory: '1', disk: '10',
+  const values = { claimType: 'instance', userId: '1', productId: '0', expiryMode: 'unlimited', months: '1', cpu: '1', memory: '1', disk: '10', networkMode: 'nat',
     maxNatRules: '', maxSnapshots: '', maxBackups: '', ikuaiAction: 'none' };
   await submit({ ...values, bandwidth: '' });
   assert.equal(requests[0].method, 'POST');
@@ -372,6 +408,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   assert.equal(Object.hasOwn(requests[0], 'monthlyPrice'), false);
   assert.equal(Object.hasOwn(requests[0], 'bandwidth'), false);
   assert.equal(requests[0].applyPveBandwidth, false);
+  assert.equal(Object.hasOwn(requests[0], 'maxNatRules'), false);
   await submit({ ...values, bandwidth: '200', applyPveBandwidth: 'on', deletionLocked: 'on' });
   assert.equal(requests[1].bandwidth, 200);
   assert.equal(requests[1].applyPveBandwidth, true);
@@ -379,15 +416,20 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   await submit({ ...values, expiryMode: 'fixed', months: '3' });
   assert.equal(requests[2].expiryMode, 'fixed');
   assert.equal(requests[2].months, 3);
+  await submit({ ...values, networkMode: 'dedicated', maxNatRules: '4' });
+  assert.equal(Object.hasOwn(requests[3], 'maxNatRules'), false);
+  await submit({ ...values, maxNatRules: '0' });
+  assert.equal(requests[4].maxNatRules, 0);
 });
 
-test('claim form shows the iKuai IP picker only for NAT and honors the selected validity mode', async () => {
+test('claim form shows the iKuai IP picker and port mapping quota only for NAT and honors the selected validity mode', async () => {
   const control = value => ({ value, addEventListener(_type, handler) { this.change = handler; } });
   const networkMode = control('dedicated');
   const product = control('0');
   const expiry = control('unlimited');
   const term = {}, billing = {};
   const picker = {};
+  const natLimit = {}, natLimitInput = { value: '4' };
   const controls = new Map([
     ['[name="productId"]', product],
     ['[name="expiryMode"]', expiry],
@@ -395,6 +437,8 @@ test('claim form shows the iKuai IP picker only for NAT and honors the selected 
     ['[data-claim-billing]', billing],
     ['[name="networkMode"]', networkMode],
     ['[data-claim-ikuai-ip-wrap]', picker],
+    ['[data-claim-nat-limit]', natLimit],
+    ['[name="maxNatRules"]', natLimitInput],
   ]);
   const products = [
     { id: 2, name: 'Public VM', kind: 'cloud', networkMode: 'dedicated' },
@@ -409,16 +453,22 @@ test('claim form shows the iKuai IP picker only for NAT and honors the selected 
     select: () => '', input: () => '', area: () => '', info: () => '', periods: [],
   });
   assert.equal(picker.hidden, true);
+  assert.equal(natLimit.hidden, true);
+  assert.equal(natLimitInput.disabled, true);
   assert.equal(term.hidden, true);
   networkMode.value = 'nat';
   networkMode.change();
   assert.equal(picker.hidden, false);
+  assert.equal(natLimit.hidden, false);
+  assert.equal(natLimitInput.disabled, false);
   networkMode.value = 'dedicated';
   networkMode.change();
   assert.equal(picker.hidden, true);
   product.value = '3';
   product.change();
   assert.equal(picker.hidden, false);
+  assert.equal(natLimit.hidden, false);
+  assert.equal(natLimitInput.value, '4');
   assert.equal(expiry.value, 'fixed');
   assert.equal(term.hidden, false);
   assert.equal(billing.hidden, false);
@@ -429,6 +479,8 @@ test('claim form shows the iKuai IP picker only for NAT and honors the selected 
   product.value = '2';
   product.change();
   assert.equal(picker.hidden, true);
+  assert.equal(natLimit.hidden, true);
+  assert.equal(natLimitInput.disabled, true);
   assert.equal(expiry.value, 'unlimited');
 });
 
@@ -597,7 +649,7 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
       nodes: [{ nodeName: '测试节点', ok: true }],
       vms: [
         { ...vmRow, vmid: 100, name: '客户主机', instanceId: 1 },
-        { ...vmRow, vmid: 101, name: '网关主机', infraId: 2, infraRole: 'gateway' },
+        { ...vmRow, vmid: 101, name: '网关主机', infraId: 2, infraRole: 'gateway', infraProtected: true },
         { ...vmRow, vmid: 102, name: '待认领主机' },
         { ...vmRow, vmid: 103, name: '模板主机', template: true },
       ],
@@ -605,9 +657,10 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
   } });
   assert.equal(ui.location.pathname, '/admin/vms');
   assert.doesNotMatch(ui.html, /href="\/admin\/pve-direct"/);
-  assert.match(ui.html, /模板主机/);
+  assert.doesNotMatch(ui.html, /模板主机/);
   assert.match(ui.tableMarkup, /name="claimStatus"[\s\S]*>全部认领状态<.*>已认领<.*>未认领</);
   assert.match(ui.tableRows, /客户主机.*网关主机.*待认领主机/);
+  assert.match(ui.tableRows, /网关主机[\s\S]*已开启销毁保护/);
   assert.doesNotMatch(ui.tableRows, /模板主机/);
   ui.filterTable({ claimStatus: 'claimed' });
   assert.match(ui.tableRows, /客户主机.*网关主机/);
@@ -653,7 +706,7 @@ test('claimed VM shows the rescue banner only in rescue mode', async () => {
   assert.match(ui.html, /退出救援模式/);
 });
 
-test('template inventory resolves logos from mapped aliases and versioned names', async () => {
+test('template inventory stays separate from the VM list', async () => {
   const namedTemplate = { nodeName: '测试节点', nodeId: 'test', template: true, cpus: 2, maxmem: 1024 ** 3, maxdisk: 1024 ** 3 };
   const templates = [
     { ...namedTemplate, vmid: '200', name: 'template-200', templateAliases: ['w2k22'] },
@@ -664,10 +717,8 @@ test('template inventory resolves logos from mapped aliases and versioned names'
   const ui = await boot('/admin/vms', admin, { fixtures: {
     '/api/v1/admin/pve/inventory': { nodes: [], vms: templates },
   } });
-  assert.match(ui.html, /\/cvm-os\/Windows\.png[^]*?<strong>template-200<\/strong>/);
-  assert.match(ui.html, /\/cvm-os\/AlmaLinux\.png[^]*?<strong>mirror_AlmaLinux9<\/strong>/);
-  assert.match(ui.html, /\/cvm-os\/Rocky\.png[^]*?<strong>Rocky-Linux-9<\/strong>/);
-  assert.match(ui.html, /list-os-fallback[^]*?<strong>private-appliance<\/strong>/);
+  assert.doesNotMatch(ui.html, /template-200|mirror_AlmaLinux9|Rocky-Linux-9|private-appliance/);
+  assert.match(ui.html, /模板镜像 \(Template\)/);
   assert.doesNotMatch(ui.html, /加载失败/);
 });
 

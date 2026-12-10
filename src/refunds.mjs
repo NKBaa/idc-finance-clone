@@ -42,7 +42,7 @@ export function calculateServiceRefund(db, order, currentTime = Date.now()) {
   for (const id of targets) {
     const instance = db.instances.find(row => row.id === id);
     if (!instance || instance.userId !== order.userId) return no('服务归属已变更，请联系管理员核对');
-    if (instance.deletionLocked === true) return no('关联虚拟机已开启删除保护，请联系管理员');
+    if (instance.deletionLocked === true) return no('关联虚拟机已开启销毁保护，请联系管理员');
     if (!instance.pve?.vmid || !instance.pve?.identity || isLegacyUpstreamInstance(instance)) return no('此服务需要由管理员确认终止后退款');
     if (!['active', 'running', 'stopped', 'suspended'].includes(instance.status) || instance.lifecycleAction
       || instance.pendingBillingChange || instance.pendingNetworkChange) return no('关联服务已停用或有操作待核对，请联系管理员');

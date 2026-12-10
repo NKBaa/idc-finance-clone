@@ -31,6 +31,39 @@ test('order UI exposes advanced cloud options, bulk selection and stable paginat
   assert.match(css, /\.z-setting-content>\.z-instance-task-list\{width:100%;min-width:0\}/);
 });
 
+test('dynamic CPU and memory use buttons for discrete choices and sliders for ranges', () => {
+  const start = app.indexOf('const resourceForm =');
+  const end = app.indexOf('const optionChoices =', start);
+  const resources = {
+    cpu: { min: 1, max: 8, step: 1, choices: [1, 2, 4, 8], unitPrice: 1400 },
+    memory: { min: 2, max: 64, step: 1, unitPrice: 300 },
+    disk: { min: 30, max: 100, step: 1, unitPrice: 300 },
+  };
+  const renderResources = runInNewContext(`${app.slice(start, end)}\nresourceForm`, {
+    chosen: { resources }, config: { cpu: 1, memory: 2, disk: 30 },
+    e: String, btn: (label, classes, attrs) => `<button class="${classes}" ${attrs}>${label}</button>`,
+    fieldGroup: (label, content) => `<fieldset><legend>${label}</legend>${content}</fieldset>`,
+    field: (label, control) => `<label>${label}${control}</label>`,
+    input: (name, options) => `<input name="${name}" type="${options.type}" value="${options.value}" min="${options.min}" max="${options.max}" step="${options.step}">`,
+  });
+  const fields = [['cpu', 'CPU', '核'], ['memory', '内存', 'GB'], ['disk', '系统盘', 'GB']];
+  const html = renderResources(fields);
+  assert.deepEqual([...html.matchAll(/data-resource="cpu" data-resource-value="(\d+)"/g)].map(([, value]) => Number(value)), [1, 2, 4, 8]);
+  assert.match(html, /data-resource-value="1" aria-pressed="true"/);
+  assert.doesNotMatch(html, /data-resource-slider="cpu"|name="config-cpu"/);
+  assert.match(html, /type="range"[^>]*data-resource-slider="memory"/);
+  assert.match(html, /type="range"[^>]*data-resource-slider="disk"/);
+  assert.match(html, /name="config-memory" type="number" value="2" min="2" max="64" step="1"/);
+  assert.doesNotMatch(html, /￥|步长|2–64GB/);
+
+  delete resources.cpu.choices;
+  resources.memory.choices = [2, 16, 64];
+  const switched = renderResources(fields);
+  assert.match(switched, /type="range"[^>]*data-resource-slider="cpu"/);
+  assert.deepEqual([...switched.matchAll(/data-resource="memory" data-resource-value="(\d+)"/g)].map(([, value]) => Number(value)), [2, 16, 64]);
+  assert.doesNotMatch(switched, /data-resource-slider="memory"|name="config-memory"/);
+});
+
 
 test('order UI exposes deferred payment, unpaid filters and instance traffic', () => {
   assert.match(app, /name="deferPayment"/);

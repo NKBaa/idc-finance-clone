@@ -469,6 +469,10 @@ test('admin can claim a PVE VM (such as iKuai router) as protected infrastructur
     assert.equal(claimRes.data.data.claimType, 'infra');
     assert.equal(claimRes.data.data.infra.role, 'ikuai');
     assert.equal(store.read().computeNodes.find((n) => n.id === 'pve-node-a').ikuai.endpoint, 'https://192.168.9.1');
+    const inventory = await call(base, '/admin/pve/inventory', {}, admin);
+    const infraVm = inventory.data.data.vms.find(row => row.vmid === '101' && row.nodeId === 'direct');
+    assert.equal(infraVm.infraProtected, true);
+    assert.equal(infraVm.infraId, claimRes.data.data.infra.id);
 
     // Protected infra VM cannot be accidentally destroyed
     const blockedDel = await call(base, '/admin/pve/vms/direct/101', { method: 'DELETE' }, admin);

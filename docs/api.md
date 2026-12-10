@@ -74,7 +74,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/orders/:id/cancel` | `{}` | 已取消订单 |
 | POST | `/orders/:id/refund` | `{ quoteKey? }` | `Order` 含退款状态。比例退款须携带订单详情返回的 `refundQuote.key` |
 | GET | `/instances?kind=cloud\|dedicated` | 可选筛选 | 当前用户实例 |
-| GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含本人活动及购买订单链接权限） |
+| GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含本人活动及购买订单链接权限）。已从台账移除的实例返回 404。 |
 | GET | `/instances/:id/metrics` | `?timeframe=hour|day|week|month|year` | `{ timeframe, source, live, points }`（PVE RRD 监控曲线与实时资源状态） |
 | PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase?, autoTrafficPackageGB?, autoTrafficCycleLimitCents? }` | 更新后的实例；自动购流需设置购买包大小（GB）和周期消费上限（分），流量达到 80% 后按流量升级单价从钱包一次性扣款并只扩展当前周期配额 |
 | POST | `/instances/:id/renew` | `{ months, requestId }` | `{ order, instance }`。已停用的历史供应商实例须人工处理 |
@@ -154,6 +154,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/product-template-options` | `?nodeId=` | `{ templates, managed }`（读取节点已绑定的云端模板选项，商品编辑使用的逻辑模板列表） |
 | POST | `/admin/products` | `ProductInput` | 商品 |
 | PATCH | `/admin/products/:id` | `ProductInput` 的部分字段及 `expectedRevision?` | 商品 |
+| DELETE | `/admin/products/:id` | 路径 ID | `{ id }`，有订单或实例记录时返回 `409 PRODUCT_IN_USE` |
 | POST | `/admin/products/import` | `{ products: ProductInput[], mode?: create\|upsert }` | `{ created, updated, count, products }`，JSON 批量导入商品 |
 | GET | `/admin/orders` | 无 | 全平台服务订单 |
 | GET | `/admin/identity` | 无 | `IdentityProviderStatus` |
@@ -179,7 +180,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/:id/rescue-iso` | `{ osType: linux|windows, volid }` | `ComputeNode`（立即启用节点上已就绪的 Linux / Windows PE 救援 ISO） |
 | POST | `/admin/compute-nodes/:id/templates/bind` | `{ vmid, alias?, asDefault? }` | `ComputeNode`（将 PVE 已有模板绑定到节点模板映射） |
 | POST | `/admin/compute-nodes/:id/templates/unbind` | `{ vmid?, alias? }` | `ComputeNode`（解除节点的模板映射或默认模板标记） |
-| POST | `/admin/compute-nodes/:id/templates/bind-cloud` | `{ key, bindingAlias?, previousKey? }` | `{ binding, job? }`（绑定或改名。自定义名称为 1–80 字符。可传旧的 `previousKey` 校验绑定版本。节点具备可信 SSH 时返回自动下载任务） |
+| POST | `/admin/compute-nodes/:id/templates/bind-cloud` | `{ key, bindingAlias?, previousKey? }` | `{ binding, job? }`（绑定或改名。自定义名称为 1–80 字符。可传旧的 `previousKey` 校验绑定版本。首次绑定或切换版本且节点具备可信 SSH 时返回自动下载任务；同版本改名不提交下载任务） |
 | POST | `/admin/compute-nodes/:id/templates/unbind-cloud` | `{ alias, key }` | `{ ok }`（解除节点级云端模板绑定；不删除节点已有缓存） |
 | POST | `/admin/compute-nodes/:id/templates/prefetch` | `{ alias, key }` | `{ job }`（使用当前绑定名称手动下载。适用于旧绑定、补配 SSH 或重试） |
 | GET | `/admin/compute-nodes/:id/github-templates?repo=&branch=` | `?repo=&branch=` | `GitHubTemplateCatalog`（读取 GitHub 仓库 `templates.json` 与 Release 模板资产） |
@@ -215,8 +216,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/admin/nat-rules/:id` | 路径 ID | `{ id }` |
 | GET | `/admin/pve/direct-status` | 无 | `PveDirectStatus`，含节点与 VM 清单 |
 | GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。可划归的行带 `canReassignUser: true`，以 `userId`、`instanceId` 调用用户下的实例转移接口；模板、基础设施与未认领项不支持此操作。 |
-| GET | `/admin/pve/create-options` | `?nodeId=` | 节点可用的 VMID、存储、网桥、ISO 与模板 |
-| POST | `/admin/pve/vms` | `{ nodeId, mode, vmid, name, ... }`。自定义模式提交 `cores, memoryMB, diskGB, storage, bridge?, iso?`，模板模式提交 `templateVmid`。 | `{ job }`（异步创建虚拟机） |
+| GET | `/admin/pve/create-options` | `?nodeId=` | 节点的 VMID 建议值、存储、网桥、ISO、本地 `templates` 和云端 `cloudTemplates`（`key, name, alias, tag, cached, available`）。直连模式提供本地模板。 |
+| POST | `/admin/pve/vms` | `{ nodeId, mode, vmid, name, ... }`。自定义模式提交 `cores, memoryMB, diskGB, storage, bridge?, iso?`。模板模式提交 `templateVmid` 或 `cloudTemplateKey`，使用云端模板时可留空 `vmid`。 | `{ job }`（云端模板按需校验和导入，模板就绪后克隆） |
 | GET | `/admin/pve/vms/:nodeId/:vmid` | 无 | `VmDetail`（实时 PVE 状态、硬件配置、网卡与绑定实例详情） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/vnc` | 无 | `{ token, wsUrl, expiresIn }`（直接打开未认领 VM 的 VNC 控制台） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/password` | `{ password, username? }` | `{ vmid, method }`（未认领 VM 重置密码） |
@@ -237,6 +238,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups?, extendDays? }` | `Instance` |
+| DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |
 | POST | `/admin/instances/:id/firewall/sync` | `{}` | 同步 PVE 防火墙后的 `Instance` |
@@ -353,6 +355,7 @@ type RechargeOrder = {
 | `monthlyPrice` | 基础月价，整数分，1–100000000；固定规格下即成交月价 |
 | `stock` | 当前可用台数，整数 0–100000 |
 | `cpu` | 整数核，1–1024 |
+| `cpuModel` | 可选 CPU 型号，最多 120 字符，填写后在商品购买页展示 |
 | `memory`, `disk` | 整数 GB，1–1048576 |
 | `bandwidth` | 整数 Mbps，1–1000000 |
 | `traffic` | 整数 GB，0–100000000 |
@@ -408,7 +411,7 @@ type PveAsset = PveVm & { instanceId: number | null, orderId: number | null }
 type PveConnectionStatus = { enabled: boolean, configured: boolean, ok: boolean, allowlistedCount: number,
   nodeCount?: number, code?: string, message?: string }
 type InstanceDetail = Instance & { activity: (Record & { description: string })[], orderAccessible: boolean }
-type AdminInstance = Instance & { ownerName: string, pve?: PveVm & { checkedAt: string } }
+type AdminInstance = Instance & { ownerName: string, canRemoveRecord: boolean, pve?: PveVm & { checkedAt: string } }
 type Transaction = Owned & { amount: number, balance: number, type: string,
   note: string, orderId: number | null, actorId: number | null, payment?: '易支付', tradeNo?: string }
 type Withdrawal = Owned & { amount: number, destination: string, requestId: string,

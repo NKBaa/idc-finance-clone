@@ -1,7 +1,7 @@
 import { brand, isAdmin, rerender, session } from './context.js';
 import { adminGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
-import { alertBox, btn, date, e, empty, field, icon, info, input, link, pageHead, progressBar, select, statusBadge, tabs, templateJobPhases, zSettingRow } from './ui.js';
+import { alertBox, btn, date, e, empty, field, icon, info, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zSettingRow } from './ui.js';
 export const app = document.querySelector('#app');
 export const dialog = document.querySelector('#dialog');
 export const status = document.querySelector('#status');
@@ -713,7 +713,7 @@ export const list = spec => {
     ? { ...spec, toolbarRight: [spec.toolbarRight, spec.action].filter(Boolean).join('') }
     : spec;
   return {
-    body: (spec.intro || '') + pageHead(spec.title, headAction) + (spec.navigation || '') + (spec.afterNavigation || '') + `<div id="list" class="${spec.tableClass || ''}"></div>` + (spec.afterList || ''),
+    body: (spec.intro || '') + pageHead(spec.title, headAction) + (spec.navigation || '') + (spec.afterNavigation || '') + `<div id="list" class="${spec.tableClass || ''}"></div>`,
     title: spec.title,
     mount: () => {
       const root = document.querySelector('#list');

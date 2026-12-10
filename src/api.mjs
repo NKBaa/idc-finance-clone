@@ -148,6 +148,7 @@ function productInput(body, old = {}) {
     name: text(value.name, 'name'), kind: choose(value.kind, 'kind', ['cloud', 'dedicated']),
     region: text(value.region, 'region', 1, 40), family: text(value.family, 'family', 1, 40),
     cpuVendor: value.cpuVendor == null ? '' : choose(value.cpuVendor, 'cpuVendor', ['', 'AMD', 'Intel', 'Other']),
+    cpuModel: text(value.cpuModel ?? '', 'cpuModel', 0, 120),
     cpuFrequency: text(value.cpuFrequency ?? '', 'cpuFrequency', 0, 40), deliveryTime: text(value.deliveryTime ?? '', 'deliveryTime', 0, 40),
     ssd: integer(value.ssd ?? 0, 'ssd', 0, 1048576), hdd: integer(value.hdd ?? 0, 'hdd', 0, 1048576),
     description: text(value.description ?? '', 'description', 0, 1000), monthlyPrice: integer(value.monthlyPrice, 'monthlyPrice', 1),
@@ -269,6 +270,7 @@ function productlessReinstallImages(db, node) {
   }).map(option => option.alias);
 }
 const visibleInstance = (c, instance) => {
+  if (instance.recordRemovedAt) notFound();
   const { db, user } = c;
   const latestProduct = (db.products || []).find(p => p.id === instance.productId) || instance.product;
   const trafficUnitCents = upgradeUnitPrice(latestProduct || instance.product, 'traffic',
@@ -801,7 +803,7 @@ addRoute('GET', '/nav-counts', 'customer', '无 → { orders?, tickets, withdraw
 });
 addRoute('GET', '/dashboard', 'customer', '无 → Dashboard', c => ({
   user: asUser(c.user),
-  instances: ownerRows(c.db, 'instances', c.user).slice(0, 5).map(customerInstance),
+  instances: ownerRows(c.db, 'instances', c.user).filter(instance => !instance.recordRemovedAt).slice(0, 5).map(customerInstance),
   pendingOrders: ownerRows(c.db, 'orders', c.user).filter(o => ['unpaid', 'pending', 'provisioning'].includes(o.status) && (!o.instanceIds || o.instanceIds.length === 0))
     .slice(0, 5),
   tickets: ownerRows(c.db, 'tickets', c.user).slice(0, 5).map(customerTicket),
@@ -1419,7 +1421,7 @@ addRoute('POST', '/orders/:id/refund', 'customer', '{ quoteKey? } → Order（�
 });
 addRoute('GET', '/instances', 'customer', '?kind=cloud|dedicated&includeDelivery=1（可选）→ Instance[] 或 { instances, pendingOrders }', c => {
   const kind = c.url.searchParams.get('kind'); if (kind) choose(kind, 'kind', ['cloud', 'dedicated']);
-  const instances = ownerRows(c.db, 'instances', c.user).filter(item => !kind || item.kind === kind).map(customerInstance);
+  const instances = ownerRows(c.db, 'instances', c.user).filter(item => !item.recordRemovedAt && (!kind || item.kind === kind)).map(customerInstance);
   return c.url.searchParams.get('includeDelivery') === '1' ? { instances, pendingOrders: customerDeliveryOrders(c, kind) } : instances;
 });
 addRoute('GET', '/instances/:id', 'customer', '路径 id → Instance 含活动与操作能力', c => visibleInstance(c, instanceForActor(c.db, c.params.id, c.user)));
@@ -2828,6 +2830,18 @@ addRoute('PATCH', '/admin/products/:id', 'admin', 'Partial<ProductInput> & { exp
   log(db, c.user, `更新商品 #${row.id}`);
   return row;
 }));
+addRoute('DELETE', '/admin/products/:id', 'admin', '路径 id → { id }', c => c.write(db => {
+  const index = db.products.findIndex(row => row.id === c.params.id);
+  if (index < 0) notFound();
+  const id = db.products[index].id;
+  const referencesProduct = row => Number(row.productId ?? row.product?.id) === id;
+  if (db.orders.some(referencesProduct) || db.instances.some(referencesProduct)) {
+    throw fail(409, 'PRODUCT_IN_USE', '商品已有订单或实例记录，请下架商品');
+  }
+  db.products.splice(index, 1);
+  log(db, c.user, `删除商品 #${id}`);
+  return { id };
+}));
 addRoute('POST', '/admin/products/import', 'admin', '{ products: ProductInput[], mode?: create|upsert } → { created, updated, count, products }', c => c.write(db => {
   const rawList = Array.isArray(c.body?.products) ? c.body.products : (Array.isArray(c.body) ? c.body : null);
   if (!rawList || !rawList.length || rawList.length > 200) throw fail(400, 'INVALID_PRODUCTS_IMPORT', '请提供 1–200 条商品配置数组');
@@ -2936,7 +2950,19 @@ addRoute('DELETE', '/admin/compute-nodes/:id/jobs', 'admin', '无 → { deleted 
   const { revision } = previewLogCleanup(db, filter, 'node-downloads');
   return { deleted: clearLogHistory(db, c.user, 'node-downloads', filter, revision) };
 }));
-addRoute('GET', '/admin/jobs', 'admin', '无 → AsyncJob[]', c => ({ jobs: (c.db.asyncJobs || []).slice().sort((a, b) => b.id - a.id).slice(0, 200) }));
+addRoute('GET', '/admin/jobs', 'admin', '无 → AsyncJob[]', c => {
+  const byId = new Map(c.db.asyncJobs.map(job => [job.id, job]));
+  const jobs = c.db.asyncJobs.slice().sort((a, b) => b.id - a.id).slice(0, 200).map(job => {
+    if (job.type !== VM_CREATE_JOB || job.submissionStarted || !['pending', 'running'].includes(job.status)) return job;
+    const dependency = byId.get(job.payload?.templateJobId);
+    if (dependency?.type !== 'node_template_import' || !['pending', 'running'].includes(dependency.status)) return job;
+    return { ...job, templatePreparation: {
+      status: dependency.status, progress: dependency.progress, cancelRequested: dependency.cancelRequested,
+      payload: { archiveKind: dependency.payload.archiveKind, sizeBytes: dependency.payload.sizeBytes },
+    } };
+  });
+  return { jobs };
+});
 addRoute('POST', '/admin/jobs', 'admin', '{ type: lifecycle_tick|traffic_collect|epay_reconcile } → AsyncJob', c => {
   const type = choose(c.body.type, 'type', ['lifecycle_tick', 'traffic_collect', 'epay_reconcile']);
   return enqueueJob(c.store, { type });
@@ -2978,6 +3004,10 @@ addRoute('POST', '/admin/jobs/:id/retry', 'admin', '{} → AsyncJob', async c =>
     }
     delete row.templateFilesCleanedAt;
     delete row.cancelRequested;
+    if (row.type === VM_CREATE_JOB && !row.submissionStarted) {
+      delete row.payload.templateJobId;
+      delete row.result;
+    }
     if (row.payload?.archiveKind === 'multipart') delete row.progress;
     Object.assign(row, { status: 'pending', attempts: 0, nextRunAt: now(), error: '', lockedBy: '', lockedAt: '', updatedAt: now() });
     return row;
@@ -3450,7 +3480,8 @@ addRoute('POST', '/admin/compute-nodes/:id/templates/bind-cloud', 'admin', '{ ke
       }
     }
     node.updatedAt = now();
-    const job = node.enabled && canDownloadTemplate(node) ? queueCloudTemplateDownload(db, node, asset, c.user.id) : null;
+    const versionChanged = previous?.key !== asset.key;
+    const job = versionChanged && node.enabled && canDownloadTemplate(node) ? queueCloudTemplateDownload(db, node, asset, c.user.id) : null;
     log(db, c.user, `节点 ${node.id} 绑定云端模板 ${bindingAlias} (${asset.tag})${job ? `，自动下载任务 #${job.id}` : ''}`);
     return { binding, ...(job && { job }) };
   });
@@ -3729,7 +3760,7 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
         infraId: infra?.id || null,
         infraRole: infra?.role || '',
         infraName: infra?.name || '',
-        infraProtected: Boolean(infra?.protected),
+        infraProtected: Boolean(infra && infra.protected !== false),
         deletionLocked: instance?.deletionLocked === true,
         canSetDeletionLock: Boolean(instance && owner && canManageUserVmOwner(c.user, owner)),
         infraNodeId: infra?.boundNodeId || '',
@@ -3924,7 +3955,7 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
     if (linkedInst) {
       const current = get(c.store.read(), 'instances', linkedInst.id);
       if (current.status === 'deleted') return { nodeId, vmid, deleted: true, instanceId: linkedInst.id };
-      if (current.deletionLocked === true) throw fail(409, 'VM_DELETION_LOCKED', '虚拟机已锁定，请先解除删除保护');
+      if (current.deletionLocked === true) throw fail(409, 'VM_DELETION_LOCKED', '虚拟机已锁定，请先解除销毁保护');
       if (current.pendingBillingChange || current.pendingNetworkChange) throw fail(409, 'INSTANCE_BUSY', '仍有需要核对的配置变更，暂不能销毁');
       await verifyVmBinding(c.store.read(), current, driver);
     }
@@ -4527,13 +4558,15 @@ addRoute('POST', '/admin/orders/:id/reconcile-hardware', 'admin', '{ confirmed: 
     });
   });
 });
-addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => c.db.instances.map(instance => {
+addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => c.db.instances.filter(instance => !instance.recordRemovedAt).map(instance => {
   const node = instanceNodeFor(c.db, instance);
+  const owner = c.db.users.find(user => user.id === instance.userId);
+  const canManage = Boolean(owner && canManageUserVmOwner(c.user, owner));
   return {
     ...instance,
-    diskIoAvailable: Boolean(c.db.users.some(owner => owner.id === instance.userId && canManageUserVmOwner(c.user, owner))
-      && diskIoAvailable(c, instance, node)),
-    ownerName: c.db.users.find(user => user.id === instance.userId)?.name ?? '',
+    diskIoAvailable: canManage && diskIoAvailable(c, instance, node),
+    canRemoveRecord: canManage && instance.status === 'deleted',
+    ownerName: owner?.name ?? '',
     effectiveLimits: {
       maxNatRules: resolveNatRuleLimit(instance, process.env, node, c.db),
       maxSnapshots: resolveSnapshotLimit(node, process.env, instance, c.db),
@@ -4543,6 +4576,17 @@ addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => c.d
 }));
 const adminInstanceFields = '{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? } → Instance';
 addRoute('PATCH', '/admin/instances/:id', 'admin', adminInstanceFields, updateAdminInstance);
+addRoute('DELETE', '/admin/instances/:id', 'admin', '路径 id → { id }（移除已删除实例的列表记录）', c => c.write(db => {
+  const instance = get(db, 'instances', c.params.id);
+  assertUserVmRole(c.user, get(db, 'users', instance.userId));
+  if (instance.status !== 'deleted') conflict('只能删除已销毁实例的记录');
+  if (!instance.recordRemovedAt) {
+    // Preserve the row for refunds, order history, and references from tickets and backups.
+    instance.recordRemovedAt = now();
+    log(db, c.user, `从列表删除实例记录 #${instance.id}`, { instanceId: instance.id });
+  }
+  return { id: instance.id };
+}));
 function diskIoAvailable(c, instance, node = instanceNodeFor(c.db, instance)) {
   return Boolean(['active', 'running', 'stopped'].includes(instance.status) && !instance.lifecycleAction && instance.pve?.vmid
     && (node ? node.driverType === 'pve' : (!instance.pve.nodeId || instance.pve.nodeId === 'direct') && c.directPve?.setDiskIoLimits));
@@ -4692,7 +4736,7 @@ async function updateAdminInstance(c) {
     if (typeof deletionLocked !== 'boolean') invalid('deletionLocked');
     if (!current.pve?.vmid || current.status === 'deleted') notFound();
     assertUserVmRole(c.user, get(c.db, 'users', current.userId));
-    if (deletionLocked && current.lifecycleAction === 'refund_destroy') conflict('退款正在处理，暂不能开启删除保护');
+    if (deletionLocked && current.lifecycleAction === 'refund_destroy') conflict('退款正在处理，暂不能开启销毁保护');
   }
   const name = Object.hasOwn(c.body, 'name') ? text(c.body.name, 'name') : undefined;
   const remark = Object.hasOwn(c.body, 'remark') ? text(c.body.remark, 'remark', 0, 120) : undefined;
@@ -4758,7 +4802,7 @@ async function updateAdminInstance(c) {
     }
     if (deletionLocked !== undefined && deletionLocked !== (instance.deletionLocked === true)) {
       instance.deletionLocked = deletionLocked;
-      changed.push(deletionLocked ? '开启删除保护' : '解除删除保护');
+      changed.push(deletionLocked ? '开启销毁保护' : '解除销毁保护');
     }
     if (name !== undefined && name !== instance.name) { instance.name = name; changed.push('名称'); }
     if (remark !== undefined && remark !== (instance.remark || '')) { instance.remark = remark; changed.push('备注'); }

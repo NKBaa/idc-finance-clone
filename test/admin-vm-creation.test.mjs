@@ -5,7 +5,10 @@ import test from 'node:test';
 import { createApp } from '../server.mjs';
 import { PveDriver } from '../src/compute/pve-driver.mjs';
 import { runJobs } from '../src/jobs.mjs';
+import { normalizeComputeNode } from '../src/node-management.mjs';
 import { addUser } from '../src/store.mjs';
+import { approvedCloudTemplates, cacheKeyFor, importedTemplateName, templateJobInUse } from '../src/template-delivery.mjs';
+import { SecretVault } from '../src/vault.mjs';
 import { createTestStore } from './test-store.mjs';
 
 async function listen(t, server) {
@@ -113,4 +116,109 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   assert.equal(getJob(customJob).status, 'completed');
   assert.equal(store.read().orders.length, 0);
   assert.equal(store.read().instances.length, 0);
+});
+
+test('a cloud template is prepared on the selected node before the VMID is allocated and cloned', async t => {
+  const vms = [];
+  const clones = [];
+  const remote = await listen(t, createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://localhost').pathname;
+    let data;
+    if (path.endsWith('/clone') && req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      clones.push({ path, vmid: new URLSearchParams(Buffer.concat(chunks).toString()).get('newid') });
+      data = 'UPID:pve:cloud';
+    } else if (path.endsWith('/nextid')) data = vms.length ? 101 : 100;
+    else if (path.endsWith('/qemu')) data = vms;
+    else if (path.endsWith('/100/config')) data = { ostype: asset.ostype, citype: 'configdrive2' };
+    else if (path.includes('/tasks/')) data = { status: 'stopped', exitstatus: 'OK' };
+    else if (path.endsWith('/storage') || path.endsWith('/network')) data = [];
+    else { res.writeHead(404).end(); return; }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data }));
+  }));
+  const store = await createTestStore();
+  const vault = new SecretVault('admin-create-cloud-template-test');
+  const asset = approvedCloudTemplates(store.read())[0];
+  const node = store.write(db => {
+    addUser(db, { name: 'Admin', email: 'admin@example.test', role: 'admin', password: 'admin-password-123' });
+    const node = normalizeComputeNode({
+      id: 'pve-test', name: 'PVE', driverType: 'pve', enabled: true,
+      pve: { endpoint: remote, nodeName: 'pve' }, pveToken: 'root@pam!test=token',
+      ssh: { enabled: true, host: '192.0.2.20', username: 'root', hostKeyFingerprint: 'SHA256:dGVzdA' },
+      sshPassword: 'fake-node-password',
+    }, null, { vault });
+    db.computeNodes.push(node);
+    return node;
+  });
+  const app = createApp({ store, vault, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
+  const base = await listen(t, createServer(app));
+  const auth = { 'content-type': 'application/json' };
+  async function call(path, body, expected = 200) {
+    const response = await fetch(base + '/api/v1' + path, {
+      method: body ? 'POST' : 'GET', headers: auth, body: body && JSON.stringify(body),
+    });
+    const json = await response.json();
+    assert.equal(response.status, expected, JSON.stringify(json));
+    if (path === '/login') {
+      auth.cookie = response.headers.get('set-cookie').split(';')[0];
+      auth['x-csrf-token'] = json.data.csrf;
+    }
+    return json.data || json.error;
+  }
+  await call('/login', { email: 'admin@example.test', password: 'admin-password-123' });
+  const optionsPath = '/admin/pve/create-options?nodeId=' + node.id;
+  const options = await call(optionsPath);
+  assert.deepEqual(options.templates, []);
+  assert.deepEqual(options.cloudTemplates.find(row => row.key === asset.key), {
+    key: asset.key, name: asset.alias, alias: asset.alias, tag: asset.tag, cached: false, available: true,
+  });
+  const spec = { nodeId: node.id, mode: 'template', name: 'cloud-clone', cloudTemplateKey: asset.key };
+  assert.equal((await call('/admin/pve/vms', { ...spec, cloudTemplateKey: '0'.repeat(64) }, 409)).code, 'VM_CREATE_TEMPLATE_UNAVAILABLE');
+  const { job } = await call('/admin/pve/vms', spec);
+  const readJob = () => store.read().asyncJobs.find(row => row.id === job.id);
+  const advance = () => store.write(db => { db.asyncJobs.find(row => row.id === job.id).nextRunAt = new Date(0).toISOString(); });
+  const runCreation = () => runJobs(store, app.jobHandlers, { matches: row => row.type === 'admin_vm_create' });
+  await runCreation();
+  const importId = readJob().payload.templateJobId;
+  assert.equal(templateJobInUse(store.read(), importId), true);
+  assert.deepEqual(clones, []);
+  assert.equal((await call('/admin/jobs')).jobs.find(row => row.id === job.id).templatePreparation.status, 'pending');
+
+  // The first attempt fails before reaching any PVE mutation. Retrying the
+  // creation task must start with a fresh preparation dependency.
+  store.write(db => Object.assign(db.asyncJobs.find(row => row.id === importId), { status: 'failed', error: 'Test download failed' }));
+  advance();
+  await runCreation();
+  assert.equal(readJob().status, 'failed');
+  assert.match(readJob().error, /Test download failed/);
+  await call('/admin/jobs/' + job.id + '/retry', {});
+  await runCreation();
+  const retryImportId = readJob().payload.templateJobId;
+  assert.notEqual(retryImportId, importId);
+
+  await runJobs(store, {
+    node_template_import(importJob) {
+      assert.equal(importJob.id, retryImportId);
+      assert.ok(templateJobInUse(store.read(), importJob.id));
+      const key = cacheKeyFor(node, asset);
+      assert.equal(importJob.payload.cacheKey, key);
+      vms.push({ vmid: 100, name: importedTemplateName(key), template: 1 });
+      store.write(db => {
+        db.nodeTemplateCache = { [key]: { nodeId: node.id, vmid: '100', asset, verifiedSha256: asset.sha256 } };
+      });
+    },
+  }, { matches: row => row.type === 'node_template_import' });
+
+  // A verified cache stays usable if SSH is later disabled; only uncached
+  // assets require SSH for their initial download.
+  store.write(db => { db.computeNodes.find(row => row.id === node.id).ssh.enabled = false; });
+  const cachedOption = (await call(optionsPath)).cloudTemplates.find(row => row.key === asset.key);
+  assert.equal(cachedOption.cached, true);
+  assert.equal(cachedOption.available, true);
+  advance();
+  await runCreation();
+  assert.deepEqual(clones, [{ path: '/api2/json/nodes/pve/qemu/100/clone', vmid: '101' }]);
+  assert.deepEqual(readJob().result, { nodeId: node.id, vmid: '101', name: spec.name });
 });

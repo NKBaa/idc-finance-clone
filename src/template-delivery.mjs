@@ -139,7 +139,7 @@ export const cacheKeyFor = (node, asset) => hash([templateNodeScope(node), asset
 export const importedTemplateName = key => 'tpl-idc-' + key.slice(0, 40);
 
 export function templateJobInUse(db, id) {
-  return (db.asyncJobs || []).some(row => row.type === 'provision_instance' && ACTIVE.has(row.status)
+  return (db.asyncJobs || []).some(row => ['provision_instance', 'admin_vm_create'].includes(row.type) && ACTIVE.has(row.status)
     && row.payload?.templateJobId === id);
 }
 

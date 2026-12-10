@@ -45,18 +45,25 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     });
     instance.orderId = 800;
     db.orders.push({ id: 800, userId: oldOwner.id, instanceIds: [instance.id], status: 'fulfilled' });
-    addRow(db, 'instances', { userId: oldOwner.id, name: '已删除虚拟机', kind: 'cloud', status: 'deleted' });
+    const archived = addRow(db, 'instances', {
+      userId: oldOwner.id, name: '已删除虚拟机', kind: 'cloud', status: 'deleted',
+      pve: { nodeId: 'direct', vmid: '122' },
+    });
+    const archivedTicket = addRow(db, 'tickets', { userId: oldOwner.id, instanceId: archived.id, title: '历史工单' });
     addRow(db, 'instances', { userId: oldOwner.id, name: '物理服务器', kind: 'dedicated', status: 'active' });
     addRow(db, 'instances', { userId: superAdmin.id, name: '超级管理员实例', kind: 'cloud', status: 'active', pve: { nodeId: 'direct', vmid: '121' } });
+    const protectedArchive = addRow(db, 'instances', { userId: superAdmin.id, name: '超级管理员的已删除实例', kind: 'cloud', status: 'deleted' });
     db.infraVms.push({ id: 'router', nodeId: 'direct', vmid: '123', name: '基础设施', role: 'router', protected: true });
     db.natRules.push({ id: 'nat-1', instanceId: instance.id, userId: oldOwner.id, nodeId: 'direct', publicPort: 22001 });
     db.instanceSnapshots.push({ id: 901, instanceId: instance.id, userId: oldOwner.id, snapName: 'before-transfer' });
     db.instanceBackups.push({ id: 902, instanceId: instance.id, userId: oldOwner.id, name: 'backup-before-transfer', status: 'completed', storageMode: 'cloud' });
     const ipChange = addRow(db, 'ipChanges', { userId: oldOwner.id, instanceId: instance.id, orderId: 800, status: 'pending', requestId: 'transfer-ip-request-1' });
-    ids = { oldOwner: oldOwner.id, recipient: recipient.id, disabled: disabled.id, superAdmin: superAdmin.id, group: group.id, otherGroup: otherGroup.id, instance: instance.id, otherInstance: otherInstance.id, ipChange: ipChange.id };
+    ids = { oldOwner: oldOwner.id, recipient: recipient.id, disabled: disabled.id, superAdmin: superAdmin.id, group: group.id, otherGroup: otherGroup.id, instance: instance.id, otherInstance: otherInstance.id, ipChange: ipChange.id,
+      archived: archived.id, archivedTicket: archivedTicket.id, protectedArchive: protectedArchive.id };
   });
   let firewallFailure = true;
   const directPve = { nodeName: 'pve-a', firewallRules: async () => [], setFirewallOptions: async () => {},
+    destroy: async () => assert.fail('removing an archived record must never destroy a PVE VM'),
     addFirewallRule: async () => { if (firewallFailure) throw new Error('node offline'); }, listVms: async () => [
     { vmid: '120', name: '待转移实例' },
     { vmid: '121', name: '超级管理员实例' },
@@ -74,6 +81,31 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     await request(base, '/login', admin, 'POST', { email: 'admin@vm.test', password: 'admin-password-123' });
     await request(base, '/login', oldOwner, 'POST', { email: 'old@vm.test', password: 'old-owner-password-123' });
     await request(base, '/login', recipient, 'POST', { email: 'new@vm.test', password: 'new-owner-password-123' });
+
+    const ledger = await request(base, '/admin/instances', admin);
+    assert.equal(ledger.find(row => row.id === ids.archived).canRemoveRecord, true);
+    assert.equal(ledger.find(row => row.id === ids.protectedArchive).canRemoveRecord, false);
+    assert.equal(ledger.find(row => row.id === ids.instance).canRemoveRecord, false);
+    assert.ok((await request(base, '/instances', oldOwner)).some(row => row.id === ids.archived));
+    const customerArchivePath = `/instances/${ids.archived}`;
+    assert.equal((await request(base, customerArchivePath, oldOwner)).status, 'deleted');
+    const archivePath = `/admin/instances/${ids.archived}`;
+    await request(base, archivePath, oldOwner, 'DELETE', undefined, 403);
+    await request(base, archivePath, { cookie: admin.cookie }, 'DELETE', undefined, 403);
+    await request(base, `/admin/instances/${ids.protectedArchive}`, admin, 'DELETE', undefined, 403);
+    await request(base, `/admin/instances/${ids.instance}`, admin, 'DELETE', undefined, 409);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await request(base, archivePath, admin, 'DELETE'), { id: ids.archived });
+    }
+    assert.ok(!(await request(base, '/admin/instances', admin)).some(row => row.id === ids.archived));
+    assert.ok(!(await request(base, '/instances', oldOwner)).some(row => row.id === ids.archived));
+    assert.ok(!(await request(base, '/dashboard', oldOwner)).instances.some(row => row.id === ids.archived));
+    await request(base, customerArchivePath, oldOwner, 'GET', undefined, 404);
+    await request(base, customerArchivePath, admin, 'GET', undefined, 404);
+    await request(base, `/admin/users/${ids.oldOwner}${customerArchivePath}`, admin, 'GET', undefined, 404);
+    assert.equal((await request(base, `/tickets/${ids.archivedTicket}`, oldOwner)).instanceId, ids.archived);
+    assert.equal(store.read().instances.find(row => row.id === ids.archived).status, 'deleted');
+    assert.equal((await request(base, '/admin/audit', admin)).filter(row => row.instanceId === ids.archived).length, 1);
 
     const listedUsers = await request(base, '/admin/users', admin);
     assert.equal(listedUsers.find(row => row.id === ids.oldOwner).vmCount, 2);

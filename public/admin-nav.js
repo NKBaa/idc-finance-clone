@@ -1,5 +1,5 @@
 // 管理后台的导航结构：分组、条目与分类导航栏。
-import { e, icon, link, tabs } from './ui.js';
+import { e, icon, tabs } from './ui.js';
 
 export const periods = [[1,'1个月'],[3,'3个月'],[6,'6个月'],[12,'12个月'],[24,'24个月'],[36,'36个月']];
 export const adminSections = [
@@ -45,7 +45,7 @@ export const adminGroups = [
   ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings', 'reconcile']],
   ['marketing', '营销推广', 'notice', ['coupons']],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:monitoring', 'config:finance', 'config:epay', 'email', 'assistant']],
+  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
 export const adminEntryMeta = {
@@ -58,7 +58,7 @@ export const adminEntryMeta = {
   'config:quotas': ['config:quotas', '带宽与上限设置', '/admin/system-config?group=quotas'],
   'config:lifecycle': ['config:lifecycle', '生命周期与冷却', '/admin/system-config?group=lifecycle'],
   'config:monitoring': ['config:monitoring', '节点监控告警', '/admin/system-config?group=monitoring'],
-  'config:finance': ['config:finance', '资金对账设置', '/admin/system-config?group=reconcile'],
+  'config:reconcile': ['config:reconcile', '资金对账设置', '/admin/system-config?group=reconcile'],
   'config:templates': ['config:templates', '模板下载设置', '/admin/system-config?group=templates'],
 };
 export const adminSectionMap = new Map(adminSections.map(item => [item[0], item]));
