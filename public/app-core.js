@@ -317,8 +317,8 @@ export function navGroup(title, glyph, children, activePaths = children.map(([ur
 export const navSection = (label, content) => `<div class="nav-section"><div class="nav-label">${e(label)}</div><div class="nav-list">${content}</div></div>`;
 export function sidebar() {
   const adminLinks = isAdmin(session.user) ? navSection('运营',
-    menuLink('/admin', '平台管理', 'shield', false, 'admin')
-    + adminSidebarItems.map(({ title, glyph, countKey, paths }) => menuLink(paths[0], title, glyph, false, countKey)).join('')) : '';
+    adminSidebarItems.map(({ title, glyph, countKey, paths }) => menuLink(paths[0], title, glyph, false, countKey)).join('')
+    + menuLink('/admin', '平台管理', 'shield', false, 'admin')) : '';
   return `<aside class="sidebar" id="sidebar"><nav aria-label="控制台导航">
     <div class="nav-list">${menuLink('/', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
     ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']]) + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']]) + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']]) + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}

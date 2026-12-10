@@ -113,8 +113,8 @@ test('admin center exposes the major admin areas as peer sidebar links and retai
   const markup = sidebar();
   const operations = markup.slice(markup.indexOf('<div class="nav-label">运营</div>'));
   assert.deepEqual([...operations.matchAll(/href="([^"]+)" class="nav-item(?: current)?"[^>]*>.*?<span class="nav-text">([^<]+)/g)].map(([, href, title]) => [href, title]), [
-    ['/admin', '平台管理'], ['/admin/tickets', '工单处理'], ['/admin/orders', '财务管理'],
-    ['/admin/overview', '数据看板'], ['/admin/users', '用户管理'],
+    ['/admin/tickets', '工单处理'], ['/admin/orders', '财务管理'],
+    ['/admin/overview', '数据看板'], ['/admin/users', '用户管理'], ['/admin', '平台管理'],
   ]);
   for (const [path, active] of [
     ['/admin/overview', '/admin/overview'], ['/admin/products', '/admin'], ['/admin/tickets', '/admin/tickets'],

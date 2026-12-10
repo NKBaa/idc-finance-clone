@@ -194,6 +194,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/ssh/host-key` | `{ host, port? }` | `{ fingerprint }`，只完成 SSH 握手读取宿主机公钥指纹（`SHA256:...`），不发送用户名或凭据，用于新建节点时填写主机指纹 |
 | POST | `/admin/compute-nodes/:id/ssh/test` | `{}` | SSH、Python、pvesm 可用性 |
 | POST | `/admin/compute-nodes/:id/backup-storage/test` | `{}` | 节点备份存储测试 |
+| POST | `/admin/compute-nodes/backup-storage/test-config` | `ComputeNodeBackupDraft` | 测试向导中的云存储配置，不保存 |
 | POST | `/admin/compute-nodes/:id/backup-storage/sync` | `{}` | 注册或更新 PVE PBS/NFS/CIFS 存储 |
 | GET | `/admin/backups` | 无 | 全部实例备份任务与进度 |
 | POST | `/admin/backups/:id/retry` | `{}` | `{ backup, job }`，仅失败任务可重试 |
@@ -504,7 +505,7 @@ SMTP 使用 `SMTP_ENABLED=1` 启用。连接配置、发件人、运营收件人
 - `cloud`：仅允许 `pbs / nfs / cifs`，由 PVE 原生存储直写；可通过 `backup-storage/sync` 注册或更新 PVE 存储。
 - `local_staging_cloud`：仅允许 `s3 / webdav / sftp / ftp`。PVE 先写本地暂存，控制面通过 SSH 在当前 PVE 节点注入一次性 Python 传输器，由节点直接连接云端；默认上传完成后删除本地暂存。
 
-管理员备份存储测试会先向当前 PVE 节点查询实际启用的存储与 `backup` 内容能力；通用协议还会真实执行 S3 ListObjects、WebDAV 探测、SFTP `pwd` 或 FTP `pwd`，不会仅检查本地配置。PBS/NFS/CIFS 同步使用该计算节点专属的存储 ID；不允许覆写已分配到其他节点的存储或将其改指向另一目标。通用协议的断点信息保存在 `instance_backups.transferStateJson`：S3 使用 Multipart Upload 的 `uploadId` 与分片 ETag；WebDAV 使用分片清单；SFTP/FTP 使用远端 `.part` 与 offset。任务失败后调用 retry 会复用断点，不会重新执行 vzdump。客户删除单条备份会同步清理本地卷与云端对象；实例销毁时按节点 `deleteCloudBackupsOnDestroy`（默认 `true`）清理或保留。
+管理员可在节点向导中测试未保存配置：暂存上传模式会从节点实际连接所选云存储（S3 ListObjects、WebDAV 探测、SFTP `pwd` 或 FTP `pwd`）；PBS/NFS/CIFS 会核对 PVE 上已挂载的存储 ID、协议和 `backup` 内容，不会改动配置。已保存备份存储测试也会查询 PVE 节点实时状态。PBS/NFS/CIFS 同步使用该计算节点专属的存储 ID；不允许覆写已分配到其他节点的存储或将其改指向另一目标。通用协议的断点信息保存在 `instance_backups.transferStateJson`：S3 使用 Multipart Upload 的 `uploadId` 与分片 ETag；WebDAV 使用分片清单；SFTP/FTP 使用远端 `.part` 与 offset。任务失败后调用 retry 会复用断点，不会重新执行 vzdump。客户删除单条备份会同步清理本地卷与云端对象；实例销毁时按节点 `deleteCloudBackupsOnDestroy`（默认 `true`）清理或保留。
 
 订单交付队列取消仅支持尚未运行的任务。若取消后仍有已运行的同单任务，状态由剩余工作更新；所有任务取消且尚无资源时，订单恢复为待处理，管理员可继续排队或退款。已创建但未确认完成的 VMID / IPAM 会阻止重新创建；请先在原节点核对结果。已收取 DDoS 附加费的历史订单由管理员核对并退款。
 

@@ -1074,7 +1074,7 @@ const switchValue = (values, name, applicable) => applicable[name] ? values[name
 // 在向导里提前提示，而不是等到提交后才被接口拒绝。
 export const uploadRequiresSsh = (storageMode, sshEnabled) => storageMode === 'local_staging_cloud' && !sshEnabled;
 
-export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches, translate = value => value }) {
+export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, storageTest, onSwitches, translate = value => value }) {
   const mode = storageMode.value;
   const allowed = mode === 'local' ? ['none'] : mode === 'cloud' ? ['pbs', 'nfs', 'cifs'] : ['s3', 'webdav', 'sftp', 'ftp'];
   [...cloudProtocol.options].forEach(option => { option.disabled = !allowed.includes(option.value); });
@@ -1113,8 +1113,35 @@ export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storage
   // 高级选项里只剩分片大小和压缩时（仅本地备份）也保留，因为这两项对所有位置都适用。
   if (cloudFields) cloudFields.hidden = !showCloud;
   if (storageCloud) storageCloud.hidden = !showCloud;
+  if (storageTest) storageTest.hidden = !showCloud;
   // 每句话单独翻译后再拼接；拼接后的整句无法对应任何词条。
   if (storageHint) storageHint.textContent = [BACKUP_MODE_HINTS[mode], BACKUP_PROTOCOL_HINTS[protocol]].filter(Boolean).map(translate).join(' ');
+}
+
+function readNodeBackup(values, switches) {
+  return {
+    storageMode: values.storageMode, localStorage: values.localStorage, localDumpDir: values.localDumpDir,
+    cloudProtocol: values.cloudProtocol, cloudStorageId: values.cloudStorageId, compression: values.compression,
+    chunkSizeMB: Number(values.chunkSizeMB),
+    maxSnapshotsPerInstance: values.maxSnapshotsPerInstance === '' ? null : Number(values.maxSnapshotsPerInstance),
+    maxBackupsPerInstance: values.maxBackupsPerInstance === '' ? null : Number(values.maxBackupsPerInstance),
+    keepLocalAfterUpload: values.keepLocalAfterUpload === 'on',
+    deleteCloudBackupsOnDestroy: optionalBoolean(values.deleteCloudBackupsOnDestroy),
+    cloudConfig: {
+      endpoint: values.cloudEndpoint ?? '', host: values.cloudHost ?? '', port: Number(values.cloudPort || 0),
+      bucket: values.cloudBucket ?? '', region: values.cloudRegion ?? '', prefix: values.cloudPrefix ?? '', basePath: values.cloudBasePath ?? '',
+      server: values.cloudServer ?? '', export: values.cloudExport ?? '',
+      share: values.cloudProtocol === 'cifs' ? (values.cloudExport ?? '') : '', datastore: values.cloudDatastore ?? '', fingerprint: values.cloudPbsFingerprint ?? '',
+      forcePathStyle: switchValue(values, 'cloudForcePathStyle', switches), secure: switchValue(values, 'cloudSecure', switches), insecure: switchValue(values, 'cloudInsecure', switches),
+    },
+  };
+}
+
+function readNodeSsh(values) {
+  return {
+    enabled: values.sshEnabled === 'on', host: values.sshHost, port: Number(values.sshPort || 22), username: values.sshUsername,
+    authType: values.sshAuthType, hostKeyFingerprint: values.sshHostKeyFingerprint,
+  };
 }
 
 export function nodeModal(existing, modernPreset) {
@@ -1278,6 +1305,10 @@ export function nodeModal(existing, modernPreset) {
         <label class="check switch-check"><input type="checkbox" name="keepLocalAfterUpload" ${backup.keepLocalAfterUpload ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>上传后保留本地副本</span></label>
         </div>
       </details>
+      <div data-storage-test hidden>
+        <div class="action-row">${btn('测试连接', 'secondary', 'data-test-backup-storage-config', 'pulse')}</div>
+        <p class="form-error" data-storage-test-result role="status"></p>
+      </div>
       <div class="modal-grid">
         ${field('快照上限（0 不限）', input('maxSnapshotsPerInstance', { type: 'number', value: backup.maxSnapshotsPerInstance ?? '', min: 0, max: 1000, placeholder: '跟随全局' }))}
         ${field('备份上限（0 不限）', input('maxBackupsPerInstance', { type: 'number', value: backup.maxBackupsPerInstance ?? '', min: 0, max: 1000, placeholder: '跟随全局' }))}
@@ -1335,28 +1366,8 @@ export function nodeModal(existing, modernPreset) {
         } : {}),
         vmPreferences: readNodeVmPreferences(form)
       },
-      ssh: {
-        enabled: values.sshEnabled === 'on', host: values.sshHost, port: Number(values.sshPort || 22), username: values.sshUsername,
-        authType: values.sshAuthType, hostKeyFingerprint: values.sshHostKeyFingerprint
-      },
-      backup: {
-        storageMode: values.storageMode, localStorage: values.localStorage, localDumpDir: values.localDumpDir,
-        cloudProtocol: values.cloudProtocol, cloudStorageId: values.cloudStorageId, compression: values.compression,
-        chunkSizeMB: Number(values.chunkSizeMB),
-        maxSnapshotsPerInstance: values.maxSnapshotsPerInstance === '' ? null : Number(values.maxSnapshotsPerInstance),
-        maxBackupsPerInstance: values.maxBackupsPerInstance === '' ? null : Number(values.maxBackupsPerInstance),
-        keepLocalAfterUpload: values.keepLocalAfterUpload === 'on',
-        deleteCloudBackupsOnDestroy: optionalBoolean(values.deleteCloudBackupsOnDestroy),
-        // 隐藏的云端字段已被禁用、不在表单数据里，这里按空值提交，以清除已保存但不适用于当前服务类型的配置。
-        // 开关在隐藏时不提交（undefined），保留用户原先的设置。
-        cloudConfig: {
-          endpoint: values.cloudEndpoint ?? '', host: values.cloudHost ?? '', port: Number(values.cloudPort || 0),
-          bucket: values.cloudBucket ?? '', region: values.cloudRegion ?? '', prefix: values.cloudPrefix ?? '', basePath: values.cloudBasePath ?? '',
-          server: values.cloudServer ?? '', export: values.cloudExport ?? '',
-          share: values.cloudProtocol === 'cifs' ? (values.cloudExport ?? '') : '', datastore: values.cloudDatastore ?? '', fingerprint: values.cloudPbsFingerprint ?? '',
-          forcePathStyle: switchValue(values, "cloudForcePathStyle", backupSwitches), secure: switchValue(values, "cloudSecure", backupSwitches), insecure: switchValue(values, "cloudInsecure", backupSwitches)
-        }
-      },
+      ssh: readNodeSsh(values),
+      backup: readNodeBackup(values, backupSwitches),
       ikuai: {
         endpoint: values.ikuaiEndpoint,
         // 选择「手动填写」时保存手填的接口名，否则保存所选的 WAN 口。
@@ -1505,6 +1516,8 @@ export function nodeModal(existing, modernPreset) {
 
   const storageMode = dialog.querySelector('[name="storageMode"]');
   const cloudProtocol = dialog.querySelector('[name="cloudProtocol"]');
+  const storageTest = dialog.querySelector('[data-storage-test]');
+  const storageTestResult = storageTest.querySelector('[data-storage-test-result]');
   const sshEnabled = dialog.querySelector('[name="sshEnabled"]');
   const sshFields = dialog.querySelector('[data-ssh-fields]');
   // 按所选的认证方式只显示对应的凭据输入框；隐藏的会被禁用，不会进入提交内容。
@@ -1536,7 +1549,7 @@ export function nodeModal(existing, modernPreset) {
     const storageCloud = dialog.querySelector('[data-storage-cloud]');
     const cloudFields = dialog.querySelector('[data-cloud-fields]');
     if (storageMode && cloudProtocol) {
-      syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches: value => Object.assign(backupSwitches, value), translate: t });
+      syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, storageTest, onSwitches: value => Object.assign(backupSwitches, value), translate: t });
     }
     syncAuthFields();
     if (sshEnabled && sshFields) {
@@ -1572,8 +1585,48 @@ export function nodeModal(existing, modernPreset) {
     form.querySelector('.wizard-steps')?.insertAdjacentElement('afterend', tip);
   }
 
-  form.addEventListener('input', () => { resetDraftBtn.hidden = false; persistDraft(); });
-  form.addEventListener('change', () => { resetDraftBtn.hidden = false; persistDraft(); });
+  let storageTestRevision = 0;
+  const onWizardInput = () => {
+    resetDraftBtn.hidden = false;
+    persistDraft();
+    storageTestRevision++;
+    storageTestResult.textContent = '';
+  };
+  form.addEventListener('input', onWizardInput);
+  form.addEventListener('change', onWizardInput);
+
+  form.querySelector('[data-test-backup-storage-config]')?.addEventListener('click', ev => runAction(ev.currentTarget, async () => {
+    storageTestResult.textContent = '';
+    if (!validatePane(currentStep)) return;
+    const revision = storageTestRevision;
+    const values = Object.fromEntries(new FormData(form));
+    const credential = name => {
+      const value = values[name];
+      return value && value !== SAVED_SECRET_MASK ? value : undefined;
+    };
+    const staged = values.storageMode === 'local_staging_cloud';
+    const result = await api('/admin/compute-nodes/backup-storage/test-config', 'POST', {
+      nodeId: existing?.id, driverType: values.driverType,
+      backup: readNodeBackup(values, backupSwitches),
+      ...(staged ? {
+        ssh: readNodeSsh(values),
+        sshPassword: credential('sshPassword'), sshPrivateKey: credential('sshPrivateKey'), sshPassphrase: credential('sshPassphrase'),
+        backupAccessKey: credential('backupAccessKey'), backupSecretKey: credential('backupSecretKey'),
+        backupUsername: credential('backupUsername'), backupPassword: credential('backupPassword'),
+        backupPrivateKey: credential('backupPrivateKey'), backupPassphrase: credential('backupPassphrase'),
+      } : {
+        pve: {
+          endpoint: values.pveEndpoint, username: values.pveUsername, nodeName: values.pveNodeName,
+          timeoutMs: Number(values.pveTimeoutMs || 30000), tlsVerify: values.pveTlsVerify === 'on',
+        },
+        pveAuthMethod: values.pveAuthMethod === 'keep' ? undefined : values.pveAuthMethod,
+        pveToken: credential('pveToken'), pvePassword: credential('pvePassword'),
+      }),
+    }).catch(error => ({ ok: false, message: error.message }));
+    if (storageTestRevision !== revision) return;
+    storageTestResult.className = result.ok ? 'positive' : 'form-error';
+    storageTestResult.textContent = t(result.message || (result.ok ? '云端连接成功' : '云端连接失败'));
+  }, t('正在测试连接…')));
 
   storageMode?.addEventListener('change', syncConditional);
   cloudProtocol?.addEventListener('change', syncConditional);

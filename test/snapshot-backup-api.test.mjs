@@ -67,6 +67,8 @@ test('snapshot and backup API covers ownership, lifecycle, retries, concurrency 
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'owner@example.test', password: 'owner-password-123' } }, owner);
     await call(base, '/login', { method: 'POST', body: { email: 'other@example.test', password: 'other-password-123' } }, other);
+    const deniedDraftTest = await call(base, '/admin/compute-nodes/backup-storage/test-config', { method: 'POST', body: {} }, owner);
+    assert.equal(deniedDraftTest.response.status, 403);
     const node = await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'api-node', name: 'API Node', driverType: 'mock', backup: { storageMode: 'local', localStorage: 'local', maxBackupsPerInstance: 10 } } }, admin);
     assert.equal(node.response.status, 200);
     const sshTest = await call(base, '/admin/compute-nodes/api-node/ssh/test', { method: 'POST', body: {} }, admin);
@@ -185,11 +187,12 @@ test('snapshot and backup API covers ownership, lifecycle, retries, concurrency 
 
 test('backup storage connectivity checks the selected PVE node instead of only reading saved configuration', async (t) => {
   const calls = [];
+  const pveToken = 'api@pve!test=sample-api-token';
   let liveStorages = [{ storage: 'backups', content: 'backup,iso', type: 'dir', active: 1, enabled: 1 }];
   const nodeServer = createServer((req, res) => {
     calls.push(req.url);
     res.setHeader('content-type', 'application/json');
-    const actual = req.url === '/api2/json/nodes/pve-west/storage';
+    const actual = req.url === '/api2/json/nodes/pve-west/storage' && req.headers.authorization === `PVEAPIToken=${pveToken}`;
     res.statusCode = actual ? 200 : 404;
     res.end(JSON.stringify({ data: actual ? liveStorages : null }));
   });
@@ -212,13 +215,31 @@ test('backup storage connectivity checks the selected PVE node instead of only r
   const add = await post('/admin/compute-nodes', {
     id: 'west', name: 'West', driverType: 'pve',
     pve: { nodeName: 'pve-west', endpoint: `http://127.0.0.1:${nodeServer.address().port}` },
-    pveToken: 'api@pve!test=sample-api-token',
+    pveToken,
     backup: { storageMode: 'local', localStorage: 'backups' },
   });
   assert.equal(add.response.status, 200, JSON.stringify(add.data));
   const path = '/admin/compute-nodes/west/backup-storage/test';
   assert.equal((await post(path)).data.data.ok, true);
-  liveStorages = [{ ...liveStorages[0], active: 0 }];
+  const draftTestPath = '/admin/compute-nodes/backup-storage/test-config';
+  liveStorages = [{ ...liveStorages[0], type: 'nfs' }];
+  const draftConfig = {
+    nodeId: 'west', driverType: 'pve',
+    pve: { nodeName: 'pve-west', endpoint: `http://127.0.0.1:${nodeServer.address().port}` },
+    pveAuthMethod: 'keep',
+    backup: { storageMode: 'cloud', cloudProtocol: 'nfs', cloudStorageId: 'backups', cloudConfig: { server: '192.0.2.10', export: '/archive' } },
+  };
+  const draftTest = await post(draftTestPath, draftConfig);
+  assert.equal(draftTest.data.data.ok, true, JSON.stringify(draftTest.data));
+  assert.equal(draftTest.data.data.protocol, 'nfs');
+  const newNodeTest = await post(draftTestPath, { ...draftConfig, nodeId: undefined, pveAuthMethod: 'token', pveToken });
+  assert.equal(newNodeTest.data.data.ok, true, JSON.stringify(newNodeTest.data));
+  assert.deepEqual(store.read().computeNodes.map(node => [node.id, node.backup.storageMode]), [['west', 'local']], 'testing drafts does not save them');
+  assert.equal((await call(base, draftTestPath, { method: 'POST', body: draftConfig })).response.status, 401, 'only admins may test storage');
+  const missingDraftStorage = await post(draftTestPath, { ...draftConfig, backup: { ...draftConfig.backup, cloudStorageId: 'not-mounted' } });
+  assert.equal(missingDraftStorage.data.data.ok, false);
+  assert.equal(missingDraftStorage.data.data.code, 'BACKUP_STORAGE_INACTIVE');
+  liveStorages = [{ ...liveStorages[0], type: 'dir', active: 0 }];
   assert.equal((await post(path)).data.data.code, 'BACKUP_STORAGE_INACTIVE');
-  assert.deepEqual(calls, Array(2).fill('/api2/json/nodes/pve-west/storage'));
+  assert.deepEqual(calls, Array(5).fill('/api2/json/nodes/pve-west/storage'));
 });

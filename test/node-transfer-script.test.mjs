@@ -23,6 +23,22 @@ def expect_failure(run, error_type, code=None):
     else:
         raise AssertionError('unsafe remote result was accepted')
 
+original_s3_request = s3_request
+s3_request = lambda *args, **kwargs: (404, {}, b'')
+expect_failure(lambda: test_connection('s3', {'endpoint': 'https://backup.invalid', 'bucket': 'bucket'}, {}), TransferError, 'S3_TEST_FAILED')
+s3_request = original_s3_request
+original_http_request = http_request
+def missing_dav(method, url, headers, **kwargs):
+    assert method == 'PROPFIND' and url == 'https://backup.invalid/archive'
+    assert headers['Depth'] == '0'
+    return 404, {}, b''
+http_request = missing_dav
+dav_config = {'endpoint': 'https://backup.invalid', 'basePath': '/archive'}
+expect_failure(lambda: test_connection('webdav', dav_config, {}), TransferError, 'WEBDAV_TEST_FAILED')
+http_request = lambda *args, **kwargs: (207, {}, b'')
+assert test_connection('webdav', dav_config, {})['ok']
+http_request = original_http_request
+
 seen = []
 allow = False
 def dav(method, url, **kwargs):

@@ -214,30 +214,64 @@ export function registerBackupRoutes(addRoute, helpers) {
     }
   });
 
-  addRoute('POST', '/admin/compute-nodes/:id/backup-storage/test', 'admin', '{} → StorageTest', async (c) => {
-    const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
-    if (!node) notFound();
+  async function checkNodeBackupStorage(node, vault) {
     const config = node.backup || {};
     const mode = config.storageMode || 'local';
     const storageId = mode === 'cloud' ? config.cloudStorageId : config.localStorage || 'local';
+    const driver = createNodeDriver(node, vault);
+    const rows = await driver.listNodeStorages();
+    const found = rows.find(row => row.storage === storageId);
+    if (!found || ![true, 1, '1'].includes(found.active) || [false, 0, '0'].includes(found.enabled) || [true, 1, '1'].includes(found.disable)) {
+      throw fail(409, 'BACKUP_STORAGE_INACTIVE', `节点存储 ${storageId || '（未配置）'} 不存在或未启用`);
+    }
+    if (!String(found.content || '').split(',').map(kind => kind.trim()).includes('backup')) {
+      throw fail(409, 'BACKUP_STORAGE_CONTENT_UNSUPPORTED', `节点存储 ${storageId} 未启用「备份」内容类型`);
+    }
+    if (mode === 'cloud' && found.type !== config.cloudProtocol) throw fail(409, 'BACKUP_STORAGE_PROTOCOL_MISMATCH', `节点存储 ${storageId} 的类型与所选协议不一致`);
+    return { storage: found.storage, type: found.type, active: true };
+  }
+
+  addRoute('POST', '/admin/compute-nodes/:id/backup-storage/test', 'admin', '{} → StorageTest', async (c) => {
+    const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
+    if (!node) notFound();
+    const mode = node.backup?.storageMode || 'local';
     try {
-      const driver = createNodeDriver(node, c.vault);
-      const rows = await driver.listNodeStorages();
-      const found = rows.find(row => row.storage === storageId);
-      if (!found || ![true, 1, '1'].includes(found.active) || [false, 0, '0'].includes(found.enabled) || [true, 1, '1'].includes(found.disable)) {
-        throw fail(409, 'BACKUP_STORAGE_INACTIVE', `节点存储 ${storageId || '（未配置）'} 不存在或未启用`);
-      }
-      if (!String(found.content || '').split(',').map(kind => kind.trim()).includes('backup')) {
-        throw fail(409, 'BACKUP_STORAGE_CONTENT_UNSUPPORTED', `节点存储 ${storageId} 未启用「备份」内容类型`);
-      }
-      const storage = { storage: found.storage, type: found.type, active: true };
+      const storage = await checkNodeBackupStorage(node, c.vault);
       const simulated = node.driverType === 'mock';
-      if (mode === 'cloud' && found.type !== config.cloudProtocol) throw fail(409, 'BACKUP_STORAGE_PROTOCOL_MISMATCH', `节点存储 ${storageId} 的类型与所选协议不一致`);
-      if (mode !== 'local_staging_cloud') return { ok: true, mode, ...(mode === 'cloud' && { protocol: config.cloudProtocol }), storage,
+      if (mode !== 'local_staging_cloud') return { ok: true, mode, ...(mode === 'cloud' && { protocol: node.backup.cloudProtocol }), storage,
         message: simulated ? '模拟节点：备份存储可用' : '节点已启用该备份存储' };
       const transfer = createNodeTransfer(node, c.vault);
       const result = await transfer.test();
       return { ok: true, mode, storage, protocol: transfer.protocol, message: '节点暂存与直连云存储均可用', result };
+    } catch (error) {
+      return { ok: false, code: error.code || 'STORAGE_TEST_FAILED', message: error.message };
+    }
+  });
+
+  // Test the values currently in the node wizard without saving or replacing node settings.
+  addRoute('POST', '/admin/compute-nodes/backup-storage/test-config', 'admin', 'ComputeNodeBackupDraft → StorageTest', async (c) => {
+    const body = c.body || {};
+    const existing = body.nodeId ? (c.db.computeNodes || []).find(row => row.id === String(body.nodeId)) : null;
+    if (body.nodeId && !existing) notFound();
+    try {
+      const node = normalizeComputeNode({
+        id: existing?.id || 'backup-test', name: existing?.name || 'Backup connection test', driverType: body.driverType || existing?.driverType || 'pve',
+        pve: body.pve || {}, pveAuthMethod: body.pveAuthMethod, pveToken: body.pveToken, pvePassword: body.pvePassword,
+        ssh: body.ssh || {}, sshPassword: body.sshPassword,
+        sshPrivateKey: body.sshPrivateKey, sshPassphrase: body.sshPassphrase,
+        backup: body.backup || {}, backupAccessKey: body.backupAccessKey, backupSecretKey: body.backupSecretKey,
+        backupUsername: body.backupUsername, backupPassword: body.backupPassword,
+        backupPrivateKey: body.backupPrivateKey, backupPassphrase: body.backupPassphrase,
+      }, existing, { vault: c.vault });
+      const { storageMode: mode, cloudProtocol: protocol } = node.backup;
+      if (mode === 'local_staging_cloud') {
+        await createNodeTransfer(node, c.vault).test();
+        return { ok: true, mode, protocol, message: '云端连接成功' };
+      }
+      if (mode !== 'cloud') throw fail(400, 'BACKUP_STORAGE_TEST_UNSUPPORTED', '请选择云端存储后再测试');
+      if (node.driverType === 'pve') node.pve.timeoutMs = Math.min(node.pve.timeoutMs, 10000);
+      const storage = await checkNodeBackupStorage(node, c.vault);
+      return { ok: true, mode, protocol, storage, message: node.driverType === 'mock' ? '模拟节点：备份存储可用' : 'PVE 已挂载的备份存储可用' };
     } catch (error) {
       return { ok: false, code: error.code || 'STORAGE_TEST_FAILED', message: error.message };
     }

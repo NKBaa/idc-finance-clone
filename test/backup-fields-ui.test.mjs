@@ -38,11 +38,12 @@ function fixture() {
   const groupOf = name => ['cloudEndpoint', 'cloudHost', 'cloudServer', 'cloudBucket', 'cloudBasePath', 'cloudExport', 'cloudDatastore', 'cloudPbsFingerprint'].includes(name) ? 0
     : ['backupAccessKey', 'backupSecretKey', 'backupUsername', 'backupPassword', 'backupPrivateKey', 'backupPassphrase'].includes(name) ? 1 : -1;
   const groups = [0, 1].map(index => ({ hidden: false, querySelectorAll: () => Object.values(elements).filter(control => control.label.dataset && groupOf(control.name) === index).map(control => control.label) }));
+  const storageTest = { hidden: false };
   const form = { elements, querySelectorAll: selector => selector === 'fieldset' ? groups : [] };
   const storageHint = { textContent: '' }, storageCloud = { hidden: false }, cloudFields = { hidden: false };
   const switches = {};
-  const sync = () => syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches: value => Object.assign(switches, value) });
-  return { elements, groups, storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, switches, sync };
+  const sync = () => syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, storageTest, onSwitches: value => Object.assign(switches, value) });
+  return { elements, groups, storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, storageTest, switches, sync };
 }
 const visible = f => SERVICE_FIELDS.filter(name => !f.elements[name].label.hidden);
 const enabled = f => SERVICE_FIELDS.filter(name => !f.elements[name].disabled);
@@ -54,6 +55,7 @@ test('local backups hide every cloud field and only offer "none" as the service 
   assert.deepEqual(enabled(f), []);
   assert.deepEqual(f.cloudProtocol.options.filter(o => !o.disabled).map(o => o.value), ['none']);
   assert.equal(f.storageCloud.hidden, true);
+  assert.equal(f.storageTest.hidden, true);
   assert.equal(f.storageHint.textContent.includes('节点本地'), true);
 });
 
@@ -61,6 +63,7 @@ test('direct PVE storage offers PBS / NFS / CIFS and shows only the fields of th
   const f = fixture();
   f.storageMode.value = 'cloud';
   f.sync();
+  assert.equal(f.storageTest.hidden, false, 'cloud configuration provides a connection test');
   assert.deepEqual(f.cloudProtocol.options.filter(o => !o.disabled).map(o => o.value), ['pbs', 'nfs', 'cifs']);
   assert.equal(f.cloudProtocol.value, 'pbs', 'a service type from another location is replaced');
   assert.deepEqual(visible(f).sort(), ['backupPassword', 'backupUsername', 'cloudDatastore', 'cloudPbsFingerprint', 'cloudServer', 'cloudStorageId'].sort());
@@ -156,6 +159,13 @@ test('uploading from the node requires node SSH, matching the server-side rule',
   const validatePane = source.slice(source.indexOf('const validatePane = idx => {'), source.indexOf('const draftKeyId'));
   assert.ok(validatePane.includes("uploadRequiresSsh(storageMode.value, sshEnabled.checked)"), 'the backup step is checked');
   assert.ok(validatePane.includes('setStep(3, false)'), 'the admin is sent back to the SSH step');
+});
+
+test('the backup wizard tests current cloud settings without requiring an initial save', () => {
+  assert.match(fullPageSource, /data-test-backup-storage-config/);
+  assert.match(fullPageSource, /\/admin\/compute-nodes\/backup-storage\/test-config/);
+  assert.match(fullPageSource, /正在测试连接/);
+  assert.match(fullPageSource, /value !== SAVED_SECRET_MASK \? value : undefined/);
 });
 
 test('the host control dialog explains why physical ports could not be read, and SSH requires a host key', () => {

@@ -367,12 +367,16 @@ def test_connection(protocol, config, auth):
     if protocol == 's3':
         base, bucket = s3_base(config)
         region = str(config.get('region') or 'us-east-1')
-        s3_request('GET', base + '/?list-type=2&max-keys=1', b'', auth, region, config)
+        status, _, _ = s3_request('GET', base + '/?list-type=2&max-keys=1', b'', auth, region, config)
+        if status != 200:
+            fail('S3 探测失败：HTTP ' + str(status), 'S3_TEST_FAILED')
         return {'ok': True, 'protocol': protocol, 'bucket': bucket}
     if protocol == 'webdav':
         base, headers = webdav_base(config, auth)
-        status, _, _ = http_request('GET', base + '/.idc-connectivity-test', headers=headers, timeout=30, config=config)
-        if status not in (200, 404):
+        headers.update({'Depth': '0', 'Content-Type': 'application/xml; charset=utf-8'})
+        body = b'<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+        status, _, _ = http_request('PROPFIND', base, headers=headers, data=body, timeout=30, config=config)
+        if status not in (200, 207):
             fail('WebDAV 探测失败：HTTP ' + str(status), 'WEBDAV_TEST_FAILED')
         return {'ok': True, 'protocol': protocol, 'status': status}
     if protocol == 'sftp':

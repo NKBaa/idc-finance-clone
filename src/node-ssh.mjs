@@ -220,12 +220,12 @@ export async function removeNodeFile(node, vault, targetPath, { timeoutMs = 6000
   const credentials = nodeSshCredentials(node, vault);
   return runSshCommand(credentials, `rm -f -- ${shellQuote(path)}`, { timeoutMs });
 }
-export async function runNodeTransfer(node, vault, payload, { timeoutMs = DEFAULT_TIMEOUT, onEvent = null } = {}) {
+export async function runNodeTransfer(node, vault, payload, { timeoutMs = DEFAULT_TIMEOUT, deadlineMs, onEvent = null } = {}) {
   const credentials = nodeSshCredentials(node, vault);
   const script = buildNodeTransferScript();
   const encoded = Buffer.from(script, 'utf8').toString('base64');
   const command = `python3 -u -c ${shellQuote(`import base64;exec(base64.b64decode('${encoded}'))`)}`;
-  const result = await runSshCommandWithInput(credentials, command, JSON.stringify(payload), { timeoutMs, onLine: onEvent });
+  const result = await runSshCommandWithInput(credentials, command, JSON.stringify(payload), { timeoutMs, deadlineMs, onLine: onEvent });
   let final = null;
   for (const line of result.stdout.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -244,7 +244,7 @@ export function createNodeTransfer(node, vault, { onEvent = null, timeoutMs = DE
   if (!['s3', 'webdav', 'sftp', 'ftp'].includes(protocol)) throw transferError('当前节点未配置通用云存储协议', 'BACKUP_PROTOCOL_INVALID');
   const request = (op, values = {}) => runNodeTransfer(node, vault, {
     op, protocol, config: config.cloudConfig || {}, auth, chunkSizeMB: config.chunkSizeMB || 16, ...values,
-  }, { timeoutMs, onEvent });
+  }, { timeoutMs, deadlineMs: op === 'test' ? 30000 : undefined, onEvent });
   return {
     protocol,
     config,
