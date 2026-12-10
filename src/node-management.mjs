@@ -4,6 +4,7 @@ import { PveDriver } from './compute/pve-driver.mjs';
 import { IKuaiClient } from './ikuai.mjs';
 import { DEFAULT_VM_PREFERENCES, MODERN_VM_PREFERENCES, normalizeVmPreferences } from './vm-preferences.mjs';
 import { deliveryDiskIoLimits, normalizeDiskIoLimits } from './disk-io.mjs';
+import { isIP } from 'node:net';
 
 const NODE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const HOST = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}$/;
@@ -127,11 +128,27 @@ function endpoint(value, label) {
   return url.href.replace(/\/$/, '');
 }
 
+export function normalizeIkuaiEndpoint(value) {
+  const address = text(value);
+  if (!address) return '';
+  if (isIP(address) === 6) return endpoint(`http://[${address}]`, '爱快地址');
+  return endpoint(/^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}`, '爱快地址');
+}
+
 function host(value, label) {
   const result = text(value);
   if (!result) return '';
   if (!HOST.test(result) || /[\/\\\s]/.test(result)) throw invalid(`${label}格式不正确`);
   return result;
+}
+
+// PVE 的 nameserver 参数用空格分隔多个地址，最多 3 个，会原样写入虚拟机的 cloud-init。
+// 界面上允许用逗号或空格分隔，保存时统一成空格。
+export function normalizeNameservers(value) {
+  const entries = text(value).split(/[,\s]+/).filter(Boolean);
+  if (entries.length > 3) throw invalid('默认 DNS 最多填写 3 个地址');
+  if (entries.some(entry => !isIP(entry))) throw invalid('默认 DNS 须为有效的 IPv4 或 IPv6 地址，多个地址用空格或逗号分隔');
+  return entries.join(' ');
 }
 
 function hostKeyFingerprint(value) {
@@ -242,19 +259,23 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
   const oldIkuaiAuth = existing?.ikuaiAuthEnc ? decryptAuth(existing.ikuaiAuthEnc, vault) : {};
   const oldSshAuth = existing?.sshAuthEnc ? decryptAuth(existing.sshAuthEnc, vault) : {};
   const oldBackupAuth = existing?.backupAuthEnc ? decryptAuth(existing.backupAuthEnc, vault) : {};
+  // 选了认证方式时只保留该方式的凭据，另一种清空，避免切换后旧凭据仍被使用。
+  const pveMethod = input.pveAuthMethod === 'password' ? 'password' : input.pveAuthMethod === 'token' ? 'token' : '';
   const pveAuth = {
-    token: text(input.pveToken, oldPveAuth.token || ''),
-    password: text(input.pvePassword, oldPveAuth.password || ''),
+    token: pveMethod === 'password' ? '' : text(input.pveToken, oldPveAuth.token || ''),
+    password: pveMethod === 'token' ? '' : text(input.pvePassword, oldPveAuth.password || ''),
   };
+  const selectedIkuaiMethod = input.ikuaiAuthMethod ?? input.ikuai?.authMethod;
+  const ikuaiMethod = ['token', 'password', 'mock'].includes(selectedIkuaiMethod) ? selectedIkuaiMethod : '';
   const ikuaiAuth = {
-    token: text(input.ikuaiToken, oldIkuaiAuth.token || ''),
-    username: text(input.ikuaiUsername, oldIkuaiAuth.username || ''),
-    password: text(input.ikuaiPassword, oldIkuaiAuth.password || ''),
+    token: ikuaiMethod === 'password' ? '' : text(input.ikuaiToken, oldIkuaiAuth.token || ''),
+    username: ikuaiMethod === 'token' || ikuaiMethod === 'mock' ? '' : text(input.ikuaiUsername, oldIkuaiAuth.username || (ikuaiMethod === 'password' ? 'admin' : '')),
+    password: ikuaiMethod === 'token' ? '' : text(input.ikuaiPassword, oldIkuaiAuth.password || ''),
   };
   const sshAuth = mergeAuth(input, input.sshAuth, oldSshAuth, 'ssh', SSH_AUTH_KEYS);
   const backupAuth = mergeAuth(input, input.backupAuth, oldBackupAuth, 'backup', BACKUP_AUTH_KEYS);
-  const pveAuthEnc = encryptAuth(input.pveToken !== undefined || input.pvePassword !== undefined ? pveAuth : undefined, vault, existing?.pveAuthEnc);
-  const ikuaiAuthEnc = encryptAuth(input.ikuaiToken !== undefined || input.ikuaiUsername !== undefined || input.ikuaiPassword !== undefined ? ikuaiAuth : undefined, vault, existing?.ikuaiAuthEnc);
+  const pveAuthEnc = encryptAuth(pveMethod || input.pveToken !== undefined || input.pvePassword !== undefined ? pveAuth : undefined, vault, existing?.pveAuthEnc);
+  const ikuaiAuthEnc = encryptAuth(ikuaiMethod || input.ikuaiToken !== undefined || input.ikuaiUsername !== undefined || input.ikuaiPassword !== undefined ? ikuaiAuth : undefined, vault, existing?.ikuaiAuthEnc);
   const sshAuthEnc = encryptAuth(authTouched(input, input.sshAuth, 'ssh', SSH_AUTH_KEYS) ? sshAuth : undefined, vault, existing?.sshAuthEnc);
   const backupAuthEnc = encryptAuth(authTouched(input, input.backupAuth, 'backup', BACKUP_AUTH_KEYS) ? backupAuth : undefined, vault, existing?.backupAuthEnc);
 
@@ -267,6 +288,14 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
     hostKeyFingerprint: hostKeyFingerprint(sshInput.hostKeyFingerprint),
   };
   if (ssh.enabled && (!ssh.host || !ssh.username)) throw invalid('启用 SSH 时必须填写地址和用户名');
+  const ikuaiMode = ikuaiMethod === 'token' ? 'v4' : ikuaiMethod === 'password' ? 'legacy' : ikuaiMethod === 'mock' ? 'mock'
+    : ['mock', 'v4', 'legacy'].includes(text(ikuai.mode)) ? text(ikuai.mode) : 'mock';
+  const ikuaiEndpoint = normalizeIkuaiEndpoint(ikuai.endpoint);
+  const proxyViaSsh = ikuaiMode !== 'mock' && ikuai.proxyViaSsh === true;
+  if (proxyViaSsh && (!ikuaiEndpoint || !ssh.enabled || !ssh.hostKeyFingerprint
+      || !(ssh.authType === 'key' ? sshAuth.privateKey : sshAuth.password))) {
+    throw invalid('通过 PVE 主机访问爱快需要填写爱快地址，并启用节点 SSH、配置主机指纹和登录凭据', 'IKUAI_SSH_NOT_CONFIGURED');
+  }
 
   const cloudConfig = normalizedCloudConfig(backupInput.cloudConfig, existing?.backup?.cloudConfig);
   if (cloudConfig.endpoint) cloudConfig.endpoint = endpoint(cloudConfig.endpoint, '云存储 Endpoint');
@@ -308,7 +337,9 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
       imageSources: normalizeImageSources(pve.imageSources),
       ...(existing?.pve?.cloudTemplateBindings && { cloudTemplateBindings: existing.pve.cloudTemplateBindings }),
       cloudUser: text(pve.cloudUser, 'root'),
-      nameserver: text(pve.nameserver),
+      // 记录所选的认证方式，编辑节点时据此显示对应的输入框；未选择时沿用已保存的值。
+      ...(pveMethod ? { authMethod: pveMethod } : existing?.pve?.authMethod ? { authMethod: existing.pve.authMethod } : {}),
+      nameserver: normalizeNameservers(pve.nameserver),
       cicustom: text(pve.cicustom),
       timeoutMs: num(pve.timeoutMs, 30000, 1000, 600000),
       tlsVerify: pve.tlsVerify === undefined ? true : pve.tlsVerify === true,
@@ -318,11 +349,12 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
       vmPreferences: normalizeVmPreferences(pve.vmPreferences, existing ? existing.pve?.vmPreferences || DEFAULT_VM_PREFERENCES : MODERN_VM_PREFERENCES),
     },
     ikuai: {
-      mode: ['mock', 'v4', 'legacy'].includes(text(ikuai.mode, 'mock')) ? text(ikuai.mode, 'mock') : 'mock',
-      endpoint: endpoint(text(ikuai.endpoint), '爱快地址'),
+      mode: ikuaiMode,
+      endpoint: ikuaiEndpoint,
       wanInterface: text(ikuai.wanInterface, 'wan1'),
       srcAddr: text(ikuai.srcAddr),
       tlsInsecure: ikuai.tlsInsecure === true,
+      proxyViaSsh,
       publicHost: text(ikuai.publicHost),
       portRanges: text(ikuai.portRanges),
     },
@@ -355,8 +387,19 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
   };
 }
 
-export function publicComputeNode(node) {
+export function publicComputeNode(node, vault) {
   const { pveAuthEnc, ikuaiAuthEnc, sshAuthEnc, backupAuthEnc, ...safe } = node;
+  const savedCredentials = {};
+  if (vault) {
+    for (const [type, encoded] of Object.entries({ pve: pveAuthEnc, ikuai: ikuaiAuthEnc, ssh: sshAuthEnc, backup: backupAuthEnc })) {
+      // A broken credential should still allow the administrator to open the node list.
+      let auth;
+      try { auth = decryptAuth(encoded, vault); } catch { continue; }
+      for (const [key, value] of Object.entries(auth)) {
+        if (value) savedCredentials[type + key[0].toUpperCase() + key.slice(1)] = true;
+      }
+    }
+  }
   return {
     ...safe,
     pve: {
@@ -371,6 +414,7 @@ export function publicComputeNode(node) {
     hasIkuaiAuth: Boolean(ikuaiAuthEnc),
     hasSshAuth: Boolean(sshAuthEnc),
     hasBackupAuth: Boolean(backupAuthEnc),
+    savedCredentials,
   };
 }
 
@@ -422,6 +466,7 @@ export function createIkuaiClient(node, vault) {
     return mockRouters.get(key);
   }
   const auth = decryptAuth(node.ikuaiAuthEnc, vault);
+  const proxyViaSsh = node.ikuai.proxyViaSsh === true;
   return new IKuaiClient({
     mode: node.ikuai.mode,
     baseUrl: node.ikuai.endpoint,
@@ -432,6 +477,12 @@ export function createIkuaiClient(node, vault) {
     srcAddr: node.ikuai.srcAddr,
     timeoutMs: 8000,
     tlsInsecure: node.ikuai.tlsInsecure === true,
+    ...(proxyViaSsh ? {
+      openForward: async (host, port, options) => {
+        const { openNodeSshForward } = await import('./node-ssh.mjs');
+        return openNodeSshForward(nodeSshCredentials(node, vault), host, port, options);
+      },
+    } : {}),
   });
 }
 

@@ -91,6 +91,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |
 | POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents }`（仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init） |
 | POST | `/instances/:id/ipv6` | `{ count? }` | `{ instance, added, chargedCents }`（从节点 IPv6 地址库自动分配并配置 PVE 双网卡/Cloud-Init） |
+| GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。`bandwidthMbps` 为表单预填值，`currentMbps` 为当前网卡限速（0 表示不限）。当前限速不符合套餐时，预填值改为均分。 |
+| PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交所有网卡的限速（单位 Mbps，最小 0.001，最多三位小数）。合计不得超过套餐带宽，超出返回 `NIC_BANDWIDTH_EXCEEDS_PLAN`。GET 和 PATCH 均要求 NAT 实例已配置至少两块网卡。 |
 | POST | `/instances/:id/network-mode` | `{ networkMode: 'dedicated' }` | `{ instance, releasedNatRules }`（需商品允许切换，自动分配独立 IPv4、切换网桥并清理 NAT） |
 | GET | `/instances/:id/upgrade-options` | 无 | `{ current, options, currentMonthlyPrice, expiresAt }`（获取当前实例可用升降级规格选项） |
 | POST | `/instances/:id/upgrade/quote` | `{ cpu?, memory?, bandwidth?, traffic? }` | `UpgradeQuote`（计算实时月费及折算差价/退款） |
@@ -140,6 +142,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 
 ## 管理员接口
 
+爱快 WAN 口探测使用 `nodeId` 读取既有节点的设置和已保存凭据。`proxyViaSsh: true` 时，`endpoint` 填 PVE 主机可达的爱快地址，`ssh` 可覆盖 `{ enabled, host, port, username, authType, hostKeyFingerprint }`，`sshAuth` 可提供 `{ password }` 或 `{ privateKey, passphrase? }`。新节点探测需提交完整的 SSH 设置与凭据。保存节点时使用 `ikuai.proxyViaSsh` 保存开关。
+
 | 方法 | 路径 | 请求 | 返回 |
 | --- | --- | --- | --- |
 | GET | `/admin/coupons` | 无 | `{ coupons }` |
@@ -184,6 +188,9 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/:id/control` | `{ action, async? }` | `{ job }` 或 `{ result }`（宿主机重启、关机、刷新 APT、升级 PVE、重启服务） |
 | PATCH | `/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth` | `{ totalMbps?: number\|null, totalInMbps?: number\|null }` | `{ name, totalMbps, totalInMbps }`（设置单个物理网口的出口/入口总带宽，仅用于占用率显示，不修改网卡限速；入口 `null` 继承出口） |
 | PATCH | `/admin/compute-nodes/:id/bandwidth-total` | `{ totalMbps?, totalInMbps? }` | **旧版兼容接口**。全节点值只在检测到恰好一个物理网卡且没有逐网口配置时沿用；多网卡请用逐网口接口。 |
+| POST | `/admin/compute-nodes/ikuai/wan-interfaces` | `{ endpoint, authMethod?, mode?, username?, password?, apiToken?, tlsInsecure?, nodeId?, proxyViaSsh?, ssh?, sshAuth? }` | `{ interfaces: [{ name, enabled, address, gateway }] }`，读取 WAN 口以便选择线路。`authMethod` 使用 `token` 或 `password`，也接受旧字段 `mode` 的 `v4` 或 `legacy`。 |
+| GET | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | 路径 nodeId, vmid | `{ nics: [{ slot, bandwidthMbps }], cpuUnits, cpuLimit }`，读取虚拟机每块网卡各自的带宽上限、CPU 权重和 CPU 性能上限；未设限速的网卡为 0 |
+| PATCH | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | `{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, cpuUnits?, cpuLimit? }` | `{ nics, cpuUnits, cpuLimit }`，管理员直接设置单台虚拟机的资源限制。`nics` 按网卡分别设置带宽上限（Mbps，0 表示不限，最多三位小数），未列出的网卡保持不变；也接受单个 `bandwidthMbps`，表示所有网卡设为该值。CPU 权重（1–10000）和 CPU 性能上限（`cpulimit`，单位为核心，0–128，可带两位小数，0 表示不限）为整台虚拟机设置。只修改节点上的技术限制，不改变订单、商品规格和账务，不需要重启虚拟机；模板和模拟节点不支持 |
 | POST | `/admin/compute-nodes/ssh/host-key` | `{ host, port? }` | `{ fingerprint }`，只完成 SSH 握手读取宿主机公钥指纹（`SHA256:...`），不发送用户名或凭据，用于新建节点时填写主机指纹 |
 | POST | `/admin/compute-nodes/:id/ssh/test` | `{}` | SSH、Python、pvesm 可用性 |
 | POST | `/admin/compute-nodes/:id/backup-storage/test` | `{}` | 节点备份存储测试 |
@@ -200,6 +207,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/ip-addresses` | `?pool=public\|nat&node=` | `{ addresses, nodes }` |
 | POST | `/admin/ip-addresses` | `{ nodeId, poolType, addresses, gateway?, prefix?, bridgeOverride? }` | 新地址 |
 | PATCH | `/admin/ip-addresses/:id` | `Partial<IpAddressInput>` | 地址 |
+| POST | `/admin/ip-addresses/batch-delete` | `{ ids: string[] }` | `{ deleted, deletedIds, skipped, count }`，批量删除地址，一次最多 1000 个。`deletedIds` 为实际删除的地址 ID。已预留、已分配、冷却中和已停用的地址跳过并计入 `skipped` |
 | DELETE | `/admin/ip-addresses/:id` | 路径 ID | `{ id }` |
 | GET | `/admin/nat-rules` | 无 | `{ rules }` |
 | POST | `/admin/nat-rules` | `NatRuleInput` | NAT 规则 |

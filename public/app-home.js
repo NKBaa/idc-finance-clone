@@ -209,9 +209,7 @@ export async function unboundVmDetail(nodeId, vmid) {
   const vmBase = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`;
   const baseUrl = `/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(vmid)}&from=vms`;
 
-  const zSettingRow = (label, rightHtml, desc = '') => `<div class="z-setting-row"><div class="z-setting-label"><strong>${e(label)}</strong></div><div class="z-setting-content">${rightHtml}${desc ? `<small class="muted z-setting-desc">${desc}</small>` : ''}</div></div>`;
-
-  const heroHeader = `<div class="z-detail-topbar">${link('/admin/vms', '返回虚拟机列表', 'secondary')}</div>
+  const heroHeader = `<div class="z-detail-topbar">${link('/admin/vms', '返回虚拟机列表', 'secondary', 'back')}</div>
   <header class="z-detail-hero">
     <div class="z-hero-left">
       <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
@@ -229,8 +227,13 @@ export async function unboundVmDetail(nodeId, vmid) {
     <div class="z-hero-actions">
       ${isRunning ? btn('关机', 'danger-solid', 'data-vm-op-power="stop"', 'power') : btn('开机', 'primary', 'data-vm-op-power="start"', 'power')}
       ${btn('重启', 'secondary', 'data-vm-op-power="reboot"', 'refresh')}
-      ${btn('VNC', 'secondary', 'data-vm-op-vnc', 'desktop')}
-      ${btn('串口终端', 'secondary', 'data-vm-op-serial', 'monitor')}
+      <details class="z-more-menu">
+        <summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary>
+        <div class="z-more-dropdown">
+          ${btn('VNC 控制台', 'text-btn', 'data-vm-op-vnc', 'desktop')}
+          ${btn('串口终端', 'text-btn', 'data-vm-op-serial', 'desktop')}
+        </div>
+      </details>
       ${btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
       <details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
@@ -398,7 +401,7 @@ export async function groupsPage() {
 export async function groupDetail(id) {
   const group = await api(`/security/groups/${id}`);
   const actions = `<div class="action-row" style="margin-top:0">${btn('新增规则','primary','data-rule','plus')}${btn('删除安全组','secondary danger','data-delete-group')}</div>`;
-  return view('安全组详情', pageHead(group.name, link('/security/groups','返回安全组','secondary')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>安全组规则</h2><p class="muted">${e(group.description || '安全组规则同步到已绑定的 PVE 实例防火墙。')}</p></div><div class="z-box"><div class="z-box-head"><span>规则列表（${group.rules.length}）</span>${actions}</div><div class="z-box-body" id="group-rules"></div></div></section></div>`, () => {
+  return view('安全组详情', pageHead(group.name, link('/security/groups','返回安全组','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>安全组规则</h2><p class="muted">${e(group.description || '安全组规则同步到已绑定的 PVE 实例防火墙。')}</p></div><div class="z-box"><div class="z-box-head"><span>规则列表（${group.rules.length}）</span>${actions}</div><div class="z-box-body" id="group-rules"></div></div></section></div>`, () => {
     attachTable(document.querySelector('#group-rules'),{simple:true,columns:['方向','协议','端口','地址','动作'],rows:group.rules.map(r=>record(r,[r.direction==='in'?'入站':'出站',e(r.protocol),e(r.port||'—'),e(r.source),r.action==='allow'?'允许':'拒绝']))});
     document.querySelector('[data-rule]').addEventListener('click', () => {
       modal('新增规则', field('方向', select('direction', [['in','入站'],['out','出站']], 'in'))

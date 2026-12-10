@@ -357,6 +357,7 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
 
     // Execute Downgrade & verify wallet refund + PVE net0 rate update
     const beforeWallet = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    store.write(db => { db.instances.find(row => row.id === inst.id).nicBandwidthAllocation = { net0: 150 }; });
     const downRes = await call(base, `/instances/${inst.id}/upgrade`, {
       method: 'POST',
       body: { cpu: 2, memory: 2, bandwidth: 100, traffic: 1000, ddos: 10, requestId: 'down-exec-123456' },
@@ -365,6 +366,8 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     assert.equal(downRes.data.data.instance.product.cpu, 2);
     assert.equal(downRes.data.data.instance.product.bandwidth, 100);
     assert.match(calls.at(-1).body.net0, /rate=12.5/);
+    assert.equal(store.read().instances.find(row => row.id === inst.id).nicBandwidthAllocation, undefined,
+      'a saved allocation superseded by downgrade is cleared, so a later upgrade cannot restore it');
     const afterWallet = (await call(base, '/wallet', {}, customer)).data.data.balance;
     assert.ok(afterWallet > beforeWallet, 'downgrade should refund prorated difference to wallet');
 

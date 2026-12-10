@@ -10,7 +10,7 @@ export async function adminUserVmsPage(userId) {
   const base = userVmsPath(owner.id);
   return adminTab('users', {
     title: `虚拟机 · ${vmAccountLabel(owner)}`,
-    action: link('/admin/users', '返回用户列表', 'secondary'),
+    action: link('/admin/users', '返回用户列表', 'secondary', 'back'),
     actionInHead: true,
     placeholder: '搜索实例 ID、VMID、名称、节点或 IP',
     columns: ['实例', '节点 / VMID', '规格', 'IP 地址', '状态', '到期时间', '操作'],
@@ -35,7 +35,7 @@ export async function adminUserVmsPage(userId) {
   });
 }
 export async function adminPage(section = 'overview') {
-  if (!adminSections.some(([key]) => key === section)) return view('页面不存在',pageHead('页面不存在')+empty('找不到这个栏目','',link('/admin','返回平台管理','primary')));
+  if (!adminSections.some(([key]) => key === section)) return view('页面不存在',pageHead('页面不存在')+empty('找不到这个栏目','',link('/admin','返回平台管理','primary', 'back')));
   if (section === 'vms') {
     const inventory = await api('/admin/pve/inventory');
     const nodes = inventory.nodes || [];
@@ -101,7 +101,9 @@ export async function adminPage(section = 'overview') {
       rows: vms.map(vm => {
         const claimed = Boolean(vm.instanceId || vm.infraId);
         const up = vm.uptime ? `${Math.floor(vm.uptime / 3600)}h ${Math.floor((vm.uptime % 3600) / 60)}m` : '—';
-        const netText = vm.ip ? `${vm.ip}${vm.sshEndpoint && vm.sshEndpoint !== vm.ip + ':22' ? ' · ' + vm.sshEndpoint : ''}` : (vm.bridge || '—');
+        const addresses = vm.ip ? vm.ip.split(/\s+/).filter(Boolean) : [];
+        if (vm.sshEndpoint && vm.sshEndpoint !== vm.ip + ':22') addresses.push(vm.sshEndpoint);
+        const networkCell = addresses.length ? addresses.map(e).join('<br>') : e(vm.bridge || '—');
         const infraRoleMap = { ikuai: '爱快软路由', router: '路由器', gateway: '网关/防火墙', dns: 'DNS', storage: '存储节点', monitor: '监控节点', control: '管控面板', other: '基础设施' };
         const ownerCell = vm.instanceId
           ? `${e(vm.userId ? `${vm.ownerName ? vm.ownerName + ' · ' : '用户 '}#${vm.userId}` : '账户未登记')}<small>实例 #${e(vm.instanceId)}</small>`
@@ -111,6 +113,7 @@ export async function adminPage(section = 'overview') {
         const actions = [
           btn('查看详情', 'text-btn', `data-vm-detail="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-instance="${e(vm.instanceId || '')}"`),
           vm.diskIoAvailable ? diskIoButton(vm.instanceId) : '',
+          vm.resourceLimitsAvailable ? btn('资源限制', 'text-btn', `data-resource-limits="${e(vm.nodeId)}:${e(vm.vmid)}" data-resource-limits-name="${e(vm.name)}"`) : '',
           vm.canReassignUser ? btn('重新划归用户', 'text-btn', `data-user-vm-transfer="${e(`${userVmsPath(vm.userId)}/${vm.instanceId}`)}" data-vm-reassign`) : '',
           vm.status === 'running'
             ? btn('关机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:stop"`) + btn('重启', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:reboot"`)
@@ -126,7 +129,7 @@ export async function adminPage(section = 'overview') {
           pvePowerBadge(vm.status),
           `${vm.cpus} vCPU / ${pveGiB(vm.maxmem)} GiB / ${pveGiB(vm.maxdisk)} GiB`,
           e(up),
-          e(netText),
+          networkCell,
           ownerCell,
           actions,
         ], {
@@ -552,7 +555,8 @@ export async function adminPage(section = 'overview') {
     ${tile('运行底座', info([['数据库', e(sysStatus.database)], ['监听地址', e(`${sysConfig.runtime?.host || '127.0.0.1'}:${sysConfig.runtime?.port || 4180}`)], ['配置加密', sysStatus.vault ? '已启用' : '未启用'], ['密钥来源', e(sysConfig.runtime?.vaultSource || '—')], ['实例 / 逾期', `${sysStatus.instances} / ${sysStatus.expiredInstances}`]]))}
     ${tile('节点与网络', info([['计算节点', `${sysStatus.enabledNodes} / ${sysStatus.nodes} 启用`], ['IP 地址', `${sysStatus.availableIps} / ${sysStatus.ipAddresses} 可用`], ['NAT 规则', sysStatus.natRules], ['优惠码 / 异步任务', `${sysStatus.coupons} / ${sysStatus.asyncJobs}`]]))}
   </div>`;
-  return view('平台管理', `${pageHead('平台管理')}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${summaryGrid}${''}`, null);
+  const overviewTitle = location.pathname === '/admin/overview' ? '数据看板' : '平台管理';
+  return view(overviewTitle, `${pageHead(overviewTitle)}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${summaryGrid}`, null);
 }
 export const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定', node_offline: '节点掉线', node_recovery: '节点恢复', daily_reconcile: '每日对账' };
 export async function adminLogCleanupPage(section) {
@@ -755,7 +759,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       ${field('基础设施角色', select('infraRole', [['ikuai', '爱快软路由 (iKuai)'], ['router', '路由器 / 旁路由'], ['gateway', '网关 / 防火墙'], ['dns', 'DNS / 内网服务'], ['storage', '存储 / 备份节点'], ['monitor', '监控 / 探针节点'], ['control', '控制台 / 管控节点'], ['other', '其他基础设施']], guessInfraRole))}
       ${field('基础设施名称', input('infraName', { value: d.name || name || `infra-${vmid}`, maxlength: 120, placeholder: '例如 主路由爱快' }))}
       ${field('关联服务节点', select('boundNodeId', [['', '不绑定特定节点'], ...allNodes.map(n => [n.id, `${n.name} (${n.id})`])], nodeId !== 'direct' ? nodeId : (allNodes[0]?.id || '')))}
-      ${field('管理内网 / 入口 IP（选填）', input('infraIp', { value: d.ip || '', placeholder: '例如 192.168.9.1' }))}
+  <label class="field"><span>管理内网 / 入口 IP（选填，可填多个）</span>${area('infraIp', '每行一个，例如\n192.168.9.1\n2001:db8::1', d.ip ? d.ip.split(' ').join('\n') : '', false)}<small class="muted">支持 IPv4 和 IPv6，用空格、逗号或换行分隔，最多 20 个。同步到爱快时使用第一个地址。</small></label>
       ${field('管理后台地址（选填）', input('infraUrl', { placeholder: '例如 https://192.168.9.1' }))}
       ${field('备注说明（选填）', input('infraNotes', { maxlength: 500, placeholder: '例如 负责本节点 NAT 端口映射与网关路由' }))}
     </div>
@@ -878,6 +882,8 @@ export function saveNodeWizardDraft(id, draft) {
 export function clearNodeWizardDraft(id) {
   try { localStorage.removeItem(nodeWizardDraftKey(id)); } catch {}
 }
+// 已保存凭据的输入框里显示这段固定掩码，而不是空白。提交时内容仍是这段掩码的框视为「未修改」，不会发送。
+export const SAVED_SECRET_MASK = '••••••••••••••••';
 export const NODE_SECRET_KEYS = new Set(['pveToken','pvePassword','sshPassword','sshPrivateKey','sshPassphrase','backupAccessKey','backupSecretKey','backupUsername','backupPassword','backupPrivateKey','backupPassphrase','ikuaiToken','ikuaiUsername','ikuaiPassword']);
 
 export const DISK_IO_FORM_FIELDS = [
@@ -1115,6 +1121,12 @@ export function nodeModal(existing, modernPreset) {
   const preset = { ...MODERN_VM_PREFERENCES, ...modernPreset };
   const draft = loadNodeWizardDraft(existing?.id);
   const p = existing?.pve || {};
+  const saved = existing?.savedCredentials || {};
+  const pveAuthMethod = p.authMethod || (saved.pveToken ? 'token' : saved.pvePassword ? 'password' : '');
+  const keepPveAuth = existing?.hasPveAuth && !pveAuthMethod;
+  const mask = name => saved[name] ? SAVED_SECRET_MASK : '';
+  const pveAuthOptions = [['token', 'API Token'], ['password', '密码']];
+  if (keepPveAuth) pveAuthOptions.unshift(['keep', '保留现有认证方式']);
   const ssh = existing?.ssh || {};
   const backup = existing?.backup || {};
   const cloud = backup.cloudConfig || {};
@@ -1143,16 +1155,18 @@ export function nodeModal(existing, modernPreset) {
         ${field('驱动类型', select('driverType', [['pve','PVE'],['mock','Mock'],['manual','人工'],['zmf','ZMF']], existing?.driverType || 'pve'))}
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px"><span class="muted">填写地址与凭据后，可实时拉取节点存储池、网桥与物理机资源基数：</span>${btn('从节点自动获取配置', 'secondary', 'data-node-autofill', 'refresh')}</div>
-      ${fieldGroup('PVE 连接与默认参数', `<div class="modal-grid" data-pve-fields>
+    <p class="muted" style="margin:-6px 0 12px">凭据显示为 •••••••••••••••• 表示已保存。不修改直接保存会继续使用原来的凭据；输入新值才会替换。</p>
+  ${fieldGroup('PVE 连接与默认参数', `<div class="modal-grid" data-pve-fields>
         ${field('PVE 地址', input('pveEndpoint', { value: p.endpoint || '', placeholder: 'https://192.168.9.100:8006' }))}
         ${field('PVE 用户名', input('pveUsername', { value: p.username || 'root@pam', placeholder: 'root@pam' }))}
         ${field('PVE 节点名', input('pveNodeName', { value: p.nodeName || 'pve', required: true }))}
         ${field('存储池', input('pveStorage', { value: p.storage || 'local-lvm', required: true }))}
         ${field('默认网桥', input('pveBridge', { value: p.bridge || 'vmbr0', required: true }))}
-        ${field('API Token（推荐）', input('pveToken', { value: '', placeholder: existing?.hasPveAuth ? '留空不修改' : 'user@realm!tokenid=uuid' }))}
-        ${field('密码（Ticket 兼容）', input('pvePassword', { type: 'password', value: '', placeholder: existing?.hasPveAuth ? '留空不修改' : '使用 API Token 时可留空' }))}
+  <label class="field"><span>认证方式</span>${select('pveAuthMethod', pveAuthOptions, keepPveAuth ? 'keep' : pveAuthMethod || 'token')}</label>
+  <label class="field" data-auth="pve" data-auth-value="token"><span>API Token</span>${input('pveToken', { type: 'password', value: mask('pveToken'), placeholder: 'user@realm!tokenid=uuid', required: existing?.hasPveAuth && !saved.pveToken })}</label>
+  <label class="field" data-auth="pve" data-auth-value="password"><span>PVE 密码</span>${input('pvePassword', { type: 'password', value: mask('pvePassword'), required: existing?.hasPveAuth && !saved.pvePassword })}</label>
         ${field('cloud-init 用户', input('pveCloudUser', { value: p.cloudUser || 'root', placeholder: 'root' }))}
-        ${field('默认 DNS', input('pveNameserver', { value: p.nameserver || '', placeholder: '223.5.5.5' }))}
+        <label class="field"><span>默认 DNS</span>${input('pveNameserver', { value: p.nameserver || '', placeholder: '223.5.5.5 8.8.8.8' })}<small class="muted">多个地址用空格或逗号分隔，最多 3 个，会写入虚拟机的 cloud-init。</small></label>
         ${field('cloud-init snippet', input('pveCicustom', { value: p.cicustom || '', placeholder: 'user=local:snippets/user.yaml' }))}
         ${field('请求超时 (ms)', input('pveTimeoutMs', { type: 'number', value: p.timeoutMs || 30000, min: 1000, max: 600000 }))}
       </div>
@@ -1173,17 +1187,29 @@ export function nodeModal(existing, modernPreset) {
     </section>
 
     <section class="wizard-pane" data-wizard-pane="2" hidden>
-      ${fieldGroup('爱快（iKuai）联动配置', `<div class="modal-grid">
-        ${field('模式', select('ikuaiMode', [['mock','模拟（测试用）'],['v4','4.0 Token'],['legacy','旧版 Action']], k.mode || 'mock'))}
-        ${field('爱快地址', input('ikuaiEndpoint', { value: k.endpoint || '', placeholder: 'https://192.168.9.1' }))}
-        ${field('WAN 接口', input('ikuaiWanInterface', { value: k.wanInterface || 'wan1' }))}
-        ${field('公网入口', input('ikuaiPublicHost', { value: k.publicHost || '', placeholder: '203.0.113.1' }))}
-        ${field('端口范围', input('ikuaiPortRanges', { value: k.portRanges || '', placeholder: '30000-30100,32000-32200' }))}
-        ${field('来源地址限制', input('ikuaiSrcAddr', { value: k.srcAddr || '', placeholder: '留空允许任意来源' }))}
-        ${field('API Token', input('ikuaiToken', { value: '', placeholder: existing?.hasIkuaiAuth ? '留空不修改' : '4.0 Token' }))}
-        ${field('旧版用户名', input('ikuaiUsername', { value: '', placeholder: 'admin' }))}
-        ${field('旧版密码', input('ikuaiPassword', { type: 'password', value: '', placeholder: existing?.hasIkuaiAuth ? '留空不修改' : '' }))}
-      </div><label class="check switch-check"><input type="checkbox" name="ikuaiTlsInsecure" ${k.tlsInsecure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>跳过爱快证书校验</span></label>`)}
+  <div class="modal-grid">
+  ${field('爱快管理地址', input('ikuaiEndpoint', { value: k.endpoint || '', placeholder: '192.168.9.1 或 http://192.168.9.1' }))}
+  ${field('认证方式', select('ikuaiAuthMethod', [['password','用户名和密码'], ['token','API Token（爱快 4.0）'], ['mock','模拟（测试用）']], k.mode === 'v4' ? 'token' : k.mode === 'legacy' ? 'password' : 'mock'))}
+  <label class="field" data-auth="ikuai" data-auth-value="password"><span>登录用户名</span>${input('ikuaiUsername', { value: mask('ikuaiUsername'), placeholder: 'admin' })}</label>
+  <label class="field" data-auth="ikuai" data-auth-value="password"><span>登录密码</span>${input('ikuaiPassword', { type: 'password', value: mask('ikuaiPassword'), required: existing?.hasIkuaiAuth && !saved.ikuaiPassword })}</label>
+  <label class="field" data-auth="ikuai" data-auth-value="token"><span>API Token</span>${input('ikuaiToken', { type: 'password', value: mask('ikuaiToken'), required: existing?.hasIkuaiAuth && !saved.ikuaiToken })}</label>
+  </div>
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px"><span class="muted">填写地址和登录信息后，可从爱快读取 WAN 口，多 WAN 环境可直接选择线路：</span>${btn('自动获取 WAN 口', 'secondary', 'data-ikuai-wan', 'refresh')}</div>
+  ${fieldGroup('爱快（iKuai）联动配置', `<div class="modal-grid">
+  ${field('WAN 接口', select('ikuaiWanInterface', [[k.wanInterface || 'wan1', `${k.wanInterface || 'wan1'}（当前保存的接口）`], ['__manual__', '手动填写接口名…']], k.wanInterface || 'wan1'))}
+  <label class="field" data-ikuai-wan-manual hidden><span>WAN 接口名称</span>${input('ikuaiWanInterfaceManual', { value: '', placeholder: '例如 wan2' })}</label>
+  ${field('公网入口', input('ikuaiPublicHost', { value: k.publicHost || '', placeholder: '自动填入所选 WAN 的地址' }))}
+  </div>
+  <details class="wizard-advanced" data-ikuai-advanced>
+  <summary>高级选项</summary>
+  <div class="modal-grid">
+  ${field('端口范围', input('ikuaiPortRanges', { value: k.portRanges || '', placeholder: '30000-30100,32000-32200' }))}
+  ${field('来源地址限制', input('ikuaiSrcAddr', { value: k.srcAddr || '', placeholder: '留空允许任意来源' }))}
+  </div>
+  <label class="check switch-check"><input type="checkbox" name="ikuaiProxyViaSsh" ${k.proxyViaSsh ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>通过 PVE 主机 SSH 访问爱快内网地址</span></label>
+  <p class="muted">适用于爱快管理网段仅能由 PVE 主机访问的情况。需要在「节点 SSH」中启用连接并设置可信指纹。</p>
+  <label class="check switch-check"><input type="checkbox" name="ikuaiTlsInsecure" ${k.tlsInsecure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>跳过爱快证书校验</span></label>
+  </details>`)}
       ${fieldGroup('网络配额', `<div class="modal-grid">
         ${field('单机 NAT 映射上限（0 不限）', input('maxNatRulesPerInstance', { type: 'number', min: 0, max: 1000, value: existing?.maxNatRulesPerInstance ?? '', placeholder: '跟随全局' }))}
         ${field('单机升降级带宽上限（Mbps）', input('bandwidthMaxMbps', { type: 'number', min: 1, max: 1000000, value: existing?.bandwidth?.maxMbps ?? '', placeholder: '跟随全局' }))}
@@ -1199,9 +1225,9 @@ export function nodeModal(existing, modernPreset) {
         ${field('认证方式', select('sshAuthType', [['password','密码'],['key','私钥']], ssh.authType || 'password'))}
         <label class="field"><span>SSH 主机指纹</span>${input('sshHostKeyFingerprint', { value: ssh.hostKeyFingerprint || '', placeholder: 'SHA256:...', required: ssh.enabled })}${btn('自动获取', 'text-btn', 'data-ssh-host-key', 'refresh')}</label>
   <p class="muted" data-ssh-host-key-help style="margin:-6px 0 12px">填写 SSH 地址和端口后点击「自动获取」，程序会连接宿主机读取它的公钥指纹。</p>
-        ${field('SSH 密码', input('sshPassword', { type: 'password', value: '', placeholder: existing?.hasSshAuth ? '留空不修改' : '' }))}
-        ${field('SSH 私钥', area('sshPrivateKey', '仅在使用私钥认证时填写；留空不修改', '', false))}
-        ${field('私钥口令', input('sshPassphrase', { type: 'password', value: '', placeholder: existing?.hasSshAuth ? '留空不修改' : '' }))}
+  <label class="field" data-auth="ssh" data-auth-value="password"><span>SSH 密码</span>${input('sshPassword', { type: 'password', value: mask('sshPassword') })}</label>
+  <label class="field" data-auth="ssh" data-auth-value="key"><span>SSH 私钥</span>${area('sshPrivateKey', '', mask('sshPrivateKey'), false)}</label>
+  <label class="field" data-auth="ssh" data-auth-value="key"><span>私钥口令</span>${input('sshPassphrase', { type: 'password', value: mask('sshPassphrase') })}</label>
       </div>`)}
     </section>
 
@@ -1228,12 +1254,12 @@ export function nodeModal(existing, modernPreset) {
         ${cloudField('pbs', 'PBS 证书指纹', input('cloudPbsFingerprint', { value: cloud.fingerprint || '', maxlength: 95 }))}
         </div>`)}
         ${fieldGroup('访问凭据', `<div class="modal-grid" data-cred-note="留空表示不修改已保存的凭据">
-        ${cloudField('s3', 'Access Key', input('backupAccessKey', { value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
-        ${cloudField('s3', 'Secret Key', input('backupSecretKey', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
-        ${cloudField('pbs cifs webdav sftp ftp', '用户名', input('backupUsername', { value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : 'WebDAV / SFTP / FTP' }))}
-        ${cloudField('pbs cifs webdav sftp ftp', '密码', input('backupPassword', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
-        ${cloudField('sftp', '私钥', area('backupPrivateKey', 'SFTP 私钥；留空不修改', '', false))}
-        ${cloudField('sftp', '私钥口令', input('backupPassphrase', { type: 'password', value: '', placeholder: existing?.hasBackupAuth ? '留空不修改' : '' }))}
+        ${cloudField('s3', 'Access Key', input('backupAccessKey', { value: mask('backupAccessKey') }))}
+        ${cloudField('s3', 'Secret Key', input('backupSecretKey', { type: 'password', value: mask('backupSecretKey') }))}
+        ${cloudField('pbs cifs webdav sftp ftp', '用户名', input('backupUsername', { value: mask('backupUsername'), placeholder: 'WebDAV / SFTP / FTP' }))}
+        ${cloudField('pbs cifs webdav sftp ftp', '密码', input('backupPassword', { type: 'password', value: mask('backupPassword') }))}
+        ${cloudField('sftp', '私钥', area('backupPrivateKey', '', mask('backupPrivateKey'), false))}
+        ${cloudField('sftp', '私钥口令', input('backupPassphrase', { type: 'password', value: mask('backupPassphrase') }))}
         </div>`)}
       </div>
       <details class="wizard-advanced" data-cloud-advanced>
@@ -1273,7 +1299,12 @@ export function nodeModal(existing, modernPreset) {
       <label class="check switch-check"><input type="checkbox" name="enabled" ${existing?.enabled !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>启用此计算节点</span></label>
     </section>
   `, existing ? '保存节点' : '完成创建', async values => {
-    const body = {
+    // 输入框里仍然显示固定掩码的凭据视为未修改，不发送，服务器会保留原来保存的值。
+  // 用户一旦改动过输入框，内容就不再等于掩码，会作为新凭据提交。
+  for (const name of NODE_SECRET_KEYS) {
+    if (values[name] === SAVED_SECRET_MASK) delete values[name];
+  }
+  const body = {
       ...(existing ? {} : { id: values.id }),
       name: values.name,
       driverType: values.driverType,
@@ -1327,11 +1358,12 @@ export function nodeModal(existing, modernPreset) {
         }
       },
       ikuai: {
-        mode: values.ikuaiMode,
         endpoint: values.ikuaiEndpoint,
-        wanInterface: values.ikuaiWanInterface,
+        // 选择「手动填写」时保存手填的接口名，否则保存所选的 WAN 口。
+        wanInterface: values.ikuaiWanInterface === '__manual__' ? (values.ikuaiWanInterfaceManual || '').trim() : values.ikuaiWanInterface,
         srcAddr: values.ikuaiSrcAddr,
         tlsInsecure: values.ikuaiTlsInsecure === 'on',
+        proxyViaSsh: values.ikuaiProxyViaSsh === 'on',
         publicHost: values.ikuaiPublicHost,
         portRanges: values.ikuaiPortRanges
       },
@@ -1342,6 +1374,8 @@ export function nodeModal(existing, modernPreset) {
         memOvercommit: Number(values.memOvercommit),
         diskGbBase: Number(values.diskGbBase)
       },
+      pveAuthMethod: values.pveAuthMethod === 'keep' ? undefined : values.pveAuthMethod,
+      ikuaiAuthMethod: values.ikuaiAuthMethod,
       pveToken: values.pveToken || undefined,
       pvePassword: values.pvePassword || undefined,
       sshPassword: values.sshPassword || undefined, sshPrivateKey: values.sshPrivateKey || undefined, sshPassphrase: values.sshPassphrase || undefined,
@@ -1390,7 +1424,7 @@ export function nodeModal(existing, modernPreset) {
   const hints = [
     '第 1 步：设置节点识别信息及这台 PVE 宿主机的 :8006 API 连接、存储与默认网桥。',
     '第 2 步：虚拟机偏好',
-    '第 3 步：配置该节点对应的爱快（iKuai）路由器地址、公网入口与 NAT 端口池（可先选模拟模式）。',
+    '第 3 步：填写爱快地址和登录信息后点击「自动获取 WAN 口」，多 WAN 环境可直接选择线路；端口范围等在「高级选项」里。',
     '第 4 步：按需开启节点 SSH，用于物理网卡实时采样、模板和救援镜像传输、在线升级与断点续传。',
     '第 5 步：选择备份位置和云端服务类型，只需填写与所选服务相关的参数；不常用的选项在「高级选项」里。',
     '第 6 步：设置物理机总容量基数与超开比；保存后可在列表点击「连通性测试」验证。',
@@ -1473,6 +1507,25 @@ export function nodeModal(existing, modernPreset) {
   const cloudProtocol = dialog.querySelector('[name="cloudProtocol"]');
   const sshEnabled = dialog.querySelector('[name="sshEnabled"]');
   const sshFields = dialog.querySelector('[data-ssh-fields]');
+  // 按所选的认证方式只显示对应的凭据输入框；隐藏的会被禁用，不会进入提交内容。
+  const syncAuthFields = () => {
+    const selected = { pve: form.elements.pveAuthMethod.value, ssh: form.elements.sshAuthType.value, ikuai: form.elements.ikuaiAuthMethod.value };
+    for (const label of form.querySelectorAll('[data-auth]')) {
+      const show = selected[label.dataset.auth] === label.dataset.authValue;
+      label.hidden = !show;
+      const control = label.querySelector('input, textarea');
+      control.disabled = !show;
+      if (label.dataset.auth === 'ssh') {
+        control.disabled ||= !sshEnabled.checked;
+        control.required = !control.disabled && existing?.hasSshAuth && !saved[control.name] && control.name !== 'sshPassphrase';
+      }
+    }
+    // 模拟模式不连接真实爱快，不需要任何凭据。
+    const ikuaiMock = form.elements.ikuaiAuthMethod.value === 'mock';
+    form.querySelector('[data-ikuai-wan]').disabled = ikuaiMock;
+  };
+  for (const name of ['pveAuthMethod', 'sshAuthType', 'ikuaiAuthMethod']) form.elements[name].addEventListener('change', syncAuthFields);
+
   const syncConditional = () => {
     syncNodeVmPreferenceFields(form);
     const managesDisks = form.elements.driverType.value === 'pve';
@@ -1485,6 +1538,7 @@ export function nodeModal(existing, modernPreset) {
     if (storageMode && cloudProtocol) {
       syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, onSwitches: value => Object.assign(backupSwitches, value), translate: t });
     }
+    syncAuthFields();
     if (sshEnabled && sshFields) {
       sshFields.hidden = !sshEnabled.checked;
       // 没有可信主机指纹时 SSH 连接会被直接拒绝，所以启用 SSH 后必须填写。
@@ -1492,11 +1546,25 @@ export function nodeModal(existing, modernPreset) {
     }
   };
 
+  const ikuaiWanSelect = form.elements.ikuaiWanInterface;
+  const ikuaiWanManual = form.querySelector('[data-ikuai-wan-manual]');
+  const ikuaiWanName = form.elements.ikuaiWanInterfaceManual;
+  const syncWanManual = () => {
+    const manual = ikuaiWanSelect.value === '__manual__';
+    ikuaiWanManual.hidden = !manual;
+    ikuaiWanName.disabled = !manual;
+    ikuaiWanName.required = manual;
+  };
   if (draft?.values) {
     for (const el of form.elements) {
       if (!el.name || NODE_SECRET_KEYS.has(el.name) || !Object.hasOwn(draft.values, el.name)) continue;
       if (el.type === 'checkbox') el.checked = Boolean(draft.values[el.name]);
-      else el.value = String(draft.values[el.name] ?? '');
+      // 草稿不保留凭据，旧版节点的认证方式也需要重新确认，避免恢复「Token」默认值时清掉旧密码。
+      else if (el.name !== 'pveAuthMethod' || !keepPveAuth) el.value = String(draft.values[el.name] ?? '');
+    }
+    if (!ikuaiWanSelect.value && draft.values.ikuaiWanInterface) {
+      ikuaiWanSelect.value = '__manual__';
+      ikuaiWanName.value = draft.values.ikuaiWanInterface;
     }
     const tip = document.createElement('span');
     tip.className = 'badge warning';
@@ -1524,8 +1592,60 @@ export function nodeModal(existing, modernPreset) {
     flash('已应用现代预设，安全启动默认关闭');
   });
   syncConditional();
+  syncWanManual();
   setStep(Number.isInteger(draft?.step) ? draft.step : 0, Boolean(draft));
-  // 读取宿主机公钥指纹并填入，免得管理员还要登录宿主机查询。连接只到握手为止，不使用任何凭据。
+
+  let ikuaiWanInterfaces = [];
+  let autoPublicHost = '';
+  const syncWanSelection = () => {
+    syncWanManual();
+    const picked = ikuaiWanInterfaces.find(item => item.name === ikuaiWanSelect.value);
+    const publicHost = form.elements.ikuaiPublicHost;
+    if (!publicHost.value || publicHost.value === autoPublicHost) {
+      autoPublicHost = picked?.address || '';
+      publicHost.value = autoPublicHost;
+    }
+    persistDraft();
+  };
+  ikuaiWanSelect.addEventListener('change', syncWanSelection);
+  form.querySelector('[data-ikuai-wan]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
+    const credential = name => {
+      const value = form.elements[name].value;
+      return value && value !== SAVED_SECRET_MASK ? value : undefined;
+    };
+    const authMethod = form.elements.ikuaiAuthMethod.value;
+    const proxyViaSsh = form.elements.ikuaiProxyViaSsh.checked;
+    const { interfaces } = await api('/admin/compute-nodes/ikuai/wan-interfaces', 'POST', {
+      endpoint: form.elements.ikuaiEndpoint.value.trim(),
+      authMethod,
+      ...(authMethod === 'token' ? { apiToken: credential('ikuaiToken') }
+        : { username: credential('ikuaiUsername'), password: credential('ikuaiPassword') }),
+      tlsInsecure: form.elements.ikuaiTlsInsecure.checked,
+      proxyViaSsh,
+      ...(existing ? { nodeId: existing.id } : {}),
+      ...(proxyViaSsh ? {
+        ssh: {
+          enabled: form.elements.sshEnabled.checked,
+          host: form.elements.sshHost.value.trim(), port: Number(form.elements.sshPort.value || 22),
+          username: form.elements.sshUsername.value.trim(), authType: form.elements.sshAuthType.value,
+          hostKeyFingerprint: form.elements.sshHostKeyFingerprint.value.trim(),
+        },
+        sshAuth: form.elements.sshAuthType.value === 'key'
+          ? { privateKey: credential('sshPrivateKey'), passphrase: credential('sshPassphrase') }
+          : { password: credential('sshPassword') },
+      } : {}),
+    });
+    const current = ikuaiWanSelect.value === '__manual__' ? ikuaiWanName.value : ikuaiWanSelect.value;
+    const picked = interfaces.find(item => item.name === current && item.enabled)
+      || interfaces.find(item => item.enabled) || interfaces.find(item => item.name === current) || interfaces[0];
+    ikuaiWanInterfaces = interfaces;
+    const options = interfaces.map(item => [item.name, `${item.name}${item.address ? ' · ' + item.address : ''}${item.enabled ? '' : '（未启用）'}`]);
+    options.push(['__manual__', '手动填写接口名…']);
+    ikuaiWanSelect.replaceChildren(...options.map(([value, label]) => new Option(t(label), value)));
+    ikuaiWanSelect.value = picked.name;
+    syncWanSelection();
+    flash(`已读取 ${interfaces.length} 个 WAN 口，已选择 ${ikuaiWanSelect.value}`);
+  }, '正在读取…'));
   form.querySelector('[data-ssh-host-key]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
     const { fingerprint } = await api('/admin/compute-nodes/ssh/host-key', 'POST', {
       host: form.elements.sshHost.value.trim(), port: Number(form.elements.sshPort.value || 22),
@@ -1540,8 +1660,12 @@ export function nodeModal(existing, modernPreset) {
     const pveEndpoint = String(fd.get('pveEndpoint') || '').trim();
     const pveNodeName = String(fd.get('pveNodeName') || '').trim() || 'pve';
     const pveUsername = String(fd.get('pveUsername') || '').trim() || 'root@pam';
-    const pveToken = String(fd.get('pveToken') || '').trim();
-    const pvePassword = String(fd.get('pvePassword') || '').trim();
+    const credential = name => {
+      const value = String(fd.get(name) || '').trim();
+      return value === SAVED_SECRET_MASK ? '' : value;
+    };
+    const pveToken = credential('pveToken');
+    const pvePassword = credential('pvePassword');
     const driverType = String(fd.get('driverType') || existing?.driverType || 'pve');
     const useFormCreds = !existing || Boolean(pveToken || pvePassword || (pveEndpoint && pveEndpoint !== (p.endpoint || '')));
     const d = useFormCreds
@@ -1765,6 +1889,40 @@ export async function userDetailModal(userId) {
   });
   dialog.querySelector('[data-ud-adjust]')?.addEventListener('click', () => adjustBalanceModal(u));
   dialog.querySelector('[data-ud-edit]')?.addEventListener('click', () => userAdminModal(u));
+}
+
+// 设置单台虚拟机的带宽上限和 CPU 权重。只修改节点上的技术限制，不涉及订单和账务。
+export async function adminResourceLimitsModal(nodeId, vmid, name, trigger) {
+  const path = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}/resource-limits`;
+  const state = await api(path);
+  if (!trigger?.isConnected && trigger !== undefined) return;
+  // 每块网卡一个限速输入框，未设限速的显示 0。
+  const bandwidthFields = state.nics.length
+    ? fieldGroup('带宽上限（Mbps，0 表示不限）', `<div class="modal-grid">${state.nics.map(nic =>
+      field(nic.slot, input(`bandwidth_${nic.slot}`, { type: 'number', min: 0, max: 1000000, step: 0.001, value: nic.bandwidthMbps, required: true }))).join('')}</div>`)
+    : alertBox('这台虚拟机没有网卡，无法设置带宽上限。');
+  modal(`资源限制 · ${name}`, info([['节点 / 虚拟机', `${e(nodeId)} · #${e(vmid)}`]])
+  + bandwidthFields
+  + field('CPU 权重（1–10000，数值越大优先级越高）', input('cpuUnits', { type: 'number', min: 1, max: 10000, value: state.cpuUnits, required: true }))
+  + field('CPU 性能上限（核心，0 表示不限）', input('cpuLimit', { type: 'number', min: 0, max: 128, step: 0.01, value: state.cpuLimit, required: true }))
+  + alertBox('这里只修改节点上的技术限制，不改变客户购买的带宽规格，也不产生费用。修改不需要重启虚拟机。', 'warning'),
+  '保存', async values => {
+    const nics = state.nics.map(nic => ({ slot: nic.slot, bandwidthMbps: Number(values[`bandwidth_${nic.slot}`]) }));
+    const result = await api(path, 'PATCH', {
+      ...(nics.length ? { nics } : {}),
+      cpuUnits: Number(values.cpuUnits), cpuLimit: Number(values.cpuLimit),
+    });
+    dialog.close();
+    // 每段先翻译再拼接：网卡限速、CPU 权重和性能上限各自有译文，整句用带占位符的词条。
+    // 这里不用通用的「不限」词条：它的译文是 Any，在带宽的语境里含义不对。
+    const nicLimit = nic => `${nic.slot} ${nic.bandwidthMbps ? nic.bandwidthMbps + ' Mbps' : t('不限速')}`;
+    flash(t('带宽上限 {nics}，CPU 权重 {units}，CPU 性能上限 {limit}，已应用', {
+      nics: result.nics.map(nicLimit).join('; '),
+      units: result.cpuUnits,
+      limit: result.cpuLimit ? t('{count} 核', { count: result.cpuLimit }) : t('不限制'),
+    }));
+    await rerender();
+  }, { draft: false });
 }
 
 export async function adminDiskIoModal(id, trigger) {

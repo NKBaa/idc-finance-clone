@@ -108,7 +108,7 @@ export const en = {
   '小时': 'hours', '天': 'days', '个月': 'months', '年': 'years', '实时监控数据': 'Live monitoring data', '上游仅提供实例状态': 'Only the server status is available', '暂无采样数据': 'No samples yet',
   '暂未分配 IPv4 地址': 'No IPv4 address assigned', '自动': 'Automatic', '暂未配置 IPv6 地址': 'No IPv6 address configured', '占用率（%）': 'Usage (%)', '内存使用量（GB）': 'Memory usage (GB)',
   '已用内存': 'Memory used', '总内存': 'Total memory', '网络上下行速率（Mbps）': 'Network throughput (Mbps)', '下行': 'Download', '上行': 'Upload', '磁盘 I/O 速率（MB/s）': 'Disk I/O (MB/s)',
-  '读取': 'Read', '写入': 'Write', '打开 VNC 控制台': 'Open VNC console', '串口终端': 'Serial terminal', '打开串口终端': 'Open serial terminal',
+  '读取': 'Read', '写入': 'Write', '打开 VNC 控制台': 'Open VNC console', '串口终端': 'Serial terminal', '打开串口终端': 'Open serial terminal', '远程控制': 'Remote control', 'VNC 控制台': 'VNC console',
   '命令行连接，需要系统已在串口上启用登录': 'Command line over the serial port. Requires a login prompt on the serial console.', '系统登录用户': 'System username',
   '查看初始密码': 'View initial password', '当前实例不支持重置密码': 'This server does not support password reset', '连接入口': 'Connection address', '复制 SSH 入口': 'Copy SSH address',
   '公钥': 'Public key', '管理 SSH 密钥': 'Manage SSH keys', '救援与重装': 'Rescue and reinstall', '进入救援模式': 'Enter rescue mode', '系统盘': 'System disk', '创建时间': 'Created',
@@ -488,7 +488,91 @@ export const en = {
   // 资金对账：停机后补跑
   "停机补跑": "Backfilled after downtime",
   "一并补跑 {count} 天：{from} 至 {to}": "Backfilled {count} days in the same run: {from} to {to}",
-  // 计算节点向导：SSH 主机指纹
+  // IP 地址池：地址统计
+// 基础设施：管理地址
+  "管理内网 / 入口 IP（选填，可填多个）": "Management / entry IP addresses (optional, several allowed)",
+  "支持 IPv4 和 IPv6，用空格、逗号或换行分隔，最多 20 个。同步到爱快时使用第一个地址。": "IPv4 and IPv6 are supported. Separate addresses with spaces, commas or line breaks, up to 20. The first address is used when syncing to iKuai.",
+  "管理地址最多填写 20 个": "Enter at most 20 management addresses",
+  "管理地址须为有效的 IPv4 或 IPv6 地址，多个地址用空格、逗号或换行分隔": "Management addresses must be valid IPv4 or IPv6 addresses. Separate several addresses with spaces, commas or line breaks",
+
+// 虚拟机列表：资源限制
+  "资源限制": "Resource limits",
+  "带宽上限（Mbps，0 表示不限）": "Bandwidth limit (Mbps, 0 for unlimited)",
+  "CPU 权重（1–10000，数值越大优先级越高）": "CPU weight (1–10000, higher means more CPU time)",
+  "这里只修改节点上的技术限制，不改变客户购买的带宽规格，也不产生费用。修改不需要重启虚拟机。": "This only changes the technical limit on the node. It does not change the bandwidth the customer bought and no fee is charged. The virtual machine does not need to restart.",
+  "读取配置…": "Reading settings…",
+  "该节点不支持设置资源限制": "This node does not support resource limits",
+  "模板不能设置资源限制": "Resource limits cannot be set on a template",
+  "虚拟机没有可设置带宽的网卡": "The virtual machine has no network interface to limit",
+  "带宽上限须为 0–1000000 Mbps，最多三位小数": "The bandwidth limit must be between 0 and 1000000 Mbps, with up to three decimal places",
+  "带宽上限太小，无法在节点上表示": "The bandwidth limit is too small to be represented on the node",
+  "CPU 权重须为 1–10000 的整数": "The CPU weight must be an integer from 1 to 10000",
+  "CPU 性能上限（核心，0 表示不限）": "CPU limit (cores, 0 for unlimited)",
+  "CPU 性能上限须为 0–128 的数值（单位为核心）": "The CPU limit must be a number from 0 to 128 (in cores)",
+  "这台虚拟机没有网卡，无法设置带宽上限。": "This virtual machine has no network interface, so a bandwidth limit cannot be set.",
+  "带宽上限 {nics}，CPU 权重 {units}，CPU 性能上限 {limit}，已应用": "Bandwidth limit {nics}, CPU weight {units}, CPU limit {limit}, applied",
+  "{count} 核": "{count} core(s)",
+  "不限速": "unlimited",
+
+  "不限制": "unlimited",
+
+
+
+// IP 地址池：批量删除
+  "批量删除 IP 地址": "Delete IP addresses in bulk",
+  "请先勾选要删除的 IP 地址": "Select the IP addresses to delete first",
+  "所选地址都不是「可用」状态，不能删除": "None of the selected addresses are available, so they cannot be deleted",
+  "请先选择要删除的 IP 地址": "Select the IP addresses to delete first",
+  "一次最多删除 1000 个 IP 地址": "At most 1000 IP addresses can be deleted at once",
+
+// 计算节点向导：认证方式
+  "认证方式": "Authentication method",
+  "保留现有认证方式": "Keep existing authentication method",
+  "PVE 密码": "PVE password",
+  "用户名和密码": "Username and password",
+  "API Token（爱快 4.0）": "API token (iKuai 4.0)",
+
+// NAT 多网卡带宽分配
+  "多网卡带宽分配": "Multi-NIC bandwidth allocation",
+  "分配各网卡限速": "Allocate bandwidth per NIC",
+  "各网卡限额合计不超过套餐 {bandwidth} Mbps": "Combined NIC limits cannot exceed the plan's {bandwidth} Mbps",
+  "套餐总带宽 {bandwidth} Mbps。每张网卡分别限速，填入值的合计不能超过套餐带宽。": "Plan bandwidth: {bandwidth} Mbps. Each NIC has its own limit; the combined values cannot exceed the plan bandwidth.",
+  "限速（Mbps）": "Limit (Mbps)",
+  "保存分配": "Save allocation",
+  "网卡带宽分配已更新": "NIC bandwidth allocation updated",
+  "正在读取网卡…": "Loading network interfaces…",
+  "各网卡带宽之和不能超过套餐上限": "The combined NIC bandwidth cannot exceed the plan limit",
+  "当前实例不支持分配网卡带宽": "NIC bandwidth allocation is unavailable for this server",
+  "实例有配置操作待核对": "A configuration change for this server is pending verification",
+  "通过 PVE 主机 SSH 访问爱快内网地址": "Access the iKuai private address through the PVE host over SSH",
+  "适用于爱快管理网段仅能由 PVE 主机访问的情况。需要在「节点 SSH」中启用连接并设置可信指纹。": "For iKuai management networks reachable only from the PVE host. Enable node SSH and configure a trusted host fingerprint.",
+  "通过 PVE 主机访问爱快需要填写爱快地址，并启用节点 SSH、配置主机指纹和登录凭据": "To reach iKuai through the PVE host, enter the iKuai address and configure node SSH with a trusted host fingerprint and login credentials",
+  "PVE 无法转发到爱快，请检查管理地址和 SSH 转发权限": "PVE could not reach iKuai. Check the management address and SSH forwarding permissions",
+
+// 计算节点向导：爱快联动
+  "接口版本": "Interface version",
+  "登录用户名": "Login username",
+  "自动获取 WAN 口": "Fetch WAN interfaces",
+  "WAN 接口名称": "WAN interface name",
+  "手动填写接口名…": "Enter an interface name manually…",
+  "自动填入所选 WAN 的地址": "Filled in from the selected WAN interface",
+  "旧版（用户名密码登录）": "Legacy (username and password)",
+  "填写地址和登录信息后，可从爱快读取 WAN 口，多 WAN 环境可直接选择线路：": "After entering the address and login details, the WAN interfaces can be read from iKuai. With several WAN links, pick one directly:",
+  "第 3 步：填写爱快地址和登录信息后点击「自动获取 WAN 口」，多 WAN 环境可直接选择线路；端口范围等在「高级选项」里。": "Step 3: Enter the iKuai address and login details, then click \"Fetch WAN interfaces\". With several WAN links, pick one directly. Port ranges and other options are under \"Advanced options\".",
+  "请先填写爱快地址": "Enter the iKuai address first",
+  "爱快地址格式不正确": "The iKuai address is not valid",
+  "请先填写爱快 API Token": "Enter the iKuai API token first",
+  "请先填写爱快登录密码": "Enter the iKuai login password first",
+  "请选择爱快的认证方式": "Choose the iKuai authentication method",
+  "模拟模式不连接真实爱快，无需获取 WAN 口": "Simulated mode does not contact a real iKuai, so there are no WAN interfaces to fetch",
+  "请选择爱快的接口版本": "Choose the iKuai interface version",
+  "未从爱快读取到 WAN 口，请确认登录账号有读取权限，或手动填写 WAN 接口": "No WAN interfaces were read from iKuai. Check that the login account can read them, or enter the WAN interface manually",
+
+// 计算节点向导：默认 DNS
+"多个地址用空格或逗号分隔，最多 3 个，会写入虚拟机的 cloud-init。": "Separate multiple addresses with spaces or commas, up to 3. They are written to the virtual machine's cloud-init.",
+"默认 DNS 最多填写 3 个地址": "Enter at most 3 default DNS addresses",
+"默认 DNS 须为有效的 IPv4 或 IPv6 地址，多个地址用空格或逗号分隔": "Default DNS must be valid IPv4 or IPv6 addresses. Separate multiple addresses with spaces or commas.",
+// 计算节点向导：SSH 主机指纹
   "自动获取": "Fetch automatically", "已读取宿主机 SSH 主机指纹": "The host SSH key has been read", "正在读取…": "Reading…",
   "填写 SSH 地址和端口后点击「自动获取」，程序会连接宿主机读取它的公钥指纹。": "Enter the SSH address and port, then click \"Fetch automatically\". The host is contacted to read its public key fingerprint.",
   "请先填写 SSH 地址": "Enter the SSH address first", "SSH 端口须为 1–65535": "The SSH port must be between 1 and 65535",
@@ -524,6 +608,13 @@ export const en = {
 };
 // 带变量的文案：按正则匹配中文原文，替换成带同样变量的英文。
 export const patterns = [
+  // IP 地址库的统计：数字会变，库名是 IPv6 或 IPv4 / NAT 之一。
+  [/^全库 (IPv6|IPv4 \/ NAT) · 可用 (\d+) 个 · 已分配或预留 (\d+) 个$/, '$1 pool · $2 available · $3 assigned or reserved'],
+  // IP 地址池：批量删除时拼接的句子。
+  [/^已删除 (\d+) 个 IP 地址，(\d+) 个因状态已变化未删除$/, 'Deleted $1 IP address(es); $2 were not deleted because their status had changed'],
+  [/^已删除 (\d+) 个 IP 地址$/, 'Deleted $1 IP address(es)'],
+  [/^即将删除 (\d+) 个 IP 地址，另有 (\d+) 个不是「可用」状态，将被跳过。删除后无法恢复。$/, 'About to delete $1 IP address(es). Another $2 are not available and will be skipped. This cannot be undone.'],
+  [/^即将删除 (\d+) 个 IP 地址。删除后无法恢复。$/, 'About to delete $1 IP address(es). This cannot be undone.'],
   [/^订单 #(.+)$/, 'Order #$1'],
   [/^实例 #(.+)$/, 'Server #$1'],
   [/^用户 #(.+)$/, 'User #$1'],
@@ -553,7 +644,7 @@ export const patterns = [
   [/^(\d+) 条可清理$/, '$1 records to clean'],
   [/^全部节点（(\d+)）$/, 'All nodes ($1)'],
   [/^模板虚拟机（(\d+)）$/, 'Template servers ($1)'],
-  [/^全库 IPv6 · 可用 (\d+) 个 · 已分配或预留 (\d+) 个$/, 'IPv6 pool · $1 available · $2 assigned or reserved'],
+
   [/^选择第 (\d+) 项$/, 'Select item $1'],
   [/^(.+) 首页$/, '$1 home'],
   [/^发布公告 #(\d+)$/, 'Notice published #$1'],
@@ -609,6 +700,8 @@ export const patterns = [
   [/^(.+)格式不正确$/, (match, translate, label) => translate(label) !== label ? translate(label) + ' is not in a valid format' : match],
   [/^(.+)必须是完整 HTTP\(S\) 地址$/, (match, translate, label) => translate(label) !== label ? translate(label) + ' must be a full HTTP(S) URL' : match],
   [/^所选带宽超过节点上限 (\d+) Mbps$/, "The selected bandwidth exceeds the node limit of $1 Mbps"],
+  [/^(net\d+) 限速（Mbps）$/, "$1 limit (Mbps)"],
+  [/^连接爱快失败：(.+)$/, "Could not connect to iKuai: $1"],
   [/^节点 (.+) 没有可用的(.+)地址$/, (match, translate, node, network) => translate(network) !== network ? translate(node) + ' has no available ' + translate(network) + ' address' : match],
   [/^每个实例最多保留 (\d+) 个快照$/, "Each instance keeps at most $1 snapshots"],
   [/^每个实例最多保留 (\d+) 个备份$/, "Each instance keeps at most $1 backups"],

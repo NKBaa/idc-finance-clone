@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
 import { PveDriver } from '../src/compute/pve-driver.mjs';
-import { DEFAULT_DEDICATED_DISK_IO, DEFAULT_NAT_DISK_IO, UNLIMITED_DISK_IO, deliveryDiskIoLimits, diskIoConfigMatches, instanceDiskIoDefault, instanceDiskIoLimits, normalizeDiskIoLimits } from '../src/disk-io.mjs';
+import { DEFAULT_DEDICATED_DISK_IO, DEFAULT_NAT_DISK_IO, UNLIMITED_DISK_IO, deliveryDiskIoLimits, diskIoConfigMatches, instanceDiskIoDefault, instanceDiskIoLimits, nicBandwidthLimits, normalizeDiskIoLimits } from '../src/disk-io.mjs';
 import { normalizeComputeNode, publicComputeNode } from '../src/node-management.mjs';
 import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
@@ -208,4 +208,35 @@ test('only an authorized administrator can apply I/O limits to an existing unman
     await new Promise(resolve => server.close(resolve));
     await rm(root, { recursive: true, force: true });
   }
+});
+
+
+// A plan's bandwidth is a total for the whole VM. PVE limits each interface on its own and has no shared limit,
+// so the total is split across the interfaces; by default evenly, rounded down so the sum never exceeds the plan.
+test('a plan bandwidth is split evenly across network interfaces and never exceeds the plan', () => {
+  // One interface keeps the whole plan.
+  assert.deepEqual(nicBandwidthLimits(100, ['net0']), { net0: 100 });
+  // Two interfaces split it evenly.
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1']), { net0: 50, net1: 50 });
+  // Fractional shares preserve an even split while staying within an odd plan total.
+  assert.deepEqual(nicBandwidthLimits(101, ['net0', 'net1']), { net0: 50.5, net1: 50.5 });
+  // The same for any number of interfaces.
+  assert.deepEqual(nicBandwidthLimits(90, ['net0', 'net1', 'net2']), { net0: 30, net1: 30, net2: 30 });
+  // A plan of 0 (unlimited) stays unlimited on every interface rather than becoming a 0 Mbps limit.
+  assert.deepEqual(nicBandwidthLimits(0, ['net0', 'net1']), { net0: 0, net1: 0 });
+  assert.deepEqual(nicBandwidthLimits(undefined, ['net0', 'net1']), { net0: 0, net1: 0 });
+  // No interface, nothing to set.
+  assert.deepEqual(nicBandwidthLimits(100, []), {});
+  assert.deepEqual(nicBandwidthLimits(100, null, { net0: 100 }), {});
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1'], null), { net0: 50, net1: 50 });
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1'], ['bad']), { net0: 50, net1: 50 });
+  // A saved allocation is used when it fits the plan and every interface has a share.
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1'], { net0: 60, net1: 40 }), { net0: 60, net1: 40 });
+  // A saved allocation that would exceed the plan, or that leaves an interface without a share, falls back to the even split.
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1'], { net0: 80, net1: 40 }), { net0: 50, net1: 50 });
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1'], { net0: 100, net1: 0 }), { net0: 50, net1: 50 });
+  // A saved allocation for another set of interfaces no longer applies.
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1'], { net0: 60, net1: 40, net2: 0 }), { net0: 50, net1: 50 });
+  assert.deepEqual(nicBandwidthLimits(100, ['net0', 'net1', 'net2'], { net0: 60, net1: 40 }), { net0: 33.333, net1: 33.333, net2: 33.333 });
+  assert.deepEqual(nicBandwidthLimits(1, ['net0', 'net1']), { net0: 0.5, net1: 0.5 });
 });

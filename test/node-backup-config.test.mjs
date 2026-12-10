@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeComputeNode, publicComputeNode, nodeBackupCredentials, nodeSshCredentials } from '../src/node-management.mjs';
+import { normalizeComputeNode, normalizeNameservers, publicComputeNode, nodeBackupCredentials, nodeSshCredentials } from '../src/node-management.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { buildNodeTransferScript } from '../src/node-transfer-script.mjs';
 
@@ -17,9 +17,12 @@ test('node backup configuration validates modes, encrypts credentials and masks 
     },
     backupAccessKey: 'access-key', backupSecretKey: 'secret-key',
   }, null, { vault });
-  const publicNode = publicComputeNode(node);
+  const publicNode = publicComputeNode(node, vault);
   assert.equal(publicNode.hasSshAuth, true);
   assert.equal(publicNode.hasBackupAuth, true);
+  assert.deepEqual(publicNode.savedCredentials, {
+    sshPassword: true, backupAccessKey: true, backupSecretKey: true,
+  });
   assert.equal(publicNode.sshAuthEnc, undefined);
   assert.equal(publicNode.backupAuthEnc, undefined);
   assert.equal(publicNode.ssh.password, undefined);
@@ -144,4 +147,67 @@ test('a rejected node configuration reports its reason instead of a generic serv
     () => normalizeComputeNode({ ...base, backup: { storageMode: 'local', cloudProtocol: 'none' }, pvePassword: 'secret' }, null, { vault: null }),
     error => error.status === 503 && error.code === 'VAULT_NOT_CONFIGURED'
   );
+});
+
+
+test('the default DNS accepts several addresses and normalises them for PVE', () => {
+  const vault = new SecretVault('node-backup-test-vault-key-32-bytes');
+  // PVE's nameserver parameter takes space-separated addresses; the form also accepts commas.
+  assert.equal(normalizeNameservers(''), '');
+  assert.equal(normalizeNameservers('223.5.5.5'), '223.5.5.5');
+  assert.equal(normalizeNameservers('223.5.5.5, 8.8.8.8'), '223.5.5.5 8.8.8.8');
+  assert.equal(normalizeNameservers(' 223.5.5.5  8.8.8.8,240e::1 '), '223.5.5.5 8.8.8.8 240e::1');
+  assert.throws(() => normalizeNameservers('1.1.1.1 2.2.2.2 3.3.3.3 4.4.4.4'), error => error.status === 400 && /最多填写 3 个/.test(error.message));
+  assert.throws(() => normalizeNameservers('223.5.5.5,not-an-address'), error => error.status === 400 && /有效的 IPv4 或 IPv6/.test(error.message));
+
+  const node = normalizeComputeNode({ id: 'dns-node', name: 'DNS', driverType: 'mock', pve: { nameserver: '223.5.5.5,8.8.8.8' } }, null, { vault });
+  assert.equal(node.pve.nameserver, '223.5.5.5 8.8.8.8');
+  // Editing a node that never set a DNS leaves it empty.
+  assert.equal(normalizeComputeNode({ id: 'dns-node', name: 'DNS', driverType: 'mock' }, node, { vault }).pve.nameserver, '223.5.5.5 8.8.8.8');
+});
+
+test('switching the authentication method keeps only the credentials of that method', () => {
+  const vault = new SecretVault('node-backup-test-vault-key-32-bytes');
+  const read = node => node.pveAuthEnc ? JSON.parse(vault.decrypt(node.pveAuthEnc)) : {};
+  const base = { id: 'auth-method', name: 'Auth method', driverType: 'mock', pve: { endpoint: 'https://pve.example.test:8006' } };
+  // A token is saved and the password that may have been typed alongside it is dropped.
+  const withToken = normalizeComputeNode({ ...base, pveAuthMethod: 'token', pveToken: 'root@pam!idc=secret', pvePassword: 'typed-but-unused' }, null, { vault });
+  assert.deepEqual(read(withToken), { token: 'root@pam!idc=secret', password: '' });
+  assert.equal(withToken.pve.authMethod, 'token');
+  // Switching to a password clears the saved token, so it can no longer be used to connect.
+  const withPassword = normalizeComputeNode({ pveAuthMethod: 'password', pvePassword: 'new-password' }, withToken, { vault });
+  assert.deepEqual(read(withPassword), { token: '', password: 'new-password' });
+  assert.equal(withPassword.pve.authMethod, 'password');
+  // Keeping the method and leaving the field blank keeps the saved password.
+  const unchanged = normalizeComputeNode({ pveAuthMethod: 'password' }, withPassword, { vault });
+  assert.deepEqual(read(unchanged), { token: '', password: 'new-password' });
+  // Older records may have credentials but no recorded auth method. Editing unrelated settings must preserve them.
+  const legacyPassword = { ...withPassword, pve: { ...withPassword.pve } };
+  delete legacyPassword.pve.authMethod;
+  const legacyUnchanged = normalizeComputeNode({ name: 'Edited without changing authentication' }, legacyPassword, { vault });
+  assert.deepEqual(read(legacyUnchanged), { token: '', password: 'new-password' });
+  assert.equal(legacyUnchanged.pve.authMethod, undefined);
+  // Requests that do not name a method behave as before.
+  const legacy = normalizeComputeNode({ ...base, pveToken: 'token-only' }, null, { vault });
+  assert.deepEqual(read(legacy), { token: 'token-only', password: '' });
+  assert.equal(legacy.pve.authMethod, undefined);
+});
+
+test('the iKuai authentication method selects the interface version and its credentials', () => {
+  const vault = new SecretVault('node-backup-test-vault-key-32-bytes');
+  const read = node => node.ikuaiAuthEnc ? JSON.parse(vault.decrypt(node.ikuaiAuthEnc)) : {};
+  const base = { id: 'ikuai-method', name: 'iKuai method', driverType: 'mock' };
+  const byToken = normalizeComputeNode({ ...base, ikuai: { endpoint: 'https://ikuai.example.test' }, ikuaiAuthMethod: 'token', ikuaiToken: 'token-value', ikuaiPassword: 'unused' }, null, { vault });
+  assert.equal(byToken.ikuai.mode, 'v4');
+  assert.deepEqual(read(byToken), { token: 'token-value', username: '', password: '' });
+  const byPassword = normalizeComputeNode({ ikuai: { endpoint: 'https://ikuai.example.test' }, ikuaiAuthMethod: 'password', ikuaiUsername: 'admin', ikuaiPassword: 'router-password' }, byToken, { vault });
+  assert.equal(byPassword.ikuai.mode, 'legacy');
+  assert.deepEqual(read(byPassword), { token: '', username: 'admin', password: 'router-password' });
+  // API callers that store the method beside the iKuai settings get the same normalization as the wizard.
+  const nestedMethod = normalizeComputeNode({ ikuai: { endpoint: 'https://ikuai.example.test', authMethod: 'token' }, ikuaiToken: 'nested-token' }, byPassword, { vault });
+  assert.equal(nestedMethod.ikuai.mode, 'v4');
+  assert.deepEqual(read(nestedMethod), { token: 'nested-token', username: '', password: '' });
+  // The simulated router needs no credentials and keeps the saved ones out of the way.
+  const simulated = normalizeComputeNode({ ikuai: { endpoint: '' }, ikuaiAuthMethod: 'mock' }, byPassword, { vault });
+  assert.equal(simulated.ikuai.mode, 'mock');
 });

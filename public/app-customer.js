@@ -212,7 +212,7 @@ export async function loadTurnstileScript() {
 export async function oauthCallbackPage(provider, params) {
   const errDesc = params.get('error_description') || params.get('error');
   if (errDesc) {
-    return view('登录失败', `<div class="auth-card"><h1>第三方登录取消或失败</h1><p class="muted" style="margin:12px 0">${e(errDesc)}</p>${link('/login', '返回登录', 'primary')}</div>`, null, 'auth');
+    return view('登录失败', `<div class="auth-card"><h1>第三方登录取消或失败</h1><p class="muted" style="margin:12px 0">${e(errDesc)}</p>${link('/login', '返回登录', 'primary', 'back')}</div>`, null, 'auth');
   }
   const payload = Object.fromEntries(params.entries());
   try {
@@ -230,7 +230,7 @@ export async function oauthCallbackPage(provider, params) {
     setTimeout(() => rerender(), 0);
     return view('登录成功', '<div class="auth-card"><p class="muted">正在跳转控制台…</p></div>', null, 'auth');
   } catch (err) {
-    return view('登录失败', `<div class="auth-card"><h1>OAuth 登录失败</h1><p class="form-error" style="margin:12px 0">${e(err.message)}</p>${link('/login', '返回登录', 'primary')}</div>`, null, 'auth');
+    return view('登录失败', `<div class="auth-card"><h1>OAuth 登录失败</h1><p class="form-error" style="margin:12px 0">${e(err.message)}</p>${link('/login', '返回登录', 'primary', 'back')}</div>`, null, 'auth');
   }
 }
 
@@ -546,8 +546,7 @@ export async function productsIndexPage() {
   const cardsHtml = [
     '<div class="products-hero tile">',
       '<div class="products-hero-copy">',
-        `<span class="badge">${e(brandName())}</span>`,
-        '<h1>产品与服务</h1>',
+              '<h1>产品与服务</h1>',
         '<p class="muted">按区域与线路灵活选购高性能云服务器与独享物理服务器，支持即时交付与全栈自助运维。</p>',
       '</div>',
       '<div class="products-hero-stats">',
@@ -1092,7 +1091,7 @@ export async function orderDetail(id) {
     const options = await api('/wallet/recharge-options');
     const pending = row.status === 'awaiting_payment';
     const actions = pending ? `<div class="action-row" style="margin-top:0">${btn('刷新状态','secondary','data-recharge-refresh')}${options.channels.some(channel => channel.id === row.channel) ? rechargeCheckoutButton(row) : ''}</div>` : '';
-    return view('充值订单', pageHead(`充值订单 #${row.id}`, link('/orders','返回订单','secondary')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>订单详情</h2></div>${zPanel([
+    return view('充值订单', pageHead(`充值订单 #${row.id}`, link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>订单详情</h2></div>${zPanel([
       ['状态', statusBadge(row.status)], ['充值金额', `<strong>${formatMoney(row.amount)}</strong>`], ['币种', e(row.currency)], ['支付渠道', e(rechargeChannel(row.channel))],
       ['商户订单号', `<code>${e(row.outTradeNo)}</code>`], ['网关流水号', `<code>${e(row.tradeNo ?? '—')}</code>`], ['创建时间', date(row.createdAt)], ['到账时间', date(row.paidAt)],
       ['钱包流水', row.transactionId ? link('/wallet', `#${row.transactionId}`) : '—'],
@@ -1117,7 +1116,7 @@ export async function orderDetail(id) {
     return credited;
   };
   const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn('立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
-  return view('订单详情', pageHead(`订单 #${order.id}`, link('/orders','返回订单','secondary')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
+  return view('订单详情', pageHead(`订单 #${order.id}`, link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
     ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
     ['订单类型', e(order.type)], ['订单状态', `<div data-delivery-status>${deliveryStatus(order)}</div><div data-template-progress>${deliveryProgressHtml(order)}</div>`], ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
     ...resourceFields.map(([key,label,unit]) => [label, e(`${order.product[key]} ${unit}`)]),
@@ -1264,7 +1263,7 @@ export async function serviceDetail(id) {
   const loginUser = item.initialUser || (item.provisionMode === 'upstream' ? '' : 'root');
   const specText = `${item.product.cpu}vCPU | ${item.product.memory}GB`;
   const relatedOrder = item.orderId && item.orderAccessible !== false ? aId(`/orders/order?id=${item.orderId}`, item.orderId) : '—';
-  const heroHeader = `<div class="z-detail-topbar">${ownerId ? link(userVmsPath(ownerId), '返回用户虚拟机', 'secondary') : fromVms ? link('/admin/vms', '返回虚拟机列表', 'secondary') : link(back, '返回服务器列表', 'secondary')}</div>
+  const heroHeader = `<div class="z-detail-topbar">${ownerId ? link(userVmsPath(ownerId), '返回用户虚拟机', 'secondary', 'back') : fromVms ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link(back, '返回服务器列表', 'secondary', 'back')}</div>
   <header class="z-detail-hero">
     <div class="z-hero-left">
       <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}" title="${isRunning ? '运行中' : '已停止'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
@@ -1279,7 +1278,7 @@ export async function serviceDetail(id) {
         </div>
       </div>
     </div>
-    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${cap.console ? btn('VNC', 'secondary', 'data-vnc', 'desktop') : ''}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${btn('编辑实例设置', 'text-btn', 'data-instance-edit')}</div></details></div>` : ''}
+    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${cap.console ? `<details class="z-more-menu"><summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary><div class="z-more-dropdown">${btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop')}${cap.serial && !/^windows/i.test(item.image || '') ? btn('串口终端', 'text-btn', 'data-serial', 'desktop') : ''}</div></details>` : ''}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${btn('编辑实例设置', 'text-btn', 'data-instance-edit')}</div></details></div>` : ''}
   </header>`;
   const navTabs = `<div class="z-server-tabs">${tabs(sections.map(([value, label]) => [value, label, instancesLink(item) + (value === 'overview' ? '' : `&tab=${value}`) + detailContext]), active)}</div>`;
   const rescueBanner = item.rescueMode
@@ -1328,7 +1327,7 @@ export async function serviceDetail(id) {
         </div>
         <div class="z-setting-panel">
           ${cap.console ? zSettingRow('VNC 控制台', btn('打开 VNC 控制台', 'primary', 'data-vnc', 'desktop')) : ''}
-          ${cap.serial && !/^windows/i.test(item.image || '') ? zSettingRow('串口终端', btn('打开串口终端', 'secondary', 'data-serial', 'monitor'), '命令行连接，需要系统已在串口上启用登录') : ''}
+          ${cap.serial && !/^windows/i.test(item.image || '') ? zSettingRow('串口终端', btn('打开串口终端', 'secondary', 'data-serial', 'desktop'), '命令行连接，需要系统已在串口上启用登录') : ''}
           ${zSettingRow('系统登录用户', `<code>${e(loginUser || '未同步')}</code>`)}
           ${zSettingRow('登录密码', `<div class="action-row" style="margin-top:0">${item.hasInitialPassword ? btn('查看初始密码', 'secondary', 'data-show-credentials') : ''}${cap.password ? btn('重置登录密码', 'primary', 'data-password', 'key') : '<span class="muted">当前实例不支持重置密码</span>'}</div>`)}
           ${zSettingRow('SSH 连接入口', `<div class="z-kv-inline"><span class="z-ip-pill">${e(item.sshEndpoint || item.ip || '待分配')}</span>${(item.sshEndpoint || item.ip) ? `<button type="button" class="z-inline-icon-btn" data-copy-text="${e(item.sshEndpoint || item.ip)}" aria-label="复制 SSH 入口">${icon('copy')}</button>` : ''}</div>`)}
@@ -1354,6 +1353,7 @@ export async function serviceDetail(id) {
         </div>
         <div class="z-setting-panel">
           ${zSettingRow('带宽上限', `<strong>${item.product.bandwidth}Mbps</strong>`)}
+          ${isOwner && activeInstance && item.networkMode === 'nat' && item.dualNic && item.product.bandwidth > 0 ? zSettingRow('多网卡带宽分配', `<div class="action-row" style="margin-top:0">${btn('分配各网卡限速', 'secondary', 'data-nic-bandwidth', 'settings')}<span class="muted">${e(t('各网卡限额合计不超过套餐 {bandwidth} Mbps', { bandwidth: item.product.bandwidth }))}</span></div>`) : ''}
           ${ddosGradeRow(ddosGradeFromSnapshot(item), item.legacyDdosRenewalReview).map(([label, value]) => zSettingRow(label, `<strong>${e(value)}</strong>`)).join('')}
           ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center">${item.dualNic ? `<strong>双网卡 (NAT + IPv6)</strong> <span class="z-ip-pill">NAT: ${e(item.bridge || 'vmbr1')}</span> <span class="z-ip-pill">IPv6 公网: ${e(item.bridge1 || 'vmbr0')}</span>` : (isDedicated ? '<strong>独立公网直连</strong>' : (item.networkMode === 'nat' ? '<strong>NAT 内网映射</strong>' : '<strong>未记录</strong>'))}${!isDedicated && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`, isDedicated ? '当前实例为独立公网 IPv4 模式，已隐藏 NAT 端口映射相关配置。' : (item.allowDedicatedSwitch ? '当前为 NAT 模式，不可增购独立 IPv4；如需独立公网 IP，可一键切换为独立 IP 模式。' : '当前商品仅支持 NAT 内网映射模式，不可添加独立 IPv4。'))}
           ${isDedicated ? zSettingRow('IPv4 地址', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>IP 地址</th><th>子网掩码</th><th>网关</th></tr></thead><tbody>${v4Rows}</tbody></table></div></div></div>${activeInstance && !v4List.length ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
@@ -1795,6 +1795,19 @@ export async function serviceDetail(id) {
     };
     document.querySelector('[data-add-ipv4]')?.addEventListener('click', () => openAddIpModal('ipv4'));
     document.querySelector('[data-add-ipv6]')?.addEventListener('click', () => openAddIpModal('ipv6'));
+    document.querySelector('[data-nic-bandwidth]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
+      const path = `/instances/${id}/network-bandwidth`;
+      const { totalMbps, nics } = await api(path);
+      const rows = nics.map(({ slot, bandwidthMbps }) => field(`${slot} 限速（Mbps）`,
+        input(slot, { type: 'number', min: 0.001, max: totalMbps, step: 0.001, value: bandwidthMbps, required: true }))).join('');
+      modal('分配各网卡限速', `<p class="muted">${e(t('套餐总带宽 {bandwidth} Mbps。每张网卡分别限速，填入值的合计不能超过套餐带宽。', { bandwidth: totalMbps }))}</p><div class="modal-grid">${rows}</div>`, '保存分配', async values => {
+        const allocation = Object.fromEntries(nics.map(({ slot }) => [slot, Number(values[slot])]));
+        await api(path, 'PATCH', { allocation });
+        dialog.close();
+        flash('网卡带宽分配已更新');
+        await rerender({ preserveScroll: true });
+      }, { draft: false });
+    }, '正在读取网卡…'));
     document.querySelector('[data-switch-dedicated]')?.addEventListener('click', () => localAction(
       '切换为独立公网 IP 模式',
       '切换后将从节点公网池自动分配独立 IPv4、切换网卡至公网直连，并自动清理该实例现有的 NAT 端口映射规则。是否确认切换？',
@@ -2068,7 +2081,7 @@ export async function serviceDetail(id) {
 }
 export async function ticketDetail(id) {
   const item = await api(`/tickets/${id}`);
-  return view('工单详情', pageHead(item.title, link('/tickets','返回工单','secondary')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>工单信息</h2></div>${zPanel([
+  return view('工单详情', pageHead(item.title, link('/tickets','返回工单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>工单信息</h2></div>${zPanel([
     ['工单编号', `#${item.id} / ${e(item.category)}`],
     ['当前状态', statusBadge(item.status)],
     ['优先级', e(ticketPriorityLabel(item.priority))],
@@ -2081,7 +2094,7 @@ export async function ticketDetail(id) {
 }
 export async function noticeDetail(id) {
   const item = await api(`/notices/${id}`);
-  return view('公告详情', pageHead('公告详情',link('/notices','返回公告','secondary')) + tile(item.title,`<small>${date(item.createdAt)}</small><p class="prose">${e(item.content)}</p>`));
+  return view('公告详情', pageHead('公告详情',link('/notices','返回公告','secondary', 'back')) + tile(item.title,`<small>${date(item.createdAt)}</small><p class="prose">${e(item.content)}</p>`));
 }
 export const serviceState = row => row.status === 'active' && Date.parse(row.expiresAt) <= Date.now() ? 'expired' : row.status;
 export const adminTab = (section, spec) => list({ ...spec, navigation:adminNav(section) });
@@ -2110,7 +2123,10 @@ export async function adminIpPoolPage(section) {
   recalculateCounts();
   const nodeLabel = id => nodes.get(id) === id ? id : `${nodes.get(id)} · ${id}`;
   const nodeOption = id => id ? `${nodeLabel(id)}（${counts.get(id) || 0}）` : `全部节点（${addresses.length}）`;
-  const poolSummary = () => `全库 IPv6 · 可用 ${addresses.filter(row => row.status === 'available').length} 个 · 已分配或预留 ${addresses.filter(row => ['allocated', 'reserved'].includes(row.status)).length} 个`;
+  // 库名随地址库变化：IPv4 页面同时包含 NAT 和独立公网两种池类型。
+  const poolName = ipv6 ? 'IPv6' : 'IPv4 / NAT';
+  // 写入中文原文，由页面的翻译机制处理英文显示，和页面上其他文字一致。
+  const poolSummary = () => `全库 ${poolName} · 可用 ${addresses.filter(row => row.status === 'available').length} 个 · 已分配或预留 ${addresses.filter(row => ['allocated', 'reserved'].includes(row.status)).length} 个`;
   const makeRows = () => addresses.map(row => {
     const nodeName = nodes.get(row.nodeId);
     return record({ ...row, nodeName }, [
@@ -2140,12 +2156,32 @@ export async function adminIpPoolPage(section) {
       for (const id of nodes.keys()) if (!existing.has(id)) nodeSelect.add(new Option(nodeOption(id), id));
     }
     const summary = document.querySelector('[data-ip-pool-summary]');
-    if (summary && ipv6) summary.textContent = poolSummary();
+    if (summary) summary.textContent = poolSummary();
   };
+  // 列表挂载后由 afterMount 填入，批量删除据此原地刷新列表。
+  const mounted = { root: null, replaceRows: null };
   return adminTab(section, {
     title: ipv6 ? 'IPv6 地址库' : 'IP 地址池',
+    selectable: true,
+    bulkActions: [{ value: 'delete', label: '批量删除' }],
+    onBulk: async (action, picked) => {
+      if (action !== 'delete') return;
+      if (!picked.length) { flash('请先勾选要删除的 IP 地址', true); return; }
+      // 只有「可用」的地址可以删除，与每行的删除按钮一致；其余状态的地址会被跳过。
+      const removable = picked.filter(row => row.status === 'available');
+      if (!removable.length) { flash('所选地址都不是「可用」状态，不能删除', true); return; }
+      const skippedNote = picked.length - removable.length ? `，另有 ${picked.length - removable.length} 个不是「可用」状态，将被跳过` : '';
+      modal('批量删除 IP 地址', alertBox(`即将删除 ${removable.length} 个 IP 地址${skippedNote}。删除后无法恢复。`, 'warning'), '确认删除', async () => {
+        const result = await api('/admin/ip-addresses/batch-delete', 'POST', { ids: removable.map(row => String(row.id)) });
+        dialog.close();
+        // 删除时地址状态可能并发变化；服务端只会报告实际删掉的 ID，跳过的行要留在当前列表。
+        const removed = new Set(result.deletedIds.map(String));
+        replaceAddressRows(mounted.root, mounted.replaceRows, addresses.filter(row => !removed.has(String(row.id))));
+        flash(result.skipped ? `已删除 ${result.deleted} 个 IP 地址，${result.skipped} 个因状态已变化未删除` : `已删除 ${result.deleted} 个 IP 地址`);
+      }, { draft: false });
+    },
     action: ipv6 ? btn('批量导入 IPv6', 'primary', 'data-import-ipv6', 'plus') : btn('导入地址', 'primary', 'data-import-ip', 'plus'),
-    afterNavigation: ipv6 ? alertBox(`<span data-ip-pool-summary>${poolSummary()}</span>`) : '',
+  afterNavigation: alertBox(`<span data-ip-pool-summary>${e(poolSummary())}</span>`),
     placeholder: '搜索 IP 或节点',
     tableClass: 'ip-pool-table',
     columns: ipv6 ? ['IPv6 地址', '节点', '前缀', '网关', '网桥', '状态', '归属', '操作'] : ['IP 地址', '节点', '池类型', '网关', '状态', '归属', '操作'],
@@ -2156,6 +2192,7 @@ export async function adminIpPoolPage(section) {
     rows,
     emptyMarkup: empty(ipv6 ? '暂无 IPv6 地址' : '暂无 IP 地址', '', '', 'network'),
     afterMount(root, replaceRows) {
+  mounted.root = root; mounted.replaceRows = replaceRows;
       const nodeSelect = root.querySelector('.filters select[name="nodeId"]');
       if (nodeSelect) {
         const selected = selectedIpPoolNode();

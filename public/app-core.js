@@ -1,4 +1,5 @@
 import { brand, isAdmin, rerender, session } from './context.js';
+import { adminGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
 import { alertBox, btn, date, e, empty, field, icon, info, input, link, pageHead, progressBar, select, statusBadge, tabs, templateJobPhases, zSettingRow } from './ui.js';
 export const app = document.querySelector('#app');
@@ -258,11 +259,25 @@ export async function transitionView(update) {
   try { await document.startViewTransition(update).finished; }
   finally { viewTransitionBusy = false; }
 }
+const adminSidebarItems = [
+  ['support', 'tickets'],
+  ['finance', 'finance'],
+  ['dashboard', ''],
+  ['users', 'realnames'],
+].map(([id, countKey]) => {
+  const [, title, glyph, keys] = adminGroups.find(([groupId]) => groupId === id);
+  return { title, glyph, countKey, paths: keys.map(key => resolveAdminEntry(key)[2]) };
+});
+
 export const navMatches = url => {
   const current = location.pathname + location.search;
   if (url.includes('?')) return current === url;
+  const matchesPath = path => location.pathname === path || location.pathname.startsWith(path + '/');
+  const adminItem = adminSidebarItems.find(({ paths }) => paths[0] === url);
+  if (adminItem) return adminItem.paths.some(matchesPath);
+  if (url === '/admin') return matchesPath(url) && !adminSidebarItems.some(({ paths }) => paths.some(matchesPath));
   if (url === '/') return location.pathname === '/';
-  return location.pathname === url || location.pathname.startsWith(url + '/');
+  return matchesPath(url);
 };
 let navCounts;
 // 侧边栏角标：待处理数量。每次渲染时若数据超过 60 秒就在后台刷新，不阻塞页面。
@@ -283,6 +298,8 @@ export function paintNavCounts() {
     const key = badge.dataset.navCount;
     const count = key === 'admin'
       ? ['orders', 'tickets', 'withdrawals', 'ipChanges', 'realnames'].reduce((sum, type) => sum + (counts?.[type] || 0), 0)
+      : key === 'finance'
+        ? (counts?.orders || 0) + (counts?.withdrawals || 0)
       : counts?.[key] || 0;
     badge.textContent = count > 99 ? '99+' : String(count);
     badge.hidden = !count;
@@ -299,12 +316,15 @@ export function navGroup(title, glyph, children, activePaths = children.map(([ur
 }
 export const navSection = (label, content) => `<div class="nav-section"><div class="nav-label">${e(label)}</div><div class="nav-list">${content}</div></div>`;
 export function sidebar() {
+  const adminLinks = isAdmin(session.user) ? navSection('运营',
+    menuLink('/admin', '平台管理', 'shield', false, 'admin')
+    + adminSidebarItems.map(({ title, glyph, countKey, paths }) => menuLink(paths[0], title, glyph, false, countKey)).join('')) : '';
   return `<aside class="sidebar" id="sidebar"><nav aria-label="控制台导航">
     <div class="nav-list">${menuLink('/', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
     ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']]) + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']]) + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']]) + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
     ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order', false, 'orders') + menuLink('/logbook', '日志', 'file'))}
     ${navSection('支持', (brand().availabilityEnabled !== false ? menuLink('/status', '可用性监控', 'pulse') : '') + (brand().helpEnabled !== false ? menuLink('/help', '帮助文档', 'book') : '') + menuLink('/notices', '公告', 'notice'))}
-    ${isAdmin(session.user) ? navSection('运营', menuLink('/admin', '平台管理', 'shield', false, 'admin')) : ''}
+    ${adminLinks}
   </nav></aside>`;
 }
 export function brandMarkHtml(b) {
@@ -596,7 +616,7 @@ export function attachTable(root, spec) {
       previousBody = body;
     }
     previousRows = currentRows;
-    const pagination = (simple && pages <= 1) || !filtered.length ? '' : `${btn('', 'bare', `aria-label="第一页" data-page="1" ${page === 1 ? 'disabled' : ''}`, 'firstPage')}${btn('', 'bare', `aria-label="上一页" data-page="${page - 1}" ${page === 1 ? 'disabled' : ''}`, 'prevPage')}${btn(String(page), 'page-current', `aria-label="第${page}页" aria-current="page"`)}${btn('', 'bare', `aria-label="下一页" data-page="${page + 1}" ${page === pages ? 'disabled' : ''}`, 'nextPage')}${btn('', 'bare', `aria-label="最后一页" data-page="${pages}" ${page === pages ? 'disabled' : ''}`, 'lastPage')}${simple ? '' : select('size', [...new Set([pageSize, 10, 15, 25, 50])], size, '每页行数')}`;
+    const pagination = (simple && pages <= 1) || !filtered.length ? '' : `${btn('', 'bare', `aria-label="第一页" data-page="1" ${page === 1 ? 'disabled' : ''}`, 'firstPage')}${btn('', 'bare', `aria-label="上一页" data-page="${page - 1}" ${page === 1 ? 'disabled' : ''}`, 'prevPage')}${btn(String(page), 'page-current', `aria-label="第${page}页，共${pages}页" aria-current="page"`)}<span class="page-total">/ ${pages}</span>${btn('', 'bare', `aria-label="下一页" data-page="${page + 1}" ${page === pages ? 'disabled' : ''}`, 'nextPage')}${btn('', 'bare', `aria-label="最后一页" data-page="${pages}" ${page === pages ? 'disabled' : ''}`, 'lastPage')}${simple ? '' : select('size', [...new Set([pageSize, 10, 15, 25, 50])], size, '每页行数')}`;
     if (pagination !== previousPager) pager.innerHTML = previousPager = pagination;
     updateSelection();
   }

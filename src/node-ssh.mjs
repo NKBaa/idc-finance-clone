@@ -57,6 +57,41 @@ function transferError(message, code = 'SSH_ERROR', details = {}) {
   return Object.assign(new Error(message), { code, ...details });
 }
 
+export async function openNodeSshForward(credentials, host, port, { signal, timeoutMs }) {
+  const { options } = connectOptions(credentials, { timeoutMs });
+  const { default: { Client } } = await import('ssh2');
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const connection = new Client();
+    let channel;
+    const close = () => connection.destroy();
+    const fail = error => {
+      if (channel) channel.destroy(error);
+      else reject(error);
+      close();
+    };
+    signal.addEventListener('abort', close, { once: true });
+    connection.once('close', () => {
+      signal.removeEventListener('abort', close);
+      if (!channel) reject(signal.reason || transferError('SSH 连接已关闭', 'SSH_CLOSED'));
+    });
+    connection.on('error', fail);
+    connection.on('keyboard-interactive', (_name, _instructions, _lang, prompts, reply) => reply(prompts.map(() => credentials.auth?.password || '')));
+    connection.once('ready', () => {
+      connection.forwardOut('127.0.0.1', 0, host, port, (error, stream) => {
+        if (error) return fail(transferError('PVE 无法转发到爱快，请检查管理地址和 SSH 转发权限', 'IKUAI_SSH_FORWARD_FAILED', { cause: error }));
+        channel = stream;
+        channel.once('close', close);
+        resolve(channel);
+      });
+    });
+    try { connection.connect(options); } catch (error) {
+      signal.removeEventListener('abort', close);
+      fail(error);
+    }
+  });
+}
+
 export function runSshCommand(credentials, command, options = {}) {
   return runSshCommandWithInput(credentials, command, options.input || '', options);
 }

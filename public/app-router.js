@@ -1,7 +1,7 @@
 import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, sidebar, status, switchTheme, theme, ticketPriorityLabel, transitionView, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, goTo, isAdmin, registerRouter, rerender, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
-import { adjustBalanceModal, adminDiskIoModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmsPage, bindingModal, helpPage, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
+import { adjustBalanceModal, adminDiskIoModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmsPage, bindingModal, helpPage, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
 import { groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage, unboundVmDetail } from './app-home.js';
 import { adminSections } from './admin-nav.js';
 import { alertBox, area, btn, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
@@ -165,6 +165,12 @@ function dialogEvents() {
   });
 }
 document.addEventListener('click', async event => {
+  // 同一排可以有多个下拉菜单（远程控制、更多）。打开其中一个时收起其他的，避免两个菜单同时展开。
+  const menuSummary = event.target.closest('.z-more-menu > summary');
+  if (menuSummary) {
+    const menu = menuSummary.parentElement;
+    if (!menu.open) for (const other of document.querySelectorAll('.z-more-menu[open]')) if (other !== menu) other.removeAttribute('open');
+  }
   const anchor = event.target.closest('a[href]');
   if (event.defaultPrevented) return;
   if (anchor && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && !anchor.target && anchor.origin === location.origin && !anchor.hasAttribute('download') && !anchor.pathname.endsWith('.md')) {
@@ -472,6 +478,11 @@ document.addEventListener('click', async event => {
       return;
     }
     if (el.matches('[data-new-user]')) userAdminModal();
+    if (el.matches('[data-resource-limits]')) {
+      const [nodeId, vmid] = el.dataset.resourceLimits.split(':');
+      await runAction(el, () => adminResourceLimitsModal(nodeId, vmid, el.dataset.resourceLimitsName || vmid, el), '读取配置…');
+      return;
+    }
     if (el.matches('[data-disk-io-instance]')) {
       await runAction(el, () => adminDiskIoModal(el.dataset.diskIoInstance, el), '读取磁盘…');
       return;

@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 import { createApp } from '../server.mjs';
 import { addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
@@ -80,7 +81,7 @@ test('tabs wrap cleanly across rows instead of snapping back horizontally', () =
   assert.match(app, /querySelector\('\.tabs \[aria-current\]'\)\?\.scrollIntoView/);
 });
 
-test('admin center groups all admin sections into categorized top navigation while sidebar keeps 平台管理', () => {
+test('admin center exposes the major admin areas as peer sidebar links and retains categorized admin navigation', () => {
   const sectionsMatch = app.match(/const adminSections = (\[[\s\S]*?\]);/);
   const groupsMatch = app.match(/const adminGroups = (\[[\s\S]*?\]);/);
   assert.ok(sectionsMatch && groupsMatch);
@@ -101,8 +102,29 @@ test('admin center groups all admin sections into categorized top navigation whi
   assert.ok(!keysFor('settings').includes('config:smtp'));
   assert.ok(keysFor('settings').includes('email'));
   assert.deepEqual(keysFor('logs'), ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']);
-  assert.match(app, /navSection\('运营', menuLink\('\/admin', '平台管理', 'shield', false, 'admin'\)\)/);
   assert.match(app, /class="admin-cat-nav"/);
+
+  const session = { user: { role: 'admin' } };
+  const location = new URL('http://example.test/admin/overview');
+  const sidebar = vm.runInNewContext(app.slice(app.indexOf('const adminSidebarItems ='), app.indexOf('function brandMarkHtml')) + '\nsidebar', {
+    session, location, adminGroups, resolveAdminEntry: key => adminSections.find(([id]) => id === key),
+    brand: () => ({}), e: value => value, icon: () => '', isAdmin: user => ['admin', 'super_admin'].includes(user.role),
+  });
+  const markup = sidebar();
+  const operations = markup.slice(markup.indexOf('<div class="nav-label">运营</div>'));
+  assert.deepEqual([...operations.matchAll(/href="([^"]+)" class="nav-item(?: current)?"[^>]*>.*?<span class="nav-text">([^<]+)/g)].map(([, href, title]) => [href, title]), [
+    ['/admin', '平台管理'], ['/admin/tickets', '工单处理'], ['/admin/orders', '财务管理'],
+    ['/admin/overview', '数据看板'], ['/admin/users', '用户管理'],
+  ]);
+  for (const [path, active] of [
+    ['/admin/overview', '/admin/overview'], ['/admin/products', '/admin'], ['/admin/tickets', '/admin/tickets'],
+    ['/admin/withdrawals', '/admin/orders'], ['/admin/realnames', '/admin/users'], ['/admin/users/42/instances', '/admin/users'],
+  ]) {
+    location.pathname = path;
+    assert.deepEqual([...sidebar().matchAll(/href="([^"]+)" class="nav-item current"/g)].map(([, href]) => href), [active], path);
+  }
+  session.user.role = 'customer';
+  assert.doesNotMatch(sidebar(), /href="\/admin/);
 });
 
 test('branding management page and public endpoints work across state persistence', async () => {

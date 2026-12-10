@@ -3,7 +3,7 @@ import { e, icon, link, tabs } from './ui.js';
 
 export const periods = [[1,'1个月'],[3,'3个月'],[6,'6个月'],[12,'12个月'],[24,'24个月'],[36,'36个月']];
 export const adminSections = [
-  ['overview', '运营总览', '/admin'],
+  ['overview', '运营总览', '/admin/overview'],
   ['products', '商品管理', '/admin/products'],
   ['users', '用户列表', '/admin/users'],
   ['realname', '实名认证', '/admin/realnames'],

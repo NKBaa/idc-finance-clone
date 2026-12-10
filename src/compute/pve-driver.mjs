@@ -2,7 +2,7 @@ import { PveClient, PveError } from './pve-client.mjs';
 import { guestFamily, guestUsername } from '../windows-release-templates.mjs';
 import { matchesVmIdentity, vmIdentityDescription } from '../instance-guard.mjs';
 import { normalizeVmPreferences } from '../vm-preferences.mjs';
-import { diskIoConfigMatches, matchesPveDiskIo, pveDataDisks, pveDiskIoOptions, pveDiskParts, replacePveDiskIo } from '../disk-io.mjs';
+import { diskIoConfigMatches, matchesPveDiskIo, nicBandwidthLimits, pveDataDisks, pveDiskIoOptions, pveDiskParts, pveNicBandwidth, pveNicSlots, readPveNicBandwidth, replacePveDiskIo } from '../disk-io.mjs';
 
 const supportsIoThread = (diskKey, scsihw) => /^virtio\d+$/.test(diskKey) || (/^scsi\d+$/.test(diskKey) && scsihw === 'virtio-scsi-single');
 const supportsSsdEmulation = diskKey => /^(scsi|sata|ide)\d+$/.test(diskKey);
@@ -46,18 +46,13 @@ function encodeSshKeys(value) {
   return encodeURIComponent(text).replace(/%0A/g, '%0A');
 }
 
-function net0({ bridge, vlanTag, rate, model = 'virtio', mac, queues, firewall = true }) {
+function nicConfig({ bridge, vlanTag, model = 'virtio', mac, queues, firewall = true }) {
   const parts = [model];
   if (mac) parts.push(`macaddr=${mac}`);
   if (bridge) parts.push(`bridge=${bridge}`);
   if (vlanTag) parts.push(`tag=${Number(vlanTag)}`);
   if (firewall) parts.push('firewall=1');
   if (queues > 1 && model === 'virtio') parts.push(`queues=${queues}`);
-  // PVE netX rate 参数单位为 MB/s（1 MB/s = 8 Mbps）
-  if (rate && Number(rate) > 0) {
-    const rateMBs = Number((Number(rate) / 8).toFixed(2));
-    if (rateMBs > 0) parts.push(`rate=${rateMBs}`);
-  }
   return parts.join(',');
 }
 
@@ -79,15 +74,15 @@ export function extractPveVmSpecs(config = {}, summary = {}) {
   });
   if (!diskGB && summary.maxdisk) diskGB = Math.max(1, Math.round(Number(summary.maxdisk) / 1024 ** 3));
 
-  // Parse net0 / net1: bridge, tag, rate (MB/s -> Mbps = rate * 8)
+  // Read the primary bridge and sum the bandwidth limits configured on the NICs.
   const net0Str = String(config.net0 || '');
   const net1Str = String(config.net1 || '');
   const bridgeMatch = net0Str.match(/(?:^|,)bridge=([^,]+)/);
   const tagMatch = net0Str.match(/(?:^|,)tag=(\d+)/);
-  const rateMatch = net0Str.match(/(?:^|,)rate=(\d+(?:\.\d+)?)/) || net1Str.match(/(?:^|,)rate=(\d+(?:\.\d+)?)/);
   const bridge = bridgeMatch ? bridgeMatch[1] : '';
   const vlanTag = tagMatch ? Number(tagMatch[1]) : null;
-  const bandwidthMbps = rateMatch ? Math.max(1, Math.round(Number(rateMatch[1]) * 8)) : null;
+  const totalRate = pveNicSlots(config).reduce((total, slot) => total + readPveNicBandwidth(config[slot]), 0);
+  const bandwidthMbps = totalRate > 0 ? Math.max(1, Math.round(totalRate)) : null;
 
   // Parse ipconfig0 / ipconfig1
   const ip0 = String(config.ipconfig0 || '');
@@ -265,8 +260,8 @@ export class PveDriver {
     }
     const netModel = (templateConfig?.net0 ? templateConfig.net0.split('=')[0] : prefs.netModel) || 'virtio';
     const queues = prefs.netQueues === 0 ? Math.min(cores, 8) : Math.min(prefs.netQueues ?? 1, cores);
-    const network = net0({ bridge, vlanTag: options.vlanTag, rate: options.bandwidthMbps, model: netModel, mac: options.mac, queues });
-    const network1 = options.bridge1 ? net0({ bridge: options.bridge1, vlanTag: options.vlanTag1, rate: options.bandwidthMbps, model: netModel, mac: options.mac1, queues }) : undefined;
+    const network = nicConfig({ bridge, vlanTag: options.vlanTag, model: netModel, mac: options.mac, queues });
+    const network1 = options.bridge1 ? nicConfig({ bridge: options.bridge1, vlanTag: options.vlanTag1, model: netModel, mac: options.mac1, queues }) : undefined;
     if (options.templateVmid) {
       const task = await this.client.cloneVm(this.nodeName, options.templateVmid, {
         vmid, name, full: options.full !== false, storage, target: this.nodeName, description,
@@ -409,6 +404,11 @@ export class PveDriver {
       agent: 'enabled=1,fstrim_cloned_disks=1',
       onboot: prefs.onboot ? 1 : 0,
     };
+    if (options.bandwidthMbps !== undefined && options.bandwidthMbps !== null) {
+      const nics = { ...config, net0: options.network, ...(options.network1 ? { net1: options.network1 } : {}) };
+      const limits = nicBandwidthLimits(options.bandwidthMbps, pveNicSlots(nics), options.nicBandwidthAllocation);
+      for (const [slot, limit] of Object.entries(limits)) body[slot] = pveNicBandwidth(nics[slot], limit);
+    }
     if (options.diskIoLimits) {
       for (const [slot, value] of pveDataDisks(config)) {
         if (body[slot] || !matchesPveDiskIo(value, options.diskIoLimits)) body[slot] = replacePveDiskIo(body[slot] || value, options.diskIoLimits);
@@ -467,6 +467,47 @@ export class PveDriver {
     const state = diskIoState(desired, active, limits);
     return { vmid: String(vmid), ...state, changed };
   }
+  // 在单个 PVE 请求中应用所有资源限制，避免带宽成功后 CPU 权重失败造成半应用状态。
+  async setResourceLimits(vmid, { bandwidth, cpuUnits, cpuLimit } = {}, { vmIdentity } = {}) {
+    const [config, current] = await Promise.all([this.config(vmid), this.currentConfig(vmid)]);
+    if (!config || !current || Number(config.template) || Number(current.template)
+        || (vmIdentity && (!matchesVmIdentity(config, vmIdentity) || !matchesVmIdentity(current, vmIdentity)))) {
+      throw new PveError('无法核对虚拟机身份或状态，未修改资源限制', { status: 409, code: 'PVE_VM_IDENTITY_MISMATCH' });
+    }
+    const patch = {};
+    if (bandwidth !== undefined) {
+      const nics = pveNicSlots(config);
+      if (!nics.length) throw new PveError('虚拟机没有可设置带宽的网卡', { status: 409, code: 'PVE_VM_NICS_NOT_FOUND' });
+      if (!bandwidth || typeof bandwidth !== 'object' || Array.isArray(bandwidth)) {
+        throw new PveError('网卡带宽格式不正确', { status: 400, code: 'PVE_BANDWIDTH_INVALID' });
+      }
+      for (const [slot, limit] of Object.entries(bandwidth)) {
+        if (!nics.includes(slot)) throw new PveError(`虚拟机没有网卡 ${slot}`, { status: 409, code: 'PVE_VM_NIC_NOT_FOUND' });
+        const mbps = limit;
+        if (!Number.isFinite(mbps) || mbps < 0 || mbps > 1000000 || Number(mbps.toFixed(3)) !== mbps) {
+          throw new PveError('带宽上限须为 0–1000000 Mbps，最多三位小数', { status: 400, code: 'PVE_BANDWIDTH_INVALID' });
+        }
+        const next = pveNicBandwidth(config[slot], mbps);
+        if (next !== config[slot]) patch[slot] = next;
+      }
+    }
+    if (cpuUnits !== undefined) {
+      const units = Number(cpuUnits);
+      if (!Number.isSafeInteger(units) || units < 1 || units > 10000) throw new PveError('CPU 权重须为 1–10000 的整数', { status: 400, code: 'PVE_CPU_UNITS_INVALID' });
+      if (Number(config.cpuunits) !== units) patch.cpuunits = units;
+    }
+    if (cpuLimit !== undefined) {
+      const limit = Number(cpuLimit);
+      if (!Number.isFinite(limit) || limit < 0 || limit > 128 || Number(limit.toFixed(2)) !== limit) {
+        throw new PveError('CPU 性能上限须为 0–128 的数值（单位为核心），最多两位小数', { status: 400, code: 'PVE_CPU_LIMIT_INVALID' });
+      }
+      if (Number(config.cpulimit || 0) !== limit) patch.cpulimit = limit;
+    }
+    const changed = Object.keys(patch).length > 0;
+    if (changed) await this.configure(vmid, { ...(config.digest ? { digest: config.digest } : {}), ...patch });
+    return { vmid: String(vmid), changed };
+  }
+
   async ensureNicFirewall(vmid) {
     const config = await this.config(vmid);
     const nics = Object.entries(config).filter(([key]) => /^net\d+$/.test(key));

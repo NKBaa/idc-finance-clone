@@ -278,7 +278,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
     modal(_title, fields, _label, handler) { markup = fields; submit = handler; },
     dialog: { classList: { add() {} }, querySelector: () => null, close() {} },
     e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
-    select: () => '', input: () => '', info: () => '', flash() {}, rerender() {}, goTo() {}, periods: [],
+    select: () => '', input: () => '', area: () => '', info: () => '', flash() {}, rerender() {}, goTo() {}, periods: [],
   });
   assert.match(markup, /<input type="checkbox" name="applyPveBandwidth">/);
   const values = { claimType: 'instance', userId: '1', productId: '2', months: '1', cpu: '1', memory: '1', disk: '10',
@@ -503,20 +503,31 @@ test('IPv4 and IPv6 pools count addresses per node and restore or clear the node
   const nodes = [{ id: 'hk-1', name: '香港' }, { id: 'sg-1', name: '新加坡' }, { id: 'empty-1', name: '空池' }];
   const addresses = [
     { id: 'a', nodeId: 'hk-1', poolType: 'nat', ip: '192.0.2.10', status: 'available' },
-    { id: 'b', nodeId: 'sg-1', poolType: 'public', ip: '203.0.113.10', status: 'allocated' },
+    { id: 'b', nodeId: 'sg-1', poolType: 'public', ip: '203.0.113.10', status: 'available' },
     { id: 'c', nodeId: 'sg-1', poolType: 'ipv6', ip: '2001:db8::10', status: 'available' },
   ];
-  const nodeSelect = Object.assign(new EventTarget(), { value: '', form: new EventTarget() });
+  const nodeSelect = Object.assign(new EventTarget(), { value: '', form: new EventTarget(), options: ['', ...nodes.map(node => node.id)].map(value => ({ value })) });
   let filterApplied = false;
   nodeSelect.addEventListener('input', () => { filterApplied = true; });
   const section = source.slice(source.indexOf('const ipPoolStatuses ='), source.indexOf('const userVmsPath ='));
   const requests = [];
+  let confirmDelete;
   const getPool = vm.runInNewContext(section + '\nadminIpPoolPage', {
     Event, URL, URLSearchParams, location,
     history: { replaceState(_state, _title, url) { location.href = new URL(url, location).href; } },
     document: { querySelector: () => nodeSelect },
-    api: path => { requests.push(path); return { addresses, nodes }; },
+    api: (path, method, body) => {
+      requests.push(path);
+      if (path === '/admin/ip-addresses/batch-delete') {
+        assert.equal(method, 'POST');
+        assert.deepEqual(Array.from(body.ids), ['a', 'b']);
+        return { deleted: 1, deletedIds: ['a'], skipped: 1 };
+      }
+      return { addresses, nodes };
+    },
     adminTab: (_section, spec) => spec,
+    modal: (_title, _content, _label, submit) => { confirmDelete = submit; },
+    dialog: { close() {} }, flash() {},
     filters: (name, label, options) => ({ name, label, options }),
     record: (row, cells) => ({ ...row, cells }),
     btn: String, e: String, empty: String, statusBadge: String, alertBox: String,
@@ -533,7 +544,8 @@ test('IPv4 and IPv6 pools count addresses per node and restore or clear the node
     isConnected: true,
     querySelector: selector => selector === '.filters select[name="nodeId"]' ? nodeSelect : null,
   });
-  ipv4.afterMount(root, () => {});
+  let refreshedRows;
+  ipv4.afterMount(root, rows => { refreshedRows = rows; });
   assert.equal(nodeSelect.value, 'sg-1');
   assert.equal(filterApplied, true);
   nodeSelect.value = 'empty-1';
@@ -541,4 +553,37 @@ test('IPv4 and IPv6 pools count addresses per node and restore or clear the node
   assert.equal(location.search, '?node=empty-1');
   nodeSelect.form.dispatchEvent(new Event('reset'));
   assert.equal(location.search, '');
+  await ipv4.onBulk('delete', ipv4.rows);
+  await confirmDelete();
+  assert.deepEqual(Array.from(refreshedRows, row => row.id), ['b'], 'the list keeps the address that became unavailable before deletion');
+});
+
+test('node discovery uses saved PVE credentials when the form only contains a mask', async () => {
+  const start = source.indexOf("form.querySelector('[data-node-autofill]')?.addEventListener");
+  const end = source.indexOf("}, '探测中...'));", start) + "}, '探测中...'));".length;
+  const existing = { id: 'node-1', driverType: 'pve', pve: { endpoint: 'https://pve.example.test:8006' } };
+  const mask = '••••••••••••••••';
+  const values = new Map([['pveEndpoint', existing.pve.endpoint], ['pvePassword', mask]]);
+  const calls = [];
+  let discover;
+  vm.runInNewContext(source.slice(start, end), {
+    existing, p: existing.pve, SAVED_SECRET_MASK: mask,
+    FormData: class { get(name) { return values.get(name); } },
+    form: { elements: {}, querySelector: () => ({ addEventListener(_event, action) { discover = action; } }) },
+    api(path, method, body) { calls.push({ path, method, body }); return {}; },
+    runAction(_el, action) { return action(); }, persistDraft() {}, flash() {},
+  });
+  await discover({});
+  assert.equal(calls[0].path, '/admin/compute-nodes/node-1/discover');
+  values.set('pveEndpoint', 'https://another-pve.example.test:8006');
+  await discover({});
+  assert.equal(calls[1].path, '/admin/compute-nodes/discover');
+  assert.equal(calls[1].body.pve.endpoint, values.get('pveEndpoint'));
+  assert.equal(Object.hasOwn(calls[1].body, 'pvePassword'), false);
+  values.set('pveEndpoint', existing.pve.endpoint);
+  values.delete('pvePassword');
+  values.set('pveToken', 'root@pam!idc=test-secret');
+  await discover({});
+  assert.equal(calls[2].path, '/admin/compute-nodes/discover');
+  assert.equal(calls[2].body.pveToken, 'root@pam!idc=test-secret');
 });

@@ -491,3 +491,35 @@ test('advanced preferences set startup, hotplug and disk flags on the cloned vir
   assert.match(saved.efidisk0, /pre-enrolled-keys=0/);
   for (const key of ['scsi0', 'scsi1']) assert.match(saved[key], /aio=threads/);
 });
+
+// A plan's bandwidth is a total for the VM. With two interfaces each one gets half of it, so the two together
+// cannot exceed what the customer bought. The interfaces are written by the configure step after the create.
+test('a VM with two network interfaces gets the plan bandwidth split between them', async () => {
+  const env = await mockPve();
+  try {
+  const client = new PveClient({ endpoint: env.endpoint, username: 'root@pam', password: 'secret', tlsVerify: false });
+  const driver = new PveDriver({ nodeId: 'hk-1', nodeName: 'pve', storage: 'local-lvm', defaultBridge: 'vmbr0', client });
+  // Create one VM and return the interface lines it was configured with.
+  const configured = async (vmid, options) => {
+  env.calls.length = 0;
+  await driver.create({
+  vmid, cores: 2, memoryMB: 2048, diskGB: 10, importFrom: '/var/lib/vz/template/iso/jammy-server-cloudimg-amd64.img',
+  ipconfig0: 'ip=192.168.9.241/24,gw=192.168.9.1', password: 'test-password', sshPublicKey: 'ssh-ed25519 AAAATEST',
+  bridge: 'vmbr0', bandwidthMbps: 100, ...options,
+  });
+  const call = env.calls.filter(item => item.url.endsWith('/qemu/' + vmid + '/config') && item.method === 'POST').at(-1);
+  return { net0: call.body.net0, net1: call.body.net1 };
+  };
+  // IPv6 on a second bridge is what gives the VM a second interface.
+  const dual = await configured(107, { name: 'idc-dual', ipconfig1: 'ip6=2001:db8::7/64', bridge1: 'vmbr1' });
+  // PVE's rate is in MB/s: 50 Mbps is 6.25 MB/s on each interface.
+  assert.match(dual.net0, /(?:^|,)rate=6\.25(?:,|$)/);
+  assert.match(dual.net1, /bridge=vmbr1/);
+  assert.match(dual.net1, /(?:^|,)rate=6\.25(?:,|$)/);
+  // With one interface the whole plan goes to it.
+  // 107 is one of the two VM numbers the fake PVE answers for; the calls of the first VM were cleared above.
+  const single = await configured(107, { name: 'idc-single' });
+  assert.match(single.net0, /(?:^|,)rate=12\.5(?:,|$)/);
+  assert.equal(single.net1, undefined);
+  } finally { env.server.close(); }
+});

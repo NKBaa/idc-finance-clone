@@ -6,10 +6,12 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
-import { addUser } from '../src/store.mjs';
+import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { allocateAddress, normalizeIpEntry, releaseAddress } from '../src/ipam.mjs';
+import { normalizeNetworkBinding } from '../src/network-bindings.mjs';
+import { createNodeDriver } from '../src/node-management.mjs';
 
 test('IP release honors a node cooldown of zero and expired cooldowns can be allocated', () => {
   const direct = { nodeId: 'immediate', poolType: 'nat', status: 'allocated', instanceId: 2, orderId: 3 };
@@ -289,5 +291,116 @@ test('per-instance maxNatRules overrides product and global limit and blocks exc
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('IP addresses can be deleted in bulk, and only available ones are removed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-ipam-bulk-'));
+  const store = await createTestStore();
+  store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const app = createApp({ store, vault, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false }, operatorAddresses: [] });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+  const admin = {};
+  await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+  await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'bulk-1', name: 'Bulk 1', driverType: 'mock' } }, admin);
+  await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'bulk-1', poolType: 'nat', addresses: '10.20.0.10-10.20.0.13', gateway: '10.20.0.1', prefix: 24 } }, admin);
+  const before = (await call(base, '/admin/ip-addresses', {}, admin)).data.data.addresses;
+  assert.equal(before.length, 4);
+  // One address is in use: the page shows no delete button for it, and the bulk call must leave it alone.
+  const inUse = before.find(row => row.ip === '10.20.0.12');
+  store.write(db => { db.ipAddresses.find(row => row.id === inUse.id).status = 'allocated'; db.ipAddresses.find(row => row.id === inUse.id).instanceId = 7; });
+  // An empty selection is rejected rather than treated as "delete nothing".
+  const empty = await call(base, '/admin/ip-addresses/batch-delete', { method: 'POST', body: { ids: [] } }, admin);
+  assert.equal(empty.response.status, 400);
+  // All four are selected; the one in use is skipped.
+  const result = await call(base, '/admin/ip-addresses/batch-delete', { method: 'POST', body: { ids: before.map(row => row.id) } }, admin);
+  assert.equal(result.response.status, 200);
+  assert.deepEqual({ deleted: result.data.data.deleted, deletedIds: result.data.data.deletedIds, skipped: result.data.data.skipped }, {
+    deleted: 3, deletedIds: before.filter(row => row.id !== inUse.id).map(row => row.id), skipped: 1,
+  });
+  const after = (await call(base, '/admin/ip-addresses', {}, admin)).data.data.addresses;
+  assert.deepEqual(after.map(row => row.ip), ['10.20.0.12']);
+  assert.equal(after[0].instanceId, 7);
+  } finally {
+  server.close();
+  await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Adding IPv6 gives the VM a second network interface. The plan's bandwidth is a total for the VM, so the new
+// interface gets half of it and the existing one is lowered to half as well. Together they stay within the plan.
+test('adding IPv6 splits the plan bandwidth between the existing and the new interface', async () => {
+  const store = await createTestStore();
+  const node = { id: 'split-node', driverType: 'mock', createdAt: new Date().toISOString() };
+  const driver = createNodeDriver(node);
+  const vmid = '240';
+  const identity = 'split-identity';
+  await driver.create({ vmid, vmIdentity: identity });
+  await driver.configure(vmid, { net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0', ipconfig0: 'ip=192.168.9.50/24,gw=192.168.9.1' });
+  const app = createApp({ store, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
+  const server = createServer(app);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const customer = {}, admin = {};
+    store.write(db => {
+      const owner = addUser(db, { email: 'user@split.test', name: 'User', password: 'customer-password-123' });
+      addUser(db, { email: 'admin@split.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+      db.computeNodes.push(node);
+      db.nodeNetworkBindings.push(normalizeNetworkBinding({ nodeId: node.id, ipv6Mode: 'pool', ipv6Bridge: 'vmbr1' }));
+      db.ipAddresses.push(normalizeIpEntry({ nodeId: node.id, poolType: 'ipv6', ip: '2001:db8::10', gateway: '2001:db8::1', prefix: 64 }));
+      addRow(db, 'instances', {
+        userId: owner.id, kind: 'cloud', status: 'active', name: 'NAT 100M', expiresAt: '2099-01-01T00:00:00.000Z',
+        productId: 1, product: { name: 'NAT 100M', cpu: 1, memory: 1, disk: 10, bandwidth: 100, networkMode: 'nat' },
+        ip: '192.168.9.50', networkMode: 'nat', bridge: 'vmbr0', node: node.id, pve: { nodeId: node.id, vmid, identity },
+      });
+    });
+    await call(base, '/login', { method: 'POST', body: { email: 'user@split.test', password: 'customer-password-123' } }, customer);
+    const instance = store.read().instances[0];
+    const added = await call(base, `/instances/${instance.id}/ipv6`, { method: 'POST', body: { count: 1 } }, customer);
+    assert.equal(added.response.status, 200, JSON.stringify(added.data));
+    assert.equal(added.data.data.instance.dualNic, true);
+    const vmConfig = await driver.config(vmid);
+    assert.match(vmConfig.net0, /(?:^|,)rate=6\.25(?:,|$)/, 'the existing interface is lowered to half: ' + vmConfig.net0);
+    assert.match(vmConfig.net1, /bridge=vmbr1/);
+    assert.match(vmConfig.net1, /(?:^|,)rate=6\.25(?:,|$)/, 'the new interface gets half: ' + vmConfig.net1);
+    const path = `/instances/${instance.id}/network-bandwidth`;
+    const before = await call(base, path, {}, customer);
+    assert.deepEqual(before.data.data.nics.map(nic => nic.bandwidthMbps), [50, 50]);
+    const excess = await call(base, path, { method: 'PATCH', body: { allocation: { net0: 60, net1: 45 } } }, customer);
+    assert.equal(excess.response.status, 400);
+    assert.deepEqual(await driver.config(vmid), vmConfig);
+    const invalid = await call(base, path, { method: 'PATCH', body: { allocation: { net0: 100, net1: 0 } } }, customer);
+    assert.equal(invalid.response.status, 400);
+    assert.deepEqual(await driver.config(vmid), vmConfig);
+    const allocation = { net0: 60.125, net1: 30.5 };
+    const changed = await call(base, path, { method: 'PATCH', body: { allocation } }, customer);
+    assert.equal(changed.response.status, 200, JSON.stringify(changed.data));
+    assert.deepEqual(store.read().instances[0].nicBandwidthAllocation, allocation);
+    const updated = await driver.config(vmid);
+    assert.match(updated.net0, /rate=7\.515625$/);
+    assert.match(updated.net1, /rate=3\.8125$/);
+    assert.deepEqual((await call(base, path, {}, customer)).data.data.nics, [
+      { slot: 'net0', bandwidthMbps: 60.125, currentMbps: 60.125 },
+      { slot: 'net1', bandwidthMbps: 30.5, currentMbps: 30.5 },
+    ]);
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@split.test', password: 'admin-password-123' } }, admin);
+    const adminPath = `/admin/instances/${instance.id}`;
+    const downgrade = await call(base, adminPath, { method: 'PATCH', body: { bandwidth: 81 } }, admin);
+    assert.equal(downgrade.response.status, 200, JSON.stringify(downgrade.data));
+    assert.equal(store.read().instances[0].nicBandwidthAllocation, undefined);
+    assert.deepEqual((await call(base, path, {}, customer)).data.data.nics, [
+      { slot: 'net0', bandwidthMbps: 40.5, currentMbps: 40.5 },
+      { slot: 'net1', bandwidthMbps: 40.5, currentMbps: 40.5 },
+    ]);
+    const upgrade = await call(base, adminPath, { method: 'PATCH', body: { bandwidth: 100 } }, admin);
+    assert.equal(upgrade.response.status, 200, JSON.stringify(upgrade.data));
+    assert.deepEqual((await call(base, path, {}, customer)).data.data.nics.map(nic => nic.currentMbps), [50, 50]);
+  } finally {
+    server.close();
   }
 });

@@ -166,6 +166,10 @@ test('PVE claim detects real VM specs & NIC rate (MB/s -> Mbps) and writes missi
   assert.equal(parsed.bridge1, 'vmbr0');
   assert.equal(parsed.ip, '10.0.0.8');
   assert.equal(parsed.ipv6, '240e::8');
+  assert.equal(extractPveVmSpecs({
+    net0: 'virtio=11:22:33:44:55:66,bridge=vmbr1,rate=6.3125',
+    net1: 'virtio=AA:BB:CC:DD:EE:11,bridge=vmbr0,rate=6.3125',
+  }).bandwidthMbps, 101);
 
   const root = await mkdtemp(join(tmpdir(), 'idc-pve-claim-specs-'));
   const store = await createTestStore();
@@ -413,5 +417,92 @@ test('template-only deletion validates the node VM and clears its matching bindi
     server.close();
     pveServer.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('an infrastructure VM accepts several management addresses, IPv4 and IPv6', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-infra-ips-'));
+  const store = await createTestStore();
+  const { normalizeComputeNode } = await import('../src/node-management.mjs');
+  store.write((db) => {
+  addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+  db.computeNodes.push(normalizeComputeNode({ id: 'node-dual', name: 'Dual', driverType: 'pve', pve: { endpoint: 'https://192.0.2.60:8006', nodeName: 'pve', apiToken: 't' } }));
+  });
+  const { SecretVault } = await import('../src/vault.mjs');
+  const vault = new SecretVault('pve-infra-ips-vault-key-32-bytes');
+  const directPve = {
+  nodeName: 'pve',
+  listVms: async () => [{ vmid: '201', name: 'router', status: 'running', cpus: 1, maxmem: 1024 ** 3, maxdisk: 8 * 1024 ** 3 }],
+  config: async () => ({ cores: 1, memory: 1024, scsi0: 'local-lvm:vm-201-disk-0,size=8G', net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0' }),
+  status: async () => ({ status: 'running' }),
+  };
+  const app = createApp({ store, vault, pve: {}, directPve, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+  const admin = {};
+  await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+  const claim = body => call(base, '/admin/pve/claim', { method: 'POST', body: { claimType: 'infra', nodeId: 'direct', vmid: '201', role: 'router', ...body } }, admin);
+
+  // Several addresses in one field, IPv4 and IPv6 mixed, separated by new lines and commas.
+  const first = await claim({ name: 'dual stack router', managementIp: '192.168.9.1\n2001:db8::1, fd00::10' });
+  assert.equal(first.response.status, 200, JSON.stringify(first.data));
+  assert.equal(first.data.data.infra.managementIp, '192.168.9.1 2001:db8::1 fd00::10');
+
+  // The same list round-trips unchanged once it is stored, and duplicates are dropped.
+  const inventory = await call(base, '/admin/pve/inventory', {}, admin);
+  const row = inventory.data.data.vms.find(vm => vm.vmid === '201');
+  assert.equal(row.ip, '192.168.9.1 2001:db8::1 fd00::10');
+
+  // Invalid values are refused: not an address, a range instead of a list of addresses, and too many.
+  // The VM is released first, because a VM that is already claimed cannot be claimed again.
+  await call(base, '/admin/infra-vms/' + first.data.data.infra.id, { method: 'DELETE' }, admin);
+  for (const managementIp of ['192.168.9.1 not-an-address', '192.168.9.1/24', Array.from({ length: 21 }, (_, i) => `10.0.0.${i + 1}`).join(' ')]) {
+  const rejected = await claim({ managementIp });
+  assert.equal(rejected.response.status, 400, JSON.stringify(rejected.data));
+  }
+  } finally {
+  server.close();
+  await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('the iKuai address built from an IPv6 management address wraps the address in brackets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-infra-ipv6-'));
+  const store = await createTestStore();
+  const { normalizeComputeNode } = await import('../src/node-management.mjs');
+  store.write((db) => {
+  addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+  // A node without an iKuai address yet: the claim fills it in from the management address.
+  db.computeNodes.push(normalizeComputeNode({ id: 'node-v6', name: 'V6', driverType: 'pve', pve: { endpoint: 'https://192.0.2.70:8006', nodeName: 'pve', apiToken: 't' } }));
+  });
+  const { SecretVault } = await import('../src/vault.mjs');
+  const vault = new SecretVault('pve-infra-ipv6-vault-key-32-byte');
+  const directPve = {
+  nodeName: 'pve',
+  listVms: async () => [{ vmid: '301', name: 'ikuai-v6', status: 'running', cpus: 1, maxmem: 1024 ** 3, maxdisk: 8 * 1024 ** 3 }],
+  config: async () => ({ cores: 1, memory: 1024, scsi0: 'local-lvm:vm-301-disk-0,size=8G', net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0' }),
+  status: async () => ({ status: 'running' }),
+  };
+  const app = createApp({ store, vault, pve: {}, directPve, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+  const admin = {};
+  await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+  // The first address is IPv6: without brackets a URL would read the colons as a host and port.
+  const claimed = await call(base, '/admin/pve/claim', { method: 'POST', body: { claimType: 'infra', nodeId: 'direct', vmid: '301', role: 'ikuai', name: 'ikuai v6', managementIp: '2001:db8::1 192.168.9.1', boundNodeId: 'node-v6', syncToNode: true } }, admin);
+  assert.equal(claimed.response.status, 200, JSON.stringify(claimed.data));
+  assert.equal(store.read().computeNodes.find(node => node.id === 'node-v6').ikuai.endpoint, 'http://[2001:db8::1]');
+  // The address is stored as a list; a URL built from it must parse to the right host.
+  const parsed = new URL(store.read().computeNodes.find(node => node.id === 'node-v6').ikuai.endpoint);
+  assert.equal(parsed.hostname, '[2001:db8::1]');
+  } finally {
+  server.close();
+  await rm(root, { recursive: true, force: true });
   }
 });

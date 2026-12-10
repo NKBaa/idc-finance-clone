@@ -19,6 +19,35 @@ export function normalizeDiskIoLimits(value) {
   }));
 }
 
+// 按实际网卡均分套餐带宽，向下保留三位小数。仍适用的自定义分配优先。
+export function nicBandwidthLimits(totalMbps, slots, allocation) {
+  if (!Array.isArray(slots) || !slots.length) return {};
+  const total = Math.max(0, Math.floor(Number(totalMbps) || 0));
+  const validAllocation = allocation !== null && typeof allocation === 'object' && !Array.isArray(allocation)
+    && Object.keys(allocation).length === slots.length && slots.every(slot => Object.hasOwn(allocation, slot));
+  const values = validAllocation ? slots.map(slot => allocation[slot]) : [];
+  const usable = validAllocation
+    && values.every(value => Number.isFinite(value) && value > 0 && Number(value.toFixed(3)) === value)
+    && values.reduce((sum, value) => sum + Math.round(value * 1000), 0) <= total * 1000;
+  if (usable) return Object.fromEntries(slots.map((slot, index) => [slot, values[index]]));
+  const share = Math.floor(total * 1000 / slots.length) / 1000;
+  return Object.fromEntries(slots.map(slot => [slot, share]));
+}
+
+export const pveNicSlots = config => Object.keys(config || {}).filter(key => /^net\d+$/.test(key) && config[key]).sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)));
+
+export function readPveNicBandwidth(config) {
+  const rate = String(config).match(/(?:^|,)rate=(\d+(?:\.\d+)?)(?=,|$)/);
+  return rate ? Number((Number(rate[1]) * 8).toFixed(3)) : 0;
+}
+
+export function pveNicBandwidth(config, mbps) {
+  const parts = String(config).split(',').filter(part => part && !part.startsWith('rate='));
+  const rateMBs = Number(mbps) / 8;
+  if (rateMBs > 0) parts.push(`rate=${rateMBs.toFixed(6).replace(/\.?0+$/, '')}`);
+  return parts.join(',');
+}
+
 export function deliveryDiskIoLimits(node, product, mode = product?.networkMode) {
   if (product?.providerId) return null;
   const override = normalizeDiskIoLimits(product?.diskIoLimits);

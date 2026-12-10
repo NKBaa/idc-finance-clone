@@ -1,7 +1,8 @@
 import { templateJobInUse, templateNodeScope } from './template-delivery.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
 import { createNodeTransfer, readSshHostFingerprint, testSshConnection } from './node-ssh.mjs';
-import { createNodeDriver, nodeBackupCredentials } from './node-management.mjs';
+import { createIkuaiClient, createNodeDriver, nodeBackupCredentials, normalizeComputeNode, normalizeIkuaiEndpoint } from './node-management.mjs';
+import { IKuaiClient } from './ikuai.mjs';
 import {
   cancelInstanceTask, createAndEnqueueBackup, createSnapshot, deleteSnapshot, enqueueBackup, enqueueSnapshotOperation,
   instanceBusy, listInstanceTasks, listSnapshots, publicBackup,
@@ -165,6 +166,41 @@ export function registerBackupRoutes(addRoute, helpers) {
     if (!job) notFound();
     return job;
   });
+  addRoute('POST', '/admin/compute-nodes/ikuai/wan-interfaces', 'admin', '{ endpoint, authMethod, mode, username, password, apiToken, tlsInsecure, nodeId?, proxyViaSsh?, ssh?, sshAuth? } → { interfaces }', async (c) => {
+    const body = c.body || {};
+    // 向导发送 authMethod；mode 是旧写法，仍然接受，便于其他调用方继续使用。
+    const method = body.authMethod === 'token' ? 'token' : body.authMethod === 'mock' ? 'mock' : body.authMethod === 'password' ? 'password'
+      : body.mode === 'v4' ? 'token' : body.mode === 'legacy' ? 'password' : '';
+    if (!method) throw fail(400, 'IKUAI_MODE_UNSUPPORTED', '请选择爱快的认证方式');
+    if (method === 'mock') throw fail(400, 'IKUAI_MODE_MOCK', '模拟模式不连接真实爱快，无需获取 WAN 口');
+    const address = normalizeIkuaiEndpoint(body.endpoint);
+    if (!address) throw fail(400, 'IKUAI_ENDPOINT_REQUIRED', '请先填写爱快地址');
+    const existing = body.nodeId ? (c.db.computeNodes || []).find(row => row.id === body.nodeId) : null;
+    if (body.nodeId && !existing) notFound();
+    const proxyViaSsh = body.proxyViaSsh ?? existing?.ikuai?.proxyViaSsh;
+    const config = {
+      mode: method === 'token' ? 'v4' : 'legacy',
+      baseUrl: address,
+      username: String(body.username || 'admin'),
+      apiToken: String(body.apiToken || '').trim(),
+      password: String(body.password || '').trim(),
+      timeoutMs: 8000,
+      tlsInsecure: body.tlsInsecure === true,
+    };
+    const client = existing || proxyViaSsh === true
+      ? createIkuaiClient(normalizeComputeNode({
+        id: existing?.id || 'ikuai-probe',
+        ikuai: { endpoint: address, tlsInsecure: config.tlsInsecure, proxyViaSsh },
+        ikuaiAuthMethod: method, ikuaiToken: body.apiToken, ikuaiPassword: body.password, ikuaiUsername: body.username,
+        ...(proxyViaSsh === true ? { ssh: body.ssh, sshAuth: body.sshAuth } : {}),
+      }, existing, { vault: c.vault }), c.vault)
+      : new IKuaiClient(config);
+    if (!client.configured) throw fail(400, 'IKUAI_CREDENTIALS_REQUIRED', method === 'token' ? '请先填写爱快 API Token' : '请先填写爱快登录密码');
+    const interfaces = await client.getWanInterfaces();
+    if (!interfaces.length) throw fail(409, 'IKUAI_WAN_NOT_FOUND', '未从爱快读取到 WAN 口，请确认登录账号有读取权限，或手动填写 WAN 接口');
+    return { interfaces };
+    });
+
   addRoute('POST', '/admin/compute-nodes/ssh/host-key', 'admin', '{ host, port } → { fingerprint }', async (c) => ({
     fingerprint: await readSshHostFingerprint(c.body?.host, c.body?.port),
   }));

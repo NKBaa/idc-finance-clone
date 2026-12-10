@@ -111,7 +111,7 @@ async function connect() {
 
 const encoder = new TextEncoder();
 term.onData((data) => { if (socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data)); });
-term.writeln('\x1b[90m' + t('正在连接串口终端…') + '\x1b[0m');
+term.writeln(t('正在连接串口终端…'));
 btnReconnect.addEventListener('click', () => { stopped = false; retryCount = 0; void connect(); });
 btnClear.addEventListener('click', () => term.clear());
 // 页面上有语言切换入口；i18n.js 会改写标题栏、状态和按钮文字，终端屏幕区域标记为跳过，不会被翻译。

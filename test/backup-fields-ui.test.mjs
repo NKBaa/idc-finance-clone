@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { appSource } from './app-source.mjs';
+import { pageSource as fullPageSource } from './page-source.mjs';
 
 // 只取出与备份字段显隐有关的源码，不依赖浏览器 DOM。
 const start = appSource.indexOf('// cloudField 与 field 的参数相同');
@@ -169,4 +170,25 @@ test('the host control dialog explains why physical ports could not be read, and
   const hostKeyInput = source.match(/input\('sshHostKeyFingerprint', \{[^}]*\}\)/)?.[0] || '';
   assert.ok(hostKeyInput.includes('required: ssh.enabled'), 'the host key is required once SSH is enabled');
   assert.ok(source.includes('data-ssh-host-key'), 'a button reads the host key from the host');
+});
+// A credential that is already saved is shown as a fixed mask instead of an empty field. The browser check covers
+// the full flow; here the source is checked for the two things that flow depends on.
+test('a saved credential is shown as a fixed mask, and an untouched mask is left out of the submitted values', () => {
+  // This file trims appSource to the backup helpers above, so read the complete page source here.
+  const source = fullPageSource;
+  // The page source is joined without its `export` keywords, so the definition starts with `const`.
+  const definition = source.split(/\r?\n/).find(line => /^(?:export )?const SAVED_SECRET_MASK = /.test(line));
+  assert.ok(definition && definition.length >= 'export const SAVED_SECRET_MASK = '.length + 14, 'a fixed mask is defined');
+  assert.match(source, /const mask = name => saved\[name\] \? SAVED_SECRET_MASK : ''/);
+  const fields = ['pveToken', 'pvePassword', 'ikuaiUsername', 'ikuaiPassword', 'ikuaiToken', 'sshPassword', 'sshPrivateKey', 'sshPassphrase',
+    'backupAccessKey', 'backupSecretKey', 'backupUsername', 'backupPassword', 'backupPrivateKey', 'backupPassphrase'];
+  for (const name of fields) {
+    const opening = source.indexOf("('" + name + "',");
+    const call = source.slice(opening, opening + 260);
+    assert.ok(opening >= 0 && call.includes(`mask('${name}')`), name + ' shows the mask only when that field was saved');
+  }
+  // A field that still holds the mask is not sent, so the server keeps the saved value.
+  assert.ok(source.includes('if (values[name] === SAVED_SECRET_MASK) delete values[name];'), 'an untouched mask is left out of the payload');
+  assert.match(source, /keepPveAuth = existing\?\.hasPveAuth && !pveAuthMethod/);
+  assert.match(source, /values\.pveAuthMethod === 'keep' \? undefined : values\.pveAuthMethod/);
 });

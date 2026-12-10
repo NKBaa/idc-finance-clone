@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import { URL } from 'node:url';
+import { isIP } from 'node:net';
+import { connect as connectTls } from 'node:tls';
 function isIPv4(value) {
   const input = String(value || '').trim();
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(input)) return false;
@@ -241,6 +243,8 @@ export class IKuaiClient {
 
   async #http(method, pathname, payload, extraHeaders = {}) {
     const url = new URL(pathname, this.baseUrl);
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
+    const secure = url.protocol === 'https:';
     const body = payload === undefined || payload === null ? '' : JSON.stringify(payload);
     const transport = url.protocol === 'https:' ? https : http;
     const headers = {
@@ -251,8 +255,8 @@ export class IKuaiClient {
     if (body) headers['Content-Length'] = Buffer.byteLength(body);
     const options = {
       method,
-      hostname: url.hostname,
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      hostname,
+      port: Number(url.port || (secure ? 443 : 80)),
       path: `${url.pathname}${url.search}`,
       headers,
       timeout: this.config.timeoutMs,
@@ -264,7 +268,31 @@ export class IKuaiClient {
       options.headers.Cookie = [...this.cookies].map(([key, value]) => `${key}=${value}`).join('; ');
     }
 
+    const controller = this.config.openForward ? new AbortController() : null;
+    if (controller) {
+      delete options.timeout;
+      headers.Connection = 'close';
+      options.createConnection = (_options, callback) => {
+        this.config.openForward(hostname, options.port, { signal: controller.signal, timeoutMs: this.config.timeoutMs })
+          .then(socket => secure ? connectTls({
+            socket, host: hostname, servername: isIP(hostname) ? undefined : hostname,
+            rejectUnauthorized: options.rejectUnauthorized,
+          }) : socket)
+          .then(socket => callback(null, socket), callback);
+      };
+    }
     return new Promise((resolve, reject) => {
+      const timeoutError = () => new IKuaiError('连接爱快超时', { status: 504, code: 'IKUAI_TIMEOUT' });
+      const deadline = controller ? setTimeout(() => {
+        const error = timeoutError();
+        controller.abort(error);
+        req.destroy(error);
+        reject(error);
+      }, this.config.timeoutMs) : null;
+      const cleanup = () => {
+        clearTimeout(deadline);
+        controller?.abort();
+      };
       const req = transport.request(options, (res) => {
         const setCookies = res.headers['set-cookie'] || [];
         for (const cookie of Array.isArray(setCookies) ? setCookies : [setCookies]) {
@@ -278,7 +306,12 @@ export class IKuaiClient {
         let raw = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => { raw += chunk; });
+        res.on('error', error => {
+          cleanup();
+          reject(new IKuaiError(`爱快响应中断：${error.message}`, { status: 502, code: 'IKUAI_BAD_RESPONSE' }));
+        });
         res.on('end', () => {
+          cleanup();
           let parsed;
           try {
             parsed = parseJson(raw);
@@ -307,14 +340,13 @@ export class IKuaiClient {
         });
       });
 
-      req.on('timeout', () => {
-        req.destroy(new IKuaiError('连接爱快超时', {
-          status: 504,
-          code: 'IKUAI_TIMEOUT',
-        }));
-      });
+      req.on('timeout', () => req.destroy(timeoutError()));
       req.on('error', (error) => {
+        cleanup();
         if (error instanceof IKuaiError) reject(error);
+        else if (error.code === 'IKUAI_SSH_FORWARD_FAILED') {
+          reject(new IKuaiError(error.message, { status: 502, code: error.code }));
+        }
         else reject(new IKuaiError(`连接爱快失败：${error.message}`, {
           status: 502,
           code: 'IKUAI_UNREACHABLE',
@@ -692,6 +724,28 @@ export class IKuaiClient {
       checked: sources.map((source) => source.label),
       errors,
     };
+  }
+
+  // 读取 WAN 口列表，用于在节点向导里自动选择线路。
+  // 只返回接口名、是否启用和地址：爱快的原始数据里带有 PPPoE 账号和密码，不能返回给浏览器。
+  // 各固件版本的行字段名不一致，这里按多个候选名取值。
+  async getWanInterfaces() {
+    if (this.mode === 'mock') {
+      return [{ name: this.config.interface || 'wan1', enabled: true, address: '', gateway: '' }];
+    }
+    let rows;
+    if (this.mode === 'v4') {
+      rows = await this.#v4List('/network/wan');
+    } else {
+      rows = await this.list('wan');
+    }
+    return rows.map((row) => {
+      const name = firstValue(row, ['interface', 'interface_name', 'ifname', 'wan_interface', 'name']);
+      const enabled = !isDisabled(row);
+      const address = firstValue(row, ['ip_addr', 'ipaddr', 'ip', 'address', 'inet', 'wan_ip']);
+      const gateway = firstValue(row, ['gateway', 'gw', 'next_hop']);
+      return { name, enabled, address: isIP(address) ? address : '', gateway: isIPv4(gateway) ? gateway : '' };
+    }).filter((item) => item.name);
   }
 
   async getNetworkAddressUsage() {

@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { createApp } from '../server.mjs';
+import { createTestStore } from './test-store.mjs';
+import { addUser } from '../src/store.mjs';
+
+// A PVE driver that keeps one VM and records the changes asked of it.
+function fakePve(initial) {
+  const config = { ...initial };
+  const calls = [];
+  return {
+    calls,
+    config: () => config,
+    driver: {
+      config: async () => ({ ...config }),
+      currentConfig: async () => ({ ...config }),
+      async setResourceLimits(vmid, limits) {
+        calls.push(['resource-limits', vmid, limits]);
+        const patch = {};
+        for (const [slot, bandwidthMbps] of Object.entries(limits.bandwidth || {})) {
+          const rate = bandwidthMbps > 0 ? `rate=${Number((bandwidthMbps / 8).toFixed(2))}` : '';
+          patch[slot] = [String(config[slot]).split(',').filter(part => !part.startsWith('rate=')), rate].filter(Boolean).join(',');
+        }
+        if (limits.cpuUnits !== undefined) patch.cpuunits = String(limits.cpuUnits);
+        if (limits.cpuLimit !== undefined) patch.cpulimit = String(limits.cpuLimit);
+        Object.assign(config, patch);
+        return { vmid: String(vmid), changed: Object.keys(patch).length > 0 };
+      },
+    },
+  };
+}
+
+async function call(base, path, options = {}, state = {}) {
+  const { expect = 200, ...request } = options;
+  const headers = { ...options.headers, ...(options.body === undefined ? {} : { 'content-type': 'application/json' }), ...(state.cookie ? { cookie: state.cookie } : {}), ...(state.csrf ? { 'x-csrf-token': state.csrf } : {}) };
+  const response = await fetch(base + '/api/v1' + path, { ...request, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  const data = await response.json();
+  assert.equal(response.status, expect, `${options.method || 'GET'} ${path}: ${JSON.stringify(data)}`);
+  const cookie = response.headers.get('set-cookie'); if (cookie) state.cookie = cookie.split(';')[0];
+  if (data.data?.csrf) state.csrf = data.data.csrf;
+  return { response, data };
+}
+
+test('an administrator reads and sets the bandwidth limit and CPU weight of a VM', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-resource-'));
+  const store = await createTestStore();
+  store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
+  store.write(db => {
+    const owner = addUser(db, { email: 'super@example.test', name: 'Super Admin', password: 'super-password-123', role: 'super_admin' });
+    db.instances.push({ id: 900, userId: owner.id, kind: 'cloud', status: 'active', node: 'direct', pve: { nodeId: 'direct', vmid: '103' } });
+    db.instances.push({ id: 901, userId: owner.id, kind: 'cloud', status: 'active', node: 'pve-a', pve: { node: 'pve-a', vmid: '104' } });
+  });
+  const pve = fakePve({ vmid: '101', name: 'web', template: '0', net0: 'virtio=CA:FE:00:00:00:01,bridge=vmbr0,rate=12.5', net1: 'virtio=CA:FE:00:00:00:02,bridge=vmbr1,rate=12.5', cpuunits: '100' });
+  pve.driver.nodeName = 'pve-a';
+  pve.driver.listVms = async () => [{ vmid: '101', name: 'web' }, { vmid: '103', name: 'super-admin-vm' }, { vmid: '104', name: 'legacy-super-admin-vm' }];
+  const app = createApp({ store, directPve: pve.driver, secureCookie: false, bootstrapAdmin: false, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const admin = {}, customer = {}, superAdmin = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+    await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
+    await call(base, '/login', { method: 'POST', body: { email: 'super@example.test', password: 'super-password-123' } }, superAdmin);
+    const inventory = await call(base, '/admin/pve/inventory', {}, admin);
+    assert.equal(inventory.data.data.vms.find(vm => vm.vmid === '101').resourceLimitsAvailable, true, 'direct PVE VMs expose resource limits');
+    const superInventory = await call(base, '/admin/pve/inventory', {}, superAdmin);
+    const path = '/admin/pve/vms/direct/101/resource-limits';
+    // Only an administrator may read or change the limits.
+    await call(base, path, { expect: 403 }, customer);
+    await call(base, path, { method: 'PATCH', body: { bandwidthMbps: 1, cpuUnits: 1 }, expect: 403 }, customer);
+    for (const vmid of ['103', '104']) {
+      const restricted = `/admin/pve/vms/direct/${vmid}/resource-limits`;
+      assert.equal(inventory.data.data.vms.find(vm => vm.vmid === vmid).resourceLimitsAvailable, false);
+      assert.equal(superInventory.data.data.vms.find(vm => vm.vmid === vmid).resourceLimitsAvailable, true);
+      await call(base, restricted, { expect: 403 }, admin);
+      await call(base, restricted, { method: 'PATCH', body: { bandwidthMbps: 1 }, expect: 403 }, admin);
+      await call(base, restricted, {}, superAdmin);
+    }
+    // 12.5 MB/s is read back as 100 Mbps.
+    const before = await call(base, path, {}, admin);
+    assert.deepEqual(before.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 100 }, { slot: 'net1', bandwidthMbps: 100 }], cpuUnits: 100, cpuLimit: 0 });
+    // Set both values.
+    const set = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5 } }, admin);
+    assert.deepEqual(set.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5 });
+    assert.deepEqual(pve.calls, [['resource-limits', '101', { bandwidth: { net0: 200, net1: 500 }, cpuUnits: 500, cpuLimit: 2.5 }]]);
+    assert.deepEqual((await call(base, path, {}, admin)).data.data, { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5 });
+    // 0 removes the bandwidth limit.
+    await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 0 }], cpuUnits: 100, cpuLimit: 0 } }, admin);
+    assert.deepEqual((await call(base, path, {}, admin)).data.data.nics, [{ slot: 'net0', bandwidthMbps: 0 }, { slot: 'net1', bandwidthMbps: 500 }]);
+    // Out-of-range values are refused before reaching the node.
+    const count = pve.calls.length;
+    for (const body of [{ nics: [{ slot: 'net0', bandwidthMbps: -1 }] }, { nics: [{ slot: 'net0', bandwidthMbps: 1000001 }] }, { nics: [{ slot: 'net9', bandwidthMbps: 100 }] }, { nics: [] }, { cpuUnits: 0 }, { bandwidthMbps: 100, cpuUnits: 10001 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: -1 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: 129 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: 1.234 }]) {
+      await call(base, path, { method: 'PATCH', body, expect: 400 }, admin);
+    }
+    assert.equal(pve.calls.length, count, 'no change reached the node');
+    // The change is written to the operation log.
+    const entries = store.read().logs.map(row => row.description).filter(text => String(text).includes('#101'));
+    assert.ok(entries.some(text => text.includes('net0 200 Mbps') && text.includes('net1 500 Mbps') && text.includes('CPU 权重 500') && text.includes('CPU 性能上限 2.5 核')), 'the change is recorded: ' + JSON.stringify(entries));
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('changing one interface leaves a different limit on the other interface untouched', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-resource-nics-'));
+  const store = await createTestStore();
+  store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  // Two interfaces with different limits: 100 Mbps on net0 and 500 Mbps on net1.
+  const pve = fakePve({ vmid: '102', name: 'dual', template: '0', net0: 'virtio=CA:FE:00:00:00:01,bridge=vmbr0,rate=12.5', net1: 'virtio=CA:FE:00:00:00:02,bridge=vmbr1,rate=62.5', cpuunits: '100' });
+  const app = createApp({ store, directPve: pve.driver, secureCookie: false, bootstrapAdmin: false, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
+  const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+  const admin = {};
+  await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+  const path = '/admin/pve/vms/direct/102/resource-limits';
+  // Each interface is reported with its own limit.
+  const before = (await call(base, path, {}, admin)).data.data;
+  assert.deepEqual(before.nics, [{ slot: 'net0', bandwidthMbps: 100 }, { slot: 'net1', bandwidthMbps: 500 }]);
+  // Lower net0 only. net1 must keep 500 Mbps; with a single value for the whole VM it would have been lowered too.
+  const changed = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 50 }] } }, admin);
+  assert.equal(changed.response.status, 200, JSON.stringify(changed.data));
+  assert.deepEqual(changed.data.data.nics, [{ slot: 'net0', bandwidthMbps: 50 }, { slot: 'net1', bandwidthMbps: 500 }]);
+  assert.ok(pve.config().net1.endsWith('rate=62.5'), 'net1 keeps its limit: ' + pve.config().net1);
+  assert.ok(pve.config().net0.endsWith('rate=6.25'), 'net0 gets the new limit: ' + pve.config().net0);
+  // Saving the values the dialog shows, unchanged, changes nothing on the node.
+  pve.calls.length = 0;
+  await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 50 }, { slot: 'net1', bandwidthMbps: 500 }] } }, admin);
+  assert.deepEqual(pve.calls, [['resource-limits', '102', { bandwidth: { net0: 50, net1: 500 } }]]);
+  assert.ok(pve.config().net0.endsWith('rate=6.25') && pve.config().net1.endsWith('rate=62.5'));
+  } finally {
+  server.close();
+  await rm(root, { recursive: true, force: true });
+  }
+});

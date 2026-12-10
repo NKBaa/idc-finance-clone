@@ -34,7 +34,7 @@ import { registerBackupRoutes } from './backup-routes.mjs';
 import { cancelPendingInstanceOperations, cleanupInstanceBackups, instanceBusy, resolveBackupLimit, resolveSnapshotLimit, withInstanceLock } from './snapshot-backup.mjs';
 import { appendVmIdentity, matchesVmIdentity, requireLiveInstance, verifyVmBinding, vmIdentityDescription } from './instance-guard.mjs';
 import { directPveEnabled } from './pve-direct.mjs';
-import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, normalizeDiskIoLimits, pveDiskParts, UNLIMITED_DISK_IO } from './disk-io.mjs';
+import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, nicBandwidthLimits, normalizeDiskIoLimits, pveDiskParts, pveNicBandwidth, pveNicSlots, readPveNicBandwidth, UNLIMITED_DISK_IO } from './disk-io.mjs';
 import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
 import { createLoginGuard, loginPolicy } from './login-guard.mjs';
 import { buildReconcileReport, beijingDay, beijingDayStart, saveReconcileReport } from './daily-reconcile.mjs';
@@ -58,6 +58,13 @@ const integer = (value, field, min = 0, max = 100000000) => {
   return value;
 };
 const choose = (value, field, values) => values.includes(value) ? value : invalid(field);
+// 与 integer 相同，但允许小数；用于以核心为单位的取值，最多两位小数。
+const decimal = (value, field, min = 0, max, digits = 2) => {
+  const number = Number(value);
+  if (value === "" || value === null || value === undefined || typeof value === "boolean" || !Number.isFinite(number)
+    || number < min || number > max || Number(number.toFixed(digits)) !== number) invalid(field);
+  return number;
+};
 const optionalLimit = (value, field, max = 1000) => value == null || value === '' ? null : integer(Number(value), field, 0, max);
 const securityPort = value => {
   const port = String(value ?? '').trim();
@@ -986,11 +993,7 @@ function netString(bridge, vlanTag, rate, model = 'virtio') {
   const parts = [model, 'firewall=1'];
   if (bridge) parts.push(`bridge=${bridge}`);
   if (vlanTag) parts.push(`tag=${Number(vlanTag)}`);
-  if (rate && Number(rate) > 0) {
-    const rateMBs = Number((Number(rate) / 8).toFixed(2));
-    if (rateMBs > 0) parts.push(`rate=${rateMBs}`);
-  }
-  return parts.join(',');
+  return pveNicBandwidth(parts.join(','), rate);
 }
 
 function unitAddonMonthlyPrice(instance, key) {
@@ -1749,6 +1752,7 @@ addRoute('DELETE', '/instances/:id/nat-rules/:ruleId', 'customer', '路径 ruleI
   return removeNatMapping(c.store, (node) => createIkuaiClient(node, c.vault), rule);
 });
 function configuredNetworkDriver(c, instance, operation) {
+  if (instance.pendingBillingChange) conflict('实例有配置操作待核对');
   if (instance.pendingNetworkChange && instance.pendingNetworkChange.operation !== operation) throw fail(409, 'NETWORK_CHANGE_PENDING', '实例有待核对的网络变更，请联系管理员');
   const driver = instanceDriverFor(c, instance);
   if (!instance.pve?.vmid || typeof driver?.configure !== 'function') throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '节点驱动未配置或不支持下发网络设置');
@@ -1793,6 +1797,16 @@ function completeNetworkChange(db, row, entry) {
   row.updatedAt = now();
 }
 
+function clearSupersededNicAllocation(instance, appliedNetwork) {
+  const saved = instance.nicBandwidthAllocation;
+  if (!saved) return;
+  const slots = pveNicSlots(appliedNetwork);
+  if (slots.length && (slots.length !== Object.keys(saved).length
+      || slots.some(slot => readPveNicBandwidth(appliedNetwork[slot]) !== saved[slot]))) {
+    delete instance.nicBandwidthAllocation;
+  }
+}
+
 async function assignInstanceAddress(c, family) {
   const instance = instanceForActor(c.db, c.params.id, c.user);
   const v6 = family === 6;
@@ -1816,7 +1830,12 @@ async function assignInstanceAddress(c, family) {
   const v6Part = v6 ? 'ip6=' + entry.ip + '/' + (entry.prefix || 64) + (entry.gateway ? ',gw6=' + entry.gateway : '') : '';
   let patch;
   if (useDualNic) {
-    patch = { ...(live.net1 ? {} : { net1: netString(bridge, resolved.ipv6VlanTag, instance.product?.bandwidth) }), ipconfig1: v6Part };
+    const existingSlots = pveNicSlots(live);
+    const slots = [...new Set([...existingSlots, 'net0', 'net1'])];
+    const nicRates = nicBandwidthLimits(instance.product?.bandwidth, slots, instance.nicBandwidthAllocation);
+    patch = { ipconfig1: v6Part, ...(live.digest ? { digest: live.digest } : {}) };
+    if (!live.net1) patch.net1 = netString(bridge, resolved.ipv6VlanTag, nicRates.net1);
+    for (const slot of existingSlots) patch[slot] = pveNicBandwidth(live[slot], nicRates[slot]);
   } else {
     const old = String(live.ipconfig0 || buildIpConfig0(instance.ipv4 || instance.ip, instance.networkProfile?.prefix, instance.networkProfile?.gateway) || '').split(',').filter(Boolean);
     const unchanged = old.filter(part => !(v6 ? /^(ip6|gw6)=/ : /^(ip|gw)=/).test(part));
@@ -1834,6 +1853,7 @@ async function assignInstanceAddress(c, family) {
     if (v6) {
       Object.assign(row.networkProfile, { ipv6Mode: 'pool', ipv6Prefix: entry.prefix || 64, ipv6Gateway: entry.gateway || '' });
       if (useDualNic) {
+        clearSupersededNicAllocation(row, patch);
         row.dualNic = true;
         row.bridge1 ||= bridge;
         Object.assign(row.networkProfile, { bridge1: row.bridge1, vlanTag1: resolved.ipv6VlanTag });
@@ -1851,6 +1871,52 @@ async function assignInstanceAddress(c, family) {
 
 addRoute('POST', '/instances/:id/ipv4', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 4));
 addRoute('POST', '/instances/:id/ipv6', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 6));
+
+async function nicAllocationTarget(c) {
+  const instance = requireLiveInstance(instanceForActor(c.db, c.params.id, c.user));
+  if (instance.userId !== c.user.id) forbidden();
+  const totalMbps = Number(instance.product?.bandwidth);
+  const driver = instanceDriverFor(c, instance);
+  if (instance.networkMode !== 'nat' || !Number.isSafeInteger(totalMbps) || totalMbps <= 0 || !instance.pve?.vmid || !driver?.config || !driver.configure) {
+    throw fail(409, 'NIC_ALLOCATION_UNAVAILABLE', '当前实例不支持分配网卡带宽');
+  }
+  const config = await verifyVmBinding(c.db, instance, driver);
+  const slots = pveNicSlots(config);
+  if (slots.length < 2) throw fail(409, 'NIC_ALLOCATION_UNAVAILABLE', '当前实例不支持分配网卡带宽');
+  return { instance, totalMbps, config, slots, driver };
+}
+
+addRoute('GET', '/instances/:id/network-bandwidth', 'customer', '无 → { totalMbps, nics }', async c => {
+  const { totalMbps, config, slots } = await nicAllocationTarget(c);
+  const live = Object.fromEntries(slots.map(slot => [slot, readPveNicBandwidth(config[slot])]));
+  const proposed = nicBandwidthLimits(totalMbps, slots, live);
+  return { totalMbps, nics: slots.map(slot => ({ slot, bandwidthMbps: proposed[slot], currentMbps: live[slot] })) };
+});
+
+addRoute('PATCH', '/instances/:id/network-bandwidth', 'customer', '{ allocation: { [slot]: Mbps } } → { totalMbps, allocation }', async c => {
+  const { instance, totalMbps, config, slots, driver } = await nicAllocationTarget(c);
+  if (instance.pendingBillingChange || instance.pendingNetworkChange) conflict('实例有配置操作待核对');
+  const requested = c.body?.allocation;
+  if (!requested || typeof requested !== 'object' || Array.isArray(requested)
+      || Object.keys(requested).length !== slots.length || slots.some(slot => !Object.hasOwn(requested, slot))) invalid('allocation');
+  const allocation = Object.fromEntries(slots.map(slot => {
+    if (typeof requested[slot] !== 'number') invalid(slot);
+    return [slot, decimal(requested[slot], slot, 0.001, totalMbps, 3)];
+  }));
+  if (Object.values(allocation).reduce((sum, value) => sum + Math.round(value * 1000), 0) > totalMbps * 1000) {
+    throw fail(400, 'NIC_BANDWIDTH_EXCEEDS_PLAN', '各网卡带宽之和不能超过套餐上限');
+  }
+  const patch = Object.fromEntries(slots.map(slot => [slot, pveNicBandwidth(config[slot], allocation[slot])]));
+  if (slots.some(slot => patch[slot] !== config[slot])) {
+    await driver.configure(instance.pve.vmid, { ...patch, ...(config.digest ? { digest: config.digest } : {}) });
+  }
+  c.write(db => {
+    const row = instanceForActor(db, instance.id, c.user);
+    row.nicBandwidthAllocation = allocation;
+    log(db, c.user, `实例 #${instance.id} 调整网卡带宽分配`, { instanceId: instance.id });
+  });
+  return { totalMbps, allocation };
+});
 
 addRoute('GET', '/instances/:id/upgrade-options', 'customer', '无 → { current, options, currentMonthlyPrice }', c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -1898,6 +1964,7 @@ addRoute('POST', '/instances/:id/upgrade', 'customer', '{ cpu?, memory?, bandwid
     return { instance: customerInstance(instance), order: publicOrder(order), quote: order.upgradeQuote };
   }
   if (instance.pendingBillingChange) throw fail(409, 'INSTANCE_BILLING_PENDING', '实例有待核对的费用变更，暂不能再次提交');
+  if (instance.pendingNetworkChange) conflict('实例有配置操作待核对');
   if (isLegacyUpstreamInstance(instance)) throw fail(409, 'UPSTREAM_UPGRADE_UNAVAILABLE', '该实例不支持在线升降级，请联系管理员');
   const q = computeUpgradePricing(c.db, instance, c.body || {});
   if (!q.changed) conflict('未修改任何配置参数');
@@ -1926,12 +1993,11 @@ addRoute('POST', '/instances/:id/upgrade', 'customer', '{ cpu?, memory?, bandwid
   }
   if (q.current.memory !== q.target.memory) expected.memory = q.target.memory * 1024;
   if (q.current.bandwidth !== q.target.bandwidth) {
-    const rate = Number((q.target.bandwidth / 8).toFixed(2));
-    for (const key of ['net0', 'net1']) {
-      if (!cfg[key]) continue;
-      expected[key] = String(cfg[key]).split(',').filter(part => !part.startsWith('rate=')).concat(rate > 0 ? ['rate=' + rate] : []).join(',');
-    }
-    if (!expected.net0 && !expected.net1) conflict('未识别到虚拟网卡，无法安全下发带宽变更');
+    // 套餐带宽是总额，按实际网卡数量拆分后写入每块网卡。
+    const upgradeNicSlots = pveNicSlots(cfg);
+    const upgradeNicRates = nicBandwidthLimits(q.target.bandwidth, upgradeNicSlots, instance.nicBandwidthAllocation);
+    for (const key of upgradeNicSlots) expected[key] = pveNicBandwidth(cfg[key], upgradeNicRates[key]);
+    if (!upgradeNicSlots.length) conflict('未识别到虚拟网卡，无法安全下发带宽变更');
   }
   const patch = { ...expected, ...(cfg.digest ? { digest: cfg.digest } : {}) };
 
@@ -2008,6 +2074,7 @@ function settleDataDisk(db, row, order, diskResult, actor) {
 
 function settleUpgrade(db, row, order, actor) {
   const q = order.upgradeQuote;
+  clearSupersededNicAllocation(row, order.hardwareVerification?.config);
   row.product = {
     ...(row.product || {}),
     cpu: q.target.cpu,
@@ -2050,13 +2117,17 @@ addRoute('POST', '/instances/:id/network-mode', 'customer', '{ networkMode: dedi
   const targetBridge = pubEntry.bridgeOverride || resolvedDed.bridge;
   const live = c.liveVmConfig || {};
   const sameNicV6 = String(live.ipconfig0 || '').split(',').filter(part => /^(ip6|gw6)=/.test(part)).join(',');
+  const nicSlots = [...new Set([...pveNicSlots(live), 'net0'])];
+  const nicRates = nicBandwidthLimits(instance.product?.bandwidth, nicSlots, instance.nicBandwidthAllocation);
   const patch = {
     net0: live.net0
       ? [String(live.net0).split(',').filter(part => !/^(bridge|tag|firewall)=/.test(part)).join(','), 'bridge=' + targetBridge,
           ...(resolvedDed.vlanTag ? ['tag=' + resolvedDed.vlanTag] : []), 'firewall=1'].join(',')
-      : netString(targetBridge, resolvedDed.vlanTag, instance.product?.bandwidth),
+      : netString(targetBridge, resolvedDed.vlanTag, nicRates.net0),
     ipconfig0: buildIpConfig0(pubEntry.ip, pubEntry.prefix || 24, pubEntry.gateway || '', sameNicV6),
+    ...(live.digest ? { digest: live.digest } : {}),
   };
+  for (const slot of nicSlots) patch[slot] = pveNicBandwidth(patch[slot] || live[slot], nicRates[slot]);
   await applyNetworkChange(c, instance, driver, patch, async () => {
     for (const rule of oldNatRules) await removeNatMapping(c.store, target => createIkuaiClient(target, c.vault), rule);
   });
@@ -2154,7 +2225,8 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
       cloudInitCustom: live.cicustom || node?.pve?.cicustom || undefined,
       bridge: specs.bridge || profile.bridge || node?.pve?.bridge || 'vmbr0',
       vlanTag: specs.vlanTag ?? profile.vlanTag, mac: nicMac(live.net0),
-      bandwidthMbps: specs.bandwidthMbps ?? product.bandwidth,
+      bandwidthMbps: product.bandwidth || specs.bandwidthMbps,
+      nicBandwidthAllocation: instance.nicBandwidthAllocation,
       ...(bridge1 ? { bridge1, vlanTag1: profile.vlanTag1, mac1: nicMac(live.net1), ipconfig1: live.ipconfig1 || ipv6 } : {}),
       ipconfig0,
     });
@@ -2911,6 +2983,26 @@ addRoute('PATCH', '/admin/ip-addresses/:id', 'admin', 'Partial<IpAddressInput> �
   log(db, c.user, `更新 IP 地址 ${entry.ip}`);
   return entry;
 }));
+// 批量删除 IP 地址：只删除可用的地址，已分配或预留的地址跳过并返回数量。全部地址在同一次写入里处理。
+addRoute('POST', '/admin/ip-addresses/batch-delete', 'admin', '{ ids: string[] } → { deleted, deletedIds, skipped, count }', c => c.write(db => {
+  const ids = Array.isArray(c.body?.ids) ? [...new Set(c.body.ids.map(String))] : [];
+  if (!ids.length) throw fail(400, 'IP_IDS_REQUIRED', '请先选择要删除的 IP 地址');
+  if (ids.length > 1000) throw fail(400, 'IP_IDS_TOO_MANY', '一次最多删除 1000 个 IP 地址');
+  const deletedIps = [];
+  const deletedIds = [];
+  for (const id of ids) {
+    const index = db.ipAddresses.findIndex(row => row.id === id);
+    const entry = db.ipAddresses[index];
+    // 与列表一致：只有「可用」的地址可以删除，其余状态（已预留、已分配、冷却中、已停用）跳过。
+    if (!entry || entry.status !== 'available') continue;
+    db.ipAddresses.splice(index, 1);
+    deletedIps.push(entry.ip);
+    deletedIds.push(entry.id);
+  }
+  const deleted = deletedIds.length;
+  if (deleted) log(db, c.user, `批量删除 ${deleted} 个 IP 地址：${deletedIps.slice(0, 20).join('、')}${deleted > 20 ? ' 等' : ''}`);
+  return { deleted, deletedIds, skipped: ids.length - deleted, count: deleted };
+}));
 addRoute('DELETE', '/admin/ip-addresses/:id', 'admin', '路径 id → { id }', c => c.write(db => {
   const index = db.ipAddresses.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
@@ -3004,7 +3096,7 @@ addRoute('DELETE', '/admin/network-bindings/:nodeId', 'admin', '路径 nodeId �
 }));
 addRoute('GET', '/admin/capacity', 'admin', '无 → NodeCapacity[]', c => (c.db.computeNodes || []).map((node) => nodeCapacity(c.db, node.id)).filter(Boolean));
 addRoute('GET', '/admin/compute-nodes', 'admin', '无 → { nodes, bindings, vmPreferencePreset }', c => ({
-  nodes: (c.db.computeNodes || []).map(publicComputeNode),
+  nodes: (c.db.computeNodes || []).map(node => publicComputeNode(node, c.vault)),
   bindings: c.db.nodeNetworkBindings || [],
   vmPreferencePreset: MODERN_VM_PREFERENCES,
 }));
@@ -3013,7 +3105,7 @@ addRoute('POST', '/admin/compute-nodes', 'admin', 'ComputeNodeInput → ComputeN
   if (db.computeNodes.some((row) => row.id === node.id)) conflict('节点编号已存在');
   db.computeNodes.push(node);
   log(db, c.user, `创建计算节点 ${node.id}`);
-  return publicComputeNode(node);
+  return publicComputeNode(node, c.vault);
 }));
 addRoute('PATCH', '/admin/compute-nodes/:id', 'admin', 'Partial<ComputeNodeInput> → ComputeNode', c => c.write(db => {
   const index = db.computeNodes.findIndex((row) => row.id === c.params.id);
@@ -3021,7 +3113,7 @@ addRoute('PATCH', '/admin/compute-nodes/:id', 'admin', 'Partial<ComputeNodeInput
   const node = normalizeComputeNode(c.body, db.computeNodes[index], { vault: c.vault });
   db.computeNodes[index] = node;
   log(db, c.user, `更新计算节点 ${node.id}`);
-  return publicComputeNode(node);
+  return publicComputeNode(node, c.vault);
 }));
 addRoute('DELETE', '/admin/compute-nodes/:id', 'admin', '路径 id → { id }', c => c.write(db => {
   const index = db.computeNodes.findIndex((row) => row.id === c.params.id);
@@ -3183,7 +3275,7 @@ addRoute('POST', '/admin/compute-nodes/:id/rescue-iso', 'admin', '{ osType: linu
   const volid = text(c.body.volid, 'volid', 3, 300);
   const updated = selectNodeRescueIso({ store: c.store, nodeId: node.id, osType, volid });
   c.write(db => log(db, c.user, `节点 ${node.id} 切换${osType === 'windows' ? ' Windows PE ' : ' Linux '}救援镜像为 ${volid}`));
-  return publicComputeNode(updated);
+  return publicComputeNode(updated, c.vault);
 });
 addRoute('POST', '/admin/compute-nodes/:id/templates/bind', 'admin', '{ vmid, alias?, asDefault? } → ComputeNode', c => {
   const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
@@ -3197,7 +3289,7 @@ addRoute('POST', '/admin/compute-nodes/:id/templates/bind', 'admin', '{ vmid, al
     asDefault: c.body.asDefault === true,
   });
   c.write(db => log(db, c.user, `节点 ${node.id} 绑定模板 VM #${c.body.vmid}${c.body.alias ? ` (${c.body.alias})` : ''}`));
-  return publicComputeNode(updated);
+  return publicComputeNode(updated, c.vault);
 });
 addRoute('POST', '/admin/compute-nodes/:id/templates/unbind', 'admin', '{ vmid?, alias? } → ComputeNode', c => {
   const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
@@ -3209,7 +3301,7 @@ addRoute('POST', '/admin/compute-nodes/:id/templates/unbind', 'admin', '{ vmid?,
     alias: c.body.alias,
   });
   c.write(db => log(db, c.user, `节点 ${node.id} 解除模板映射 ${c.body.alias || ('#' + c.body.vmid)}`));
-  return publicComputeNode(updated);
+  return publicComputeNode(updated, c.vault);
 });
 addRoute('POST', '/admin/compute-nodes/:id/templates/bind-cloud', 'admin', '{ key } → { binding }', c => c.write(db => {
   const node = get(db, 'computeNodes', c.params.id);
@@ -3449,7 +3541,10 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
     try { await collect(node, createNodeDriver(node, c.vault)); } catch (error) { nodes.push({ nodeId: node.id, nodeName: node.pve?.nodeName || 'pve', count: 0, ok: false, error: error.message }); }
   }
   if (c.directPve) await collect(null, c.directPve);
-  const bound = new Map((c.db.instances || []).filter((row) => row.status !== 'deleted' && row.pve?.vmid).map((row) => [`${row.pve.nodeId || row.node || 'direct'}:${row.pve.vmid}`, row]));
+  const computeNodesById = new Map((c.db.computeNodes || []).map((row) => [row.id, row]));
+  const bindings = (c.db.instances || []).filter(row => row.status !== 'deleted' && row.pve?.vmid);
+  const bound = new Map(bindings.map(row => [`${row.pve.nodeId || row.node || 'direct'}:${row.pve.vmid}`, row]));
+  const legacyBound = new Map(bindings.filter(row => !row.pve.nodeId && row.pve.node).map(row => [`${row.pve.node}:${row.pve.vmid}`, row]));
   const infraBound = new Map((c.db.infraVms || []).map((row) => [`${row.nodeId || 'direct'}:${row.vmid}`, row]));
   const usersById = new Map((c.db.users || []).map((u) => [u.id, u]));
   const nodeTemplateMap = new Map();
@@ -3470,7 +3565,7 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
     nodes,
     vms: rows.map((vm) => {
       const key = `${vm.nodeId}:${vm.vmid}`;
-      const instance = bound.get(key);
+      const instance = bound.get(key) || legacyBound.get(`${vm.nodeName}:${vm.vmid}`);
       const infra = infraBound.get(key);
       const owner = instance ? usersById.get(instance.userId) : null;
       const templateAliases = nodeTemplateMap.get(vm.nodeId)?.get(String(vm.vmid)) || [];
@@ -3478,6 +3573,8 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
         ...vm,
         instanceId: instance?.id || null,
         instanceName: instance?.name || '',
+        resourceLimitsAvailable: Boolean((computeNodesById.get(vm.nodeId)?.driverType === 'pve' || (vm.nodeId === 'direct' && c.directPve))
+          && (!instance || (owner && canManageUserVmOwner(c.user, owner))) && !vm.template && !templateAliases.length),
         diskIoAvailable: Boolean(instance && owner && canManageUserVmOwner(c.user, owner) && !infra && !vm.template
           && !templateAliases.length && diskIoAvailable(c, instance)),
         userId: instance?.userId || null,
@@ -3848,6 +3945,20 @@ addRoute('GET', '/admin/pve/claim-options', 'admin', '?nodeId=&vmid= → { ikuai
     error,
   };
 });
+// 管理地址列表：用空格、逗号或换行分隔，最多 20 个，IPv4 和 IPv6 均可。
+function parseManagementIps(value) {
+  const raw = Array.isArray(value) ? value.join(' ') : String(value ?? '');
+  if (raw.length > 500) invalid('managementIp');
+  const list = [...new Set(raw.split(/[\s,]+/).filter(Boolean))];
+  if (list.length > 20) throw fail(400, 'MANAGEMENT_IP_TOO_MANY', '管理地址最多填写 20 个');
+  if (list.some(address => !isIP(address))) throw fail(400, 'MANAGEMENT_IP_INVALID', '管理地址须为有效的 IPv4 或 IPv6 地址，多个地址用空格、逗号或换行分隔');
+  return list.join(' ');
+}
+// IPv6 地址含有冒号，在网址里必须用方括号包起来，否则会被当成主机名加端口。
+function managementUrlFor(address) {
+  return `http://${isIP(address) === 6 ? `[${address}]` : address}`;
+}
+
 addRoute('POST', '/admin/pve/claim', 'admin', '{ claimType?: instance|infra, nodeId?, vmid, userId?, productId?, role?, managementIp?, managementUrl?, boundNodeId?, syncToNode?, ... } → { instance?, order?, natRule?, infra? }', async c => {
   const vmid = String(c.body.vmid || '');
   if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
@@ -3879,8 +3990,8 @@ async function claimAdminVm(c, vmid) {
   if (claimType === 'infra') {
     const role = choose(c.body.role || 'ikuai', 'role', ['ikuai', 'router', 'gateway', 'dns', 'storage', 'monitor', 'control', 'other']);
     const infraName = text(c.body.name || vm.name || `${role}-${vmid}`, 'name', 1, 120);
-    const managementIp = text(c.body.managementIp ?? c.body.ip ?? detected.ip ?? '', 'managementIp', 0, 80);
-    if (managementIp && !isIP(managementIp)) invalid('managementIp');
+  // 管理地址可以填写多个，用空格、逗号或换行分隔；IPv4 和 IPv6 可以混填。
+  const managementIp = parseManagementIps(c.body.managementIp ?? c.body.ip ?? detected.ip ?? '');
     const managementUrl = text(c.body.managementUrl ?? '', 'managementUrl', 0, 300);
     const boundNodeId = text(c.body.boundNodeId ?? (node?.id || ''), 'boundNodeId', 0, 64);
     const protectedFlag = c.body.protected !== false;
@@ -3910,7 +4021,7 @@ async function claimAdminVm(c, vmid) {
         if (targetNode) {
           targetNode.ikuai ||= {};
           if (managementUrl) targetNode.ikuai.endpoint = managementUrl;
-          else if (managementIp && !targetNode.ikuai.endpoint) targetNode.ikuai.endpoint = `http://${managementIp}`;
+      else if (managementIp && !targetNode.ikuai.endpoint) targetNode.ikuai.endpoint = managementUrlFor(managementIp.split(' ')[0]);
           targetNode.ikuai.infraVmId = row.id;
           targetNode.ikuai.vmid = vmid;
           targetNode.updatedAt = now();
@@ -3952,12 +4063,9 @@ async function claimAdminVm(c, vmid) {
 
   const vmPatch = {};
   if (c.body.applyPveBandwidth && vmConfig && actualBandwidth > 0) {
-    const rateMBs = Number((actualBandwidth / 8).toFixed(2));
-    for (const key of ['net0', 'net1']) {
-      if (!vmConfig[key]) continue;
-      const clean = String(vmConfig[key]).replace(/(?:^|,)rate=[^,]*/g, '').replace(/^,|,$/g, '');
-      vmPatch[key] = clean + ',rate=' + rateMBs;
-    }
+    const claimSlots = pveNicSlots(vmConfig);
+    const claimRates = nicBandwidthLimits(actualBandwidth, claimSlots);
+    for (const key of claimSlots) vmPatch[key] = pveNicBandwidth(vmConfig[key], claimRates[key]);
   }
 
   const ikuaiAction = choose(c.body.ikuaiAction || 'none', 'ikuaiAction', ['none', 'bind_existing', 'create_nat']);
@@ -4314,6 +4422,83 @@ addRoute('PATCH', '/admin/instances/:id/disk-io', 'admin', '{ limits: object|nul
   });
   return { limits, ...result };
 });
+const adminVmResourceLimitsRoute = '/admin/pve/vms/:nodeId/:vmid/resource-limits';
+// 找到虚拟机所属的节点驱动，并确认它是一台可以修改的真实虚拟机（不是模板）。
+// 按节点和虚拟机编号定位，因此尚未认领成实例的虚拟机也可以设置。
+async function adminVmResourceTarget(c) {
+  const nodeId = text(c.params.nodeId, 'nodeId', 1, 64);
+  const vmid = String(c.params.vmid || '');
+  if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
+  const node = (c.db.computeNodes || []).find(row => row.id === nodeId);
+  // 直连模式下的虚拟机不属于任何计算节点，节点编号为 direct，这时使用直连驱动。
+  if (!node && nodeId !== 'direct') notFound();
+  const driver = node ? createNodeDriver(node, c.vault) : c.directPve;
+  const bindings = (c.db.instances || []).filter(row => row.status !== 'deleted' && String(row.pve?.vmid) === vmid);
+  const instance = bindings.find(row => (row.pve.nodeId || row.node || 'direct') === nodeId)
+    || bindings.find(row => !row.pve.nodeId && row.pve.node && row.pve.node === driver?.nodeName);
+  if (instance) assertUserVmRole(c.user, get(c.db, 'users', instance.userId));
+  if (!driver?.config || !driver?.setResourceLimits) throw fail(409, 'RESOURCE_LIMITS_UNSUPPORTED', '该节点不支持设置资源限制');
+  const config = await driver.config(vmid);
+  if (!config) notFound();
+  if (Number(config.template)) throw fail(409, 'RESOURCE_LIMITS_TEMPLATE', '模板不能设置资源限制');
+  return { nodeId, vmid, driver, config, instance };
+}
+
+// 读取每块网卡各自的限速。创建时按 Mbps / 8 写入 rate，这里换算回 Mbps；未设限速的网卡为 0。
+function resourceLimitsView(config) {
+  const nics = pveNicSlots(config).map(slot => ({ slot, bandwidthMbps: readPveNicBandwidth(config[slot]) }));
+  return {
+    nics,
+    cpuUnits: Number(config?.cpuunits) || 100,
+    // 未设置时 PVE 不返回这一项，按 0（不限）处理。
+    cpuLimit: Number(config?.cpulimit || 0),
+  };
+}
+addRoute('GET', adminVmResourceLimitsRoute, 'admin', '路径 nodeId, vmid → { nics, cpuUnits, cpuLimit }', async c => {
+  const { config } = await adminVmResourceTarget(c);
+  return resourceLimitsView(config);
+});
+addRoute('PATCH', adminVmResourceLimitsRoute, 'admin', '{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, cpuUnits?, cpuLimit? } → { nics, cpuUnits, cpuLimit }', async c => {
+  const target = await adminVmResourceTarget(c);
+  const { nodeId, vmid, driver, instance } = target;
+  const body = c.body || {};
+  const hasNicLimits = Object.hasOwn(body, 'nics');
+  if (!hasNicLimits && !Object.hasOwn(body, 'bandwidthMbps') && !Object.hasOwn(body, 'cpuUnits') && !Object.hasOwn(body, 'cpuLimit')) invalid('limits');
+  // 只提交其中一项时，另一项沿用当前值。
+  const current = resourceLimitsView(target.config);
+  // 每块网卡一个限速；也接受单个值，表示所有网卡设为该值。
+  const nicLimits = {};
+  if (hasNicLimits) {
+    if (!Array.isArray(body.nics)) invalid('nics');
+    for (const nic of body.nics) {
+      if (!nic || typeof nic.slot !== 'string' || !/^net\d+$/.test(nic.slot)) invalid('nics');
+      if (!current.nics.some(existing => existing.slot === nic.slot)) invalid('nics');
+      if (typeof nic.bandwidthMbps !== 'number') invalid('bandwidthMbps');
+      nicLimits[nic.slot] = decimal(nic.bandwidthMbps, 'bandwidthMbps', 0, 1000000, 3);
+    }
+    if (!Object.keys(nicLimits).length) invalid('nics');
+  } else if (Object.hasOwn(body, 'bandwidthMbps')) {
+    if (typeof body.bandwidthMbps !== 'number') invalid('bandwidthMbps');
+    const all = decimal(body.bandwidthMbps, 'bandwidthMbps', 0, 1000000, 3);
+    for (const nic of current.nics) nicLimits[nic.slot] = all;
+  }
+  const cpuUnits = Object.hasOwn(body, 'cpuUnits') ? integer(body.cpuUnits, 'cpuUnits', 1, 10000) : null;
+  // cpulimit 以核心为单位，允许小数（例如 1.5）。
+  const cpuLimit = Object.hasOwn(body, 'cpuLimit') ? decimal(body.cpuLimit, 'cpuLimit', 0, 128) : null;
+  if (Object.hasOwn(body, 'bandwidthMbps') && !hasNicLimits && !current.nics.length) throw fail(409, 'PVE_VM_NICS_NOT_FOUND', '虚拟机没有可设置带宽的网卡');
+  await driver.setResourceLimits(vmid, {
+    ...(Object.keys(nicLimits).length ? { bandwidth: nicLimits } : {}),
+    ...(cpuUnits === null ? {} : { cpuUnits }),
+    ...(cpuLimit === null ? {} : { cpuLimit }),
+  }, { vmIdentity: instance?.pve?.identity });
+  const result = resourceLimitsView(await driver.config(vmid));
+  c.write(db => {
+    const nics = result.nics.map(nic => `${nic.slot} ${nic.bandwidthMbps ? nic.bandwidthMbps + ' Mbps' : '不限'}`).join('，');
+    log(db, c.user, `虚拟机 ${nodeId} #${vmid} 设置带宽上限 ${nics}，CPU 权重 ${result.cpuUnits}，CPU 性能上限 ${result.cpuLimit ? result.cpuLimit + ' 核' : '不限'}${instance ? '（实例 #' + instance.id + '）' : ''}`);
+  });
+  return result;
+});
+
 async function updateAdminInstance(c) {
   const lookup = db => c.params.userId === undefined
     ? get(db, 'instances', c.params.id)
@@ -4330,6 +4515,7 @@ async function updateAdminInstance(c) {
     .filter(([field]) => Object.hasOwn(c.body, field))
     .map(([field, label]) => [field, label, optionalLimit(c.body[field], field)]);
   let targetBandwidth = null;
+  let appliedNetwork;
   if (Object.hasOwn(c.body, 'bandwidth') && c.body.bandwidth !== null && c.body.bandwidth !== '') {
     targetBandwidth = integer(Number(c.body.bandwidth), 'bandwidth', 1, 1000000);
   }
@@ -4345,14 +4531,13 @@ async function updateAdminInstance(c) {
     if (current.pendingBillingChange || current.pendingNetworkChange) conflict('实例有配置操作待核对');
     try { cfg = await verifyVmBinding(c.db, current, driver); }
     catch (error) { if (error.status === 409) throw error; throw fail(502, 'PVE_BANDWIDTH_SYNC_FAILED', '读取 PVE 网卡配置失败'); }
-    const rateMBs = Number((targetBandwidth / 8).toFixed(3));
-    const patch = Object.fromEntries(['net0', 'net1'].filter(key => cfg?.[key]).map(key => {
-      const clean = String(cfg[key]).split(',').filter(part => !part.startsWith('rate=')).join(',');
-      return [key, `${clean},rate=${rateMBs}`];
-    }));
+    const adminNicSlots = pveNicSlots(cfg);
+    const adminNicRates = nicBandwidthLimits(targetBandwidth, adminNicSlots, current.nicBandwidthAllocation);
+    const patch = Object.fromEntries(adminNicSlots.map(key => [key, pveNicBandwidth(cfg[key], adminNicRates[key])]));
     if (!Object.keys(patch).length) conflict('未识别到可应用带宽上限的 PVE 网卡');
-    try { await driver.configure(current.pve.vmid, patch); }
+    try { await driver.configure(current.pve.vmid, { ...(cfg.digest ? { digest: cfg.digest } : {}), ...patch }); }
     catch { throw fail(502, 'PVE_BANDWIDTH_SYNC_FAILED', '写入 PVE 网卡限速失败'); }
+    appliedNetwork = patch;
   }
   return c.write(db => {
     const instance = lookup(db);
@@ -4363,6 +4548,7 @@ async function updateAdminInstance(c) {
     if (targetBandwidth !== null && targetBandwidth !== Number(instance.product?.bandwidth || 0)) {
       instance.product = { ...(instance.product || {}), bandwidth: targetBandwidth };
       instance.spec = { ...(instance.spec || {}), bandwidth: targetBandwidth };
+      clearSupersededNicAllocation(instance, appliedNetwork);
       changed.push(`带宽上限(${targetBandwidth}Mbps)`);
     }
     for (const [field, label, nextMax] of quotaFields) {
@@ -4900,7 +5086,9 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
       const handle = async () => {
         ctx.db = store.read();
         if (adminBinding) {
-          const linked = requireLiveInstance(instanceForActor(ctx.db, adminBinding.id, user));
+          const linked = instanceForActor(ctx.db, adminBinding.id, user);
+          if (item.path === adminVmResourceLimitsRoute) assertUserVmRole(user, get(ctx.db, 'users', linked.userId));
+          requireLiveInstance(linked);
           if (!adminDriver) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '节点驱动不可用');
           if (linked.pendingNetworkChange || linked.pendingBillingChange) throw fail(409, 'INSTANCE_BUSY', '实例有配置操作待核对');
           ctx.liveVmConfig = await verifyVmBinding(ctx.db, linked, adminDriver);
