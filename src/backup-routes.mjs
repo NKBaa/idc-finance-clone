@@ -6,18 +6,26 @@ import { createIkuaiClient, createNodeDriver, nodeBackupCredentials, normalizeCo
 import { IKuaiClient } from './ikuai.mjs';
 import {
   cancelInstanceTask, createAndEnqueueBackup, createSnapshot, deleteSnapshot, enqueueBackup, enqueueSnapshotOperation,
-  instanceBusy, listInstanceTasks, listSnapshots, publicBackup,
+  forcePauseBackupUpload, instanceBusy, listInstanceTasks, listSnapshots, publicBackup,
   recordInstanceTaskCancellation, resolveBackupLimit, resolveInstanceNode, resolveSnapshotLimit, rollbackSnapshot,
 } from './snapshot-backup.mjs';
 import { cancelJob } from './jobs.mjs';
-import { handleProvisionCancellation } from './provisioning.mjs';
+import { handleProvisionCancellation, isProvisionJob } from './provisioning.mjs';
 
 export function registerBackupRoutes(addRoute, helpers) {
-  const { notFound, fail, text, log, now, instanceForActor, canManageInstanceAsOperator } = helpers;
+  const { notFound, fail, text, log, now, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner } = helpers;
 
   const instanceFor = (c) => instanceForActor(c.db, c.params.id, c.user);
   const instanceBackups = (c, instance) => (c.db.instanceBackups || []).filter(row =>
     row.instanceId === instance.id && (canManageInstanceAsOperator(instance, c.user) || row.userId === c.user.id));
+  const backupList = (c, instance) => {
+    const node = resolveInstanceNode(c.db, instance);
+    return {
+      maxBackups: resolveBackupLimit(node, instance, c.db),
+      storageMode: node?.backup?.storageMode || 'local',
+      backups: instanceBackups(c, instance).map(publicBackup),
+    };
+  };
   const backupFor = (c) => {
     const row = instanceBackups(c, instanceFor(c)).find(item => item.id === c.params.backupId);
     if (!row) notFound();
@@ -28,6 +36,13 @@ export function registerBackupRoutes(addRoute, helpers) {
     const row = (c.db.instanceBackups || []).find((item) => item.id === c.params.id);
     if (!row) notFound();
     return row;
+  };
+  const retryBackup = (c, backup) => {
+    if (!['failed', 'paused'].includes(backup.status)) throw fail(409, 'BACKUP_NOT_RETRYABLE', '仅失败或已暂停的备份可以重试');
+    const type = ['backup_restore', 'backup_delete'].includes(backup.lastOperation) ? backup.lastOperation
+      : backup.storageMode === 'local_staging_cloud' && backup.localVolid ? 'backup_upload' : 'backup_create';
+    const job = enqueueBackup(c.store, backup.id, type);
+    return { backup: publicBackup(c.store.read().instanceBackups.find(row => row.id === backup.id)), job };
   };
 
   addRoute('GET', '/instances/:id/snapshots', 'customer', '无 → { snapshots }', async (c) => {
@@ -69,9 +84,11 @@ export function registerBackupRoutes(addRoute, helpers) {
     return deleteSnapshot({ ...backupContext(c), user: c.user }, instance, c.params.snapName);
   });
 
-  addRoute('GET', '/instances/:id/tasks', 'customer', '无 → { tasks }', (c) => {
+  addRoute('GET', '/instances/:id/tasks', 'customer', 'includeBackups? → { tasks, backups?, maxBackups?, storageMode? }', (c) => {
     const instance = instanceFor(c);
-    return { tasks: listInstanceTasks(c.store, instance.id) };
+    const includeBackups = c.url.searchParams.get('includeBackups') === '1';
+    const tasks = listInstanceTasks(c.store, instance.id, { db: c.db, includeAllActive: includeBackups });
+    return includeBackups ? { tasks, ...backupList(c, instance) } : { tasks };
   });
   addRoute('POST', '/instances/:id/tasks/:jobId/cancel', 'customer', '{} → { task }', (c) => {
     const instance = instanceFor(c);
@@ -79,13 +96,7 @@ export function registerBackupRoutes(addRoute, helpers) {
     return { task };
   });
 
-  addRoute('GET', '/instances/:id/backups', 'customer', '无 → { backups }', (c) => {
-    const instance = instanceFor(c);
-    const node = resolveInstanceNode(c.db, instance);
-    const maxBackups = resolveBackupLimit(node, instance, c.db);
-    const storageMode = node?.backup?.storageMode || 'local';
-    return { maxBackups, storageMode, backups: instanceBackups(c, instance).map(publicBackup) };
-  });
+  addRoute('GET', '/instances/:id/backups', 'customer', '无 → { backups }', (c) => backupList(c, instanceFor(c)));
   addRoute('POST', '/instances/:id/backups', 'customer', '{ name? } → { backup, job }', async (c) => {
     const instance = instanceFor(c);
     if (instance.status === 'deleted' || instance.lifecycleAction) throw fail(409, 'INSTANCE_NOT_OPERABLE', '实例正在销毁或已删除，不能创建备份');
@@ -96,14 +107,8 @@ export function registerBackupRoutes(addRoute, helpers) {
     c.write(db => log(db, c.user, `创建实例 #${instance.id} 备份任务 ${backup.name}${queued ? '（已自动排队）' : ''}`, { instanceId: instance.id }));
     return { backup, job, queued };
   });
-  addRoute('POST', '/instances/:id/backups/:backupId/retry', 'customer', '{} → { backup, job }', (c) => {
-    const backup = backupFor(c);
-    if (backup.status !== 'failed') throw fail(409, 'BACKUP_NOT_RETRYABLE', '仅失败状态可以重试');
-    const type = ['backup_restore', 'backup_delete'].includes(backup.lastOperation) ? backup.lastOperation
-      : backup.storageMode === 'local_staging_cloud' && backup.localVolid ? 'backup_upload' : 'backup_create';
-    const job = enqueueBackup(c.store, backup.id, type);
-    return { backup: publicBackup(backup), job };
-  });
+  addRoute('POST', '/instances/:id/backups/:backupId/retry', 'customer', '{} → { backup, job }', (c) => retryBackup(c, backupFor(c)));
+  addRoute('POST', '/instances/:id/backups/:backupId/pause', 'customer', '{} → { backup }', (c) => ({ backup: forcePauseBackupUpload(c.store, backupFor(c).id) }));
   addRoute('POST', '/instances/:id/backups/:backupId/restore', 'customer', '{} → { backup, job }', (c) => {
     const backup = backupFor(c);
     if (backup.status !== 'completed') throw fail(409, 'BACKUP_NOT_READY', '备份尚未完成，不能恢复');
@@ -123,14 +128,8 @@ export function registerBackupRoutes(addRoute, helpers) {
     instanceName: c.db.instances.find((instance) => instance.id === row.instanceId)?.name || '',
   })));
 
-  addRoute('POST', '/admin/backups/:id/retry', 'admin', '{} → { backup, job }', (c) => {
-    const backup = backupAdmin(c);
-    if (backup.status !== 'failed') throw fail(409, 'BACKUP_NOT_RETRYABLE', '仅失败状态可以重试');
-    const type = ['backup_restore', 'backup_delete'].includes(backup.lastOperation) ? backup.lastOperation
-      : backup.storageMode === 'local_staging_cloud' && backup.localVolid ? 'backup_upload' : 'backup_create';
-    const job = enqueueBackup(c.store, backup.id, type);
-    return { backup: publicBackup(backup), job };
-  });
+  addRoute('POST', '/admin/backups/:id/retry', 'admin', '{} → { backup, job }', (c) => retryBackup(c, backupAdmin(c)));
+  addRoute('POST', '/admin/backups/:id/pause', 'admin', '{} → { backup }', (c) => ({ backup: forcePauseBackupUpload(c.store, backupAdmin(c).id) }));
   addRoute('DELETE', '/admin/backups/:id', 'admin', '路径 id → { backup, job }', (c) => {
     const backup = backupAdmin(c);
     if (backup.status === 'deleted') return { backup: publicBackup(backup), job: null };
@@ -157,6 +156,10 @@ export function registerBackupRoutes(addRoute, helpers) {
       });
     }
     const job = cancelJob(c.store, c.params.id, { reason: '管理员取消', onCancel: (db, row) => {
+      if (isProvisionJob(row)) {
+        const order = db.orders.find(item => item.id === Number(row.targetId));
+        if (order?.createdByAdmin) adminCheckoutOwner(db, c.user, order.userId, { existingOrder: true });
+      }
       if (row.type === 'instance_nat_sync') {
         const instance = db.instances.find(item => item.id === Number(row.targetId));
         if (instance && instance.natSyncStatus !== 'active') instance.natSyncStatus = 'cancelled';

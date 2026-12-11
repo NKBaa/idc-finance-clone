@@ -30,6 +30,7 @@ test('placeholder variables survive translation and unknown text is left alone',
   assert.equal(translate('3 个'), '3');
   assert.equal(translate('第 2 页，每页 20 条'), 'Page 2 of 20 per page');
   assert.equal(translate('12 小时 30 分钟'), '12 h 30 min');
+  assert.equal(translate('高档 · 200 / 100 MiB/s · 6000 / 3000 IOPS'), 'High · 200 / 100 MiB/s · 6000 / 3000 IOPS');
   assert.equal(translate('¥9.90 /月起'), '¥9.90 /month');
   // 用户自己写的内容：没有收录、也不该被宽泛规则改写。
   assert.equal(translate('我大概三天后付款'), '我大概三天后付款');

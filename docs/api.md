@@ -108,10 +108,11 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/instances/:id/snapshots/:snapName` | 路径 snapName | `{ name, deleted }` |
 | GET | `/instances/:id/backups` | 无 | `{ backups }`，含断点进度 |
 | POST | `/instances/:id/backups` | `{ name? }` | `{ backup, job }`，按节点配置排队 |
-| POST | `/instances/:id/backups/:backupId/retry` | `{}` | `{ backup, job }`，保留上传断点 |
+| POST | `/instances/:id/backups/:backupId/pause` | `{}` | `{ backup }`，强制停止正在上传的副本并保留暂存卷和断点 |
+| POST | `/instances/:id/backups/:backupId/retry` | `{}` | `{ backup, job }`，重试失败任务或继续已暂停的上传 |
 | POST | `/instances/:id/backups/:backupId/restore` | `{}` | `{ backup, job }` |
 | DELETE | `/instances/:id/backups/:backupId` | 路径 backupId | `{ backup, job }`，同步清理本地和云端 |
-| GET | `/instances/:id/tasks` | 无 | `{ tasks }`，返回当前实例快照与备份排队/执行任务列表 |
+| GET | `/instances/:id/tasks` | 可选 `?includeBackups=1` | `{ tasks }`，返回当前实例的快照与备份任务。启用查询参数后，同一次读取会返回全部活跃任务及 `{ backups, maxBackups, storageMode }` |
 | POST | `/instances/:id/tasks/:jobId/cancel` | `{}` | `{ task }`，取消尚未执行的排队任务 |
 | GET | `/wallet` | 无 | 余额、账单和提现记录 |
 | GET | `/wallet/recharge-options` | 无 | `RechargeOptions` |
@@ -159,11 +160,12 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/admin/products/:id` | 路径 ID | `{ id }`，有订单或实例记录时返回 `409 PRODUCT_IN_USE` |
 | POST | `/admin/products/import` | `{ products: ProductInput[], mode?: create\|upsert }` | `{ created, updated, count, products }`，JSON 批量导入商品 |
 | GET | `/admin/orders` | 无 | 全平台服务订单 |
+| GET | `/admin/orders/:id` | 路径 ID | 管理员开通订单、模板准备进度和已交付实例 |
 | GET | `/admin/identity` | 无 | `IdentityProviderStatus` |
 | GET | `/admin/lifecycle-logs` | 无 | 生命周期日志 |
 | GET | `/admin/log-cleanup` | `?keepDays=30&nodeId=&includeFailed=false` | 返回筛选条件、截点 `before`、节点选项，以及各类别的 `id`、`count`、`revision` |
 | POST | `/admin/log-cleanup` | `{ category, keepDays, nodeId, includeFailed, before, revision, confirm: true }` | 按预览条件清理一个类别并返回 `{ deleted }`。预览过期或记录发生变化时返回 `409` |
-| POST | `/admin/orders/:id/decision` | `{ action: fulfill\|refund }` | 订单 |
+| POST | `/admin/orders/:id/decision` | `{ action: fulfill\|refund\|cancel }` | 订单。管理员开通订单无活跃开通任务或遗留节点资源时可用 `cancel` 释放预留库存。 |
 | POST | `/admin/orders/:id/manual-ddos-refund` | `{ amount, note, requestId }` | 将管理员核定的历史防护费用退入原客户钱包，并关联原账单 |
 | POST | `/admin/orders/:id/reconcile-hardware` | `{ confirmed: true }` | 核对节点实际配置，确认待处理的规格或数据盘订单 |
 | POST | `/admin/orders/:id/deployment-failure` | `{}` | 保留为待交付并登记部署失败的订单 |
@@ -200,7 +202,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/backup-storage/test-config` | `ComputeNodeBackupDraft` | 测试向导中的云存储配置，不保存 |
 | POST | `/admin/compute-nodes/:id/backup-storage/sync` | `{}` | 注册或更新 PVE PBS/NFS/CIFS 存储 |
 | GET | `/admin/backups` | 无 | 全部实例备份任务与进度 |
-| POST | `/admin/backups/:id/retry` | `{}` | `{ backup, job }`，仅失败任务可重试 |
+| POST | `/admin/backups/:id/pause` | `{}` | `{ backup }`，强制停止正在上传的副本并保留暂存卷和断点 |
+| POST | `/admin/backups/:id/retry` | `{}` | `{ backup, job }`，重试失败任务或继续已暂停的上传 |
 | DELETE | `/admin/backups/:id` | 路径 id | `{ backup, job }`，同步清理本地和云端 |
 | POST | `/admin/compute-nodes/discover` | `ComputeNodeProbeInput`（可选 `nodeId`，支持 `pve.proxyViaSsh` 和节点 SSH 配置） | `NodeDiscovery`（使用向导中的配置临时探测网桥、存储与宿主机配置） |
 | POST | `/admin/compute-nodes/:id/discover` | `{ applyCapacity? }` | `NodeDiscovery`，含真实网桥、存储与可选容量同步 |
@@ -219,6 +222,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/pve/direct-status` | 无 | `PveDirectStatus`，含节点与 VM 清单 |
 | GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。可划归的行带 `canReassignUser: true`，以 `userId`、`instanceId` 调用用户下的实例转移接口；模板、基础设施与未认领项不支持此操作。 |
 | GET | `/admin/pve/create-options` | `?nodeId=` | 节点的 VMID 建议值、存储、网桥、ISO、本地 `templates` 和云端 `cloudTemplates`（`key, name, alias, tag, cached, available`）。直连模式提供本地模板。 |
+| GET | `/admin/pve/checkout-options` | 可选 `?userId=` | 可开通的商品、归属用户及当前管理员的安全组。指定用户时只返回该用户的安全组。 |
+| POST | `/admin/pve/checkout` | `{ userId, expiryMode, productId, months, quantity, image, config?, options?, quoteKey, hostname?, initialPassword?, requestId }` | 以购买配置创建免扣款订单并立即排队，最多 10 台。有效期可选 `fixed`（1～36 月）或 `permanent`（报价按 1 月，交付为无限期）。 |
 | POST | `/admin/pve/vms` | `{ nodeId, mode, vmid, name, ... }`。自定义模式提交 `cores, memoryMB, diskGB, storage, bridge?, iso?`。模板模式提交 `templateVmid` 或 `cloudTemplateKey`，使用云端模板时可留空 `vmid`。 | `{ job }`（云端模板按需校验和导入，模板就绪后克隆） |
 | GET | `/admin/pve/vms/:nodeId/:vmid` | 可选 `timeframe=hour\|day\|week\|month\|year` | `VmDetail`（实时 PVE 状态、硬件配置、结构化 `networkInterfaces` 和 `disks`、绑定实例详情。无绑定实例且指定时间范围时返回 PVE 历史采样 `metrics`。`capabilities.serial` 表示是否显示串口终端入口） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/vnc` | 无 | `{ token, wsUrl, expiresIn }`（直接打开未认领 VM 的 VNC 控制台） |
@@ -354,7 +359,7 @@ type RechargeOrder = {
 | `kind` | `cloud` 或 `dedicated`。有历史订单后不可变更 |
 | `region`, `family` | 字符串，分别为区域和系列，各 1–40 字符 |
 | `description` | 可选字符串，最多 1000 字符，默认空 |
-| `monthlyPrice` | 基础月价，整数分，1–100000000；固定规格下即成交月价 |
+| `monthlyPrice` | 月价，整数分，1–100000000；固定规格下即成交月价，自选规格下包含各项资源的最低配置 |
 | `stock` | 当前可用台数，整数 0–100000 |
 | `cpu` | 整数核，1–1024 |
 | `cpuModel` | 可选 CPU 型号，最多 120 字符，填写后在商品购买页展示 |
@@ -372,7 +377,7 @@ type RechargeOrder = {
 | `addonPrices` | 数据盘以每 100GB 计价，额外 IPv4 和 IPv6 按地址计价。单价单位为整数分 |
 | `ddosProtectionLevel` | 可选防护等级，支持 `10`、`20`、`50` 或 `100` Gbps。仅用于展示 |
 
-`ResourceRule` 的 `min`、`max`、`step` 为整数，单位与上表一致，最小、最大与购买的默认规格不得超出上表范围。`step` 至少为 1。可选的 `choices` 是 1–8 个整数构成的数组，需包含 `min` 和 `max`。有 `choices` 时，默认值和购买值必须属于该数组。省略时，`max`、默认值和购买值必须符合 `min + n × step`。`traffic` 规则可选 `allowUnlimited: true`，让用户在配额范围之外选择不限流量（下单 `config.traffic` 为 0）；配额最小值为 0 时也自动提供此选项。无限选项按基础月价计，不计入按 GB 单价或有限流量资源库存。`unitPrice` 为每单位每月的整数分（0–100000000）。`stock` 是当前可用资源量，整数 0 至 `Number.MAX_SAFE_INTEGER`，`null` 表示不限。自选规格月价为基础月价加各资源用量乘其单价。`PATCH` 提交 `resources` 时必须提交完整规则。待处理订单依赖的资源库存限制不可取消。传 `expectedRevision` 可避免覆盖已变化的库存，旧商品版本号按 0 处理。
+`ResourceRule` 的 `min`、`max`、`step` 为整数，单位与上表一致，最小、最大与购买的默认规格不得超出上表范围。`step` 至少为 1。可选的 `choices` 是 1–8 个整数构成的数组，需包含 `min` 和 `max`。有 `choices` 时，默认值和购买值必须属于该数组。省略时，`max`、默认值和购买值必须符合 `min + n × step`。`traffic` 规则可选 `allowUnlimited: true`，让用户在配额范围之外选择不限流量（下单 `config.traffic` 为 0）；配额最小值为 0 时也自动提供此选项。无限选项不产生流量附加费，也不占用有限流量资源库存。`unitPrice` 为每单位每月的整数分（0–100000000）。`stock` 是当前可用资源量，整数 0 至 `Number.MAX_SAFE_INTEGER`，`null` 表示不限。自选规格月价为最低配置月价加各项（所选数量 − 最小数量）× 单价。`PATCH` 提交 `resources` 时必须提交完整规则。待处理订单依赖的资源库存限制不可取消。传 `expectedRevision` 可避免覆盖已变化的库存，旧商品版本号按 0 处理。
 
 ## 数据模型
 

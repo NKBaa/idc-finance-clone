@@ -355,7 +355,7 @@ export function createProvisionJobHandlers({ store, directPve = null, vault = nu
       const currentResource = target.provisionResources?.[index];
       if (currentResource?.instanceId) return { instanceId: currentResource.instanceId, order: target };
       const p = target.product;
-      const expiresAt = new Date(Date.parse(deliveredAt) + Number(target.months || 1) * 30 * 86400000).toISOString();
+      const expiresAt = target.permanent ? '' : new Date(Date.parse(deliveredAt) + Number(target.months || 1) * 30 * 86400000).toISOString();
       const privateIp = ipEntry?.ip || '';
       const group = target.options?.securityGroup
         ? (target.options?.securityGroupId
@@ -473,7 +473,7 @@ export function automaticProvisionEnabled(product, node, env = process.env) {
   return product?.autoProvision ?? node?.autoProvision ?? (env.AUTO_PROVISION_ON_PAYMENT === '1');
 }
 
-export function queueAutomaticProvision(db, orderId, { actorId = null, env = process.env } = {}) {
+export function queueAutomaticProvision(db, orderId, { actorId = null, env = process.env, force = false } = {}) {
   const order = db.orders.find((row) => row.id === Number(orderId));
   if (!order || order.status !== 'pending' || order.provisionStatus === 'cancelled') return { order: order || null, jobs: [] };
   const addonError = legacyDdosRefundError(order);
@@ -482,7 +482,7 @@ export function queueAutomaticProvision(db, orderId, { actorId = null, env = pro
   const product = order.product || liveProduct;
   if (isLegacyUpstreamOrder(db, order)) return { order, jobs: [], skipped: 'UPSTREAM_INTEGRATION_REMOVED' };
   const node = resolveProvisionNode(db, order, '');
-  if (!automaticProvisionEnabled(liveProduct || product, node, env)) return { order, jobs: [] };
+  if (!force && !automaticProvisionEnabled(liveProduct || product, node, env)) return { order, jobs: [] };
   if (!node && (product?.nodeId || order.nodeId)) return { order, jobs: [], skipped: 'COMPUTE_NODE_NOT_FOUND' };
   const existing = activeProvisionJobs(db, order.id);
   if (existing.length) return { order, jobs: existing };
@@ -498,7 +498,7 @@ export function queueAutomaticProvision(db, orderId, { actorId = null, env = pro
   return { order, jobs: addPveProvisionJobs(db, order, {
     actorId, nodeId: node?.id || '', importFrom: source.importFrom, remoteTemplate: source.remoteTemplate,
     bindingAlias: source.bindingAlias, nodeScope: templateNodeScope(node),
-    indexes: Array.from({ length: quantity }, (_, index) => index), automatic: true,
+    indexes: Array.from({ length: quantity }, (_, index) => index), automatic: !force,
   }) };
 }
 

@@ -138,11 +138,14 @@ try {
     code: 'INVALID_INPUT', field: 'traffic.step', message: '最大值减去最小值必须能被步长整除',
   });
   const quoteInput = { productId:dynamic.id, months:1, quantity:2, image:'测试镜像', config:{ cpu:3, memory:4 } };
+  const minimum = await request('/quote', {}, 'POST', { ...quoteInput, quantity:1, config:{} });
+  assert.equal(minimum.monthlyPrice, 500);
+  assert.deepEqual(minimum.resourceReservation, { cpu:1 });
   const quote = await request('/quote', {}, 'POST', quoteInput);
   assert.deepEqual(quote.config, { cpu:3, memory:4, disk:20, bandwidth:10, traffic:0 });
   assert.deepEqual(quote.resourceReservation, { cpu:6 });
-  assert.equal(quote.monthlyPrice, 960);
-  assert.equal(quote.total, 1920);
+  assert.equal(quote.monthlyPrice, 760);
+  assert.equal(quote.total, 1520);
   assert.equal(quote.available, true);
   assert.equal((await request('/quote', {}, 'POST', { ...quoteInput, quantity:3 })).available, false);
   await request('/quote', {}, 'POST', { ...quoteInput, config:{ cpu:2 } }, 400);
@@ -166,10 +169,13 @@ try {
   });
   const trafficQuoteInput = { ...quoteInput, productId:trafficProduct.id, quantity:1 };
   const unlimited = await request('/quote', {}, 'POST', trafficQuoteInput);
+  const minimumTraffic = await request('/quote', {}, 'POST', { ...trafficQuoteInput, config:{ ...trafficQuoteInput.config, traffic:100 } });
   const limited = await request('/quote', {}, 'POST', { ...trafficQuoteInput, config:{ ...trafficQuoteInput.config, traffic:300 } });
   assert.equal(unlimited.config.traffic, 0);
   assert.equal(unlimited.resourceReservation.traffic, undefined);
-  assert.equal(limited.monthlyPrice, unlimited.monthlyPrice + 600);
+  assert.equal(minimumTraffic.monthlyPrice, unlimited.monthlyPrice);
+  assert.equal(minimumTraffic.resourceReservation.traffic, 100);
+  assert.equal(limited.monthlyPrice, unlimited.monthlyPrice + 400);
   assert.equal(limited.resourceReservation.traffic, 300);
   await request('/quote', {}, 'POST', { ...trafficQuoteInput, config:{ traffic:200 } }, 400);
   await request(`/admin/products/${trafficProduct.id}`, admin, 'PATCH', { traffic:100, resources:{ ...resources, traffic:trafficRule } });
@@ -184,9 +190,9 @@ try {
   const quote2 = await request('/quote', {}, 'POST', quoteInput);
   const payment = { ...quoteInput, quoteKey:quote2.quoteKey, requestId:key };
   const placed = await request('/orders', customer, 'POST', payment);
-  assert.equal(placed.total, 2120);
+  assert.equal(placed.total, 1720);
   assert.equal(placed.product.cpu, 3);
-  assert.equal(placed.product.monthlyPrice, 1060);
+  assert.equal(placed.product.monthlyPrice, 860);
   assert.equal((await request('/orders', customer, 'POST', { ...payment, config:{ memory:4, cpu:3 } })).id, placed.id);
   assert.equal((await request('/quote', {}, 'POST', quoteInput)).available, false);
   await request(dynamicPath, admin, 'PATCH', { stock:8, expectedRevision:1 }, 409);
@@ -215,11 +221,11 @@ try {
   const original = await request(`/instances/${deliveredId}`, customer);
   assert.equal(original.product.name, '弹性规格测试');
   assert.equal(original.product.memory, 4);
-  assert.equal(original.monthlyPrice, 1060);
+  assert.equal(original.monthlyPrice, 860);
   assert.equal(original.activity.length, 3);
   assert.ok(original.activity.some(row => row.description.includes('IP 更换申请')));
   assert.equal(original.orderAccessible, true);
-  assert.equal((await request(`/instances/${deliveredId}/renew`, customer, 'POST', { months:1, requestId:'renew-dynamic-1234' })).order.total, 1060);
+  assert.equal((await request(`/instances/${deliveredId}/renew`, customer, 'POST', { months:1, requestId:'renew-dynamic-1234' })).order.total, 860);
 
   await request('/admin/instances', secondCustomer, 'GET', undefined, 403);
   await request(`/admin/instances/${deliveredId}`, customer, 'PATCH', { ip:'192.0.2.7' }, 403);

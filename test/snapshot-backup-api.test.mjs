@@ -173,6 +173,19 @@ test('snapshot and backup API covers ownership, lifecycle, retries, concurrency 
     const taskList = await call(base, `/instances/${instance.id}/tasks`, {}, owner);
     assert.equal(taskList.response.status, 200);
     assert.ok(taskList.data.data.tasks.some((t) => t.id === queuedSnap.data.data.job.id && t.status === 'pending'));
+    assert.equal(taskList.data.data.backups, undefined);
+    store.write(db => {
+      db.asyncJobs.find(row => row.id === c.job.id).status = 'running';
+      db.instanceBackups.find(row => row.id === c.backup.id).status = 'running';
+    });
+    const progressPath = `/instances/${instance.id}/tasks?includeBackups=1`;
+    const progress = (await call(base, progressPath, {}, owner)).data.data;
+    const runningTask = progress.tasks.find(row => row.id === c.job.id);
+    assert.equal(runningTask.backupId, c.backup.id);
+    assert.equal(runningTask.progress.phase, 'backup_generating');
+    assert.equal(progress.backups.find(row => row.id === runningTask.backupId).status, 'running');
+    assert.equal(progress.maxBackups, 10);
+    assert.equal((await call(base, progressPath, {}, other)).response.status, 404);
     const cancelQueued = await call(base, `/instances/${instance.id}/tasks/${queuedSnap.data.data.job.id}/cancel`, { method: 'POST', body: {} }, owner);
     assert.equal(cancelQueued.response.status, 200);
     assert.equal(cancelQueued.data.data.task.status, 'cancelled');
@@ -183,6 +196,23 @@ test('snapshot and backup API covers ownership, lifecycle, retries, concurrency 
     assert.equal(store.read().instanceBackups.find((row) => row.id === c.backup.id).status, 'completed');
     const cancelCompleted = await call(base, `/instances/${instance.id}/tasks/${c.job.id}/cancel`, { method: 'POST', body: {} }, owner);
     assert.equal(cancelCompleted.response.status, 409);
+
+    const pausePath = `/instances/${instance.id}/backups/${c.backup.id}/pause`;
+    const post = (path, actor) => call(base, path, { method: 'POST', body: {} }, actor);
+    assert.equal((await post(pausePath, owner)).data.error.code, 'BACKUP_NOT_PAUSABLE');
+    store.write(db => {
+      const backup = db.instanceBackups.find(row => row.id === c.backup.id);
+      const job = db.asyncJobs.find(row => row.id === c.job.id);
+      Object.assign(backup, { storageMode: 'local_staging_cloud', status: 'uploading' });
+      job.status = 'pending'; // Upload awaiting worker recovery.
+    });
+    assert.equal((await post(pausePath, other)).response.status, 404);
+    assert.equal((await post(`/admin/backups/${c.backup.id}/pause`, owner)).response.status, 403);
+    assert.equal((await post(pausePath, owner)).data.data.backup.status, 'paused');
+    assert.equal((await post(`/admin/backups/${c.backup.id}/pause`, admin)).data.data.backup.status, 'paused');
+    const resume = await post(`/admin/backups/${c.backup.id}/retry`, admin);
+    assert.equal(resume.data.data.backup.status, 'queued');
+    assert.equal(resume.data.data.job.type, 'backup_upload');
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

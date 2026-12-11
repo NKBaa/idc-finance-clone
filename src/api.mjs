@@ -33,7 +33,7 @@ import { adminAuthSettingsView, buildOAuthAuthorizeUrl, DEFAULT_AUTH_SETTINGS, e
 import { adminBillingSettingsView, billingDiscountForAmount, DEFAULT_BILLING_SETTINGS, normalizeBillingSettings, publicRechargeOptions } from './billing-settings.mjs';
 import { adminLlmSettingsView, DEFAULT_LLM_SETTINGS, executeAssistantActions, normalizeLlmSettings, runLlmAssistantChat } from './llm-assistant.mjs';
 import { registerBackupRoutes } from './backup-routes.mjs';
-import { registerAdminVmCreationRoutes, VM_CREATE_JOB } from './admin-vm-creation.mjs';
+import { assignableOwner, registerAdminVmCreationRoutes, VM_CREATE_JOB } from './admin-vm-creation.mjs';
 import { cancelPendingInstanceOperations, cleanupInstanceBackups, instanceBusy, resolveBackupLimit, resolveSnapshotLimit, withInstanceLock } from './snapshot-backup.mjs';
 import { appendVmIdentity, matchesVmIdentity, requireLiveInstance, verifyVmBinding, vmIdentityDescription } from './instance-guard.mjs';
 import { directPveEnabled } from './pve-direct.mjs';
@@ -738,7 +738,7 @@ addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => 
   });
 });
 registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, integer, get, now, log });
-registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator });
+registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner });
 registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer });
 addRoute('POST', '/logout', 'customer', '{} → { ok: true }', async c => { await c.logout(); return { ok: true }; });
 function localCheckoutNode(db, product, image) {
@@ -771,18 +771,18 @@ function validateCheckoutTemplate(db, product, image, { pinned, pinnedAt, nodeId
   return source.remoteTemplate ? { asset: source.remoteTemplate, ...(source.bindingAlias && { bindingAlias: source.bindingAlias }),
     nodeId: node.id, nodeScope: templateNodeScope(node) } : null;
 }
-addRoute('GET', '/products', 'public', '?kind=cloud|dedicated → Product[]', c => {
-  const kind = c.url.searchParams.get('kind');
-  if (kind) choose(kind, 'kind', ['cloud', 'dedicated']);
+function checkoutProducts(c, kind, admin = false) {
   return c.db.products.filter(p => p.active && !isLegacyUpstreamProduct(p) && (!kind || p.kind === kind)).map(p => {
     if (p.kind !== 'cloud') return p;
     const node = resolveProvisionNode(c.db, { product: p });
+    if (admin && node?.driverType !== 'pve') return null;
     const sources = (p.images || []).map(image => [image, resolveDeliveryTemplate(c.db, { image, product: p, node })]);
     const displayAliases = new Map(nodeProductTemplates(node).map(item => [imageKey(item.alias), item.alias]));
     const displayImage = image => displayAliases.get(imageKey(image)) || image;
     const auto = automaticProvisionEnabled(p, node);
-    const images = sources.filter(([, source]) => !checkoutNeedsTemplate(c.db, p, node, source, auto)
-      || (node && hasDeliverySource(source))).map(([image]) => displayImage(image));
+    const images = sources.filter(([, source]) => (node && hasDeliverySource(source))
+      || (!admin && !checkoutNeedsTemplate(c.db, p, node, source, auto))).map(([image]) => displayImage(image));
+    if (admin && !images.length) return null;
     const templateImages = sources.filter(([, source]) => node && (source.templateVmid || source.remoteTemplate)).map(([image]) => displayImage(image));
     const onDemandImages = sources.filter(([, source]) => source.remoteTemplate).map(([image]) => displayImage(image));
     const imageOsNames = Object.fromEntries(sources.filter(([, source]) => source.bindingAlias && source.remoteTemplate)
@@ -790,7 +790,26 @@ addRoute('GET', '/products', 'public', '?kind=cloud|dedicated → Product[]', c 
     const ipv6Enabled = Boolean(node && resolveNodeNetwork(c.db, node.id, p.networkMode || 'nat').ipv6Mode === 'pool');
     return { ...p, images, checkout: { passwordImages: c.vault ? templateImages : [], dataDiskImages: templateImages,
       ...(onDemandImages.length && { onDemandImages }), ...(Object.keys(imageOsNames).length && { imageOsNames }), ...(ipv6Enabled && { ipv6Enabled }) } };
-  });
+  }).filter(Boolean);
+}
+addRoute('GET', '/products', 'public', '?kind=cloud|dedicated → Product[]', c => {
+  const kind = c.url.searchParams.get('kind');
+  if (kind) choose(kind, 'kind', ['cloud', 'dedicated']);
+  return checkoutProducts(c, kind);
+});
+function adminCheckoutOwner(db, actor, userId, { existingOrder = false } = {}) {
+  const user = db.users.find(row => row.id === userId
+    && (existingOrder ? canManageUserVmOwner(actor, row) : assignableOwner(actor, row)));
+  if (!user) throw fail(404, 'USER_NOT_FOUND', '请选择有效的实例归属用户');
+  return user;
+}
+addRoute('GET', '/admin/pve/checkout-options', 'admin', '?userId? → { products, users, groups } 或 { groups }', c => {
+  const ownerId = c.url.searchParams.get('userId');
+  const owner = adminCheckoutOwner(c.db, c.user, ownerId === null ? c.user.id : integer(Number(ownerId), 'userId', 1));
+  const groups = ownerRows(c.db, 'groups', owner).map(({ id, name, rules }) => ({ id, name, ruleCount: rules?.length || 0 }));
+  if (ownerId !== null) return { groups };
+  const users = c.db.users.filter(row => assignableOwner(c.user, row)).map(({ id, name, email }) => ({ id, name, email }));
+  return { products: checkoutProducts(c, 'cloud', true), users, groups };
 });
 addRoute('POST', '/quote', 'public', '{ productId, months, quantity, config?, image?, options? } → Quote', c => quote(c.db, c.body));
 const publicNotice = notice => ({ ...notice, content: notice.content ?? notice.body ?? '' });
@@ -1298,56 +1317,78 @@ addRoute('GET', '/orders/:id', 'customer', '路径 id → Order 含退款资格�
   const order = get(c.db, 'orders', c.params.id, c.user.id);
   return customerOrderDetail(c.db, order, c.user.id, c.store);
 });
-addRoute('POST', '/orders', 'customer', '{ productId, months, quantity, image, config?, options?, quoteKey?, hostname?, initialPassword?, autoRenew?, deferPayment?, requestId } → Order', async c => {
+function submitCheckout(c, admin = false) {
   const order = c.write(db => {
-  const user = get(db, 'users', c.user.id), requestId = text(c.body.requestId, 'requestId', 12, 100);
-  if (process.env.IDENTITY_REQUIRED === '1' && user.realnameStatus !== 'approved') throw fail(409, 'REALNAME_REQUIRED', '购买前请先完成实名认证');
-  if (c.body.config != null && (typeof c.body.config !== 'object' || Array.isArray(c.body.config))) invalid('config');
-  const initialPassword = c.body.initialPassword ?? '';
-  if (typeof initialPassword !== 'string' || (initialPassword && !/^[!-~]{12,64}$/.test(initialPassword))) {
-    throw fail(400, 'INVALID_VM_PASSWORD', '登录密码需为 12–64 位可见 ASCII 字符，不含空格');
-  }
-  if (initialPassword && !c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '暂时无法安全保存登录密码');
-  const basePayload = [c.body.productId, c.body.months, c.body.quantity, c.body.image, c.body.hostname ?? '', c.body.autoRenew ?? false, c.body.options ?? null, c.body.deferPayment === true];
-  if (initialPassword) basePayload.push({ passwordFingerprint: c.vault.fingerprint([user.id, requestId, initialPassword]) });
-  const payload = JSON.stringify(c.body.config === undefined && c.body.quoteKey === undefined ? basePayload : [
-    ...basePayload, c.body.config == null ? null : Object.entries(c.body.config).sort(([a], [b]) => a.localeCompare(b)), c.body.quoteKey ?? null
-  ]);
-  const prior = db.idempotency.find(row => row.userId === user.id && row.key === requestId);
-  if (prior) { if (prior.payload !== payload) conflict('请求编号已用于其他订单'); return get(db, 'orders', prior.orderId, user.id); }
-  const q = quote(db, c.body); if (!q.available) throw fail(409, 'OUT_OF_STOCK', '库存不足');
-  if (q.options?.securityGroup) {
-    const ownedSg = (db.groups || []).find((g) => g.id === q.options.securityGroupId && g.userId === user.id);
-    if (!ownedSg) throw fail(400, 'SECURITY_GROUP_NOT_FOUND', '请选择自己已有的安全组');
-  }
-  if (c.body.quoteKey !== undefined && q.quoteKey !== c.body.quoteKey) throw fail(409, 'QUOTE_CHANGED', '报价已变化，请重新确认配置和金额');
-  const product = get(db, 'products', q.productId), image = productImage(product, c.body.image);
-  const templateSelection = validateCheckoutTemplate(db, product, image, { quantity: q.quantity, diskGB: q.config.disk });
-  if (initialPassword && templateSelection?.asset?.osFamily === 'windows' && !validWindowsPassword(initialPassword)) {
-    throw fail(400, 'INVALID_WINDOWS_PASSWORD', 'Windows 密码须包含至少三类字符（大写字母、小写字母、数字、符号），且不能包含 Administrator');
-  }
-  if (initialPassword && !localCheckoutNode(db, product, image)) throw fail(409, 'VM_PASSWORD_UNSUPPORTED', '此模板不支持在购买时自定义登录密码');
-  const deferred = c.body.deferPayment === true;
-  const order = addRow(db, 'orders', { userId: user.id, type: '新订单', status: deferred ? 'unpaid' : 'pending', lockedUntil: deferred ? new Date(Date.now() + Math.max(1, parseEnvNonNegInt(process.env.UNPAID_ORDER_LOCK_MINUTES, 15)) * 60000).toISOString() : '', ...q, ddosPricingMode: 'label-only', nodeId: product.nodeId || null, product: { ...structuredClone(product), ...q.config, monthlyPrice: q.monthlyPrice }, image, options: q.options,
-    ...(templateSelection && { templateSelection, nodeId: templateSelection.nodeId }),
-    hostname: text(c.body.hostname ?? '', 'hostname', 0, 63), autoRenew: choose(c.body.autoRenew ?? false, 'autoRenew', [true, false]), instanceIds: [], payment: '钱包' });
-  if (initialPassword) (db.orderCredentials ||= {})[order.id] = c.vault.encrypt(initialPassword);
-  if (!deferred) money(db, user, -q.total, '新订单', '订单扣款', order.id);
-  if (q.couponId) {
-    const coupon = (db.coupons || []).find((row) => row.id === q.couponId);
-    if (coupon) coupon.usedCount = Number(coupon.usedCount || 0) + 1;
-    addRow(db, 'couponUsages', { couponId: q.couponId, userId: user.id, orderId: order.id, amount: q.discount });
-  }
-  product.stock -= q.quantity;
-  for (const [key, amount] of Object.entries(q.resourceReservation)) product.resources[key].stock -= amount;
-  product.revision = (product.revision ?? 0) + 1;
-  db.idempotency.push({ userId: user.id, key: requestId, payload, orderId: order.id }); log(db, user, `提交订单 #${order.id}`, { orderId: order.id });
-  if (!deferred) queueAutomaticProvision(db, order.id, { actorId: c.user.id });
-  return order;
+    const user = admin ? adminCheckoutOwner(db, c.user, integer(c.body.userId, 'userId', 1)) : get(db, 'users', c.user.id);
+    const requestId = text(c.body.requestId, 'requestId', 12, 100);
+    const key = admin ? 'admin-vm:' + createHash('sha256').update(requestId).digest('hex') : requestId;
+    if (!admin && process.env.IDENTITY_REQUIRED === '1' && user.realnameStatus !== 'approved') throw fail(409, 'REALNAME_REQUIRED', '购买前请先完成实名认证');
+    const permanent = admin && choose(c.body.expiryMode, 'expiryMode', ['fixed', 'permanent']) === 'permanent';
+    if (admin && (c.body.deferPayment || c.body.options?.discountCode || c.body.autoRenew || (permanent && c.body.months !== 1))) invalid('expiryMode');
+    if (c.body.config != null && (typeof c.body.config !== 'object' || Array.isArray(c.body.config))) invalid('config');
+    const initialPassword = c.body.initialPassword ?? '';
+    if (typeof initialPassword !== 'string' || (initialPassword && !/^[!-~]{12,64}$/.test(initialPassword))) {
+      throw fail(400, 'INVALID_VM_PASSWORD', '登录密码需为 12–64 位可见 ASCII 字符，不含空格');
+    }
+    if (initialPassword && !c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '暂时无法安全保存登录密码');
+    const basePayload = [c.body.productId, c.body.months, c.body.quantity, c.body.image, c.body.hostname ?? '', c.body.autoRenew ?? false, c.body.options ?? null, c.body.deferPayment === true];
+    if (admin) basePayload.push({ userId: user.id, permanent });
+    if (initialPassword) basePayload.push({ passwordFingerprint: c.vault.fingerprint([user.id, requestId, initialPassword]) });
+    const payload = JSON.stringify(c.body.config === undefined && c.body.quoteKey === undefined ? basePayload : [
+      ...basePayload, c.body.config == null ? null : Object.entries(c.body.config).sort(([a], [b]) => a.localeCompare(b)), c.body.quoteKey ?? null
+    ]);
+    const prior = db.idempotency.find(row => row.userId === c.user.id && row.key === key);
+    if (prior) { if (prior.payload !== payload) conflict('请求编号已用于其他订单'); return get(db, 'orders', prior.orderId, user.id); }
+    const q = quote(db, c.body); if (!q.available) throw fail(409, 'OUT_OF_STOCK', '库存不足');
+    if (q.options?.securityGroup) {
+      const ownedSg = (db.groups || []).find((g) => g.id === q.options.securityGroupId && g.userId === user.id);
+      if (!ownedSg) throw fail(400, 'SECURITY_GROUP_NOT_FOUND', '请选择自己已有的安全组');
+    }
+    if ((admin || c.body.quoteKey !== undefined) && q.quoteKey !== c.body.quoteKey) throw fail(409, 'QUOTE_CHANGED', '报价已变化，请重新确认配置和金额');
+    const product = get(db, 'products', q.productId), image = productImage(product, c.body.image);
+    const checkoutNode = admin ? resolveProvisionNode(db, { product }) : null;
+    if (admin && (product.kind !== 'cloud' || checkoutNode?.driverType !== 'pve')) {
+      throw fail(409, 'VM_CREATE_NODE_UNAVAILABLE', '请选择已启用的 PVE 节点');
+    }
+    const bandwidthError = nodeBandwidthError(checkoutNode, q.config.bandwidth);
+    if (bandwidthError) throw bandwidthError;
+    const templateSelection = validateCheckoutTemplate(db, product, image, { quantity: q.quantity, diskGB: q.config.disk });
+    if (initialPassword && templateSelection?.asset?.osFamily === 'windows' && !validWindowsPassword(initialPassword)) {
+      throw fail(400, 'INVALID_WINDOWS_PASSWORD', 'Windows 密码须包含至少三类字符（大写字母、小写字母、数字、符号），且不能包含 Administrator');
+    }
+    if (initialPassword && !localCheckoutNode(db, product, image)) throw fail(409, 'VM_PASSWORD_UNSUPPORTED', '此模板不支持在购买时自定义登录密码');
+    const deferred = !admin && c.body.deferPayment === true;
+    const order = addRow(db, 'orders', { userId: user.id, type: '新订单', status: deferred ? 'unpaid' : 'pending', lockedUntil: deferred ? new Date(Date.now() + Math.max(1, parseEnvNonNegInt(process.env.UNPAID_ORDER_LOCK_MINUTES, 15)) * 60000).toISOString() : '', ...q, ddosPricingMode: 'label-only', nodeId: product.nodeId || null, product: { ...structuredClone(product), ...q.config, monthlyPrice: q.monthlyPrice }, image, options: q.options,
+      ...(templateSelection && { templateSelection, nodeId: templateSelection.nodeId }),
+      hostname: text(c.body.hostname ?? '', 'hostname', 0, 63), autoRenew: choose(c.body.autoRenew ?? false, 'autoRenew', [true, false]), instanceIds: [], payment: '钱包',
+      ...(admin && { total: 0, payment: '管理员开通', createdByAdmin: c.user.id, permanent, nodeId: checkoutNode.id }) });
+    if (initialPassword) (db.orderCredentials ||= {})[order.id] = c.vault.encrypt(initialPassword);
+    if (!admin && !deferred) money(db, user, -q.total, '新订单', '订单扣款', order.id);
+    if (q.couponId) {
+      const coupon = (db.coupons || []).find((row) => row.id === q.couponId);
+      if (coupon) coupon.usedCount = Number(coupon.usedCount || 0) + 1;
+      addRow(db, 'couponUsages', { couponId: q.couponId, userId: user.id, orderId: order.id, amount: q.discount });
+    }
+    product.stock -= q.quantity;
+    for (const [key, amount] of Object.entries(q.resourceReservation)) product.resources[key].stock -= amount;
+    product.revision = (product.revision ?? 0) + 1;
+    db.idempotency.push({ userId: c.user.id, key, payload, orderId: order.id });
+    log(db, c.user, admin ? `为用户 #${user.id} 提交开通订单 #${order.id}` : `提交订单 #${order.id}`, { orderId: order.id });
+    if (!deferred) {
+      const { jobs, skipped } = queueAutomaticProvision(db, order.id, { actorId: c.user.id, force: admin });
+      if (admin && !jobs.length) {
+        if (skipped === 'NODE_CAPACITY_INSUFFICIENT') throw fail(409, skipped, '节点容量不足');
+        if (skipped === 'PVE_ORDER_UNSUPPORTED') conflict('单次 PVE 自动开通最多 10 台');
+        throw fail(409, 'PVE_TEMPLATE_UNAVAILABLE', '所选系统在该计算节点没有可用模板，请更换系统或联系管理员');
+      }
+    }
+    return order;
   });
   if (order.status === 'provisioning') queueMicrotask(() => wakeJobWorkers(c.store));
   return publicOrder(order);
-});
+}
+addRoute('POST', '/orders', 'customer', '{ productId, months, quantity, image, config?, options?, quoteKey?, hostname?, initialPassword?, autoRenew?, deferPayment?, requestId } → Order', c => submitCheckout(c));
+addRoute('POST', '/admin/pve/checkout', 'admin', '{ userId, expiryMode, productId, months, quantity, image, config?, options?, quoteKey, hostname?, initialPassword?, requestId } → Order', c => submitCheckout(c, true));
 addRoute('POST', '/orders/:id/pay', 'customer', '{} → Order', async c => {
   const order = c.write(db => {
   const order = get(db, 'orders', c.params.id, c.user.id);
@@ -2989,13 +3030,29 @@ addRoute('POST', '/admin/products/import', 'admin', '{ products: ProductInput[],
 addRoute('GET', '/admin/orders', 'admin', '无 → Order[]（全平台）', c => {
   const activeOrders = new Set(c.db.asyncJobs.filter(job => isProvisionJob(job) && ['pending', 'running'].includes(job.status)).map(job => Number(job.targetId)));
   const pending = pendingRefundRequests(c.db);
+  const checkoutOwners = new Set(c.db.users.filter(user => canManageUserVmOwner(c.user, user)).map(user => user.id));
   return c.db.orders.map(row => ({ ...orderWithRefundState(c.db, row, pending.get(row.id), true), provisionJobActive: activeOrders.has(row.id),
-    canRefundProvision: row.type === '新订单' && canReleasePaidOrder(c.db, row, activeOrders.has(row.id)),
+    canViewAdminCheckout: Boolean(row.createdByAdmin && checkoutOwners.has(row.userId)),
+    canRefundProvision: row.type === '新订单' && !row.createdByAdmin && canReleasePaidOrder(c.db, row, activeOrders.has(row.id)),
     legacyDdosRefundRequired: hasLegacyDdosCharge(row),
     canRefundLegacyDdos: canRefundLegacyDdos(c.db, row, c.user, pending),
     legacyDdosRefundMax: legacyDdosRefundLimit(row),
     pveProvisionNeedsReview: Boolean(row.provisionResources?.some(provisionResourceNeedsReview)),
   }));
+});
+addRoute('GET', '/admin/orders/:id', 'admin', '路径 id → 管理员开通订单与交付进度', c => {
+  const order = get(c.db, 'orders', c.params.id);
+  if (!order.createdByAdmin) throw fail(404, 'ORDER_NOT_FOUND', '订单不存在');
+  const owner = adminCheckoutOwner(c.db, c.user, order.userId, { existingOrder: true });
+  const related = new Set((order.instanceIds || []).map(Number));
+  const jobActive = activeProvisionJobs(c.db, order.id).length > 0;
+  return {
+    ...publicOrder(order, true, c.db), ownerName: owner.name,
+    visibleInstanceIds: c.db.instances.filter(row => row.userId === owner.id && row.status !== 'deleted' && related.has(row.id)).map(row => row.id),
+    canCancelProvision: canReleasePaidOrder(c.db, order, jobActive),
+    canRetryProvision: assignableOwner(c.user, owner) && ['pending', 'provisioning'].includes(order.status) && !jobActive
+      && order.provisionStatus !== 'reconciliation_required' && !order.provisionResources?.some(provisionResourceNeedsReview),
+  };
 });
 addRoute('GET', '/admin/config-center', 'admin', '无 → ConfigCenter', async c => {
   if (!c.configCenter) throw fail(503, 'CONFIG_CENTER_NOT_CONFIGURED', '配置中心未启用');
@@ -3095,6 +3152,7 @@ addRoute('POST', '/admin/jobs/:id/retry', 'admin', '{} → AsyncJob', async c =>
     }
     if (isProvisionJob(row)) {
       const order = get(db, 'orders', Number(row.targetId));
+      if (order.createdByAdmin) adminCheckoutOwner(db, c.user, order.userId);
       if (!['pending', 'provisioning'].includes(order.status)) conflict('订单当前状态不可开通');
       const addonError = legacyDdosRefundError(order);
       if (addonError) throw addonError;
@@ -4615,6 +4673,10 @@ function fulfillOrder(db, row, actor, email) {
 }
 addRoute('POST', '/admin/orders/:id/pve-provision', 'admin', '{ nodeId?, importFrom?, ipconfig0? } → { order, jobs }', async c => {
   const order = get(c.db, 'orders', c.params.id);
+  if (order.createdByAdmin) {
+    adminCheckoutOwner(c.db, c.user, order.userId);
+    if (c.body.importFrom !== undefined || c.body.ipconfig0 !== undefined) conflict('管理员开通订单需沿用原开通配置');
+  }
   if (isLegacyUpstreamOrder(c.db, order)) conflict('历史上游订单已停止在线开通');
   validatePveOrder(order);
   if (order.status === 'fulfilled' && order.deliveryMode === 'pve') {
@@ -4625,7 +4687,8 @@ addRoute('POST', '/admin/orders/:id/pve-provision', 'admin', '{ nodeId?, importF
   if (addonError) throw addonError;
   const activeJobs = activeProvisionJobs(c.db, order.id);
   if (activeJobs.length) return { order: publicOrder(order, true), jobs: activeJobs };
-  const pinnedNode = orderHasProvisionResources(order) && (order.provisionNodeId || order.provisionResources?.find(resource => resource?.nodeId)?.nodeId);
+  const pinnedNode = (order.createdByAdmin || orderHasProvisionResources(order))
+    && (order.provisionNodeId || order.provisionResources?.find(resource => resource?.nodeId)?.nodeId);
   if (pinnedNode && c.body.nodeId && c.body.nodeId !== pinnedNode) conflict('订单已有节点资源，需在原节点继续开通');
   const wanted = pinnedNode || c.body.nodeId || order.provisionNodeId || order.product.nodeId || order.nodeId;
   const node = wanted === 'direct' && !c.body.nodeId ? null : resolveProvisionNode(c.db, order, wanted);
@@ -4668,6 +4731,7 @@ addRoute('POST', '/admin/orders/:id/pve-provision', 'admin', '{ nodeId?, importF
 });
 addRoute('POST', '/admin/orders/:id/deployment-failure', 'admin', '{} → Order', c => c.write(db => {
   const order = get(db, 'orders', c.params.id);
+  if (order.createdByAdmin) conflict('管理员开通订单由开通任务记录部署失败');
   if (order.type !== '新订单' || order.status !== 'pending') conflict('仅待交付新订单可登记部署失败');
   if (!order.deploymentFailedAt) {
     order.deploymentFailedAt = now();
@@ -4676,8 +4740,22 @@ addRoute('POST', '/admin/orders/:id/deployment-failure', 'admin', '{} → Order'
   }
   return publicOrder(order, true);
 }));
-addRoute('POST', '/admin/orders/:id/decision', 'admin', '{ action: fulfill|refund } → Order', c => c.write(db => {
-  const row = get(db, 'orders', c.params.id), action = choose(c.body.action, 'action', ['fulfill', 'refund']);
+addRoute('POST', '/admin/orders/:id/decision', 'admin', '{ action: fulfill|refund|cancel } → Order', c => c.write(db => {
+  const row = get(db, 'orders', c.params.id), action = choose(c.body.action, 'action', ['fulfill', 'refund', 'cancel']);
+  if (row.createdByAdmin) {
+    adminCheckoutOwner(db, c.user, row.userId, { existingOrder: true });
+    if (action !== 'cancel') conflict('管理员开通订单仅支持取消');
+    if (row.status === 'cancelled') return publicOrder(row, true);
+    if (!canReleasePaidOrder(db, row)) conflict('订单已有节点资源记录，请先核对开通结果');
+    const product = refundableProduct(db, row);
+    if (!product) conflict('无法恢复商品库存，请核对当前商品和资源库存');
+    returnUnpaidOrderStock(product, row);
+    Object.assign(row, { status: 'cancelled', cancelledAt: now(), provisionStatus: 'cancelled', provisionError: '', provisionErrorCode: '' });
+    if (db.orderCredentials) delete db.orderCredentials[row.id];
+    log(db, c.user, `取消管理员开通订单 #${row.id}`, { orderId: row.id });
+    return publicOrder(row, true);
+  }
+  if (action === 'cancel') invalid('action');
   const target = action === 'fulfill' ? 'fulfilled' : 'refunded';
   if (row.type !== '新订单') conflict('仅支持新订单');
   if (row.status === target) return publicOrder(row, true);

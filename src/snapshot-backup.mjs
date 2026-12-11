@@ -3,7 +3,7 @@ import { addRow, log, now } from './store.mjs';
 import { createNodeDriver, resolveInstanceNode } from './node-management.mjs';
 export { resolveInstanceNode } from './node-management.mjs';
 import { createNodeTransfer, removeNodeFile, resolveStorageVolumePath } from './node-ssh.mjs';
-import { cancelJob, enqueueJob } from './jobs.mjs';
+import { addPendingJob, cancelJob, enqueueJob, wakeJobWorkers } from './jobs.mjs';
 import { requireLiveInstance, verifyVmBinding } from './instance-guard.mjs';
 import { ensureManagedDiskIo, instanceDiskIoLimits } from './disk-io.mjs';
 
@@ -13,6 +13,32 @@ const ACTIVE_JOB = new Set(['pending', 'running']);
 const BACKUP_JOB_TYPES = new Set(['backup_create', 'backup_upload', 'backup_restore', 'backup_delete']);
 export const INSTANCE_QUEUE_JOB_TYPES = new Set([...BACKUP_JOB_TYPES, 'snapshot_create', 'snapshot_rollback', 'snapshot_delete']);
 const INSTANCE_LOCKS = new WeakMap();
+const BACKUP_UPLOAD_ABORTS = new WeakMap();
+function uploadAborters(store) {
+  if (!BACKUP_UPLOAD_ABORTS.has(store)) BACKUP_UPLOAD_ABORTS.set(store, new Map());
+  return BACKUP_UPLOAD_ABORTS.get(store);
+}
+export function forcePauseBackupUpload(store, backupId) {
+  const db = store.read();
+  const row = db.instanceBackups.find(item => item.id === backupId);
+  if (row && ['pausing', 'paused'].includes(row.status)) return publicBackup(row);
+  const job = db.asyncJobs.find(item => item.targetType === 'backup' && Number(item.targetId) === backupId
+    && ['backup_create', 'backup_upload'].includes(item.type) && ACTIVE_JOB.has(item.status));
+  if (!job || row?.status !== 'uploading') throw fail(409, 'BACKUP_NOT_PAUSABLE', '当前备份没有正在运行的上传任务');
+  if (job.status === 'pending') {
+    cancelJob(store, job.id, { reason: '上传已暂停', onCancel: (data) => {
+      Object.assign(data.instanceBackups.find(item => item.id === backupId), { status: 'paused', errorMessage: '', updatedAt: now() });
+    } });
+    return publicBackup(store.read().instanceBackups.find(item => item.id === backupId));
+  }
+  store.write(data => {
+    Object.assign(data.asyncJobs.find(item => item.id === job.id), { cancelRequested: true, updatedAt: now() });
+    Object.assign(data.instanceBackups.find(item => item.id === backupId), { status: 'pausing', updatedAt: now() });
+  });
+  uploadAborters(store).get(job.id)?.abort(pausedUploadError());
+  return publicBackup(store.read().instanceBackups.find(item => item.id === backupId));
+}
+const pausedUploadError = () => Object.assign(new Error('上传已暂停'), { code: 'BACKUP_PAUSED', retryable: false });
 function locksFor(store) {
   if (!INSTANCE_LOCKS.has(store)) INSTANCE_LOCKS.set(store, new Set());
   return INSTANCE_LOCKS.get(store);
@@ -124,7 +150,8 @@ export function publicBackup(row) {
     ...safe,
     transferState: {
       ...(state.uploadId ? { uploadId: state.uploadId } : {}),
-      ...(Array.isArray(state.parts) ? { completedParts: state.parts.length } : {}),
+      ...(Number.isSafeInteger(state.completedParts) ? { completedParts: state.completedParts }
+        : Array.isArray(state.parts) ? { completedParts: state.parts.length } : {}),
       ...(Array.isArray(state.completed) ? { completedChunks: state.completed.length } : {}),
       ...(state.manifest ? { manifest: state.manifest } : {}),
     },
@@ -287,7 +314,14 @@ export function enqueueBackup(store, backupId, type = 'backup_create', { allowLo
     throw fail(409, 'BACKUP_BUSY', '该备份已有任务正在执行或排队，请稍后重试');
   }
   if (!allowLocked && instanceBusy(store, row.instanceId)) throw fail(409, 'INSTANCE_BUSY', '实例正在执行快照或备份任务，请稍后重试');
-  return enqueueJob(store, { type, targetType: 'backup', targetId: String(backupId), payload: { backupId, instanceId: row.instanceId, backupName: row.name } });
+  const spec = { type, targetType: 'backup', targetId: String(backupId), payload: { backupId, instanceId: row.instanceId, backupName: row.name } };
+  if (type !== 'backup_upload' || row.status !== 'paused') return enqueueJob(store, spec);
+  const job = store.write(db => {
+    Object.assign(db.instanceBackups.find(item => item.id === backupId), { status: 'queued', updatedAt: now() });
+    return addPendingJob(db, spec);
+  });
+  queueMicrotask(() => wakeJobWorkers(store));
+  return job;
 }
 
 function updateBackup(store, id, patch) {
@@ -299,7 +333,7 @@ function updateBackup(store, id, patch) {
   });
 }
 
-function updateBackupJobProgress(store, jobId, phase, event) {
+function updateBackupJobProgress(store, jobId, phase, event = {}) {
   if (!jobId) return;
   const bytes = Math.max(0, Number(event.bytes || 0));
   const total = Math.max(0, Number(event.total || 0));
@@ -400,8 +434,10 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
     let row = (store.read().instanceBackups || []).find((item) => item.id === backupId);
     if (!row) throw fail(404, 'BACKUP_NOT_FOUND', '备份不存在');
     if (row.status === 'deleted') return { backupId, skipped: true };
-    updateBackup(store, row.id, { status: 'running', lastOperation: job.type || 'backup_create', errorMessage: '' });
     try {
+      if (store.read().asyncJobs?.find(item => item.id === job.id)?.cancelRequested) throw pausedUploadError();
+      updateBackup(store, row.id, { status: 'running', lastOperation: job.type || 'backup_create', errorMessage: '' });
+      updateBackupJobProgress(store, job.id, 'backup_preparing');
       const { instance, node } = backupNode(store, row);
       requireLiveInstance(instance);
       if (!instance.pve?.vmid || String(instance.pve.vmid) !== String(row.vmid) || (row.nodeId && row.nodeId !== (node?.id || instance.pve.nodeId || instance.node))) {
@@ -416,6 +452,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
         const existingVolumes = typeof driver.backupContent === 'function'
           ? new Set((await driver.backupContent(storage)).map((item) => item.volid))
           : null;
+        updateBackupJobProgress(store, job.id, 'backup_generating');
         const result = await driver.createBackup(row.vmid, {
           storage, compression: config.compression || 'zstd', mode: config.mode || 'snapshot', timeoutMs: config.backupTimeoutMs,
         });
@@ -423,21 +460,23 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
         else if (existingVolumes) content = latestBackupContent((await driver.backupContent(storage)).filter((item) => !existingVolumes.has(item.volid)), row.vmid);
         if (!content?.volid) throw fail(502, 'BACKUP_CONTENT_NOT_FOUND', 'PVE 未返回备份卷，请检查 vzdump 权限和存储');
         updateBackup(store, row.id, { localVolid: content.volid, sizeBytes: Number(content.size || 0), progressBytes: 0 });
+        updateBackupJobProgress(store, job.id, 'backup_preparing');
         row = (store.read().instanceBackups || []).find((item) => item.id === backupId);
       }
       if (row.storageMode === 'cloud') {
         updateBackup(store, row.id, { status: 'completed', progressBytes: Number(row.sizeBytes || 0), cloudLocation: `${storage}:${row.localVolid || ''}` });
+        updateBackupJobProgress(store, job.id, 'completed', { bytes: row.sizeBytes, total: row.sizeBytes });
         return { backupId, status: 'completed', mode: 'cloud' };
       }
       if (row.storageMode === 'local') {
         updateBackup(store, row.id, { status: 'completed', progressBytes: Number(row.sizeBytes || 0) });
+        updateBackupJobProgress(store, job.id, 'completed', { bytes: row.sizeBytes, total: row.sizeBytes });
         return { backupId, status: 'completed', mode: 'local' };
       }
       if (row.storageMode !== 'local_staging_cloud') throw fail(409, 'BACKUP_MODE_INVALID', '备份存储模式无效');
       if (!node?.ssh?.enabled) throw fail(409, 'SSH_REQUIRED', '本地暂存+云端模式需要启用节点 SSH');
       if (!['s3', 'webdav', 'sftp', 'ftp'].includes(row.cloudProtocol)) throw fail(409, 'BACKUP_PROTOCOL_INVALID', '本地暂存+云端模式需要通用协议');
       const localPath = row.localPath || await pathResolver(node, vault, row.localStorage, row.localVolid, { timeoutMs: 60000 });
-      updateBackup(store, row.id, { localPath, status: 'uploading' });
       const transfer = await transferForNode(transferNodeForBackup(node, row), vault, transferFactory, (event) => {
         if (event?.type === 'progress') {
           updateBackup(store, row.id, { progressBytes: Number(event.bytes || 0), transferState: event.state || {} });
@@ -445,14 +484,25 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
         }
       });
       const target = row.cloudObject || (row.backupConfig && !Object.keys(row.transferState || {}).length ? row.id + '-' + backupFilename(row, content) : backupFilename(row, content));
-      updateBackup(store, row.id, { cloudObject: target });
-      updateBackupJobProgress(store, job.id, 'uploading', { bytes: row.progressBytes, total: row.sizeBytes });
-      await store.persist?.();
-      const uploaded = await transfer.upload({ source: localPath, target, state: row.transferState || {} });
+      const controller = new AbortController();
+      uploadAborters(store).set(job.id, controller);
+      let uploaded;
+      try {
+        updateBackup(store, row.id, { localPath, cloudObject: target, status: 'uploading' });
+        updateBackupJobProgress(store, job.id, 'uploading', { bytes: row.progressBytes, total: row.sizeBytes });
+        await store.persist?.();
+        controller.signal.throwIfAborted();
+        uploaded = await transfer.upload({ source: localPath, target, state: row.transferState || {}, signal: controller.signal });
+        controller.signal.throwIfAborted();
+      } finally {
+        uploadAborters(store).delete(job.id);
+      }
+      const size = Number(uploaded.size || row.sizeBytes || 0);
       updateBackup(store, row.id, {
-        status: 'completed', progressBytes: Number(uploaded.size || row.sizeBytes || 0), sizeBytes: Number(uploaded.size || row.sizeBytes || 0),
+        status: 'completed', progressBytes: size, sizeBytes: size,
         sha256: uploaded.sha256 || '', cloudLocation: uploaded.location || '', transferState: uploaded.state || {}, errorMessage: '',
       });
+      updateBackupJobProgress(store, job.id, config.keepLocalAfterUpload === true ? 'completed' : 'backup_cleanup', { bytes: size, total: size });
       await store.persist?.();
       if (config.keepLocalAfterUpload !== true) {
         try {
@@ -465,7 +515,12 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
       return { backupId, status: 'completed', mode: 'local_staging_cloud' };
     } catch (error) {
       const current = (store.read().instanceBackups || []).find((item) => item.id === row.id);
-      updateBackup(store, row.id, { status: 'failed', errorMessage: String(error.message || error).slice(0, 1000), transferState: error.state || current?.transferState || row.transferState || {} });
+      if (error.code === 'BACKUP_PAUSED' || current?.status === 'pausing') {
+        updateBackup(store, row.id, { status: 'paused', errorMessage: '' });
+        throw pausedUploadError();
+      }
+      const transferState = Object.keys(error.state || {}).length ? error.state : current?.transferState || row.transferState || {};
+      updateBackup(store, row.id, { status: 'failed', errorMessage: String(error.message || error).slice(0, 1000), transferState });
       throw error;
     }
   }
@@ -477,7 +532,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
     if (row.status === 'deleted' || row.cloudDeletedAt) throw fail(409, 'BACKUP_NOT_READY', '备份已删除或正在清理');
     const resumable = Boolean(row.restoreTempPath && !row.restoreDownloadComplete);
     updateBackup(store, row.id, { status: 'restoring', lastOperation: 'backup_restore', progressBytes: resumable ? Number(row.progressBytes || 0) : 0, errorMessage: '' });
-    updateBackupJobProgress(store, job.id, 'downloading', { bytes: resumable ? Number(row.progressBytes || 0) : 0, total: row.sizeBytes });
+    updateBackupJobProgress(store, job.id, 'backup_preparing');
     let stagingNode = null;
     let downloadedPath = '';
     let downloadCompleted = false;
@@ -519,6 +574,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
           restoreDownloadComplete: false,
           progressBytes: reusable ? Number(row.progressBytes || 0) : 0,
         });
+        updateBackupJobProgress(store, job.id, 'downloading', { bytes: reusable ? row.progressBytes : 0, total: row.sizeBytes });
         await store.persist?.();
         const downloaded = await transfer.download({ source: row.cloudObject || filename, target: downloadedPath, state: row.transferState || {} });
         downloadCompleted = true;
@@ -620,6 +676,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
     if (row.nodeId && row.nodeId !== (node?.id || instance.pve?.nodeId || instance.node)) throw fail(409, 'BACKUP_BINDING_MISMATCH', '备份所属节点与当前节点不匹配');
     const { driver } = instanceDriver({ store, vault, directPve, driverFactory }, instance);
     updateBackup(store, row.id, { status: 'deleting', lastOperation: 'backup_delete', errorMessage: '' });
+    updateBackupJobProgress(store, job.id, 'backup_deleting');
     try {
       await deleteArchiveCopies({ store, vault, driver, node, row, transferFactory, removeLocalFile });
       return { backupId, deleted: true };
@@ -725,22 +782,32 @@ export function enqueueSnapshotOperation(store, { type, instance, user, payload 
   });
 }
 
-export function listInstanceTasks(store, instanceId) {
-  const db = store.read();
+export function listInstanceTasks(store, instanceId, { db = store.read(), includeAllActive = false } = {}) {
   const id = Number(instanceId);
   return (db.asyncJobs || [])
     .filter((job) => INSTANCE_QUEUE_JOB_TYPES.has(job.type) && jobMatchesInstance(db, job, id))
     .sort((a, b) => b.id - a.id)
-    .slice(0, 30)
+    .filter((job, index) => index < 30 || (includeAllActive && ACTIVE_JOB.has(job.status)))
     .map((job) => {
       const backupId = Number(job.payload?.backupId || (job.targetType === 'backup' ? job.targetId : 0));
       const backup = backupId ? (db.instanceBackups || []).find((b) => b.id === backupId) : null;
+      let progress = job.progress || null;
+      if (backup?.status === 'pausing' && job.status === 'running') {
+        progress = { phase: 'backup_pausing', bytes: backup.progressBytes || 0, total: backup.sizeBytes || 0 };
+      } else if (!progress?.phase && backup && job.status === 'running') {
+        // Jobs started by earlier versions may have backup state without a recorded phase.
+        if (backup.status === 'uploading') progress = { phase: 'uploading', bytes: backup.progressBytes || 0, total: backup.sizeBytes || 0 };
+        else if (job.type === 'backup_delete') progress = { phase: 'backup_deleting' };
+        else if (job.type === 'backup_create' && !backup.localVolid) progress = { phase: 'backup_generating' };
+        else progress = { phase: 'backup_preparing' };
+      }
       return {
         id: job.id,
         type: job.type,
         status: job.status,
+        ...(backupId && { backupId }),
         targetName: job.payload?.name || job.payload?.snapName || job.payload?.backupName || backup?.name || (backupId ? `备份 #${backupId}` : `实例 #${id}`),
-        progress: job.progress || (backup && ACTIVE_JOB.has(job.status) ? { bytes: backup.progressBytes || 0, total: backup.sizeBytes || 0 } : null),
+        progress,
         error: job.error || '',
         createdAt: job.createdAt,
         updatedAt: job.updatedAt,

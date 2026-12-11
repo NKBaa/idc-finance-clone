@@ -1,7 +1,72 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
+import { once } from 'node:events';
 import test from 'node:test';
+import ssh2 from 'ssh2';
 import { buildNodeTransferScript } from '../src/node-transfer-script.mjs';
+import { readSshHostFingerprint, runNodeTransfer } from '../src/node-ssh.mjs';
+import { normalizeComputeNode } from '../src/node-management.mjs';
+import { SecretVault } from '../src/vault.mjs';
+
+test('a paused upload sends EOF to the running SSH command and retains acknowledged progress', { timeout: 8000 }, async t => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' } });
+  const sessions = new Set();
+  let receivedPayload, receivedEof = false;
+  const sshServer = new ssh2.Server({ hostKeys: [privateKey] }, client => {
+    sessions.add(client);
+    client.once('close', () => sessions.delete(client));
+    client.on('error', () => {});
+    client.on('authentication', ctx => {
+      if (ctx.method === 'password' && ctx.username === 'backup-test' && ctx.password === 'upload-test-password') ctx.accept();
+      else ctx.reject(['password']);
+    });
+    client.on('session', accept => accept().on('exec', acceptCommand => {
+      const channel = acceptCommand();
+      let input = '';
+      channel.on('data', data => {
+        if (receivedPayload) return;
+        input += data.toString('utf8');
+        const newline = input.indexOf('\n');
+        if (newline < 0) return;
+        receivedPayload = JSON.parse(input.slice(0, newline));
+        channel.write(JSON.stringify({ type: 'progress', bytes: 1024, total: 2048 }) + '\n');
+      });
+      channel.on('end', () => {
+        receivedEof = true;
+        channel.exit(2);
+        channel.end();
+      });
+    }));
+  });
+  sshServer.listen(0, '127.0.0.1');
+  await once(sshServer, 'listening');
+  t.after(() => {
+    for (const client of sessions) client.end();
+    sshServer.close();
+  });
+  const host = '127.0.0.1';
+  const port = sshServer.address().port;
+  const vault = new SecretVault('local-backup-ssh-test-key');
+  const node = normalizeComputeNode({
+    id: 'backup-ssh-test', driverType: 'mock',
+    ssh: { enabled: true, host, port, username: 'backup-test', hostKeyFingerprint: await readSshHostFingerprint(host, port) },
+    sshPassword: 'upload-test-password',
+  }, null, { vault });
+  const controller = new AbortController();
+  const reason = new Error('upload paused');
+  const events = [];
+  await assert.rejects(runNodeTransfer(node, vault, { op: 'upload', protocol: 's3' }, {
+    signal: controller.signal,
+    onEvent: event => {
+      events.push(event);
+      controller.abort(reason);
+    },
+  }), error => error === reason);
+  assert.equal(receivedPayload.watchInput, true);
+  assert.equal(receivedEof, true);
+  assert.equal(events[0]?.bytes, 1024);
+});
 
 test('node-side protocol cleanup requires confirmation and leaves a retryable manifest on failure', t => {
   const interpreter = ['python3', 'python'].find(command => spawnSync(command, ['-c', 'import sys; sys.exit(0)'], { timeout: 5000 }).status === 0);
@@ -10,6 +75,8 @@ test('node-side protocol cleanup requires confirmation and leaves a retryable ma
 from ftplib import error_perm
 from types import SimpleNamespace
 import io
+import os
+import tempfile
 import urllib.error
 class FakeFtp:
     def __init__(self, names): self.names = names
@@ -36,6 +103,43 @@ s3_request = lambda *args, **kwargs: (404, {}, b'')
 expect_failure(lambda: test_connection('s3', {'endpoint': 'https://backup.invalid', 'bucket': 'bucket'}, {}), TransferError, 'S3_TEST_FAILED')
 s3_request = original_s3_request
 original_http_request = http_request
+
+part_pages = []
+def list_parts(method, url, body, auth, region, config):
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    marker = int(query.get('part-number-marker', ['0'])[0])
+    part_pages.append(marker)
+    start, end = (1, 1000) if marker == 0 else (1001, 1002)
+    items = ''.join('<Part><PartNumber>%d</PartNumber><ETag>"e%d"</ETag><Size>1048576</Size></Part>' % (i, i) for i in range(start, end + 1))
+    page = '<ListPartsResult><IsTruncated>%s</IsTruncated>%s<NextPartNumberMarker>%d</NextPartNumberMarker></ListPartsResult>' % ('true' if marker == 0 else 'false', items, end)
+    return 200, {}, page.encode()
+s3_request = list_parts
+recovered = s3_list_parts('https://backup.invalid/object?uploadId=id', {}, 'us-east-1', {}, 1002 * 1048576, 1048576)
+assert part_pages == [0, 1000], part_pages
+assert len(recovered) == 1002 and recovered[1002] == '"e1002"'
+s3_request = original_s3_request
+
+with tempfile.NamedTemporaryFile(delete=False) as source_file:
+    source_file.write(b'abcdef')
+    source_path = source_file.name
+class ResumeFtp:
+    def __init__(self): self.binary = False; self.commands = []; self.saved = b''
+    def cwd(self, directory): pass
+    def voidcmd(self, command): self.commands.append(command); self.binary = command == 'TYPE I'
+    def size(self, path): assert self.binary; return 2
+    def storbinary(self, command, handle, blocksize, rest=None):
+        assert self.binary; self.commands.append(('REST', rest)); self.saved = handle.read()
+    def rename(self, source, target): self.commands.append(('RENAME', source, target))
+    def close(self): pass
+ftp_client = ResumeFtp()
+ftp_connect = lambda *_: ftp_client
+try:
+    ftp_upload(source_path, 'archive', {'host': 'backup.invalid'}, {}, 1024 * 1024, {})
+    assert ftp_client.commands[0] == 'TYPE I', ftp_client.commands
+    assert ('REST', 2) in ftp_client.commands and ftp_client.saved == b'cdef', ftp_client.commands
+finally:
+    os.unlink(source_path)
+
 def missing_dav(method, url, headers, **kwargs):
     assert method == 'PROPFIND' and url == 'https://backup.invalid/archive'
     assert headers['Depth'] == '0'

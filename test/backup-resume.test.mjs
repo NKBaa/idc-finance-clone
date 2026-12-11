@@ -8,7 +8,8 @@ import { createTestStore } from './test-store.mjs';
 import { normalizeComputeNode } from '../src/node-management.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { MockDriver } from '../src/compute/mock-driver.mjs';
-import { createBackupRecord, createSnapshotBackupJobHandlers, cleanupInstanceBackups, enqueueBackup, listInstanceTasks } from '../src/snapshot-backup.mjs';
+import { runJobs } from '../src/jobs.mjs';
+import { createBackupRecord, createSnapshotBackupJobHandlers, cleanupInstanceBackups, enqueueBackup, forcePauseBackupUpload, listInstanceTasks } from '../src/snapshot-backup.mjs';
 
 test('backup upload persists resume state and retries without re-running vzdump', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-backup-resume-'));
@@ -40,6 +41,12 @@ test('backup upload persists resume state and retries without re-running vzdump'
   const register = type => store.write(db => addRow(db, 'asyncJobs', { type, targetType: 'backup', targetId: String(backup.id), payload: { backupId: backup.id }, status: 'running' }));
   const mark = (id, status) => store.write(db => { db.asyncJobs.find(job => job.id === id).status = status; });
   const job = register('backup_create');
+  const createArchive = driver.createBackup.bind(driver);
+  driver.createBackup = async (...args) => {
+    const task = listInstanceTasks(store, instance.id).find(item => item.id === job.id);
+    assert.deepEqual(task.progress, { phase: 'backup_generating', bytes: 0, total: 0, percent: null });
+    return createArchive(...args);
+  };
   await assert.rejects(() => handlers.backup_create(job), /network interrupted/);
   let row = store.read().instanceBackups.find((item) => item.id === backup.id);
   assert.equal(row.status, 'failed');
@@ -57,8 +64,70 @@ test('backup upload persists resume state and retries without re-running vzdump'
   assert.equal(uploadCalls, 2);
   const tasks = listInstanceTasks(store, instance.id);
   assert.deepEqual(tasks.find(item => item.id === job.id).progress, { phase: 'uploading', bytes: 512, total: 1024, percent: 50 });
-  assert.deepEqual(tasks.find(item => item.id === retryJob.id).progress, { phase: 'uploading', bytes: 1024, total: 1024, percent: 100 });
+  assert.deepEqual(tasks.find(item => item.id === retryJob.id).progress, { phase: 'backup_cleanup', bytes: row.sizeBytes, total: row.sizeBytes, percent: 100 });
   await rm(root, { recursive: true, force: true });
+});
+
+test('force-pausing an active cloud upload preserves the archive and enables a continuation job', async () => {
+  const store = await createTestStore();
+  const vault = new SecretVault('backup-pause-test-vault-key-32-bytes');
+  const node = normalizeComputeNode({
+    id: 'pause-node', name: 'Pause node', driverType: 'mock',
+    ssh: { enabled: true, host: '192.0.2.2', username: 'root', authType: 'password' }, sshPassword: 'secret',
+    backup: { maxBackupsPerInstance: 10, storageMode: 'local_staging_cloud', localStorage: 'local', cloudProtocol: 's3', cloudConfig: { endpoint: 'https://s3.example.test', bucket: 'bucket' } },
+    backupAccessKey: 'key', backupSecretKey: 'secret',
+  }, null, { vault });
+  const { user, instance } = store.write(db => {
+    db.computeNodes.push(node);
+    const user = addUser(db, { email: 'pause@example.test', name: 'Pause', password: 'pause-password-123' });
+    return { user, instance: addRow(db, 'instances', { userId: user.id, kind: 'cloud', name: 'VM 102', status: 'active', node: node.id, pve: { nodeId: node.id, node: 'pve', vmid: '102' } }) };
+  });
+  const backup = createBackupRecord(store, { instance, node, user, name: 'pause-upload' });
+  store.write(db => {
+    Object.assign(db.instanceBackups.find(row => row.id === backup.id), { localVolid: 'local:backup/archive.vma.zst', localPath: '/tmp/archive.vma.zst', sizeBytes: 2048 });
+  });
+  const job = enqueueBackup(store, backup.id, 'backup_create');
+  const driver = new MockDriver({ nodeId: node.id });
+  await driver.create({ vmid: '102' });
+  driver.createBackup = () => assert.fail('the existing backup volume must be reused');
+  let reachedUpload;
+  const atUpload = new Promise(resolve => { reachedUpload = resolve; });
+  const checkpoint = { uploadId: 'remote-id', parts: [{ partNumber: 1 }] };
+  let uploadAttempts = 0;
+  const handlers = createSnapshotBackupJobHandlers({
+    store, vault, driverFactory: () => driver, pathResolver: async () => '/tmp/archive.vma.zst',
+    transferFactory: (_node, _vault, { onEvent }) => ({
+      async upload({ source, state, signal }) {
+        assert.equal(source, '/tmp/archive.vma.zst');
+        if (uploadAttempts++ > 0) {
+          assert.deepEqual(state, checkpoint);
+          return { size: 2048, location: 's3://bucket/archive.vma.zst' };
+        }
+        return new Promise((_resolve, reject) => {
+          onEvent({ type: 'progress', bytes: 1024, total: 2048, state: checkpoint });
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          reachedUpload();
+        });
+      },
+    }),
+  });
+  const running = runJobs(store, handlers);
+  await atUpload;
+  assert.equal(forcePauseBackupUpload(store, backup.id).status, 'pausing');
+  await running;
+  assert.equal(store.read().asyncJobs.find(item => item.id === job.id).status, 'cancelled');
+  let row = store.read().instanceBackups.find(item => item.id === backup.id);
+  assert.equal(row.status, 'paused');
+  assert.equal(row.localVolid, 'local:backup/archive.vma.zst');
+  assert.equal(row.transferState.uploadId, 'remote-id');
+  assert.equal(row.progressBytes, 1024);
+  const continuation = enqueueBackup(store, backup.id, 'backup_upload');
+  assert.equal(continuation.type, 'backup_upload');
+  row = store.read().instanceBackups.find(item => item.id === backup.id);
+  assert.equal(row.status, 'queued');
+  await runJobs(store, handlers);
+  assert.equal(store.read().instanceBackups.find(item => item.id === backup.id).status, 'completed');
+  assert.equal(uploadAttempts, 2);
 });
 
 test('backup lookup refuses to adopt another VM archive on shared PVE storage', async () => {

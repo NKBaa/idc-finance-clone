@@ -66,7 +66,9 @@ export async function render({ preserveScroll = false } = {}) {
       else if (path === '/admin' || path.startsWith('/admin/')) {
         if (!isAdmin(session.user)) throw Object.assign(new Error('没有操作权限'),{status:403});
         const userVms = /^\/admin\/users\/([1-9]\d*)\/instances\/?$/.exec(path);
-        if (userVms) page = await adminUserVmsPage(Number(userVms[1]));
+        if (path === '/admin/vm-purchase') page = await productPage('cloud', { adminCheckout: true });
+        else if (path === '/admin/vm-purchase/order' && params.get('id')) page = await orderDetail(Number(params.get('id')), { operator: true });
+        else if (userVms) page = await adminUserVmsPage(Number(userVms[1]));
         else if (/^\/admin\/pve-direct\/*$/.test(path)) {
           history.replaceState(history.state, '', '/admin/vms');
           page = await adminPage('vms');
@@ -401,6 +403,10 @@ document.addEventListener('click', async event => {
       await api('/admin/compute-nodes/' + el.dataset.deleteNode, 'DELETE');
       dialog.close(); flash('计算节点已删除'); await render();
     });
+    if (el.matches('[data-admin-backup-pause]')) {
+      await api(`/admin/backups/${el.dataset.adminBackupPause}/pause`, 'POST', {});
+      flash('已请求暂停上传'); await render();
+    }
     if (el.matches('[data-admin-backup-retry]')) {
       const result = await api(`/admin/backups/${el.dataset.adminBackupRetry}/retry`, 'POST', {});
       flash(`备份已重新排队（任务 #${result.job?.id || '—'}）`); await render();

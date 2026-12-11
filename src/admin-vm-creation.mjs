@@ -13,7 +13,7 @@ const activeJob = job => job.type === VM_CREATE_JOB && ['pending', 'running'].in
 const error = (status, code, message) => Object.assign(new Error(message), { status, code });
 const vmidPattern = /^[1-9]\d{2,8}$/;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-const assignableOwner = (actor, user) => !user.disabled && ['customer', 'admin', 'super_admin'].includes(user.role)
+export const assignableOwner = (actor, user) => !user.disabled && ['customer', 'admin', 'super_admin'].includes(user.role)
   && (user.role !== 'super_admin' || actor?.role === 'super_admin');
 const assignableProduct = (nodeId, product) => product.kind === 'cloud' && !isLegacyUpstreamProduct(product)
   && (!product.nodeId || product.nodeId === nodeId);

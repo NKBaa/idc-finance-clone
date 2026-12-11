@@ -93,6 +93,27 @@ test('multipart tasks expose queue, live download bytes, import state, failure a
   assert.match(helpers.multipartJobActions(job), /重试.*清理暂存/);
 });
 
+test('backup progress shows the same PVE generation, upload and restore phases in both views', () => {
+  const helpers = vm.runInNewContext(source.slice(source.indexOf('const e ='), source.indexOf('const categories ='))
+    + '; ({ backupProgressHtml, jobProgressHtml })');
+  const backup = { id: 4, name: 'backup', status: 'running' };
+  const task = { type: 'backup_create', status: 'running', progress: { phase: 'backup_generating' } };
+  for (const [type, phase, stage, bytes, percent] of [
+    ['backup_create', 'backup_generating', '备份卷生成中', 0, null],
+    ['backup_create', 'uploading', '正在上传云端', 40, 40],
+    ['backup_create', 'backup_cleanup', '清理本地暂存', 100, null],
+    ['backup_restore', 'downloading', '从云端下载归档', 30, 30],
+    ['backup_restore', 'restoring', '正在恢复虚拟机', 100, null],
+  ]) {
+    task.type = type;
+    task.progress = { phase, bytes, total: bytes ? 100 : 0, percent: bytes || null };
+    const html = helpers.jobProgressHtml(task);
+    assert.equal(helpers.backupProgressHtml(backup, task), html);
+    assert.match(html, new RegExp(stage));
+    assert.equal(/aria-valuenow="(\d+)"/.exec(html)?.[1] ?? null, percent === null ? null : String(percent));
+  }
+});
+
 test('the template bind prompt opens with the standard name and confirms replacing an existing mapping', async () => {
   const templates = [
     { vmid: '102', name: 'tpl-ubuntu-24-04-lts-102', aliases: ['Ubuntu 24.04 LTS'] },
@@ -478,8 +499,12 @@ test('global delivery settings display the saved switch and lock time outside th
 test('purchase page mounts with or without a DDoS grade and with an empty catalog', async () => {
   const baseProduct = { id: 1, name: 'Cloud VM', kind: 'cloud', billingMode: 'fixed', region: 'HK', family: 'General',
     cpu: 2, memory: 4, disk: 40, bandwidth: 100, traffic: 500, monthlyPrice: 1200, stock: 1, images: ['Debian-13'] };
-  for (const products of [[], [baseProduct], [{ ...baseProduct, ddosProtectionLevel: 20 }]]) {
+  const resources = Object.fromEntries(['cpu', 'memory', 'disk', 'bandwidth', 'traffic'].map(key =>
+    [key, { min: baseProduct[key], max: baseProduct[key] * 2, step: baseProduct[key], unitPrice: 150 }]));
+  const dynamicProduct = { ...baseProduct, billingMode: 'dynamic', monthlyPrice: 1990, resources };
+  for (const products of [[], [baseProduct], [{ ...baseProduct, ddosProtectionLevel: 20 }], [dynamicProduct]]) {
     const elements = new Map();
+    let onInput;
     const root = {
       set innerHTML(html) {
         this.markup = html;
@@ -492,11 +517,17 @@ test('purchase page mounts with or without a DDoS grade and with an empty catalo
         elements.set('#buy-total', {});
       },
       querySelector: selector => elements.get(selector) ?? null,
-      addEventListener() {},
+      addEventListener(type, handler) { if (type === 'input') onInput = handler; },
     };
     const ui = await boot('/products/cvm', guest, { fixtures: { '/api/v1/products?kind=cloud': products }, elements: { '#product-config': root } });
     assert.doesNotMatch(ui.html, /加载失败/);
-    assert.equal(elements.get('#buy-total').textContent, products.length ? '￥12.00' : '—');
+    const dynamic = products[0] === dynamicProduct;
+    assert.equal(elements.get('#buy-total').textContent, dynamic ? '￥19.90' : products.length ? '￥12.00' : '—');
+    if (dynamic) {
+      assert.match(root.markup, /￥19\.90<small> 起<\/small>/);
+      onInput({ target: { name: 'config-cpu', value: '4', matches: () => false } });
+      assert.equal(elements.get('#buy-total').textContent, '￥22.90');
+    }
     assert.equal(elements.get('[data-summary-data-disk]').closest('dd').hidden, true);
     assert.equal(elements.get('[data-summary-security]').closest('dd').previousElementSibling.hidden, true);
     if (products[0]?.ddosProtectionLevel) assert.match(root.markup, /DDoS 防护等级<\/dt><dd>20 Gbps<\/dd>/);
@@ -631,17 +662,33 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   assert.equal(expiry.value, 'unlimited');
 });
 
-test('disk I/O allows unlimited values per metric without entering zero', () => {
+test('disk I/O presets submit numeric limits and reopen as the selected tier', () => {
   const start = source.indexOf('const DISK_IO_FORM_FIELDS');
   const end = source.indexOf('const VM_PREFERENCE_FIELDS', start);
   const diskHelpers = vm.runInNewContext(source.slice(start, end) + '\n({ diskIoFields, readDiskIoFields })', {
     explicitLimitField: (name, label) => `<label>${label}<select name="${name}Mode"></select><input name="${name}Value"></label>`,
     field: (_label, content) => content,
-    select: (name, _choices, selected) => `<select name="${name}" data-selected="${selected}"></select>`,
-    input: (name, options) => `<input name="${name}" value="${options.value}">`,
+    select: (name, choices, selected) => `<select name="${name}" data-selected="${selected}">${choices.map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select>`,
     readExplicitLimit: (values, name) => values[`${name}Mode`] === 'unlimited' ? 0 : Number(values[`${name}Value`]),
   });
+  const scope = 'dedicatedDiskIo';
+  for (const [mode, label, limits] of [
+    ['low', '低档 · 50 / 25 MiB/s · 1500 / 750 IOPS', { readMiB: 50, writeMiB: 25, readIops: 1500, writeIops: 750 }],
+    ['medium', '中档 · 100 / 50 MiB/s · 3000 / 1500 IOPS', { readMiB: 100, writeMiB: 50, readIops: 3000, writeIops: 1500 }],
+    ['high', '高档 · 200 / 100 MiB/s · 6000 / 3000 IOPS', { readMiB: 200, writeMiB: 100, readIops: 6000, writeIops: 3000 }],
+  ]) {
+    const saved = diskHelpers.readDiskIoFields({ dedicatedDiskIoMode: mode }, scope);
+    assert.deepEqual({ ...saved }, limits);
+    const reopened = diskHelpers.diskIoFields(saved, {}, '使用系统默认', scope);
+    assert.ok(reopened.includes(`name="dedicatedDiskIoMode" data-selected="${mode}"`));
+    assert.ok(reopened.includes(`<option value="${mode}">${label}</option>`));
+    assert.match(reopened, /data-disk-io-values="dedicatedDiskIo" disabled hidden/);
+  }
+  assert.equal(diskHelpers.readDiskIoFields({ diskIoMode: 'inherit' }), null);
+  assert.deepEqual({ ...diskHelpers.readDiskIoFields({ diskIoMode: 'unlimited' }) },
+    { readMiB: 0, writeMiB: 0, readIops: 0, writeIops: 0 });
   const markup = diskHelpers.diskIoFields({ readMiB: 0, writeMiB: 50, readIops: 0, writeIops: 1500 }, {}, '使用预设');
+  assert.match(markup, /data-selected="custom"/);
   assert.match(markup, /name="diskIo-readMiBMode"/);
   assert.match(markup, /name="diskIo-writeMiBValue"/);
   assert.deepEqual({ ...diskHelpers.readDiskIoFields({ diskIoMode: 'custom',

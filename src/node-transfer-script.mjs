@@ -5,11 +5,14 @@ import hmac
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -30,6 +33,24 @@ def emit(kind, **values):
 
 def fail(message, code='TRANSFER_FAILED', state=None):
     raise TransferError(message, code, state)
+
+def watch_upload_input():
+    def stop_upload(_signum, _frame):
+        # Let subprocess.run and the SFTP key-file cleanup unwind.
+        raise SystemExit(2)
+
+    def watch():
+        fd = sys.stdin.fileno()
+        while select.select([fd], [], [], 10)[0] and os.read(fd, 4096):
+            pass
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+        time.sleep(2)
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+
+    if os.getpgrp() != os.getpid():
+        os.setpgrp()
+    signal.signal(signal.SIGTERM, stop_upload)
+    threading.Thread(target=watch, daemon=True).start()
 
 def size_of(path):
     try:
@@ -164,51 +185,85 @@ def s3_object_key(config, target):
     name = str(target or '').strip('/')
     return (prefix + '/' + name).strip('/')
 
+def s3_list_parts(upload_url, auth, region, config, total, chunk_size):
+    parts = {}
+    marker = 0
+    while True:
+        page_url = upload_url + ('&part-number-marker=' + str(marker) if marker else '')
+        status, _, body = s3_request('GET', page_url, b'', auth, region, config)
+        if status == 404:
+            return None
+        if status != 200:
+            fail('S3 未确认分片列表', 'S3_PART_LIST_UNCONFIRMED')
+        root = ET.fromstring(body)
+        if root.tag.split('}')[-1] != 'ListPartsResult':
+            fail('S3 未确认分片列表', 'S3_PART_LIST_UNCONFIRMED')
+        for item in xml_items(root, 'Part'):
+            number = int(xml_text(item, 'PartNumber'))
+            expected = min(chunk_size, total - (number - 1) * chunk_size)
+            etag = xml_text(item, 'ETag')
+            if number > 0 and expected > 0 and etag and int(xml_text(item, 'Size') or -1) == expected:
+                parts[number] = etag
+        if xml_text(root, 'IsTruncated').strip().lower() != 'true':
+            return parts
+        next_marker = int(xml_text(root, 'NextPartNumberMarker') or 0)
+        if not marker < next_marker <= 10000:
+            fail('S3 分片列表分页标记无效', 'S3_PART_LIST_UNCONFIRMED')
+        marker = next_marker
+
 def s3_upload(source, target, config, auth, chunk_size, state):
     total = size_of(source)
-    base, bucket = s3_base(config)
+    base, _ = s3_base(config)
     key = s3_object_key(config, target)
     region = str(config.get('region') or 'us-east-1')
     object_url = base + '/' + encode_path(key)
     upload_id = str(state.get('uploadId') or '')
-    parts = {int(item.get('partNumber')): item for item in state.get('parts', []) if item.get('partNumber')}
-    if not upload_id:
-        status, headers, body = s3_request('POST', object_url + '?uploads', b'', auth, region, config)
+    parts = None
+    if upload_id:
+        upload_url = object_url + '?uploadId=' + urllib.parse.quote(upload_id, safe='')
+        parts = s3_list_parts(upload_url, auth, region, config, total, chunk_size)
+    if parts is None:
+        _, _, body = s3_request('POST', object_url + '?uploads', b'', auth, region, config)
         upload_id = xml_text(ET.fromstring(body), 'UploadId')
         if not upload_id:
             fail('S3 未返回 UploadId', 'S3_UPLOAD_INIT_FAILED')
+        upload_url = object_url + '?uploadId=' + urllib.parse.quote(upload_id, safe='')
         parts = {}
-        emit('progress', bytes=0, total=total, state={'uploadId': upload_id, 'parts': []})
-    else:
-        try:
-            status, headers, body = s3_request('GET', object_url + '?uploadId=' + urllib.parse.quote(upload_id), b'', auth, region, config)
-            parts = {int(xml_text(item, 'PartNumber')): {'partNumber': int(xml_text(item, 'PartNumber')), 'etag': xml_text(item, 'ETag')} for item in xml_items(ET.fromstring(body), 'Part')}
-        except Exception:
-            parts = {}
+    def checkpoint():
+        return {'uploadId': upload_id, 'completedParts': len(parts)}
+
+    confirmed = sum(min(chunk_size, total - (number - 1) * chunk_size) for number in parts)
+    emit('progress', bytes=confirmed, total=total, state=checkpoint())
     with open(source, 'rb') as handle:
-        part_number = 1
-        offset = 0
-        while offset < total:
+        for part_number, offset in enumerate(range(0, total, chunk_size), 1):
+            if part_number in parts:
+                continue
             handle.seek(offset)
-            data = handle.read(chunk_size)
-            if not data:
-                break
-            if part_number not in parts:
-                status, headers, body = s3_request('PUT', object_url + '?partNumber=' + str(part_number) + '&uploadId=' + urllib.parse.quote(upload_id), data, auth, region, config)
-                etag = headers.get('ETag') or headers.get('etag') or ''
-                parts[part_number] = {'partNumber': part_number, 'etag': etag}
-                emit('progress', bytes=offset + len(data), total=total, state={'uploadId': upload_id, 'parts': list(parts.values())})
-            offset += len(data)
-            part_number += 1
-    complete = '<CompleteMultipartUpload>' + ''.join('<Part><PartNumber>' + str(number) + '</PartNumber><ETag>' + str(parts[number]['etag']).replace('&', '&amp;') + '</ETag></Part>' for number in sorted(parts)) + '</CompleteMultipartUpload>'
-    status, _, response = s3_request('POST', object_url + '?uploadId=' + urllib.parse.quote(upload_id, safe=''), complete.encode('utf-8'), auth, region, config, {'Content-Type': 'application/xml'})
+            expected = min(chunk_size, total - offset)
+            data = handle.read(expected)
+            if len(data) != expected:
+                fail('本地备份文件大小已变化', 'BACKUP_SOURCE_SIZE_CHANGED')
+            status, headers, _ = s3_request('PUT', upload_url + '&partNumber=' + str(part_number), data, auth, region, config)
+            etag = headers.get('ETag') or headers.get('etag') or ''
+            if status != 200 or not etag:
+                fail('S3 未确认分片写入', 'S3_PART_UNCONFIRMED')
+            parts[part_number] = etag
+            confirmed += len(data)
+            emit('progress', bytes=confirmed, total=total, state=checkpoint())
+    complete = ET.Element('CompleteMultipartUpload')
+    for number, etag in sorted(parts.items()):
+        part = ET.SubElement(complete, 'Part')
+        ET.SubElement(part, 'PartNumber').text = str(number)
+        ET.SubElement(part, 'ETag').text = etag
+    digest = sha256_file(source)
+    status, _, response = s3_request('POST', upload_url, ET.tostring(complete), auth, region, config, {'Content-Type': 'application/xml'})
     try:
         completed = ET.fromstring(response)
     except ET.ParseError:
         completed = None
     if status != 200 or completed is None or completed.tag.split('}')[-1] != 'CompleteMultipartUploadResult':
-        fail('S3 未确认完成分片合并', 'S3_COMPLETE_UNCONFIRMED', {'uploadId': upload_id, 'parts': list(parts.values())})
-    return object_url, total, sha256_file(source), {'uploadId': upload_id, 'parts': list(parts.values()), 'completed': True}
+        fail('S3 未确认完成分片合并', 'S3_COMPLETE_UNCONFIRMED', checkpoint())
+    return object_url, total, digest, {**checkpoint(), 'completed': True}
 
 def webdav_base(config, auth):
     endpoint = str(config.get('endpoint') or '').rstrip('/')
@@ -434,17 +489,21 @@ def ftp_upload(source, target, config, auth, chunk_size, state):
         fail('FTP 目标路径为空', 'FTP_TARGET_INVALID')
     part = remote + '.part'
     client = ftp_connect(config, auth)
-    emit('progress', bytes=0, total=total, state={'remote': remote, 'completed': False})
     try:
         ftp_mkdirs(client, os.path.dirname(part))
+        client.voidcmd('TYPE I')
         offset = 0
         try:
             offset = client.size(part) or 0
         except Exception:
             offset = 0
-        with open(source, 'rb') as handle:
-            handle.seek(offset)
-            client.storbinary('STOR ' + part, handle, blocksize=chunk_size, rest=offset)
+        if not 0 <= offset <= total:
+            offset = 0
+        emit('progress', bytes=offset, total=total, state={'remote': remote, 'completed': False})
+        if offset < total or offset == 0:
+            with open(source, 'rb') as handle:
+                handle.seek(offset)
+                client.storbinary('STOR ' + part, handle, blocksize=chunk_size, rest=offset or None)
         try:
             client.rename(part, remote)
         except Exception as rename_error:
@@ -457,8 +516,7 @@ def ftp_upload(source, target, config, auth, chunk_size, state):
             except Exception:
                 fail('FTP 重命名失败：' + str(rename_error), 'FTP_RENAME_FAILED')
     finally:
-        try: client.quit()
-        except Exception: pass
+        client.close()
     emit('progress', bytes=total, total=total, state={'remote': remote, 'completed': True})
     return 'ftp://' + str(config.get('host')) + '/' + encode_path(remote), total, sha256_file(source), {'remote': remote, 'completed': True}
 
@@ -676,7 +734,7 @@ def remove_generic(protocol, target, config, auth, state=None):
 
 def main():
     try:
-        payload = json.load(sys.stdin)
+        payload = json.loads(sys.stdin.buffer.readline())
     except Exception as error:
         fail('无法解析传输参数：' + str(error), 'PAYLOAD_INVALID')
     operation = str(payload.get('op') or '')
@@ -687,6 +745,8 @@ def main():
     target = str(payload.get('target') or '')
     chunk_size = max(1024 * 1024, int(payload.get('chunkSizeMB') or 16) * 1024 * 1024)
     state = payload.get('state') or {}
+    if operation == 'upload' and payload.get('watchInput') is True:
+        watch_upload_input()
     try:
         if operation == 'test':
             emit('result', result=test_connection(protocol, config, auth))

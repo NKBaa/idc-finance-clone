@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { buildNodeTransferScript } from './node-transfer-script.mjs';
 import { nodeBackupCredentials, nodeSshCredentials } from './node-management.mjs';
 
@@ -112,19 +113,39 @@ async function runSshCommandWithInput(credentials, command, input, options = {})
       let buffer = '';
       let lastError = null;
       let deadline = null;
+      let channel;
+      let heartbeat;
+      let pauseDeadline;
       const finish = (error, result) => {
         if (settled) return;
         settled = true;
-        if (deadline) clearTimeout(deadline);
-        try { if (error && options.deadlineMs) connection.destroy(); else connection.end(); } catch { /* already closed */ }
+        clearTimeout(deadline);
+        clearTimeout(pauseDeadline);
+        clearInterval(heartbeat);
+        options.signal?.removeEventListener('abort', abort);
+        error = options.signal?.aborted ? options.signal.reason : error;
+        try { if (error && (options.deadlineMs || options.signal?.aborted)) connection.destroy(); else connection.end(); } catch { /* already closed */ }
         if (error) reject(error); else resolve(result);
       };
+      const abort = () => {
+        if (!channel) return finish(options.signal.reason);
+        clearInterval(heartbeat);
+        // The node stops the upload on EOF or when its input heartbeat expires.
+        pauseDeadline = setTimeout(() => finish(options.signal.reason), 14000);
+        channel.end();
+      };
+      if (options.signal?.aborted) return abort();
+      options.signal?.addEventListener('abort', abort, { once: true });
       deadline = options.deadlineMs ? setTimeout(() => finish(transferError('SSH 命令超时', 'SSH_COMMAND_TIMEOUT')), options.deadlineMs) : null;
       connection.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finishPrompt) => finishPrompt(prompts.map(() => credentials.auth?.password || '')));
       connection.on('ready', () => {
         connection.exec(command, { env: { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } }, (error, stream) => {
           if (error) return finish(transferError(error.message, 'SSH_EXEC_FAILED'));
+          if (settled) { stream.destroy(); return; }
+          channel = stream;
+          stream.on('error', finish);
           stream.on('data', (chunk) => {
+            if (settled) return;
             const text = chunk.toString('utf8');
             stdout += text;
             buffer += text;
@@ -142,6 +163,7 @@ async function runSshCommandWithInput(credentials, command, input, options = {})
           });
           stream.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
           stream.on('close', (code) => {
+            if (settled) return;
             if (buffer.trim()) {
               try {
                 const event = JSON.parse(buffer.trim());
@@ -152,7 +174,10 @@ async function runSshCommandWithInput(credentials, command, input, options = {})
             if (code !== 0 || lastError) finish(transferError(lastError?.message || stderr.trim() || `SSH 命令失败（退出码 ${code}）`, lastError?.code || 'SSH_COMMAND_FAILED', { state: lastError?.state || null, stdout, stderr, exitCode: code }));
             else finish(null, { stdout, stderr, exitCode: code });
           });
-          stream.end(input);
+          if (options.signal) {
+            stream.write(input + '\n');
+            heartbeat = setInterval(() => { if (!stream.writableNeedDrain) stream.write('\n'); }, 2000);
+          } else stream.end(input);
         });
       });
       // ssh2 的握手错误没有 code，只带 level 和 message；保留 level 供调用方区分失败原因。
@@ -226,12 +251,14 @@ export async function removeNodeFile(node, vault, targetPath, { timeoutMs = 6000
   const credentials = nodeSshCredentials(node, vault);
   return runSshCommand(credentials, `rm -f -- ${shellQuote(path)}`, { timeoutMs });
 }
-export async function runNodeTransfer(node, vault, payload, { timeoutMs = DEFAULT_TIMEOUT, deadlineMs, onEvent = null } = {}) {
+export async function runNodeTransfer(node, vault, payload, { timeoutMs = DEFAULT_TIMEOUT, deadlineMs, onEvent = null, signal } = {}) {
   const credentials = nodeSshCredentials(node, vault);
   const script = buildNodeTransferScript();
-  const encoded = Buffer.from(script, 'utf8').toString('base64');
-  const command = `python3 -u -c ${shellQuote(`import base64;exec(base64.b64decode('${encoded}'))`)}`;
-  const result = await runSshCommandWithInput(credentials, command, JSON.stringify(payload), { timeoutMs, deadlineMs, onLine: onEvent });
+  // An SSH exec request must fit in one packet.
+  const encoded = gzipSync(script).toString('base64');
+  const command = `exec python3 -u -c ${shellQuote(`import base64,gzip;exec(gzip.decompress(base64.b64decode('${encoded}')))`)}`;
+  const input = JSON.stringify(signal ? { ...payload, watchInput: true } : payload);
+  const result = await runSshCommandWithInput(credentials, command, input, { timeoutMs, deadlineMs, onLine: onEvent, signal });
   let final = null;
   for (const line of result.stdout.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -248,14 +275,14 @@ export function createNodeTransfer(node, vault, { onEvent = null, timeoutMs = DE
   const { config, auth } = nodeBackupCredentials(node, vault);
   const protocol = config.cloudProtocol;
   if (!['s3', 'webdav', 'sftp', 'ftp'].includes(protocol)) throw transferError('当前节点未配置通用云存储协议', 'BACKUP_PROTOCOL_INVALID');
-  const request = (op, values = {}) => runNodeTransfer(node, vault, {
+  const request = (op, values = {}, signal) => runNodeTransfer(node, vault, {
     op, protocol, config: config.cloudConfig || {}, auth, chunkSizeMB: config.chunkSizeMB || 16, ...values,
-  }, { timeoutMs, deadlineMs: op === 'test' ? 30000 : undefined, onEvent });
+  }, { timeoutMs, deadlineMs: op === 'test' ? 30000 : undefined, onEvent, signal });
   return {
     protocol,
     config,
     test: () => request('test', { target: '/' }),
-    upload: ({ source, target, state = {} }) => request('upload', { source, target, state }),
+    upload: ({ source, target, state = {}, signal }) => request('upload', { source, target, state }, signal),
     download: ({ source, target, state = {} }) => request('download', { source, target, state }),
     remove: ({ target, state = {} }) => request('remove', { target, state }),
     stat: ({ source }) => request('stat', { source }),

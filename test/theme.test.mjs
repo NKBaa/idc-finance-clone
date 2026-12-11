@@ -73,7 +73,7 @@ test('new UI controls keep data attributes closed', () => {
   assert.match(source, /data-withdraw-operation="\$\{row\.id\}"/);
   for (const name of ['data-manage-email','data-unbind-email','data-deployment-failure','data-smtp-test','data-email-refresh']) assert.ok(source.includes(name), `missing email workflow control ${name}`);
   assert.match(source, /data-retry-email="\$\{row\.id\}" data-email-state="\$\{row\.status\}"/);
-  assert.match(source, /backupStatus\(backup\), backupProgressHtml\(backup\)/);
+  assert.match(source, /backupProgressHtml\(backup, task\)/);
   assert.match(source, /function progressBar\(/);
   assert.match(source, /function jobProgressHtml\(/);
   assert.match(source, /user\.features\?\.telegramLinking === true/);

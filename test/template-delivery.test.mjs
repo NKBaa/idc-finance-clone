@@ -433,6 +433,114 @@ test('turning off payment-triggered provisioning still lets administrators start
   assert.ok(store.read().asyncJobs.some(job => isProvision(job) && job.targetId === String(automatic.data.id)));
 });
 
+test('admin checkout uses the purchase catalog, provisions for the owner and releases stock on cancellation', async t => {
+  const { store, products, drivers, user, admin, fetchApi, orderInput, business, runDownloads, failDownload } = await setup(t);
+  const { ownerId, superId, groupId, adminGroupId } = store.write(db => {
+    const owner = db.users.find(row => row.email === 'user@example.test');
+    const actor = db.users.find(row => row.email === 'admin@example.test');
+    const superAdmin = addUser(db, { email: 'super@example.test', name: 'Super admin', role: 'super_admin', password: 'super-password' });
+    const group = addRow(db, 'groups', { userId: owner.id, name: 'Customer group', rules: [] });
+    const adminGroup = addRow(db, 'groups', { userId: actor.id, name: 'Admin group', rules: [] });
+    db.computeNodes.forEach(node => { node.autoProvision = false; });
+    db.computeNodes.find(node => node.id === 'b').pve.imageSources = { Alpine: 'template:9002' };
+    return { ownerId: owner.id, superId: superAdmin.id, groupId: group.id, adminGroupId: adminGroup.id };
+  });
+  drivers.get('b').machines.set('9002', { vmid: '9002', template: true, ostype: 'l26' });
+  const optionsPath = '/admin/pve/checkout-options';
+  assert.equal((await fetchApi(optionsPath, undefined, user)).status, 403);
+  const options = await fetchApi(optionsPath, undefined, admin);
+  assert.ok(options.data.users.some(row => row.id === ownerId));
+  assert.ok(options.data.users.every(row => row.id !== superId));
+  const checkout = product => options.data.products.find(row => row.id === product.id).checkout;
+  assert.deepEqual(checkout(products[0]).onDemandImages, ['Debian 13']);
+  assert.ok(checkout(products[1]).passwordImages.includes('Alpine'));
+  assert.deepEqual((await fetchApi(optionsPath + '?userId=' + ownerId, undefined, admin)).data.groups, [
+    { id: groupId, name: 'Customer group', ruleCount: 0 },
+  ]);
+  const submit = (body, session = admin) => fetchApi('/admin/pve/checkout', body, session);
+  const quoted = async (product, request, extra) => {
+    const input = orderInput(product, request, extra);
+    const quote = await fetchApi('/quote', input);
+    assert.equal(quote.status, 200, JSON.stringify(quote));
+    return { ...input, quoteKey: quote.data.quoteKey, userId: ownerId, expiryMode: 'fixed' };
+  };
+  const cloud = { ...await quoted(products[0], 'admin-cloud', { options: { securityGroup: true, securityGroupId: groupId, dataDisk: 100 } }),
+    initialPassword: 'test-password-123!', expiryMode: 'permanent' };
+  assert.equal((await submit(cloud, user)).status, 403);
+  assert.equal((await submit({ ...cloud, userId: superId })).status, 404);
+  assert.equal((await submit({ ...cloud, quoteKey: undefined })).error.code, 'QUOTE_CHANGED');
+  const wrongGroup = await quoted(products[0], 'admin-wrong-group', { options: { securityGroup: true, securityGroupId: adminGroupId } });
+  assert.equal((await submit(wrongGroup)).error.code, 'SECURITY_GROUP_NOT_FOUND');
+  const created = await submit(cloud);
+  assert.equal(created.status, 200, JSON.stringify(created));
+  const id = created.data.id;
+  const detailPath = '/admin/orders/' + id;
+  assert.equal(created.data.total, 0);
+  assert.equal(created.data.status, 'provisioning');
+  assert.equal((await submit(cloud)).data.id, id);
+  assert.equal((await fetchApi(detailPath + '/decision', { action: 'cancel' }, admin)).status, 409);
+  assert.equal((await fetchApi(detailPath + '/decision', { action: 'fulfill' }, admin)).status, 409);
+  assert.equal(store.read().products.find(row => row.id === products[0].id).stock, 9);
+  assert.equal(store.read().users.find(row => row.id === ownerId).balance, 20000);
+  assert.equal(store.read().transactions.length, 0);
+  const queuedJob = store.read().asyncJobs.find(row => row.type === 'provision_instance' && Number(row.targetId) === id);
+  store.write(db => { db.users.find(row => row.id === ownerId).role = 'super_admin'; });
+  assert.equal((await fetchApi(`/admin/jobs/${queuedJob.id}/cancel`, {}, admin)).error.code, 'USER_NOT_FOUND');
+  assert.equal(store.read().asyncJobs.find(row => row.id === queuedJob.id).status, 'pending');
+  store.write(db => { db.users.find(row => row.id === ownerId).role = 'customer'; });
+  await business();
+  const progress = await fetchApi(detailPath, undefined, admin);
+  assert.equal(progress.data.deliveryActive, true);
+  assert.equal(progress.data.templateProgress.phase, 'queued');
+  assert.equal(progress.data.ownerName, 'User');
+  await runDownloads();
+  await business();
+  const done = await fetchApi(detailPath, undefined, admin);
+  assert.equal(done.data.status, 'fulfilled');
+  assert.equal(done.data.visibleInstanceIds.length, 1);
+  const instance = store.read().instances.find(row => row.id === done.data.visibleInstanceIds[0]);
+  assert.equal(instance.userId, ownerId);
+  assert.equal(instance.expiresAt, '');
+  assert.equal(instance.options.dataDisk, 100);
+  assert.equal(instance.securityGroupId, groupId);
+  assert.equal(store.read().orderCredentials[id], undefined);
+
+  const local = await submit(await quoted(products[1], 'admin-local', { image: 'Alpine', months: 2 }));
+  assert.equal(local.status, 200, JSON.stringify(local));
+  await business();
+  const localInstance = store.read().instances.find(row => row.orderId === local.data.id);
+  assert.equal(Date.parse(localInstance.expiresAt) - Date.parse(localInstance.serviceStartedAt), 60 * 86400000);
+  assert.equal(drivers.get('b').machines.get(localInstance.pve.vmid).options.templateVmid, '9002');
+
+  const failure = await submit({ ...await quoted(products[1], 'admin-fail'), initialPassword: 'test-password-456!' });
+  assert.equal(failure.status, 200, JSON.stringify(failure));
+  failDownload(true);
+  await business(); await runDownloads(); await business();
+  const failedPath = '/admin/orders/' + failure.data.id;
+  const failed = (await fetchApi(failedPath, undefined, admin)).data;
+  assert.match(failed.provisionError, /断开 GitHub 连接/);
+  assert.equal(failed.canRetryProvision, true);
+  assert.equal(failed.canCancelProvision, true);
+  const failedJob = store.read().asyncJobs.find(row => row.type === 'provision_instance' && Number(row.targetId) === failure.data.id && row.status === 'failed');
+  store.write(db => { db.users.find(row => row.id === ownerId).role = 'super_admin'; });
+  const genericRetry = await fetchApi(`/admin/jobs/${failedJob.id}/retry`, {}, admin);
+  assert.equal(genericRetry.error.code, 'USER_NOT_FOUND');
+  store.write(db => { db.users.find(row => row.id === ownerId).role = 'customer'; });
+  assert.equal((await fetchApi(failedPath + '/pve-provision', { nodeId: 'a' }, admin)).status, 409);
+  const requeued = await fetchApi(failedPath + '/pve-provision', {}, admin);
+  assert.equal(requeued.data.order.status, 'provisioning');
+  assert.equal(requeued.data.jobs[0].payload.nodeId, 'b');
+  await business(); await runDownloads(); await business();
+  store.write(db => { db.users.find(row => row.id === ownerId).disabled = true; });
+  const disabledOwnerOrder = (await fetchApi(failedPath, undefined, admin)).data;
+  assert.equal(disabledOwnerOrder.canRetryProvision, false);
+  assert.equal(disabledOwnerOrder.canCancelProvision, true);
+  assert.equal((await fetchApi(failedPath + '/decision', { action: 'cancel' }, admin)).data.status, 'cancelled');
+  assert.equal((await fetchApi(failedPath + '/decision', { action: 'cancel' }, admin)).data.status, 'cancelled');
+  assert.equal(store.read().products.find(row => row.id === products[1].id).stock, 9);
+  assert.equal(store.read().orderCredentials[failure.data.id], undefined);
+});
+
 test('a failed shared import keeps its cause, survives cleanup while referenced, and can be requeued', async t => {
   const { store, products, drivers, user, admin, fetchApi, orderInput, business, runDownloads, failDownload } = await setup(t);
   const created = await fetchApi('/orders', orderInput(products[0], 'retry'), user);

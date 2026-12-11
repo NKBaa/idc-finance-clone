@@ -115,7 +115,7 @@ export async function adminPage(section = 'overview') {
         await rerender();
       },
       action: link('/admin/vms', '刷新列表', 'secondary', 'pulse')
-        + (nodes.some(node => node.canCreate) ? btn('创建虚拟机', 'primary', 'data-create-admin-vm', 'plus') : ''),
+        + (nodes.some(node => node.canCreate) ? link('/admin/vm-purchase', '创建虚拟机', 'primary', 'plus') + btn('PVE 高级创建', 'secondary', 'data-create-admin-vm', 'cog') : ''),
       afterMount: root => {
         root.addEventListener('click', event => {
           if (event.target.closest('[data-create-admin-vm]')) adminVmCreationModal(nodes.filter(node => node.canCreate));
@@ -265,8 +265,15 @@ export async function adminPage(section = 'overview') {
   if (section === 'backups') {
     const readBackups = () => api('/admin/backups');
     const backups = await readBackups();
-    const hasActiveBackup = rows => rows.some(row => ['queued', 'running', 'uploading', 'restoring', 'deleting'].includes(row.status));
-    const backupRow = row => record(row, [`#${row.id}`, e(row.instanceName || `实例 #${row.instanceId}`), e(row.ownerName || `用户 #${row.userId}`), e(row.storageMode), e(row.cloudProtocol), statusBadge(row.status), backupProgressHtml(row), e(row.cloudLocation || '—'), e(row.errorMessage || '—'), date(row.createdAt), `<span class="action-row">${row.status === 'failed' ? btn('重试','text-btn',`data-admin-backup-retry="${row.id}"`) : ''}${row.status !== 'deleted' ? btn('删除','text-btn danger',`data-admin-backup-delete="${row.id}"`) : ''}</span>`]);
+    const hasActiveBackup = rows => rows.some(row => ['queued', 'running', 'uploading', 'pausing', 'restoring', 'deleting'].includes(row.status));
+    const backupRow = row => {
+      const pause = row.status === 'uploading' ? btn('强制暂停', 'text-btn danger', `data-admin-backup-pause="${row.id}"`) : '';
+      const retry = ['failed', 'paused'].includes(row.status)
+        ? btn(row.status === 'paused' ? '继续上传' : '重试', 'text-btn', `data-admin-backup-retry="${row.id}"`) : '';
+      const remove = ['deleted', 'uploading', 'pausing'].includes(row.status) ? '' : btn('删除', 'text-btn danger', `data-admin-backup-delete="${row.id}"`);
+      const badge = statusBadge(row.status, row.status === 'pausing' ? '正在暂停上传' : row.status === 'paused' ? '上传已暂停' : undefined);
+      return record(row, [`#${row.id}`, e(row.instanceName || `实例 #${row.instanceId}`), e(row.ownerName || `用户 #${row.userId}`), e(row.storageMode), e(row.cloudProtocol), badge, backupProgressHtml(row), e(row.cloudLocation || '—'), e(row.errorMessage || '—'), date(row.createdAt), `<span class="action-row">${pause}${retry}${remove}</span>`]);
+    };
     return adminTab(section, {
       title: '云端备份', columns: ['ID', '实例', '客户', '模式', '协议', '状态', '进度', '云端位置', '错误', '创建时间', '操作'],
       patchCells: true,
@@ -489,9 +496,10 @@ export async function adminPage(section = 'overview') {
       const manualDdosRefund = row.canRefundLegacyDdos && btn('退历史防护费', 'text-btn danger', `data-manual-ddos-refund="${row.id}"`);
       const actions = [
         review && btn('核对节点配置', 'text-btn', `data-reconcile-hardware="${row.id}"`),
-        allowDelivery && row.product.kind === 'cloud' && btn(row.status === 'pending' ? '节点开通' : '继续节点开通', 'text-btn', `data-pve-provision="${row.id}"`),
-        allowDelivery && row.status === 'pending' && btn('手工交付', 'text-btn', `data-fulfill="${row.id}"`),
-        allowDelivery && row.status === 'pending' && !row.deploymentFailedAt && btn('登记部署失败', 'text-btn', `data-deployment-failure="${row.id}"`),
+        row.canViewAdminCheckout && link(`/admin/vm-purchase/order?id=${row.id}`, '查看开通进度', 'text-btn'),
+        !row.createdByAdmin && allowDelivery && row.product.kind === 'cloud' && btn(row.status === 'pending' ? '节点开通' : '继续节点开通', 'text-btn', `data-pve-provision="${row.id}"`),
+        !row.createdByAdmin && allowDelivery && row.status === 'pending' && btn('手工交付', 'text-btn', `data-fulfill="${row.id}"`),
+        !row.createdByAdmin && allowDelivery && row.status === 'pending' && !row.deploymentFailedAt && btn('登记部署失败', 'text-btn', `data-deployment-failure="${row.id}"`),
         refund && btn('退款', 'text-btn danger', `data-refund="${row.id}"`),
         manualDdosRefund,
       ].filter(Boolean).join(' ') || '—';
@@ -1182,12 +1190,23 @@ export const DISK_IO_FORM_FIELDS = [
   ['readMiB', '读取速率（MiB/s）', 100000], ['writeMiB', '写入速率（MiB/s）', 100000],
   ['readIops', '读取 IOPS', 1000000], ['writeIops', '写入 IOPS', 1000000],
 ];
-export const DISK_IO_PRESET = { readMiB: 100, writeMiB: 50, readIops: 3000, writeIops: 1500 };
+const DEFAULT_DISK_IO_LIMITS = { readMiB: 100, writeMiB: 50, readIops: 3000, writeIops: 1500 };
+const DISK_IO_PRESETS = [
+  { mode: 'low', label: '低档', limits: { readMiB: 50, writeMiB: 25, readIops: 1500, writeIops: 750 } },
+  { mode: 'medium', label: '中档', limits: DEFAULT_DISK_IO_LIMITS },
+  { mode: 'high', label: '高档', limits: { readMiB: 200, writeMiB: 100, readIops: 6000, writeIops: 3000 } },
+];
 export const diskIoHelp = '系统盘和数据盘分别限速，多块盘的上限可叠加。每项可单独选择不限速。';
 export const diskIoSummary = limits => limits ? DISK_IO_FORM_FIELDS.map(([key]) => limits[key] || '不限') : [];
 export function diskIoFields(custom, inherited, inheritLabel, scope = 'diskIo', keepCurrent = false) {
-  const mode = keepCurrent ? 'keep' : !custom ? 'inherit' : DISK_IO_FORM_FIELDS.some(([key]) => custom[key] > 0) ? 'custom' : 'unlimited';
-  const choices = [['inherit', inheritLabel], ['custom', '自定义'], ['unlimited', '不限速']];
+  const preset = custom && DISK_IO_PRESETS.find(({ limits }) => DISK_IO_FORM_FIELDS.every(([key]) => custom[key] === limits[key]));
+  const customMode = DISK_IO_FORM_FIELDS.some(([key]) => custom?.[key] > 0) ? 'custom' : 'unlimited';
+  const mode = keepCurrent ? 'keep' : custom ? preset?.mode ?? customMode : 'inherit';
+  const presetChoices = DISK_IO_PRESETS.map(({ mode, label, limits }) => {
+    const [read, write, readIops, writeIops] = diskIoSummary(limits);
+    return [mode, `${label} · ${read} / ${write} MiB/s · ${readIops} / ${writeIops} IOPS`];
+  });
+  const choices = [['inherit', inheritLabel], ...presetChoices, ['custom', '自定义'], ['unlimited', '不限速']];
   if (keepCurrent) choices.unshift(['keep', '保持当前设置']);
   return field('限速策略', select(scope + 'Mode', choices, mode))
     + `<fieldset class="config-field" aria-label="读写上限" data-disk-io-values="${scope}" ${mode === 'custom' ? '' : 'disabled hidden'}>${
@@ -1204,6 +1223,8 @@ export function syncDiskIoFields(form, available = true, scope = 'diskIo') {
 }
 export function readDiskIoFields(values, scope = 'diskIo') {
   const mode = values[scope + 'Mode'];
+  const preset = DISK_IO_PRESETS.find(preset => preset.mode === mode);
+  if (preset) return { ...preset.limits };
   if (mode !== 'custom' && mode !== 'unlimited') return null;
   return Object.fromEntries(DISK_IO_FORM_FIELDS.map(([key]) => [key, mode === 'unlimited' ? 0 : readExplicitLimit(values, `${scope}-${key}`)]));
 }
@@ -1534,12 +1555,12 @@ export function nodeModal(existing, modernPreset) {
       ${nodeVmPreferenceFields()}
       <div data-node-disk-io>
         <fieldset class="config-field"><legend>NAT 磁盘 I/O 默认限制</legend>
-          ${diskIoFields(p.natDiskIoLimits, p.effectiveNatDiskIoLimits || DISK_IO_PRESET, '使用预设')}
+          ${diskIoFields(p.natDiskIoLimits, p.effectiveNatDiskIoLimits || DEFAULT_DISK_IO_LIMITS, '使用系统默认')}
         </fieldset>
         <fieldset class="config-field"><legend>独立 IP 磁盘 I/O 默认限制</legend>
-          ${diskIoFields(p.dedicatedDiskIoLimits, p.effectiveDedicatedDiskIoLimits || DISK_IO_PRESET, '使用预设', 'dedicatedDiskIo')}
+          ${diskIoFields(p.dedicatedDiskIoLimits, p.effectiveDedicatedDiskIoLimits || DEFAULT_DISK_IO_LIMITS, '使用系统默认', 'dedicatedDiskIo')}
         </fieldset>
-        <p class="muted">每盘预设读 / 写 100 / 50 MiB/s、3000 / 1500 IOPS。每项可单独选择不限速。修改仅影响之后的交付。</p>
+        <p class="muted">按盘限速，数值按读取 / 写入排列。修改仅影响之后的交付。</p>
       </div>
     </section>
 
@@ -1582,7 +1603,7 @@ export function nodeModal(existing, modernPreset) {
   <label class="check switch-check"><input type="checkbox" name="ikuaiTlsInsecure" ${k.tlsInsecure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>跳过爱快证书校验</span></label>
   </details>`)}
       ${fieldGroup('网络配额', `<div class="modal-grid">
-        ${explicitLimitField('maxNatRulesPerInstance', '单机 NAT 映射上限', existing?.maxNatRulesPerInstance, { inherit: true, max: 1000, inheritLabel: '未设置' })}
+        ${explicitLimitField('maxNatRulesPerInstance', '单机 NAT 映射上限', existing?.maxNatRulesPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
         ${field('单机升降级带宽上限（Mbps）', input('bandwidthMaxMbps', { type: 'number', min: 1, max: 1000000, value: existing?.bandwidth?.maxMbps ?? '', placeholder: '未设置' }))}
         ${field('IP 回收冷却（分钟，0 立即释放）', input('ipCooldownMinutes', { type: 'number', min: 0, max: 525600, value: existing?.ipCooldownMinutes ?? '', placeholder: '跟随全局' }))}
       </div>`)}
@@ -1640,8 +1661,8 @@ export function nodeModal(existing, modernPreset) {
         <p class="alert" data-storage-test-result role="status" hidden></p>
       </div>
       <div class="modal-grid">
-        ${explicitLimitField('maxSnapshotsPerInstance', '快照上限', backup.maxSnapshotsPerInstance, { inherit: true, max: 1000, inheritLabel: '未设置' })}
-        ${explicitLimitField('maxBackupsPerInstance', '备份上限', backup.maxBackupsPerInstance, { inherit: true, max: 1000, inheritLabel: '未设置' })}
+        ${explicitLimitField('maxSnapshotsPerInstance', '快照上限', backup.maxSnapshotsPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
+        ${explicitLimitField('maxBackupsPerInstance', '备份上限', backup.maxBackupsPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
         ${field('实例销毁后的备份', select('deleteCloudBackupsOnDestroy', [['','跟随全局'],['true','删除'],['false','保留']], backup.deleteCloudBackupsOnDestroy == null ? '' : String(backup.deleteCloudBackupsOnDestroy)))}
       </div>
     </section>
@@ -2389,10 +2410,11 @@ export async function adminResourceLimitsModal(nodeId, vmid, name, trigger, inst
       savedNics = Object.fromEntries(result.nics.map(nic => [nic.slot, nic.bandwidthMbps]));
       savedCpu = { cpuUnits: result.cpuUnits, cpuLimit: result.cpuLimit };
     }
+    const diskLimits = disk?.state ? readDiskIoFields(values) : null;
     let diskResult;
-    if (disk?.state && ['inherit', 'custom', 'unlimited'].includes(values.diskIoMode)) {
+    if (disk?.state && (diskLimits || values.diskIoMode === 'inherit')) {
       try {
-        diskResult = await api(diskPath, 'PATCH', { limits: readDiskIoFields(values) });
+        diskResult = await api(diskPath, 'PATCH', { limits: diskLimits });
       } catch (error) {
         if (!result) throw error;
         throw new Error(t('CPU 或带宽更改已保存。磁盘 I/O 保存失败：{error}', { error: t(error.message) }));
@@ -5003,7 +5025,7 @@ export async function productModal(existing, onSaved, trigger) {
       ${field('步长', input(`${key}-step`, { type: 'number', value: rule.step, min: 1, required: true }))}
       ${field('可用资源库存', `<div class="explicit-limit-control" data-explicit-limit="${key}-stock">${select(`${key}-stockMode`, [['unlimited','不限库存'],['limited','设置库存']], rule.stock == null ? 'unlimited' : 'limited')}<span data-explicit-limit-value>${input(`${key}-stockValue`, { type: 'number', value: rule.stock ?? '', min: 0, placeholder: '可用数量' })}</span></div>`)}
       <div class="product-editor-wide">${field('离散选项（逗号分隔，可选）', input(`${key}-choices`, { value: (rule.choices || []).join(',') }))}</div>
-      ${key === 'traffic' ? `<div class="product-editor-wide"><label class="check"><input type="checkbox" name="traffic-allowUnlimited" ${rule.allowUnlimited ? 'checked' : ''}>允许用户选择无限流量</label></div>` : ''}
+      ${key === 'traffic' ? `<div class="product-editor-wide"><label class="check switch-check"><input type="checkbox" role="switch" name="traffic-allowUnlimited" ${rule.allowUnlimited ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>允许用户选择无限流量</span></label></div>` : ''}
     </div></fieldset>`;
   }).join('');
   modal(existing ? '编辑商品' : '新增商品', `<div class="product-editor"><div class="modal-grid">
@@ -5029,8 +5051,8 @@ export async function productModal(existing, onSaved, trigger) {
   </fieldset>
   <fieldset class="config-field product-pricing" data-product-billing="dynamic" ${mode === 'dynamic' ? '' : 'hidden disabled'}>
     <legend>自选规格</legend>
-    ${field('基础月价（元）', priceInput('dynamicMonthlyPrice'))}
-    <p class="muted">月价为基础月价加上各资源数量乘单价。未设置离散选项时，默认规格及最大值都要符合步长。库存填写当前可用量。</p>
+    ${field('最低配置月价（元）', priceInput('dynamicMonthlyPrice'))}
+    <p class="muted">月价包含各项资源的最小值，超出部分按单价加收。未设置离散选项时，默认规格及最大值都要符合步长。库存填写当前可用量。</p>
     ${dynamicResources}
   </fieldset>
   ${field('描述',area('description','描述商品能力',p.description,false))}
@@ -5048,7 +5070,7 @@ export async function productModal(existing, onSaved, trigger) {
     ${field('HDD 容量（GB）',input('hdd',{type:'number',value:p.hdd ?? 0,min:0,required:true}))}
     ${field('交付时间',input('deliveryTime',{value:p.deliveryTime || '',placeholder:'例如 一个工作日内交付'}))}
   </div><fieldset class="config-field" data-product-disk-io><legend>磁盘 I/O 限制</legend>
-    ${diskIoFields(p.diskIoLimits, DISK_IO_PRESET, '按网络模式跟随节点')}
+    ${diskIoFields(p.diskIoLimits, DEFAULT_DISK_IO_LIMITS, '按网络模式跟随节点')}
     <p class="muted">${diskIoHelp}</p>
   </fieldset><div class="section-label">云服务器附加项单价（元 / 单位 / 月）</div><div class="modal-grid">
     ${field('数据盘（每 100GB）',input('addon-dataDisk',{type:'number',value:(p.addonPrices?.dataDisk ?? 0) / 100,min:0,step:0.01,required:true}))}

@@ -478,6 +478,11 @@ main.console{padding:16px}
 .z-address-table th,.z-address-table td{padding:9px 10px;white-space:normal;overflow-wrap:anywhere}
 .z-address-table .z-ip-pill{display:inline-block;white-space:normal}
 @media(max-width:1023px){.z-setting-row{grid-template-columns:1fr}.z-setting-label{padding:14px 16px;border-bottom:1px solid var(--line)}.z-setting-content{padding:14px 16px}}
+.z-setting-row.z-nic-bandwidth-row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px 16px;padding:14px 16px}
+.z-nic-bandwidth-row .z-setting-label,.z-nic-bandwidth-row .z-setting-content{padding:0;border:0}
+.z-nic-bandwidth-row .z-setting-label{display:flex;align-items:center;gap:6px}
+.z-nic-bandwidth-row .z-help-dot{flex:none}
+@media(max-width:540px){.z-nic-bandwidth-row .z-setting-content{width:100%}.z-nic-bandwidth-row .btn{width:100%}}
 
 /* Zouter Box & Mobile Card List Helpers */
 .z-box{position:relative;min-width:0;overflow:hidden;border-radius:8px;border:1px solid var(--line);background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.05)}
@@ -809,9 +814,9 @@ dialog.wizard-dialog:has(.network-binding-form) .modal-content{min-height:0;max-
  .cvm-purchase .product-summary{display:none;position:fixed;inset:auto 0 56px;z-index:9;max-height:calc(100dvh - 108px);overflow:auto;padding:14px;background:var(--bg);border:1px solid var(--line);border-radius:14px 14px 0 0;box-shadow:0 -12px 40px #0004}
  .cvm-purchase .product-summary.cvm-summary-open{display:block}
  .cvm-purchase .mobile-total{display:block;position:fixed;inset:auto 0 0;z-index:10;padding:0;background:var(--card);border-top:1px solid var(--line)}
- .cvm-purchase .mobile-total button{width:100%;min-height:56px;display:flex;align-items:center;justify-content:space-between;padding:8px 16px;border:0;background:transparent;color:var(--text);cursor:pointer;text-align:left}
- .cvm-purchase .mobile-total button>span{display:flex;flex-direction:column;gap:0;font-size:12px;color:var(--muted)}
- .cvm-purchase .mobile-total strong{color:var(--blue);font-size:20px}
+ .cvm-purchase .mobile-total button{width:100%;min-height:55px;display:flex;align-items:center;justify-content:space-between;padding:6px 16px;border:0;background:transparent;color:var(--text);cursor:pointer;text-align:left}
+ .cvm-purchase .mobile-total button>span{display:flex;flex-direction:column;gap:0;font-size:12px;line-height:16px;color:var(--muted)}
+ .cvm-purchase .mobile-total strong{color:var(--blue);font-size:20px;line-height:24px}
  .cvm-purchase .mobile-total .icon{rotate:-90deg}.cvm-purchase .mobile-total [aria-expanded=true] .icon{rotate:90deg}
  .cvm-purchase .product-main{padding-bottom:24px}
  .cvm-purchase .product-block{margin-bottom:18px}
@@ -861,7 +866,7 @@ main.console .cvm-purchase>.page-head{margin-bottom:20px}
 /* Keep scrollbar gutter stable and smooth embedded console transitions */
 html{scrollbar-gutter:stable}
 main.console .product-container{padding-bottom:32px}
-main.console .cvm-purchase .product-summary{top:80px;max-height:none;overflow:visible}
+@media(min-width:1024px){main.console .cvm-purchase .product-summary{top:80px;max-height:none;overflow:visible}}
 
 /* Template alias badges & alignment inside node components modal */
 .tpl-alias-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}

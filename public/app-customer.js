@@ -596,7 +596,7 @@ export async function productsIndexPage() {
     hotProducts.length ? `<section class="tile products-featured"><div class="tile-head"><strong>热门产品方案</strong>${link('/products/cloud-server', '查看全部', 'text-btn')}</div><div class="products-featured-grid">${hotProducts.map(p => {
       const href = p.kind === 'dedicated' ? `/products/dedicated-server/configure?id=${p.id}` : `/products/cloud-server?id=${p.id}`;
       const trafficText = Number(p.traffic || 0) > 0 ? `${p.traffic}GB/月` : '不限流量';
-      return `<a class="featured-plan" href="${e(href)}"><div class="featured-plan-top"><strong>${e(p.name)}</strong><span class="badge">${e(p.region)}</span></div><small class="muted">${e(p.family)} · ${p.cpu} vCPU / ${p.memory}GB / ${p.disk}GB</small><div class="featured-plan-meta"><span>${p.bandwidth}Mbps · ${e(trafficText)}</span><b>${formatMoney(p.monthlyPrice)}<small>/月</small></b></div></a>`;
+      return `<a class="featured-plan" href="${e(href)}"><div class="featured-plan-top"><strong>${e(p.name)}</strong><span class="badge">${e(p.region)}</span></div><small class="muted">${e(p.family)} · ${p.cpu} vCPU / ${p.memory}GB / ${p.disk}GB</small><div class="featured-plan-meta"><span>${p.bandwidth}Mbps · ${e(trafficText)}</span><b>${formatMoney(p.monthlyPrice)}<small>${p.billingMode === 'dynamic' ? ' / 月起' : '/月'}</small></b></div></a>`;
     }).join('')}</div></section>` : '',
   ].join('');
   return view('产品与服务', `<div class="product-container products-hub">${cardsHtml}</div>`, null, 'product');
@@ -662,25 +662,28 @@ export const cvmFlag = (() => {
   ]);
   return code => flags.has(code) ? `<svg viewBox="0 0 24 16" width="24" height="16" focusable="false">${flags.get(code)}</svg>` : icon('external');
 })();
-export async function productPage(kind) {
+export async function productPage(kind, { adminCheckout = false } = {}) {
   const cloud = kind === 'cloud';
   const purchaseRoute = location.pathname + location.search;
-  const [catalog, securityGroups] = await Promise.all([
-    api(`/products?kind=${kind}`),
-    session.user ? api('/security/groups').catch(() => []) : Promise.resolve([]),
-  ]);
-  const sgList = Array.isArray(securityGroups) ? securityGroups : [];
+  const [catalog, securityGroups] = adminCheckout
+    ? [await api('/admin/pve/checkout-options'), null]
+    : await Promise.all([api(`/products?kind=${kind}`), session.user ? api('/security/groups').catch(() => []) : Promise.resolve([])]);
+  let sgList = adminCheckout ? catalog.groups || [] : Array.isArray(securityGroups) ? securityGroups : [];
+  const checkoutUsers = adminCheckout ? catalog.users || [] : [];
   const selection = Number(new URLSearchParams(location.search).get('id'));
-  const products = cloud ? catalog : catalog.filter(product => product.id === selection);
-  const title = cloud ? '创建云服务器实例' : '物理服务器';
+  const products = adminCheckout ? catalog.products || [] : cloud ? catalog : catalog.filter(product => product.id === selection);
+  const title = adminCheckout ? '按购买流程创建虚拟机' : cloud ? '创建云服务器实例' : '物理服务器';
   const regions = [...new Set(products.map(p => p.region))];
   const families = [...new Set(products.map(p => p.family))];
-  const restored = purchaseReturnDraft?.path === purchaseRoute ? purchaseReturnDraft : null;
-  purchaseReturnDraft = undefined;
+  const restored = !adminCheckout && purchaseReturnDraft?.path === purchaseRoute ? purchaseReturnDraft : null;
+  if (!adminCheckout) purchaseReturnDraft = undefined;
   const initialProduct = products.find(p => p.id === (restored?.productId ?? selection)) || products.find(p => p.stock > 0) || products[0];
   let region = initialProduct?.region || '', family = initialProduct?.family || '', chosen = null, image = '', months = 1, quantity = 1, hostname = '', agree = false, autoRenew = false;
   let accessPassword = '', passwordVisible = false, appliedCoupon = null, couponMessage = '', couponError = false;
-  let couponOpen = cloud, couponDraft = '', dataDiskOpen = false, mobileOpen = false;
+  let couponOpen = !adminCheckout && cloud, couponDraft = '', dataDiskOpen = false, mobileOpen = false;
+  let checkoutOwnerId = adminCheckout ? String(session.user?.id || checkoutUsers[0]?.id || '') : '';
+  let expiryMode = 'fixed', groupRequest = 0, loadingGroups = false, groupError = '';
+  const maxQuantity = adminCheckout ? 10 : 20;
   const newPassword = () => {
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     return Array.from(crypto.getRandomValues(new Uint8Array(20)), byte => alphabet[byte & 63]).join('');
@@ -698,7 +701,7 @@ export async function productPage(kind) {
   };
   const quoteInput = () => {
     const { securityGroupId, ...restOpts } = options;
-    return { productId: chosen?.id, months, quantity, image, ...(dynamic() ? { config: { ...config } } : {}), options: { ...restOpts, ...(options.securityGroup && securityGroupId ? { securityGroupId: Number(securityGroupId) } : {}) } };
+    return { productId: chosen?.id, months: expiryMode === 'permanent' ? 1 : months, quantity, image, ...(dynamic() ? { config: { ...config } } : {}), options: { ...restOpts, ...(options.securityGroup && securityGroupId ? { securityGroupId: Number(securityGroupId) } : {}) } };
   };
   const quoteSignature = () => JSON.stringify(quoteInput());
   const checkoutOsName = image => {
@@ -721,26 +724,24 @@ export async function productPage(kind) {
     return key === 'traffic' && config.traffic === 0 ? '不限流量' : `${config[key]}${resourceFields.find(([id]) => id === key)[2]}`;
   };
   const specText = () => chosen && Number.isSafeInteger(config.cpu) && Number.isSafeInteger(config.memory) ? `${config.cpu}vCPU | ${config.memory}GB` : '—';
-  const priceFor = product => product.monthlyPrice + (product.billingMode === 'dynamic'
-    ? Object.values(product.resources).reduce((sum, rule) => sum + (rule.allowUnlimited ? 0 : rule.min) * rule.unitPrice, 0) : 0);
   const productTrafficText = product => {
     const rule = product.resources?.traffic;
     if (rule && (rule.min < rule.max || (rule.allowUnlimited && rule.max > 0))) return '流量可选';
     return product.traffic ? `含 ${product.traffic}GB 流量` : '不限流量';
   };
   const estimate = () => {
-    if (!chosen || !Number.isInteger(quantity) || quantity < 1 || quantity > 20) return '—';
+    if (!chosen || !Number.isInteger(quantity) || quantity < 1 || quantity > maxQuantity) return '—';
     let price = chosen.monthlyPrice;
     if (chosen.billingMode === 'dynamic') for (const [key] of resourceFields) {
       const rule = chosen.resources[key], amount = config[key];
       if (key === 'traffic' && amount === 0 && rule.allowUnlimited) continue;
       if (!Number.isSafeInteger(amount) || amount < rule.min || amount > rule.max) return '—';
       if (rule.choices ? !rule.choices.includes(amount) : (amount - rule.min) % rule.step) return '—';
-      price += amount * rule.unitPrice;
+      price += (amount - rule.min) * rule.unitPrice;
     }
     price += optionMonthly();
     if (appliedCoupon?.signature === quoteSignature()) price = appliedCoupon.quote.monthlyPrice;
-    return formatMoney(price * months * quantity);
+    return formatMoney(price * (expiryMode === 'permanent' ? 1 : months) * quantity);
   };
   const resourceForm = fields => fields.map(([key,label,unit]) => {
     const { min, max, step, choices, allowUnlimited } = chosen.resources[key];
@@ -779,7 +780,7 @@ export async function productPage(kind) {
     const selected = options[key] === value;
     return btn(labels[value] ?? `${value}${unit}`, `option ${selected ? 'selected' : ''}`, `data-option="${key}" data-option-value="${value}" aria-pressed="${selected}"`);
   }).join('');
-  return view(title, `<div class="product-container${cloud ? ' cvm-purchase' : ''}">${pageHead(title)}<div id="product-config"></div></div>`, () => {
+  return view(title, `<div class="product-container${cloud ? ' cvm-purchase' : ''}">${pageHead(title, adminCheckout ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : '')}<div id="product-config"></div></div>`, () => {
     const root = document.querySelector('#product-config');
     let groups = [];
     function updateSummary() {
@@ -807,7 +808,7 @@ export async function productPage(kind) {
       const coupon = root.querySelector('[data-coupon-feedback]');
       if (coupon) { coupon.textContent = couponMessage; coupon.dataset.error = String(couponError); }
       root.querySelector('[data-quantity-step="-1"]').disabled = quantity <= 1;
-      root.querySelector('[data-quantity-step="1"]').disabled = quantity >= 20;
+      root.querySelector('[data-quantity-step="1"]').disabled = quantity >= maxQuantity;
     }
     let activeCouponRequest = 0;
     function checkCoupon() {
@@ -851,7 +852,7 @@ export async function productPage(kind) {
       const catalog = currentFilter.map(p => `<button type="button" class="product-option ${chosen?.id === p.id ? 'selected' : ''}" data-product="${p.id}" aria-pressed="${chosen?.id === p.id}" ${p.stock > 0 ? '' : 'disabled'}><span class="product-option-body">
         <strong class="product-option-heading">${e(p.name)}</strong>
         <span class="product-option-copy"><span>${e(p.description || `${regionLabel(p.region)} · ${familyTitle(p.family)}`)}</span><small>${icon('server')} ${e([p.cpuModel || p.cpuVendor, p.cpuFrequency].filter(Boolean).join(' ') || `${p.cpu} vCPU | ${p.memory} GB`)}</small></span>
-        <span class="product-option-price"><strong>${formatMoney(priceFor(p))}${p.billingMode === 'dynamic' ? '<small> 起</small>' : ''}</strong><small>${productTrafficText(p)}</small></span>
+        <span class="product-option-price"><strong>${formatMoney(p.monthlyPrice)}${p.billingMode === 'dynamic' ? '<small> 起</small>' : ''}</strong><small>${productTrafficText(p)}</small></span>
       </span>${p.stock > 0 ? '' : '<span class="product-sold-out">库存不足</span>'}</button>`).join('');
       groups = [...new Set((chosen?.images || []).map(checkoutImageGroup))];
       const images = (chosen?.images || []).filter(name => checkoutImageGroup(name) === group);
@@ -895,8 +896,8 @@ export async function productPage(kind) {
             ${!session.user
               ? '<small class="muted">请先 <a href="/login">登录</a> 后选择已有安全组，或在开通后于控制台绑定。</small>'
               : sgList.length
-                ? `<div class="cvm-sg-select-row">${select('securityGroupId', sgList.map(g => [String(g.id), `${g.name} (${(g.rules || []).length} 条规则)`]), options.securityGroupId ? String(options.securityGroupId) : String(sgList[0].id))}${link('/security/groups', '管理安全组', 'secondary', 'external')}</div>`
-                : `<div class="cvm-sg-select-row"><span class="muted">暂无可用安全组</span>${link('/security/groups', '去创建安全组', 'secondary', 'plus')}</div>`}
+                ? `<div class="cvm-sg-select-row">${select('securityGroupId', sgList.map(g => [String(g.id), `${g.name} (${g.ruleCount ?? g.rules?.length ?? 0} 条规则)`]), String(options.securityGroupId || sgList[0].id))}${adminCheckout ? '' : link('/security/groups', '管理安全组', 'secondary', 'external')}</div>`
+                : adminCheckout ? '' : `<div class="cvm-sg-select-row"><span class="muted">暂无可用安全组</span>${link('/security/groups', '去创建安全组', 'secondary', 'plus')}</div>`}
           </div>
         </div>`);
       const passwordAvailable = chosen?.checkout?.passwordImages?.includes(image);
@@ -907,6 +908,7 @@ export async function productPage(kind) {
       const emptyCatalog = empty('暂无可订购产品', '', '', 'server');
       root.innerHTML = `<form class="product-grid" id="buy-form">
         <div class="product-main">
+          ${adminCheckout ? productBlock('开通对象', field('归属用户', select('checkoutOwnerId', checkoutUsers.map(user => [String(user.id), `${user.name}${user.email ? ' · ' + user.email : ''}`]), checkoutOwnerId, '', { id: 'admin-checkout-owner', required: true }))) : ''}
           ${productBlock(cloud ? '选择线路' : '选择产品', products.length ? fieldGroup('区域', `<div class="cvm-route-options">${regionBtns}</div>`) +
             fieldGroup('类型', `<div class="cvm-route-options">${familyBtns}</div>`) +
             (cloud && chosen ? '<div class="billing-card"><span>计费方式</span><strong data-billing-mode></strong></div>' : '') +
@@ -917,20 +919,22 @@ export async function productPage(kind) {
         <aside id="buy-summary" class="product-summary${mobileOpen ? ' cvm-summary-open' : ''}" tabindex="-1" aria-labelledby="buy-summary-title">
           <h2 id="buy-summary-title">所选配置</h2><div class="form-card product-summary-card">
             ${cloud ? '<div class="cvm-summary-details">' : ''}<h3>配置详情</h3>${summary}${cloud ? '</div><div class="cvm-summary-divider"></div><div class="cvm-summary-order">' : ''}
-            ${field('购买时长', select('months', periods, months))}
-            <div class="field"><label for="buy-quantity">购买数量</label><div class="quantity-stepper"><button class="btn secondary" type="button" data-quantity-step="-1" aria-label="减少数量">−</button><input id="buy-quantity" name="quantity" type="number" value="${quantity || ''}" min="1" max="20" required><span class="cvm-quantity-unit">台</span><button class="btn secondary" type="button" data-quantity-step="1" aria-label="增加数量">+</button></div></div>
-            <label class="check switch-check" title="${e(autoRenewHint())}"><input type="checkbox" name="autoRenew" ${autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>${e(autoRenewLabel())}</span></label>
+            ${adminCheckout ? field('有效期', select('expiryMode', [['fixed','固定期限'],['permanent','无限期']], expiryMode)) : ''}
+            ${expiryMode === 'fixed' ? field(adminCheckout ? '开通周期' : '购买时长', select('months', periods, months)) : ''}
+            <div class="field"><label for="buy-quantity">${adminCheckout ? '开通数量' : '购买数量'}</label><div class="quantity-stepper"><button class="btn secondary" type="button" data-quantity-step="-1" aria-label="减少数量">−</button><input id="buy-quantity" name="quantity" type="number" value="${quantity || ''}" min="1" max="${maxQuantity}" required><span class="cvm-quantity-unit">台</span><button class="btn secondary" type="button" data-quantity-step="1" aria-label="增加数量">+</button></div></div>
+            ${adminCheckout ? '' : `<label class="check switch-check" title="${e(autoRenewHint())}"><input type="checkbox" name="autoRenew" ${autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>${e(autoRenewLabel())}</span></label>`}
             ${cloud ? '</div><div class="cvm-summary-divider"></div><div class="cvm-summary-price">' : ''}
-            <div class="total"><strong>配置费用</strong><b id="buy-total" aria-live="polite">${total}</b></div>
-            <div class="coupon-box">${cloud ? '' : `<button class="btn text-btn" type="button" data-coupon-toggle aria-expanded="${couponOpen}" aria-controls="buy-coupon">${couponOpen ? '收起优惠码' : '我有优惠码，立即使用'}</button>`}<div id="buy-coupon" class="coupon-entry" ${couponOpen ? '' : 'hidden'}><input name="discountCode" value="${e(couponDraft)}" aria-label="优惠码" placeholder="输入优惠码" maxlength="32" autocomplete="off"><button class="btn secondary" type="button" data-coupon-apply>应用</button><small data-coupon-feedback role="status" data-error="${couponError}">${e(couponMessage)}</small></div></div>
+            <div class="total"><strong>${adminCheckout ? '参考费用' : '配置费用'}</strong><b id="buy-total" aria-live="polite">${total}</b></div>
+            ${adminCheckout ? '' : `<div class="coupon-box">${cloud ? '' : `<button class="btn text-btn" type="button" data-coupon-toggle aria-expanded="${couponOpen}" aria-controls="buy-coupon">${couponOpen ? '收起优惠码' : '我有优惠码，立即使用'}</button>`}<div id="buy-coupon" class="coupon-entry" ${couponOpen ? '' : 'hidden'}><input name="discountCode" value="${e(couponDraft)}" aria-label="优惠码" placeholder="输入优惠码" maxlength="32" autocomplete="off"><button class="btn secondary" type="button" data-coupon-apply>应用</button><small data-coupon-feedback role="status" data-error="${couponError}">${e(couponMessage)}</small></div></div>`}
             ${cloud ? '</div>' : ''}
-            <label class="check purchase-agreement"><input type="checkbox" name="agree" ${agree ? 'checked' : ''} required><span>我已阅读并同意 <a href="/agreement" target="_blank" rel="noopener">《服务协议》</a></span></label>
+            ${adminCheckout ? '' : `<label class="check purchase-agreement"><input type="checkbox" name="agree" ${agree ? 'checked' : ''} required><span>我已阅读并同意 <a href="/agreement" target="_blank" rel="noopener">《服务协议》</a></span></label>`}
+            ${groupError ? `<p class="muted" role="status">${e(groupError)}</p>` : ''}
             <p class="form-error" role="alert"></p>
-            <button class="btn primary" type="submit" ${!chosen || !image ? 'disabled' : ''}>${chosen ? '立即购买' : currentFilter.length ? '库存不足' : '暂无产品'}</button>
+            <button class="btn primary" type="submit" ${!chosen || !image || loadingGroups || (adminCheckout && !checkoutOwnerId) ? 'disabled' : ''}>${chosen ? adminCheckout ? '创建并开通' : '立即购买' : currentFilter.length ? '库存不足' : '暂无产品'}</button>
           </div>
         </aside>
       </form>
-      <div class="mobile-total">${cloud ? `<button type="button" data-summary-link aria-expanded="${mobileOpen}" aria-controls="buy-summary"><span>总价<strong data-mobile-total>${total}</strong></span>${icon('next')}</button>` : `<a href="#buy-summary">总价 <strong data-mobile-total>${total}</strong> ${icon('next')}</a>`}</div>`;
+      <div class="mobile-total">${cloud ? `<button type="button" data-summary-link aria-expanded="${mobileOpen}" aria-controls="buy-summary"><span>${adminCheckout ? '参考费用' : '总价'}<strong data-mobile-total>${total}</strong></span>${icon('next')}</button>` : `<a href="#buy-summary">总价 <strong data-mobile-total>${total}</strong> ${icon('next')}</a>`}</div>`;
       if (passwordAvailable) root.querySelector('[name="initialPassword"]').value = accessPassword;
       checkCoupon();
       setupForm('#buy-form', submitPurchase);
@@ -945,9 +949,16 @@ export async function productPage(kind) {
       if (couponDraft.trim().toUpperCase() !== options.discountCode) throw new Error('请先应用优惠码，或清空输入框。');
       const source = quoteInput();
       const product = chosen;
-      const payload = { ...source, hostname: values.hostname, ...(values.initialPassword ? { initialPassword: values.initialPassword } : {}), autoRenew: values.autoRenew === 'on' };
+      const owner = adminCheckout ? checkoutUsers.find(user => String(user.id) === checkoutOwnerId) : null;
+      if (adminCheckout && (!owner || loadingGroups)) return;
+      const payload = {
+        ...source, hostname: values.hostname, ...(values.initialPassword ? { initialPassword: values.initialPassword } : {}),
+        ...(adminCheckout ? { userId: owner.id, expiryMode } : { autoRenew: values.autoRenew === 'on' }),
+      };
       const quote = await api('/quote', 'POST', source);
       if (!form.isConnected || location.pathname + location.search !== purchaseRoute || quoteSignature() !== JSON.stringify(source)) return;
+      if (values.initialPassword !== form.elements.namedItem('initialPassword')?.value
+        || (values.hostname ?? '') !== (form.elements.namedItem('hostname')?.value ?? '')) return;
       if (!quote.available) throw new Error('所选规格或数量超出可用库存');
       payload.quoteKey = quote.quoteKey;
       const sgLabel = quote.options.securityGroup ? (sgList.find(g => Number(g.id) === Number(quote.options.securityGroupId))?.name || '已启用') : '未启用';
@@ -961,25 +972,27 @@ export async function productPage(kind) {
         ...(cloud ? [['网络模式', netLabel], ['安全组', sgLabel]] : []),
         ...ddosGradeRow(quote.options.ddosProtectionLevel),
         ['每台月价', formatMoney(quote.monthlyPrice)],
-        ['优惠折扣', quote.discount ? `−${formatMoney(quote.discount)} / 台 / 月` : '未使用'],
+        ...(adminCheckout ? [['归属用户', `${owner.name} #${owner.id}`]]
+          : [['优惠折扣', quote.discount ? `−${formatMoney(quote.discount)} / 台 / 月` : '未使用']]),
       ];
       const details = `<div class="confirm-order-box">
         <div class="confirm-order-hero">
           <div><strong>${e(product.name)}</strong><small class="muted">${e(product.region)} · ${e(payload.image)}</small></div>
-          <span class="badge info">${quote.months} 个月 × ${quote.quantity} 台</span>
+          <span class="badge info">${payload.expiryMode === 'permanent' ? '无限期' : `${quote.months} 个月`} × ${quote.quantity} 台</span>
         </div>
         <div class="confirm-order-specs">${specPairs.map(([k, v]) => `<div class="confirm-spec-item"><span>${e(k)}</span><strong>${e(v)}</strong></div>`).join('')}</div>
-        <div class="confirm-order-total"><span>配置费用</span><strong>${formatMoney(quote.total)}</strong></div>
+        <div class="confirm-order-total"><span>${adminCheckout ? '实付金额' : '配置费用'}</span><strong>${formatMoney(adminCheckout ? 0 : quote.total)}</strong></div>
       </div>`;
-      modal('确认购买', details + '<label class="check switch-check confirm-defer-row"><input type="checkbox" name="deferPayment"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>稍后支付（库存短时保留）</span></label>', '提交订单', async confirmed => {
-        const request = { ...payload, deferPayment: confirmed.deferPayment === 'on' };
+      const defer = '<label class="check switch-check confirm-defer-row"><input type="checkbox" name="deferPayment"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>稍后支付（库存短时保留）</span></label>';
+      modal(adminCheckout ? '确认开通' : '确认购买', details + (adminCheckout ? '' : defer), adminCheckout ? '创建并开通' : '提交订单', async confirmed => {
+        const request = adminCheckout ? payload : { ...payload, deferPayment: confirmed.deferPayment === 'on' };
         const signature = JSON.stringify(request);
         if (signature !== lastOrderPayload) {
           orderRequestId = requestId();
           lastOrderPayload = signature;
         }
         let order;
-        try { order = await api('/orders', 'POST', { ...request, requestId: orderRequestId }); }
+        try { order = await api(adminCheckout ? '/admin/pve/checkout' : '/orders', 'POST', { ...request, requestId: orderRequestId }); }
         catch (error) {
           if (error.code === 'QUOTE_CHANGED' && form.isConnected) {
             dialog.close(); form.querySelector('.form-error').textContent = error.message;
@@ -989,7 +1002,8 @@ export async function productPage(kind) {
           throw error;
         }
         accessPassword = ''; lastOrderPayload = '';
-        dialog.close(); flash('订单已提交'); await goTo(`/orders/order?id=${order.id}`);
+        dialog.close(); flash('订单已提交');
+        await goTo(`${adminCheckout ? '/admin/vm-purchase/order' : '/orders/order'}?id=${order.id}`);
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
     }
@@ -999,6 +1013,32 @@ export async function productPage(kind) {
       image = next; group = checkoutImageGroup(next);
       accessPassword = ''; passwordVisible = false;
       display();
+    }
+    async function changeCheckoutOwner(next) {
+      checkoutOwnerId = next;
+      sgList = [];
+      Object.assign(options, { securityGroup: false, securityGroupId: null });
+      loadingGroups = true;
+      groupError = '';
+      display();
+      root.querySelector('[name="checkoutOwnerId"]')?.focus({ preventScroll: true });
+      const request = ++groupRequest;
+      try {
+        const { groups } = await api(`/admin/pve/checkout-options?userId=${encodeURIComponent(next)}`);
+        if (root.isConnected && request === groupRequest) {
+          sgList = groups;
+          options.securityGroupId = sgList[0]?.id ?? null;
+        }
+      } catch (error) {
+        if (root.isConnected && request === groupRequest) groupError = error.message;
+      } finally {
+        if (root.isConnected && request === groupRequest) {
+          loadingGroups = false;
+          const ownerFocused = document.activeElement?.name === 'checkoutOwnerId';
+          display();
+          if (ownerFocused) root.querySelector('[name="checkoutOwnerId"]')?.focus({ preventScroll: true });
+        }
+      }
     }
     if (restored && initialProduct?.id === restored.productId && initialProduct.stock > 0) {
       setProduct(initialProduct);
@@ -1039,7 +1079,7 @@ export async function productPage(kind) {
         }
         checkCoupon();
       } else if (d.quantityStep) {
-        quantity = Math.max(1, Math.min(20, (quantity || 1) + Number(d.quantityStep)));
+        quantity = Math.max(1, Math.min(maxQuantity, (quantity || 1) + Number(d.quantityStep)));
         root.querySelector('[name="quantity"]').value = quantity;
         checkCoupon();
       } else if (d.passwordVisibility !== undefined || d.passwordGenerate !== undefined) {
@@ -1077,7 +1117,12 @@ export async function productPage(kind) {
     });
     root.addEventListener('input', ({target}) => {
       const { name, value, checked } = target;
-      if (name === 'agree') agree = checked;
+      if (name === 'checkoutOwnerId') void changeCheckoutOwner(value);
+      else if (name === 'expiryMode') {
+        expiryMode = value;
+        display();
+        root.querySelector('[name="expiryMode"]')?.focus({ preventScroll: true });
+      } else if (name === 'agree') agree = checked;
       else if (name === 'autoRenew') autoRenew = checked;
       else if (name === 'hostname') hostname = value;
       else if (name === 'initialPassword') accessPassword = value;
@@ -1128,8 +1173,9 @@ export async function productPage(kind) {
     display();
   }, session.user ? 'console' : 'product');
 }
-export async function orderDetail(id) {
-  const order = await api(`/orders/${id}`);
+export async function orderDetail(id, { operator = false } = {}) {
+  const endpoint = `${operator ? '/admin' : ''}/orders/${id}`;
+  const order = await api(endpoint);
   if (order.recharge) {
     const row = order.recharge;
     const options = await api('/wallet/recharge-options');
@@ -1143,12 +1189,19 @@ export async function orderDetail(id) {
     ])}</section></div>`);
   }
   const instanceLinks = row => (row.visibleInstanceIds ?? row.instanceIds ?? [])
-    .map(instanceId => aId(`/${row.product.kind === 'cloud' ? 'cloud' : 'dedicated'}-servers/server?id=${instanceId}`, instanceId)).join('　') || '—';
+    .map(instanceId => aId(`/${row.product.kind === 'cloud' ? 'cloud' : 'dedicated'}-servers/server?id=${instanceId}${operator ? `&owner=${row.userId}` : ''}`, instanceId)).join('　') || '—';
   const deliveryStatus = row => deliveryIsActive(row) && !deploymentFailed(row) && row.refundStatus !== 'processing'
     ? statusBadge('warning', '开通中') : orderBadge(row);
-  const deliveryNotice = row => deploymentFailed(row)
-    ? alertBox(`${e(row.provisionError || '订单部署失败，仍待处理。')} ${link('/tickets/create', '提交工单', 'text-btn')}`) : '';
+  const deliveryNotice = row => deploymentFailed(row) || (operator && row.provisionStatus === 'reconciliation_required')
+    ? alertBox(`${e(row.provisionError || '订单部署失败，仍待处理。')} ${operator ? '' : link('/tickets/create', '提交工单', 'text-btn')}`) : '';
   const refundRow = row => {
+    if (operator) {
+      const actions = [
+        row.canRetryProvision && btn('继续节点开通', 'secondary', 'data-checkout-retry'),
+        row.canCancelProvision && btn('取消开通', 'secondary danger', 'data-checkout-cancel'),
+      ].filter(Boolean).join('');
+      return actions ? zSettingRow('操作', `<div class="action-row">${actions}</div>`) : '';
+    }
     const credited = row.refundedAmount > 0 && row.refundedAt ? zSettingRow('已退至余额',
       `<strong>${formatMoney(row.refundedAmount)}</strong> · ${date(row.refundedAt)}`) : '';
     if (row.refundStatus === 'processing') return credited + zSettingRow('退款进度', e(row.refundDelayed
@@ -1160,24 +1213,26 @@ export async function orderDetail(id) {
     return credited;
   };
   const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn('立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
-  return view('订单详情', pageHead(`订单 #${order.id}`, link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
+  return view('订单详情', pageHead(`订单 #${order.id}`, operator ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
     ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
+    ...(operator ? [['归属用户', `${e(order.ownerName)} #${order.userId}`]] : []),
     ...(order.product.cpuModel ? [['CPU 型号', e(order.product.cpuModel)]] : []),
     ['订单类型', e(order.type)], ['订单状态', `<div data-delivery-status>${deliveryStatus(order)}</div><div data-template-progress>${deliveryProgressHtml(order)}</div>`], ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
     ...resourceFields.map(([key,label,unit]) => {
       const value = order.config?.[key] ?? order.product[key];
       return [label, key === 'traffic' && Number(value) === 0 ? '不限流量' : e(`${value} ${unit}`)];
     }),
-    ...(order.options ? [['数据盘', order.options.dataDisk ? `${order.options.dataDisk}GB` : '未添加'], ['公网 IP', `${order.options.ipv4}IPv4`], ['IPv6', `${order.options.ipv6}IPv6`], ['安全组', order.options.securityGroup ? '已启用' : '未启用'], ['优惠码', order.options.discountCode || '未使用']] : []),
+    ...(order.options ? [['数据盘', order.options.dataDisk ? `${order.options.dataDisk}GB` : '未添加'], ['公网 IP', `${order.options.ipv4}IPv4`], ['IPv6', `${order.options.ipv6}IPv6`], ['安全组', order.options.securityGroup ? '已启用' : '未启用'], ...(operator ? [] : [['优惠码', order.options.discountCode || '未使用']])] : []),
     ...ddosGradeRow(ddosGradeFromSnapshot(order), order.legacyDdosRefundRequired),
-    ['购买时长', order.type === '人工订单' && order.months === 0 ? t('无限期') : `${order.months}个月`], ['购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)],
-    ['创建时间', date(order.createdAt)], ['总价', `<strong style="font-size:18px;color:var(--blue)">${formatMoney(order.total)}</strong>`],
+    [operator ? '有效期' : '购买时长', order.permanent || (order.type === '人工订单' && order.months === 0) ? t('无限期') : `${order.months}个月`], [operator ? '开通数量' : '购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)],
+    ['创建时间', date(order.createdAt)], [operator ? '实付金额' : '总价', `<strong style="font-size:18px;color:var(--blue)">${formatMoney(order.total)}</strong>`],
     ['关联服务', `<span data-delivery-instances>${instanceLinks(order)}</span>`],
     ...(unpaidActions ? [['操作', unpaidActions]] : [])
   ], `<div data-refund-row aria-live="polite">${refundRow(order)}</div>`)}</section></div>`, () => {
     const section = document.querySelector('[data-order-delivery]');
     let processingRefund = order.refundStatus === 'processing';
-    const shouldPoll = row => row.refundStatus === 'processing' || deliveryIsActive(row) || deliveryAwaitsScheduling(row);
+    const shouldPoll = row => operator ? row.deliveryActive === true
+      : row.refundStatus === 'processing' || deliveryIsActive(row) || deliveryAwaitsScheduling(row);
     let currentOrder = order;
     const updateDetail = row => {
       const update = (selector, markup) => {
@@ -1193,7 +1248,7 @@ export async function orderDetail(id) {
       processingRefund = row.refundStatus === 'processing';
       currentOrder = row;
     };
-    const readOrder = () => api(`/orders/${order.id}`);
+    const readOrder = () => api(endpoint);
     const refresh = createPollingRefresh(section, async () => {
       const latest = await readOrder();
       if (!section.isConnected) return false;
@@ -1201,6 +1256,21 @@ export async function orderDetail(id) {
       return shouldPoll(latest);
     }, () => deliveryAwaitsScheduling(currentOrder) ? 15000 : 3500, shouldPoll(order));
     if (shouldPoll(order)) void refresh().catch(() => {});
+    if (operator) {
+      section.addEventListener('click', event => {
+        if (event.target.closest('[data-checkout-retry]')) localAction('继续节点开通', '只排队尚未交付的虚拟机。', async () => {
+          await api(`${endpoint}/pve-provision`, 'POST', {});
+          dialog.close();
+          await rerender();
+        });
+        if (event.target.closest('[data-checkout-cancel]')) localAction('取消开通', '取消后会释放预留的商品库存。', async () => {
+          await api(`${endpoint}/decision`, 'POST', { action: 'cancel' });
+          dialog.close();
+          await rerender();
+        });
+      });
+      return;
+    }
     const payButton = section.querySelector('[data-pay-order]');
     payButton?.addEventListener('click', () => runAction(payButton, async () => {
       await api(`/orders/${order.id}/pay`, 'POST', {});
@@ -1413,7 +1483,7 @@ export async function serviceDetail(id) {
     <tbody>${rows}</tbody></table></div>`;
   const sysDiskType = item.product?.ssd ? 'SSD' : 'NVMe / SSD';
 
-  const zSettingRow = (label, rightHtml, desc = '') => `<div class="z-setting-row">
+  const zSettingRow = (label, rightHtml, desc = '', rowClass = '') => `<div class="z-setting-row${rowClass ? ' ' + e(rowClass) : ''}">
     <div class="z-setting-label"><strong>${e(label)}</strong>${desc ? zTipIcon(t(desc)) : ''}</div>
     <div class="z-setting-content">${rightHtml}</div>
   </div>`;
@@ -1455,8 +1525,8 @@ export async function serviceDetail(id) {
         <div class="z-setting-panel">
           ${zSettingRow('带宽上限', `<strong>${item.product.bandwidth}Mbps</strong>`)}
           ${item.resourceLimitsTarget ? zSettingRow('资源限制', resourceLimitsButton(item.resourceLimitsTarget, item.resourceLimitsVmid, item.name, item.diskIoAvailable ? item.id : '', 'secondary', '编辑资源限制')) : ''}
-          ${cap.nicBandwidth && !item.resourceLimitsTarget ? zSettingRow('多网卡带宽分配', btn('分配各网卡限速', 'secondary', 'data-nic-bandwidth', 'settings'),
-            t('各网卡限额合计不超过套餐 {bandwidth} Mbps', { bandwidth: item.product.bandwidth })) : ''}
+          ${cap.nicBandwidth && !item.resourceLimitsTarget ? zSettingRow('多网卡带宽分配', btn('分配各网卡限速', 'secondary', 'data-nic-bandwidth', 'cog'),
+            t('各网卡限额合计不超过套餐 {bandwidth} Mbps', { bandwidth: item.product.bandwidth }), 'z-nic-bandwidth-row') : ''}
           ${ddosGradeRow(ddosGradeFromSnapshot(item), item.legacyDdosRenewalReview).map(([label, value]) => zSettingRow(label, `<strong>${e(value)}</strong>`)).join('')}
           ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center"><strong>${e(t(networkModeLabel))}</strong>${canEditConfig && isNat && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`)}
           ${nicRows ? zSettingRow('网卡', `<div class="table-wrap" style="margin:0"><table><thead><tr><th>网卡</th><th>用途</th><th>IP 地址</th></tr></thead><tbody>${nicRows}</tbody></table></div>`) : ''}
@@ -2048,8 +2118,8 @@ export async function serviceDetail(id) {
         await renderNatTable();
       }));
     }
-    let renderBackupTable = null;
     const taskRoot = document.querySelector('#instance-task-list');
+    const backupRoot = document.querySelector('#backup-list');
     const taskTypeMap = {
       backup_create: '创建备份',
       backup_upload: '上传云端备份',
@@ -2062,6 +2132,7 @@ export async function serviceDetail(id) {
     const snapshotRoot = document.querySelector('#snapshot-list');
     const updateSnapshotTable = refreshableTable(snapshotRoot);
     const updateTaskTable = refreshableTable(taskRoot);
+    const updateBackupTable = refreshableTable(backupRoot);
     const renderSnapshotTable = createPollingRefresh(snapshotRoot, async () => {
       const snapshotData = await api(`/instances/${id}/snapshots`);
       if (!snapshotRoot.isConnected) return;
@@ -2074,9 +2145,10 @@ export async function serviceDetail(id) {
       updateSnapshotTable(snapshotTable(snaps, { managed: true }));
     });
     let snapshotTaskRevision;
+    let snapshotRefreshPending = null;
     const activeTask = task => task.status === 'pending' || task.status === 'running';
     const renderTaskTable = createPollingRefresh(taskRoot, async () => {
-      const data = await api(`/instances/${id}/tasks`);
+      const data = await api(`/instances/${id}/tasks${backupRoot ? '?includeBackups=1' : ''}`);
       if (!taskRoot.isConnected) return;
       const tasks = data.tasks || [];
       updateTaskTable({
@@ -2085,9 +2157,9 @@ export async function serviceDetail(id) {
         rows: tasks.map(t => {
           const badgeTone = t.status === 'completed' ? 'active' : t.status === 'failed' ? 'pending' : t.status === 'cancelled' ? 'cancelled' : t.status === 'running' ? 'warning' : 'pending';
           const statusLabel = t.status === 'pending' ? '排队中' : t.status === 'running' ? '执行中' : t.status === 'completed' ? '已完成' : t.status === 'cancelled' ? '已取消' : '失败';
-          const detailCell = t.error
-            ? `<span class="negative">${e(t.error)}</span>`
-            : (jobProgressHtml(t) || '<span class="muted">—</span>');
+          const progress = (!t.error || activeTask(t)) ? jobProgressHtml(t) : '';
+          const error = t.error ? `<div class="negative">${e(t.error)}</div>` : '';
+          const detailCell = progress + error || '<span class="muted">—</span>';
           const actionCell = t.status === 'pending'
             ? btn('取消任务', 'text-btn danger', `data-cancel-task="${t.id}"`)
             : '<span class="muted">—</span>';
@@ -2103,12 +2175,20 @@ export async function serviceDetail(id) {
         }),
         emptyMarkup: '<span class="muted">暂无任务</span>'
       });
+      const backupActive = backupRoot?.isConnected && renderBackupTable(data, tasks);
       // Avoid calling the node's snapshot API while only backup uploads are progressing.
       const snapshotTasks = tasks.filter(t => t.type?.startsWith('snapshot_') || t.type === 'backup_restore');
       const revision = snapshotTasks.map(t => `${t.id}:${t.status}`).join(',');
-      if (revision !== snapshotTaskRevision || snapshotTasks.some(activeTask)) await renderSnapshotTable();
-      snapshotTaskRevision = revision;
-      return tasks.some(activeTask);
+      if (revision !== snapshotTaskRevision || (!snapshotRefreshPending && snapshotTasks.some(activeTask))) {
+        snapshotTaskRevision = revision;
+        const refresh = renderSnapshotTable().catch(() => {
+          if (snapshotRefreshPending === refresh) snapshotTaskRevision = undefined;
+        }).finally(() => {
+          if (snapshotRefreshPending === refresh) snapshotRefreshPending = null;
+        });
+        snapshotRefreshPending = refresh;
+      }
+      return tasks.some(activeTask) || backupActive;
     });
     if (snapshotRoot) {
       if (!taskRoot) await renderSnapshotTable();
@@ -2149,7 +2229,6 @@ export async function serviceDetail(id) {
       });
     }
     if (taskRoot) {
-      await renderTaskTable();
       taskRoot.addEventListener('click', event => {
         const cancelBtn = event.target.closest?.('[data-cancel-task]');
         if (!cancelBtn) return;
@@ -2159,49 +2238,59 @@ export async function serviceDetail(id) {
           dialog.close();
           flash(`任务 #${jobId} 已取消`);
           await renderTaskTable();
-          await renderBackupTable?.();
         });
       });
     }
-    const backupRoot = document.querySelector('#backup-list');
-    if (backupRoot) {
+    const renderBackupTable = (backupData, tasks) => {
       const modeLabel = mode => ({ local: '本地', cloud: '远程云端', local_staging_cloud: '暂存+云端' }[mode] || mode);
-      const backupStatus = backup => statusBadge(backup.status) + (backup.errorMessage ? `<div class="muted">${e(backup.errorMessage)}</div>` : '');
-      const ACTIVE_BK = new Set(['queued', 'running', 'uploading', 'restoring', 'deleting']);
-      const updateBackupTable = refreshableTable(backupRoot);
-      renderBackupTable = createPollingRefresh(backupRoot, async () => {
-        const backupData = await api(`/instances/${id}/backups`);
-        if (!backupRoot.isConnected) return;
-        const backups = backupData.backups || [];
-        const activeBackups = backups.filter(b => b.status !== 'deleted');
-        const maxBackups = backupData.maxBackups ?? null;
-        const bkQuotaEl = document.querySelector('#backup-quota-text');
-        if (bkQuotaEl) bkQuotaEl.textContent = `${activeBackups.length} / ${maxBackups === 0 ? t('不限') : maxBackups ?? t('未配置')}`;
-        const bkSubmit = document.querySelector('#z-backup-submit');
-        if (bkSubmit) {
-          const full = maxBackups > 0 && activeBackups.length >= maxBackups;
-          bkSubmit.disabled = full || maxBackups === null;
-          bkSubmit.textContent = full ? '已达上限' : '立即备份';
-        }
-        updateBackupTable({
-          simple: true,
-          columns: ['名称', '模式', '状态', '进度', '创建时间', '操作'],
-          rows: backups.map(backup => record(backup, [
-            e(backup.name), e(modeLabel(backup.storageMode)), backupStatus(backup), backupProgressHtml(backup), date(backup.createdAt),
-            `<span class="action-row" style="margin-top:0">${backup.status === 'failed' ? btn('重试','text-btn',`data-backup-retry="${backup.id}"`) : ''}${backup.status === 'completed' ? btn('恢复','text-btn',`data-backup-restore="${backup.id}"`, 'refresh') : ''}${backup.status !== 'deleted' ? btn('删除','text-btn danger',`data-backup-delete="${backup.id}"`) : ''}</span>`
-          ])),
-          emptyMarkup: '<span class="muted">暂无数据</span>'
-        });
-        return backups.some(b => ACTIVE_BK.has(b.status));
+      const backups = backupData.backups || [];
+      const backupCount = backups.filter(b => b.status !== 'deleted').length;
+      const maxBackups = backupData.maxBackups ?? null;
+      const bkQuotaEl = document.querySelector('#backup-quota-text');
+      if (bkQuotaEl) bkQuotaEl.textContent = `${backupCount} / ${maxBackups === 0 ? t('不限') : maxBackups ?? t('未配置')}`;
+      const bkSubmit = document.querySelector('#z-backup-submit');
+      if (bkSubmit) {
+        const full = maxBackups > 0 && backupCount >= maxBackups;
+        bkSubmit.disabled = full || maxBackups === null;
+        bkSubmit.textContent = full ? '已达上限' : '立即备份';
+      }
+      const taskByBackupId = new Map(tasks.filter(task => task.backupId && activeTask(task)).map(task => [task.backupId, task]));
+      updateBackupTable({
+        simple: true,
+        columns: ['名称', '模式', '状态', '进度', '创建时间', '操作'],
+        rows: backups.map(backup => {
+          const task = taskByBackupId.get(backup.id);
+          const uploadStatus = ['uploading', 'pausing'].includes(backup.status);
+          const status = task && !uploadStatus ? (task.status === 'pending' ? 'queued' : 'running') : backup.status;
+          const badge = statusBadge(status, status === 'pausing' ? '正在暂停上传' : status === 'paused' ? '上传已暂停' : undefined) + (backup.errorMessage ? `<div class="muted">${e(backup.errorMessage)}</div>` : '');
+          const pause = backup.status === 'uploading' ? btn('强制暂停', 'text-btn danger', `data-backup-pause="${backup.id}"`) : '';
+          const retry = ['failed', 'paused'].includes(backup.status)
+            ? btn(backup.status === 'paused' ? '继续上传' : '重试', 'text-btn', `data-backup-retry="${backup.id}"`) : '';
+          const restore = backup.status === 'completed' ? btn('恢复', 'text-btn', `data-backup-restore="${backup.id}"`, 'refresh') : '';
+          const remove = uploadStatus || backup.status === 'deleted' ? '' : btn('删除', 'text-btn danger', `data-backup-delete="${backup.id}"`);
+          const actions = `<span class="action-row" style="margin-top:0">${pause}${retry}${restore}${remove}</span>`;
+          return record(backup, [e(backup.name), e(modeLabel(backup.storageMode)), badge, backupProgressHtml(backup, task), date(backup.createdAt), actions]);
+        }),
+        emptyMarkup: '<span class="muted">暂无数据</span>'
       });
-      await renderBackupTable();
+      return backups.some(backup => ['queued', 'running', 'uploading', 'pausing', 'restoring', 'deleting'].includes(backup.status));
+    };
+    if (backupRoot) {
       backupRoot.addEventListener('click', async event => {
+        const pauseBtn = event.target.closest?.('[data-backup-pause]');
+        if (pauseBtn) {
+          await runAction(pauseBtn, async () => {
+            await api(`/instances/${id}/backups/${pauseBtn.dataset.backupPause}/pause`, 'POST', {});
+            flash('已请求暂停上传');
+            await renderTaskTable();
+          });
+          return;
+        }
         const retryBtn = event.target.closest?.('[data-backup-retry]');
         if (retryBtn) {
           await runAction(retryBtn, async () => {
             const result = await api(`/instances/${id}/backups/${retryBtn.dataset.backupRetry}/retry`, 'POST', {});
             flash(`已重新排队（任务 #${result.job?.id || '—'}）`);
-            await renderBackupTable();
             await renderTaskTable();
           });
           return;
@@ -2212,7 +2301,6 @@ export async function serviceDetail(id) {
             const result = await api(`/instances/${id}/backups/${restoreBtn.dataset.backupRestore}/restore`, 'POST', {});
             dialog.close();
             flash(`恢复任务已排队（任务 #${result.job?.id || '—'}）`);
-            await renderBackupTable();
             await renderTaskTable();
           });
           return;
@@ -2223,7 +2311,6 @@ export async function serviceDetail(id) {
             const result = await api(`/instances/${id}/backups/${delBtn.dataset.backupDelete}`, 'DELETE');
             dialog.close();
             flash(`删除任务已排队（任务 #${result.job?.id || '—'}）`);
-            await renderBackupTable();
             await renderTaskTable();
           });
         }
@@ -2231,10 +2318,10 @@ export async function serviceDetail(id) {
       setupForm('#z-backup-inline-form', async values => {
         const result = await api(`/instances/${id}/backups`, 'POST', { name: values.name || undefined });
         flash(result.queued ? `当前实例有任务进行中，备份已自动排队（任务 #${result.job?.id || '—'}）` : `备份任务已排队（任务 #${result.job?.id || '—'}）`);
-        await renderBackupTable();
         await renderTaskTable();
       });
     }
+    if (taskRoot) await renderTaskTable();
     document.querySelectorAll('[data-rescue]').forEach(btnEl => btnEl.addEventListener('click', () => {
       if (item.rescueMode) {
         const exitNotice = zNoticeCard('退出救援模式说明', [

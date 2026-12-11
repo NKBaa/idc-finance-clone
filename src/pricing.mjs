@@ -49,7 +49,7 @@ export function configuration(product, input, integer, invalid) {
     if (key === 'traffic' && supplied === 0 && rule.allowUnlimited) return [key, 0];
     const amount = integer(supplied, `config.${key}`, rule.min, rule.max);
     if (rule.choices ? !rule.choices.includes(amount) : (amount - rule.min) % rule.step) invalid(`config.${key}`);
-    monthlyPrice += amount * rule.unitPrice;
+    monthlyPrice += (amount - rule.min) * rule.unitPrice;
     if (rule.stock !== null) reservedResources[key] = amount;
     return [key, amount];
   }));

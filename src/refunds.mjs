@@ -44,7 +44,7 @@ export function returnInstanceStock(db, instance) {
   if (instance.stockReturnedAt || instance.status !== 'deleted') return;
   const order = db.orders.find(row => row.id === instance.orderId);
   if (order?.type !== '新订单' || !['fulfilled', 'refunded'].includes(order.status)
-    || order.payment !== '钱包' || isLegacyUpstreamOrder(db, order)) return;
+    || (order.payment !== '钱包' && !order.createdByAdmin) || isLegacyUpstreamOrder(db, order)) return;
   const ids = instanceIdsOf(order);
   const index = ids.indexOf(instance.id);
   const product = db.products.find(row => row.id === order.productId);

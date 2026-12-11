@@ -22,9 +22,10 @@ export function progressBar({ bytes = 0, total = 0, percent = null, stage = '', 
   const fillCls = ['progress-fill', tone ? `is-${tone}` : '', indeterminate ? 'is-indeterminate' : ''].filter(Boolean).join(' ');
   return `<div class="progress-box"><div class="progress-meta"><span class="progress-stage">${e(stage || '传输中')}</span>${statText ? `<span class="progress-stat">${e(statText)}</span>` : ''}</div><div class="progress-track" role="progressbar" aria-label="${e(stage || '传输中')}" aria-valuemin="0" aria-valuemax="100"${computedPct != null && !indeterminate ? ` aria-valuenow="${computedPct}"` : ''}><div class="${fillCls}" style="width:${pct}%"></div></div>${note ? `<small class="muted">${e(note)}</small>` : ''}</div>`;
 }
-export function backupProgressHtml(backup) {
+export function backupProgressHtml(backup, task) {
   const parts = backup.transferState?.completedParts ?? backup.transferState?.completedChunks;
   const note = parts != null ? `已完成分片 ${parts}` : '';
+  if (task) return jobProgressHtml(task, { note: ['uploading', 'backup_pausing'].includes(task.progress?.phase) ? note : '' });
   const st = backup.status;
   if (st === 'deleted') return `<span class="muted">已删除</span>`;
   if (st === 'completed') {
@@ -36,6 +37,8 @@ export function backupProgressHtml(backup) {
     queued: '排队中',
     running: backup.localVolid ? '准备传输' : '备份卷生成中',
     uploading: '上传至云端',
+    pausing: '正在暂停上传',
+    paused: '上传已暂停',
     restoring: Number(backup.progressBytes || 0) > 0 && Number(backup.progressBytes) >= Number(backup.sizeBytes || 0) ? '正在恢复虚拟机' : '从云端下载归档',
     deleting: '清理备份中',
     failed: '已中断',
@@ -67,22 +70,28 @@ export function multipartJobActions(job) {
   }
   return '';
 }
-export function jobProgressHtml(job) {
+export function jobProgressHtml(job, { note = '' } = {}) {
   const p = job.progress;
   if (!p && !['pending', 'running'].includes(job.status)) return '';
   if (job.status === 'completed') {
     const size = Number(p?.total || p?.bytes || job.result?.sizeBytes || 0);
     return size ? progressBar({ bytes: size, total: size, percent: 100, stage: '已完成', tone: 'done' }) : '';
   }
+  const backup = job.type?.startsWith('backup_');
   const phaseMap = {
-    downloading: '正在下载',
+    backup_preparing: job.type === 'backup_restore' ? '准备恢复' : '准备执行备份',
+    backup_generating: '备份卷生成中',
+    backup_cleanup: '清理本地暂存',
+    backup_deleting: '清理备份中',
+    backup_pausing: '正在暂停上传',
+    downloading: backup ? '从云端下载归档' : '正在下载',
     uploading: '正在上传云端',
     restoring: '正在恢复虚拟机',
     downloaded: '下载完成',
     importing: '正在导入为 PVE 模板',
     completed: '已完成',
   };
-  const phase = p?.phase || 'downloading';
+  const phase = p?.phase || (backup || job.type?.startsWith('snapshot_') ? '' : 'downloading');
   const failureMap = { downloading: '下载失败', uploading: '上传失败', restoring: '恢复失败', importing: '导入失败' };
   const multipart = job.payload?.archiveKind === 'multipart';
   const part = p?.part ? `（${p.part}/${p.parts}）` : '';
@@ -92,14 +101,17 @@ export function jobProgressHtml(job) {
     : multipart ? `${templateJobPhases[phase] || '执行中'}${part}` : phaseMap[phase] || '执行中';
   const bytes = Number(p?.bytes || 0);
   const total = Number(p?.total || job.payload?.sizeBytes || 0);
-  const indeterminate = ['pending', 'running'].includes(job.status) && (job.status === 'pending' || phase === 'importing' || (multipart && phase !== 'downloading') || total === 0);
+  const showTransfer = !backup || (job.status !== 'pending' && ['downloading', 'downloaded', 'uploading', 'backup_pausing'].includes(phase));
+  const indeterminate = ['pending', 'running'].includes(job.status) && (job.status === 'pending' || !showTransfer || phase === 'importing' || (multipart && phase !== 'downloading') || total === 0);
   return progressBar({
-    bytes,
-    total,
-    percent: p?.percent ?? null,
+    bytes: showTransfer ? bytes : 0,
+    total: showTransfer ? total : 0,
+    percent: showTransfer ? p?.percent ?? null : null,
     stage,
     tone: job.status === 'failed' ? 'failed' : '',
     indeterminate,
+    note,
+    showTransfer,
   });
 }
 export const categories = ['售前咨询', '技术支持', '订单财务', '服务投诉'];
