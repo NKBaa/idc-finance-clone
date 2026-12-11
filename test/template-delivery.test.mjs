@@ -48,7 +48,7 @@ const ubuntu = { ...asset, alias: 'ubuntu-24.04', filename: ubuntuFile,
 const catalog = { repo: DEFAULT_GITHUB_TEMPLATE_REPO, templates: [asset, ubuntu] };
 const isProvision = job => job.type === 'provision_instance';
 const isImport = job => job.type === 'node_template_import';
-const pricing = { stock: 10, active: true, monthlyPrice: 1000, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000 };
+const pricing = { stock: 10, active: true, monthlyPrice: 1000, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, maxNatRules: 0, maxSnapshots: 0, maxBackups: 0 };
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), 'idc-on-demand-'));

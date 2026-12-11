@@ -8,12 +8,12 @@ import { createEmailService, mailbox } from './email.mjs';
 import { emailSummary, enqueueEmail } from './email-outbox.mjs';
 import { createEmailVerifier } from './email-verification.mjs';
 import { createLoginEmailVerifier, loginEmailEnabled } from './login-email-verification.mjs';
-import { normalizeComputeNode, publicComputeNode, createNodeDriver, createIkuaiClient, nodeBandwidthLimit, resolvePveImageSource, resolveInstanceNode as instanceNodeFor } from './node-management.mjs';
+import { normalizeComputeNode, normalizeIkuaiEndpoint, publicComputeNode, createNodeDriver, createIkuaiClient, nodeBandwidthLimit, resolvePveImageSource, resolveInstanceNode as instanceNodeFor } from './node-management.mjs';
 import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { detectedPveNetworkMode, extractPveVmSpecs, pveNetworkInterfaces } from './compute/pve-driver.mjs';
+import { detectedPveNetworkMode, extractPveVmSpecs, hasPveSerialConsole, pveNetworkInterfaces } from './compute/pve-driver.mjs';
 import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
 import { normalizeCoupon, couponAvailable } from './coupons.mjs';
 import { addPendingJob, enqueueJob, runJobs, wakeJobWorkers } from './jobs.mjs';
@@ -38,7 +38,7 @@ import { cancelPendingInstanceOperations, cleanupInstanceBackups, instanceBusy, 
 import { appendVmIdentity, matchesVmIdentity, requireLiveInstance, verifyVmBinding, vmIdentityDescription } from './instance-guard.mjs';
 import { directPveEnabled } from './pve-direct.mjs';
 import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, nicBandwidthLimits, normalizeDiskIoLimits, pveDiskParts, pveNicBandwidth, pveNicSlots, readPveNicBandwidth, UNLIMITED_DISK_IO } from './disk-io.mjs';
-import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint, returnInstanceStock } from './refunds.mjs';
+import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint, returnInstanceStock, returnUnpaidOrderStock } from './refunds.mjs';
 import { createLoginGuard, loginPolicy } from './login-guard.mjs';
 import { buildReconcileReport, beijingDay, beijingDayStart, saveReconcileReport } from './daily-reconcile.mjs';
 
@@ -182,6 +182,42 @@ function assertProductNodeBandwidth(db, product, previous = {}) {
   const bandwidthError = nodeBandwidthError(node, configuredMax);
   if (bandwidthError) throw Object.assign(bandwidthError, { field: product.resources ? 'bandwidth.max' : 'bandwidth' });
 }
+function assertProductResourceLimits(db, product, previous = null, importIndex = null) {
+  if (product.kind !== 'cloud' || !product.active) return;
+  if (previous?.active && previous.kind === product.kind && (previous.networkMode || 'nat') === product.networkMode
+    && (previous.nodeId || null) === product.nodeId && ['maxNatRules', 'maxSnapshots', 'maxBackups']
+      .every(key => (previous[key] ?? null) === product[key])) return;
+  const node = (db.computeNodes || []).find(row => row.id === product.nodeId);
+  const source = { product };
+  const checks = [
+    ...(product.networkMode === 'nat' ? [
+      ['maxNatRules', resolveNatRuleLimit(source, node), '商品上架前请在商品或计算节点中设置 NAT 端口映射上限'],
+    ] : []),
+    ['maxSnapshots', resolveSnapshotLimit(node, source), '商品上架前请在商品或计算节点中设置快照上限'],
+    ['maxBackups', resolveBackupLimit(node, source), '商品上架前请在商品或计算节点中设置备份上限'],
+  ];
+  const missing = checks.find(([, limit]) => limit === null);
+  if (!missing) return;
+  const [field, , message] = missing;
+  const detail = importIndex === null ? message : `第 ${importIndex + 1} 项：${message}`;
+  throw Object.assign(fail(409, 'PRODUCT_RESOURCE_LIMIT_REQUIRED', detail), { field });
+}
+function assertProductStock(db, product, productId) {
+  const orders = db.orders.filter(order => order.productId === productId && order.type === '新订单'
+    && ['unpaid', 'pending', 'provisioning'].includes(order.status));
+  const reservedUnits = orders.reduce((total, order) => total + order.quantity, 0);
+  if (product.stock + reservedUnits > 100000) conflict('现有待处理订单的库存预留会使退款库存超过上限');
+  const reserved = {};
+  for (const order of orders) {
+    for (const [key, amount] of Object.entries(order.resourceReservation ?? {})) {
+      if (product.resources?.[key]?.stock == null) conflict('存在待交付订单，不能取消已预留的资源库存限制');
+      reserved[key] = (reserved[key] ?? 0) + amount;
+    }
+  }
+  for (const [key, amount] of Object.entries(reserved)) {
+    if (!Number.isSafeInteger(product.resources[key].stock + amount)) conflict('可用资源库存与待交付预留之和超出范围');
+  }
+}
 function productImage(product, value) {
   const selected = typeof value === 'string' && product.images.find(image => imageKey(image) === imageKey(value));
   return selected || choose(value, 'image', product.images);
@@ -315,7 +351,8 @@ const visibleInstance = async (c, instance) => {
       power: canOperate && Boolean(driver || instance.provisionMode === 'mock'),
       password: canOperate && typeof driver?.agentSetPassword === 'function',
       console: canOperate && Boolean(c.vncBroker) && typeof driver?.vnc === 'function',
-      serial: canOperate && Boolean(c.vncBroker) && typeof driver?.serial === 'function',
+      serial: canOperate && Boolean(c.vncBroker) && typeof driver?.serial === 'function'
+        && hasPveSerialConsole(live) && instance.guestOsFamily !== 'windows' && guestFamily(live) !== 'windows',
       nodeControls: canOperate && Boolean(driver),
       config,
       resize: config && canOperate && typeof driver?.resizeSystemDisk === 'function',
@@ -1344,11 +1381,7 @@ addRoute('POST', '/orders/:id/cancel', 'customer', '{} → Order', c => c.write(
   const order = get(db, 'orders', c.params.id, c.user.id);
   if (order.status !== 'unpaid') conflict('仅未支付订单可以取消');
   const product = get(db, 'products', order.productId);
-  product.stock += order.quantity;
-  for (const [key, amount] of Object.entries(order.resourceReservation || {})) {
-    if (product.resources?.[key]) product.resources[key].stock += amount;
-  }
-  product.revision = (product.revision ?? 0) + 1;
+  returnUnpaidOrderStock(product, order);
   if (order.couponId) {
     const coupon = (db.coupons || []).find((row) => row.id === order.couponId);
     if (coupon && coupon.usedCount > 0) coupon.usedCount -= 1;
@@ -2876,6 +2909,7 @@ addRoute('POST', '/admin/products', 'admin', 'ProductInput → Product', c => c.
   const input = productInput(c.body);
   if (input.nodeId && !(db.computeNodes || []).some((node) => node.id === input.nodeId)) conflict('商品绑定的计算节点不存在', 'nodeId');
   assertProductNodeBandwidth(db, input);
+  assertProductResourceLimits(db, input);
   assertProductImages(db, input);
   const row = addRow(db, 'products', { ...input, revision: 0 });
   log(db, c.user, `创建商品 #${row.id}`);
@@ -2889,21 +2923,10 @@ addRoute('PATCH', '/admin/products/:id', 'admin', 'Partial<ProductInput> & { exp
   const update = productInput(c.body, row);
   if (update.nodeId && !(db.computeNodes || []).some((node) => node.id === update.nodeId)) conflict('商品绑定的计算节点不存在', 'nodeId');
   assertProductNodeBandwidth(db, update, row);
+  assertProductResourceLimits(db, update, row);
   assertProductImages(db, update, row);
   if (update.kind !== row.kind && db.orders.some(order => order.productId === row.id)) conflict('已有订单，不能变更商品类型');
-  const pending = db.orders.filter(order => order.productId === row.id && order.status === 'pending');
-  const reservedUnits = pending.reduce((total, order) => total + order.quantity, 0);
-  if (update.stock + reservedUnits > 100000) conflict('现有待处理订单的库存预留会使退款库存超过上限');
-  const reserved = {};
-  for (const order of pending) {
-    for (const [key, amount] of Object.entries(order.resourceReservation ?? {})) {
-      if (update.resources?.[key]?.stock == null) conflict('存在待交付订单，不能取消已预留的资源库存限制');
-      reserved[key] = (reserved[key] ?? 0) + amount;
-    }
-  }
-  for (const [key, amount] of Object.entries(reserved)) {
-    if (!Number.isSafeInteger(update.resources[key].stock + amount)) conflict('可用资源库存与待交付预留之和超出范围');
-  }
+  assertProductStock(db, update, row.id);
   Object.assign(row, update, { revision: revision + 1 });
   log(db, c.user, `更新商品 #${row.id}`);
   return row;
@@ -2937,8 +2960,10 @@ addRoute('POST', '/admin/products/import', 'admin', '{ products: ProductInput[],
       const patch = productInput(item, existing);
       if (patch.nodeId && !(db.computeNodes || []).some((node) => node.id === patch.nodeId)) conflict(`第 ${i + 1} 项：计算节点 ${patch.nodeId} 不存在`);
       assertProductNodeBandwidth(db, patch, existing);
+      assertProductResourceLimits(db, patch, existing, i);
       assertProductImages(db, patch, existing);
       if (patch.kind !== existing.kind && db.orders.some(order => order.productId === existing.id)) conflict(`第 ${i + 1} 项：已有订单不能变更商品类型`);
+      assertProductStock(db, patch, existing.id);
       Object.assign(existing, patch, { revision: (existing.revision ?? 0) + 1 });
       updated += 1;
       results.push(existing);
@@ -2947,6 +2972,7 @@ addRoute('POST', '/admin/products/import', 'admin', '{ products: ProductInput[],
       const input = productInput(cleanItem);
       if (input.nodeId && !(db.computeNodes || []).some((node) => node.id === input.nodeId)) conflict(`第 ${i + 1} 项：计算节点 ${input.nodeId} 不存在`);
       assertProductNodeBandwidth(db, input);
+      assertProductResourceLimits(db, input, null, i);
       assertProductImages(db, input);
       const row = addRow(db, 'products', { ...input, revision: 0 });
       created += 1;
@@ -3866,6 +3892,10 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
   if (!summary && !vmStatus && !vmConfig) notFound();
   const instance = (c.db.instances || []).find((row) => row.status !== 'deleted' && String(row.pve?.vmid) === vmid && (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (summary?.node || driver.nodeName))));
   const infra = (c.db.infraVms || []).find((row) => String(row.vmid) === vmid && (row.nodeId || 'direct') === nodeId) || null;
+  let managementUrl = '';
+  if (infra?.managementUrl) {
+    try { managementUrl = normalizeIkuaiEndpoint(infra.managementUrl); } catch { /* Ignore invalid legacy entries. */ }
+  }
   const owner = instance ? (c.db.users || []).find((u) => u.id === instance.userId) : null;
   const natRules = instance ? (c.db.natRules || []).filter((r) => r.instanceId === instance.id) : [];
   return {
@@ -3878,12 +3908,17 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
     instance: instance ? { ...customerInstance(instance), ownerName: owner?.name || '' } : null,
     resourceLimitsAvailable: Boolean(vmConfig && driver.setResourceLimits && !summary?.template && !Number(vmConfig.template)
       && !isNodeTemplateVm(node, vmid) && (!instance || instanceResourceLimitsTarget(c, instance, node))),
-    infra,
+    infra: infra && { ...infra, managementUrl },
     natRules,
     rescueMode: Boolean(instance?.rescueMode || instance?.rescuePlan || c.db.unmanagedVmRescue?.[`${nodeId}:${vmid}`]),
     rescueRecoveryPending: /^(entering|exiting)$/.test(String((instance?.rescuePlan || c.db.unmanagedVmRescue?.[`${nodeId}:${vmid}`])?.phase || '')),
     imageChoices: Object.keys(node?.pve?.imageSources || {}),
-    capabilities: { reinstall: canReinstall(driver) },
+    capabilities: {
+      reinstall: canReinstall(driver),
+      serial: Boolean(c.vncBroker) && typeof driver.serial === 'function'
+        && !summary?.template && !Number(vmConfig?.template)
+        && hasPveSerialConsole(vmConfig) && guestFamily(vmConfig) !== 'windows' && instance?.guestOsFamily !== 'windows',
+    },
     cloudUser: vmConfig ? guestUsername(guestFamily(vmConfig)) : instance?.initialUser || 'root',
   };
 });
@@ -4014,6 +4049,20 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/power', 'admin', '{ action: start
   });
   return { vmid, status: status?.status || (action === 'stop' || action === 'shutdown' ? 'stopped' : 'running') };
 });
+function removeInfraVm(db, infra) {
+  db.infraVms = db.infraVms.filter(row => row.id !== infra.id);
+  for (const node of db.computeNodes || []) {
+    if (!node.ikuai) continue;
+    const exactReference = String(node.ikuai.infraVmId) === String(infra.id);
+    const legacyReference = !node.ikuai.infraVmId && node.id === infra.boundNodeId
+      && String(node.ikuai.vmid || '') === String(infra.vmid);
+    if (!exactReference && !legacyReference) continue;
+    delete node.ikuai.infraVmId;
+    if (String(node.ikuai.vmid || '') === String(infra.vmid)) delete node.ikuai.vmid;
+    node.updatedAt = now();
+  }
+}
+
 async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templateOnly = false }) {
   c = { ...c, db: c.store.read() };
   if (c.db.asyncJobs.some(job => job.type === 'provision_instance' && job.status === 'running'
@@ -4075,6 +4124,7 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
 
     c.write((db) => {
       if (db.unmanagedVmRescue) delete db.unmanagedVmRescue[`${nodeId}:${vmid}`];
+      if (infraEntry) removeInfraVm(db, infraEntry);
       const nodeRow = node && (db.computeNodes || []).find(row => row.id === node.id);
       clearTemplateCacheForVm(db, nodeId, vmid);
       if (removeNodeTemplateBindings(nodeRow?.pve, vmid)) nodeRow.updatedAt = now();
@@ -4116,6 +4166,8 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
         log(db, c.user, `管理员销毁虚拟机 ${nodeId}/${vmid}（同步释放关联实例 #${linkedInst.id}、NAT 与 IP）`, { instanceId: linkedInst.id });
       } else if (templateOnly) {
         log(db, c.user, `管理员删除节点模板 ${nodeId}/${vmid}`);
+      } else if (infraEntry) {
+        log(db, c.user, `管理员销毁基础设施虚拟机 ${nodeId}/${vmid}（同步解除认领 #${infraEntry.id}）`);
       } else {
         log(db, c.user, `管理员销毁未认领虚拟机 ${nodeId}/${vmid}`);
       }
@@ -4151,14 +4203,16 @@ addRoute('POST', '/admin/pve/vms/batch-delete', 'admin', '{ targets: [{ nodeId, 
 
 
 addRoute('GET', '/admin/infra-vms', 'admin', '无 → InfraVm[]', c => c.db.infraVms || []);
-addRoute('DELETE', '/admin/infra-vms/:id', 'admin', '路径 id → { deleted: true }', c => c.write(db => {
-  db.infraVms ||= [];
-  const row = db.infraVms.find((item) => item.id === Number(c.params.id));
+addRoute('DELETE', '/admin/infra-vms/:id', 'admin', '路径 id → { deleted: true }', c => {
+  const row = (c.db.infraVms || []).find(item => item.id === Number(c.params.id));
   if (!row) notFound();
-  db.infraVms = db.infraVms.filter((item) => item.id !== row.id);
-  log(db, c.user, `解除基础设施认领 #${row.id} (${row.nodeId}/${row.vmid} · ${row.name})`);
-  return { id: row.id, deleted: true };
-}));
+  return withRawVmLock(c.store, row.nodeId || 'direct', String(row.vmid), () => c.write(db => {
+    if (!db.infraVms.some(item => item.id === row.id)) notFound();
+    removeInfraVm(db, row);
+    log(db, c.user, `解除基础设施认领 #${row.id} (${row.nodeId}/${row.vmid} · ${row.name})`);
+    return { id: row.id, deleted: true };
+  }));
+});
 
 addRoute('GET', '/admin/pve/claim-options', 'admin', '?nodeId=&vmid= → { ikuaiConfigured, ikuaiMode, addresses, dnatRules, detectedSpecs }', async c => {
   const nodeId = text(c.url.searchParams.get('nodeId') || '', 'nodeId', 0, 64);
@@ -4215,11 +4269,20 @@ function parseManagementIps(value) {
   if (list.some(address => !isIP(address))) throw fail(400, 'MANAGEMENT_IP_INVALID', '管理地址须为有效的 IPv4 或 IPv6 地址，多个地址用空格、逗号或换行分隔');
   return list.join(' ');
 }
-// IPv6 地址含有冒号，在网址里必须用方括号包起来，否则会被当成主机名加端口。
-function managementUrlFor(address) {
-  return `http://${isIP(address) === 6 ? `[${address}]` : address}`;
+
+function claimAddressKey(ip) {
+  if (isIP(ip) !== 6) return ip;
+  const [address, scope] = ip.split('%');
+  return new URL(`http://[${address}]`).hostname + (scope ? `%${scope}` : '');
 }
 
+function claimAddressEntries(db, nodeId, addressesByPool) {
+  const entries = (db.ipAddresses || []).filter(row => row.nodeId === nodeId && row.ip
+    && addressesByPool.get(row.poolType) === claimAddressKey(row.ip));
+  const occupied = entries.find(row => row.instanceId != null || row.orderId != null || row.status === 'allocated');
+  if (occupied) conflict(`IP 地址 ${occupied.ip} 已关联其他订单或实例`);
+  return entries.filter(row => ['available', 'reserved', 'cooldown'].includes(row.status));
+}
 addRoute('POST', '/admin/pve/claim', 'admin', '{ claimType?: instance|infra, nodeId?, vmid, userId?, productId?, currentPassword?, expiryMode?: fixed|unlimited, months?, deletionLocked?, role?, managementIp?, managementUrl?, boundNodeId?, syncToNode?, ... } → { instance?, order?, natRule?, natJobId?, infra? }', async c => {
   const vmid = String(c.body.vmid || '');
   if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
@@ -4252,7 +4315,10 @@ async function claimAdminVm(c, vmid) {
     const role = choose(c.body.role || 'ikuai', 'role', ['ikuai', 'router', 'gateway', 'dns', 'storage', 'monitor', 'control', 'other']);
     const infraName = text(c.body.name || vm.name || `${role}-${vmid}`, 'name', 1, 120);
     const managementIp = parseManagementIps(c.body.managementIp ?? c.body.ip ?? [detected.ip, detected.ipv6].filter(Boolean).join(' '));
-    const managementUrl = text(c.body.managementUrl ?? '', 'managementUrl', 0, 300);
+    const rawManagementUrl = text(c.body.managementUrl ?? '', 'managementUrl', 0, 300);
+    let managementUrl;
+    try { managementUrl = normalizeIkuaiEndpoint(rawManagementUrl); }
+    catch { invalid('managementUrl', '管理入口须为有效的 HTTP(S) 地址'); }
     const boundNodeId = text(c.body.boundNodeId ?? (node?.id || ''), 'boundNodeId', 0, 64);
     const protectedFlag = c.body.protected !== false;
     const notes = text(c.body.notes ?? '', 'notes', 0, 500);
@@ -4281,7 +4347,7 @@ async function claimAdminVm(c, vmid) {
         if (targetNode) {
           targetNode.ikuai ||= {};
           if (managementUrl) targetNode.ikuai.endpoint = managementUrl;
-          else if (managementIp && !targetNode.ikuai.endpoint) targetNode.ikuai.endpoint = managementUrlFor(managementIp.split(' ')[0]);
+          else if (managementIp && !targetNode.ikuai.endpoint) targetNode.ikuai.endpoint = normalizeIkuaiEndpoint(managementIp.split(' ')[0]);
           targetNode.ikuai.infraVmId = row.id;
           targetNode.ikuai.vmid = vmid;
           targetNode.updatedAt = now();
@@ -4386,10 +4452,18 @@ async function claimAdminVm(c, vmid) {
   if (vm.template || Number(vmConfig?.template)) throw fail(409, 'PVE_TEMPLATE_IN_USE', '模板不能认领为普通实例');
   const instanceIdentity = vmConfig && typeof driver.configure === 'function' ? secret(16) : '';
   if (typeof driver.config === 'function' && !instanceIdentity) throw fail(409, 'PVE_VM_IDENTITY_UNVERIFIABLE', '无法核对或写入虚拟机身份');
-  if (instanceIdentity) await driver.configure(vmid, { ...vmPatch, description: appendVmIdentity(vmConfig, vmIdentityDescription(instanceIdentity)), digest: vmConfig.digest || undefined });
-  const createdResult = c.write(db => {
+  const addressesByPool = new Map([
+    [networkMode === 'nat' ? 'nat' : 'public', resolvedIp], ['ipv6', claimAddressKey(ipv6)],
+  ]);
+  if (node) claimAddressEntries(c.store.read(), nodeId, addressesByPool);
+  if (instanceIdentity) {
+    vmPatch.description = appendVmIdentity(vmConfig, vmIdentityDescription(instanceIdentity));
+    await driver.configure(vmid, { ...vmPatch, digest: vmConfig.digest || undefined });
+  }
+  const recordClaim = db => {
     if (db.instances.some(row => row.status !== 'deleted' && row.pve?.nodeId === nodeId && String(row.pve?.vmid) === vmid)
         || db.infraVms.some(row => row.nodeId === nodeId && String(row.vmid) === vmid)) conflict('该虚拟机已关联其他记录');
+    const poolEntries = node ? claimAddressEntries(db, nodeId, addressesByPool) : [];
     const order = productId ? addRow(db, 'orders', {
       userId: user.id, type: '人工订单', status: 'fulfilled', productId: product.id, product: structuredClone(claimedProduct),
       months, quantity: 1, total: 0, payment: '人工', image: actualImage, instanceIds: [], hostname: vm.name || '', nodeId: nodeId === 'direct' ? null : nodeId,
@@ -4432,11 +4506,8 @@ async function claimAdminVm(c, vmid) {
         maxmem: actualMemory * 1024 ** 3, maxdisk: actualDisk * 1024 ** 3, checkedAt: deliveredAt },
     });
     if (order) order.instanceIds = [instance.id];
-    if (resolvedIp && node) {
-      const poolEntry = (db.ipAddresses || []).find((row) => row.nodeId === node.id && row.ip === resolvedIp);
-      if (poolEntry && ['available', 'reserved'].includes(poolEntry.status)) {
-        Object.assign(poolEntry, { status: 'allocated', instanceId: instance.id, orderId: order?.id ?? null, updatedAt: deliveredAt });
-      }
+    for (const entry of poolEntries) {
+      Object.assign(entry, { status: 'allocated', instanceId: instance.id, orderId: order?.id ?? null, cooldownUntil: '', updatedAt: deliveredAt });
     }
     let natRecord = null;
     if (matchedRule && node) {
@@ -4458,7 +4529,27 @@ async function claimAdminVm(c, vmid) {
     if (user.id !== c.user.id) log(db, user, `平台已认领 PVE 虚拟机 ${vmid} 并交付实例 #${instance.id}`, { ...claimLog, customerCopy: true });
     const natJob = natInput && queueInstanceNat(db, instance, node, natInput, natInput.protocol === 'tcp' && natInput.privatePort === 22);
     return { instance, order, natRule: natRecord, natJob };
-  });
+  };
+  let createdResult;
+  try {
+    createdResult = c.write(recordClaim);
+  } catch (error) {
+    if (!instanceIdentity) throw error;
+    // An order can reserve an IP while the PVE config update is in flight.
+    try {
+      const live = await driver.config(vmid);
+      if (matchesVmIdentity(live, instanceIdentity)) {
+        const revert = Object.fromEntries(Object.keys(vmPatch)
+          .filter(key => key !== 'description' && live[key] === vmPatch[key]).map(key => [key, vmConfig[key]]));
+        const description = live.description === vmPatch.description ? vmConfig.description || ''
+          : String(live.description).split(/\r?\n/).filter(line => line !== vmIdentityDescription(instanceIdentity)).join('\n');
+        await driver.configure(vmid, { ...revert, ...(description ? { description } : { delete: 'description' }), digest: live.digest || undefined });
+      }
+    } catch {
+      throw fail(502, 'PVE_CLAIM_ROLLBACK_FAILED', '认领未完成，且无法恢复 PVE 配置，请核对虚拟机身份标记后重试');
+    }
+    throw error;
+  }
   const { instance, order, natRule, natJob } = createdResult;
   const claimInstance = ({ initialPasswordEnc, ...record }) => record;
   if (!natJob) return { instance: claimInstance(instance), order, natRule };

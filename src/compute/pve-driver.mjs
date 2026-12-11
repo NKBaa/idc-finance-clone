@@ -14,6 +14,12 @@ const deviceType = (value, key) => {
   return [first, ...rest].find(item => item.startsWith(key + '='))?.slice(key.length + 1) || '';
 };
 const isSerialDisplay = value => /^serial[0-3]$/.test(deviceType(value, 'type'));
+export function hasPveSerialConsole(config) {
+  if (!config) return false;
+  // termproxy uses the serial display when configured, otherwise qm selects the first socket.
+  if (isSerialDisplay(config.vga)) return config[deviceType(config.vga, 'type')] === 'socket';
+  return ['serial0', 'serial1', 'serial2', 'serial3'].some(port => config[port] === 'socket');
+}
 const hasGraphicalDisplay = value => !isSerialDisplay(value) && deviceType(value, 'type') !== 'none';
 const hardwareOverride = value => ['auto', 'inherit', undefined, null, ''].includes(value) ? undefined : value;
 const diskTopology = row => JSON.stringify(pveDataDisks(row).map(([slot, value]) => [slot, pveDiskParts(value).volume]).sort());

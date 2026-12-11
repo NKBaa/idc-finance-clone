@@ -182,9 +182,14 @@ test('missing backup credentials reveal the storage step and locate the correspo
     revealStep(control) { revealed.push(control); },
   });
   assert.equal(showError({ code: 'SFTP_BACKUP_CREDENTIALS_REQUIRED', message: 'SFTP' }), true);
+  assert.equal(showError({ code: 'SFTP_BACKUP_USERNAME_REQUIRED', message: 'SFTP username' }), true);
   assert.equal(showError({ code: 'FTP_BACKUP_CREDENTIALS_REQUIRED', message: 'FTP' }), true);
   assert.equal(showError({ code: 'OTHER_ERROR' }), false);
-  assert.deepEqual(revealed, [form.elements.backupPassword, 'SFTP', form.elements.backupUsername, 'FTP']);
+  assert.deepEqual(revealed, [
+    form.elements.backupPassword, 'SFTP',
+    form.elements.backupUsername, 'SFTP username',
+    form.elements.backupUsername, 'FTP',
+  ]);
 });
 
 test('the host control dialog explains why physical ports could not be read, and SSH requires a host key', () => {

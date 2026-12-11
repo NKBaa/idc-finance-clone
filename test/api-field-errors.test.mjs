@@ -74,3 +74,18 @@ test('legacy API field errors and native validation use the same inline message'
   assert.equal(wrapper.message.textContent, '请填写此配置项');
   assert.equal(box.textContent, '');
 });
+
+test('a rejected product quota save opens Advanced and focuses the quota selector', () => {
+  const start = appSource.indexOf('const productErrorField =');
+  const end = appSource.indexOf('const { kind, billingMode: billing }', start);
+  const { showFormError, bindConfigErrors, form, control, wrapper } = formFixture();
+  control.name = 'maxBackupsMode';
+  form.elements.maxBackupsMode = control;
+  const resolveField = vm.runInNewContext(appSource.slice(start, end) + '\nproductErrorField', { form });
+  bindConfigErrors(form, undefined, resolveField);
+  const message = '商品上架前请在商品或计算节点中设置备份上限';
+  showFormError(form, { field: 'maxBackups', code: 'PRODUCT_RESOURCE_LIMIT_REQUIRED', message });
+  assert.equal(control.focused, true);
+  assert.equal(control.scrolled, true);
+  assert.equal(wrapper.message.textContent, message);
+});

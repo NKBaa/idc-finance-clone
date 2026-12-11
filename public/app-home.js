@@ -3,7 +3,7 @@ import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedL
 import { brand, goTo, rerender } from './context.js';
 import { rechargeModal, renderDonutSvg, renderSparklineSvg, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
-import { pvePowerBadge, resourceLimitsButton } from './app-admin.js';
+import { infraRoleLabel, pvePowerBadge, resourceLimitsButton } from './app-admin.js';
 export async function homePage() {
   const data = await api('/dashboard');
   const instances = data.instances;
@@ -182,15 +182,22 @@ export async function serviceList(kind) {
     },
   });
 }
-export async function unboundVmDetail(nodeId, vmid) {
-  const tfParam = new URLSearchParams(location.search).get('tf') || 'hour';
-  const timeframe = ['hour', 'day', 'week', 'month', 'year'].includes(tfParam) ? tfParam : 'hour';
+export async function adminVmDetail(nodeId, vmid) {
   const detail = await api(`/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`);
   if (detail.instance?.id) return serviceDetail(detail.instance.id);
   const st = detail.status || {};
   const cfg = detail.config || {};
   const sum = detail.summary || {};
   const vmName = cfg.name || sum.name || `VM ${vmid}`;
+  const infra = detail.infra;
+  const displayName = infra?.name || vmName;
+  let managementUrl = '';
+  if (infra?.managementUrl) {
+    try {
+      const url = new URL(infra.managementUrl);
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) managementUrl = url.href;
+    } catch { /* Older records may contain a hostname or an invalid URL. */ }
+  }
   const vmOsIcon = matchOsIcon(vmName, cfg.ostype);
   const vmStatus = st.status || sum.status || 'stopped';
   const isRunning = vmStatus === 'running';
@@ -207,34 +214,34 @@ export async function unboundVmDetail(nodeId, vmid) {
   const active = sections.some(([value]) => value === key) ? key : 'overview';
   const vmBase = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`;
   const baseUrl = `/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(vmid)}&from=vms`;
+  const remoteControlMenu = `<details class="z-more-menu">
+    <summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary>
+    <div class="z-more-dropdown">
+      ${btn('VNC 控制台', 'text-btn', 'data-vm-op-vnc', 'desktop')}
+      ${detail.capabilities?.serial ? btn('串口终端', 'text-btn', 'data-vm-op-serial', 'desktop') : ''}
+    </div>
+  </details>`;
 
   const heroHeader = `<div class="z-detail-topbar">${link('/admin/vms', '返回虚拟机列表', 'secondary', 'back')}</div>
   <header class="z-detail-hero">
     <div class="z-hero-left">
       <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
       <div class="z-hero-main">
-        <div class="z-hero-title-row"><h1>${e(vmName)}</h1><span class="z-hero-id">#${e(vmid)}</span></div>
-        <div class="z-hero-sub-row"><span>节点 ${e(detail.nodeName)} (${e(nodeId)}) · 未认领虚拟机</span></div>
+        <div class="z-hero-title-row"><h1 data-i18n-skip>${e(displayName)}</h1><span class="z-hero-id">#${e(vmid)}</span>${infra && infra.protected !== false ? statusBadge('', '已开启销毁保护') : ''}</div>
         <div class="z-hero-facts">
-          <div class="z-fact"><span>所属节点</span><strong>${e(detail.nodeName)}</strong></div>
+          <div class="z-fact"><span>所属节点</span><strong data-i18n-skip>${e(detail.nodeName)}</strong></div>
           <div class="z-fact"><span>系统配置</span><strong>${e(cfg.cores || sum.cpus || 1)}vCPU | ${totalMemGB}GB | ${currentDiskGB}GB</strong></div>
           <div class="z-fact"><span>实时状态</span><div>${pvePowerBadge(vmStatus)}</div></div>
-          <div class="z-fact"><span>认领状态</span><div>${detail.infra ? statusBadge('active', `基础设施 · ${e(detail.infra.name || detail.infra.role)}`) : statusBadge('pending', '未认领（仅直接管理）')}</div></div>
+          <div class="z-fact"><span>认领状态</span><div>${infra ? statusBadge('active', '基础设施') : statusBadge('pending', '未认领')}</div></div>
         </div>
       </div>
     </div>
     <div class="z-hero-actions">
       ${isRunning ? btn('关机', 'danger-solid', 'data-vm-op-power="stop"', 'power') : btn('开机', 'primary', 'data-vm-op-power="start"', 'power')}
       ${btn('重启', 'secondary', 'data-vm-op-power="reboot"', 'refresh')}
-      <details class="z-more-menu">
-        <summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary>
-        <div class="z-more-dropdown">
-          ${btn('VNC 控制台', 'text-btn', 'data-vm-op-vnc', 'desktop')}
-          ${btn('串口终端', 'text-btn', 'data-vm-op-serial', 'desktop')}
-        </div>
-      </details>
+      ${remoteControlMenu}
       ${detail.resourceLimitsAvailable ? resourceLimitsButton(nodeId, vmid, vmName) : ''}
-      ${btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
+      ${infra ? '' : btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
       <details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
         <div class="z-more-dropdown">
@@ -242,6 +249,7 @@ export async function unboundVmDetail(nodeId, vmid) {
           ${btn('扩容系统盘', 'text-btn', 'data-vm-op-resize')}
           ${btn(detail.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-vm-op-rescue')}
           ${detail.capabilities?.reinstall ? btn('重装系统', 'text-btn danger', 'data-vm-op-reinstall') : ''}
+          ${infra ? btn('解除基础设施认领', 'text-btn', `data-unclaim-infra="${e(infra.id)}" data-infra-name="${e(displayName)}"`) : ''}
         </div>
       </details>
     </div>
@@ -260,7 +268,6 @@ export async function unboundVmDetail(nodeId, vmid) {
             <div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${totalMemGB}GB</strong></div>
             <div class="z-res-row">${renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`)}${renderSparklineSvg([usedMemGB, usedMemGB], '#4ade80', ' GB')}</div>
           </div>
-          ${btn('认领并分配给账户', 'primary w-full', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
         </div>
       </section>
       <section class="tile z-card z-span-8">
@@ -273,7 +280,6 @@ export async function unboundVmDetail(nodeId, vmid) {
             <div class="z-kv"><span>QEMU Agent</span><div>${e(cfg.agent ? '已启用' : '未配置')}</div></div>
             <div class="z-kv"><span>默认用户</span><div><code>${e(detail.cloudUser || cfg.ciuser || 'root')}</code></div></div>
           </div>
-          ${btn('打开 VNC 控制台', 'secondary w-full', 'data-vm-op-vnc', 'desktop')}
         </div>
       </section>
       <section class="tile z-card z-span-5">
@@ -289,16 +295,23 @@ export async function unboundVmDetail(nodeId, vmid) {
         <div class="z-section-head"><h2>访问信息</h2></div>
         <div class="z-setting-panel">
           ${zSettingRow('节点 / VMID', `<span class="z-ip-pill">${e(detail.nodeName)} (#${e(vmid)})</span>`)}
+          ${zSettingRow('远程控制', remoteControlMenu)}
           ${zSettingRow('默认系统用户', `<code>${e(cfg.ciuser || detail.cloudUser || 'root')}</code>`)}
-          ${zSettingRow('密码管理', `<div class="action-row" style="margin-top:0">${btn('重置系统密码', 'primary', 'data-vm-op-password', 'key')}</div>`, '通过 QEMU Guest Agent 或 Cloud-Init 重置系统登录密码。')}
+          ${zSettingRow('密码管理', btn('重置系统密码', 'primary', 'data-vm-op-password', 'key'))}
         </div>
       </section>
-      <section class="z-section-block">
-        <div class="z-section-head"><h2>VNC 连接</h2></div>
+      ${infra ? `<section class="z-section-block">
+        <div class="z-section-head"><h2>基础设施管理</h2></div>
         <div class="z-setting-panel">
-          ${zSettingRow('VNC 连接', `<div class="action-row" style="margin-top:0">${btn('启动 VNC 连接', 'primary', 'data-vm-op-vnc', 'desktop')}</div>`, '无需安装额外客户端，直接在浏览器内远程接管屏幕。')}
+          ${zSettingRow('基础设施角色', e(infraRoleLabel(infra.role)))}
+          ${zSettingRow('销毁保护', statusBadge(infra.protected === false ? 'pending' : 'active', infra.protected === false ? '未启用' : '已启用'))}
+          ${displayName !== vmName ? zSettingRow('PVE 虚拟机名称', `<span data-i18n-skip>${e(vmName)}</span>`) : ''}
+          ${infra.boundNodeId ? zSettingRow('关联计算节点', `<code>${e(infra.boundNodeId)}</code>`) : ''}
+          ${infra.managementIp ? zSettingRow('管理地址', infra.managementIp.split(/\s+/).filter(Boolean).map(ip => `<code>${e(ip)}</code>`).join('')) : ''}
+          ${managementUrl ? zSettingRow('管理入口', `<a class="btn secondary" href="${e(managementUrl)}" target="_blank" rel="noopener noreferrer">${infra.role === 'ikuai' ? '打开爱快管理界面' : '打开管理界面'} ${icon('external')}</a>`) : ''}
+          ${infra.notes ? zSettingRow('备注', `<span data-i18n-skip>${e(infra.notes)}</span>`) : ''}
         </div>
-      </section>
+      </section>` : ''}
       <section class="z-section-block">
         <div class="z-section-head"><h2>系统修复</h2></div>
         <div class="z-setting-panel">
@@ -311,7 +324,7 @@ export async function unboundVmDetail(nodeId, vmid) {
       ${zSettingRow('系统盘', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>设备</th><th>配置</th><th>容量</th></tr></thead><tbody>${diskKeys.map(k => `<tr><td><strong>${e(k)}</strong></td><td><code>${e(cfg[k])}</code></td><td>${currentDiskGB}GB</td></tr>`).join('') || '<tr><td colspan="3" class="empty-cell muted">暂无磁盘记录</td></tr>'}</tbody></table></div></div></div>`)}
       ${zSettingRow('在线扩容', btn('扩容系统盘', 'primary', 'data-vm-op-resize', 'plus'))}
     </div></section></div>`,
-    network: `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>网络与硬件</h2><p class="muted">当前虚拟机尚未认领绑定到平台账户；如需配发爱快 NAT 映射或计费，请点右上角「认领虚拟机」。</p></div><div class="z-setting-panel">
+    network: `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>网络与硬件</h2></div><div class="z-setting-panel">
       ${netKeys.map(k => zSettingRow(k, `<code>${e(cfg[k])}</code>`)).join('') || zSettingRow('网卡', '<span class="muted">未配置网卡</span>')}
       ${cfg.ipconfig0 ? zSettingRow('Cloud-Init IP', `<code>${e(cfg.ipconfig0)}</code>`) : ''}
       ${cfg.nameserver ? zSettingRow('DNS', `<code>${e(cfg.nameserver)}</code>`) : ''}
@@ -322,7 +335,7 @@ export async function unboundVmDetail(nodeId, vmid) {
 
   const body = heroHeader + navTabs + `<div class="z-tab-content">${pane[active]}</div>`;
 
-  return view(`#${vmid} · ${vmName}`, body, async () => {
+  return view(`#${vmid} · ${displayName}`, body, async () => {
     document.querySelectorAll('[data-vm-op-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ node: nodeId, vmid })));
     document.querySelectorAll('[data-vm-op-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ node: nodeId, vmid })));
     document.querySelectorAll('[data-vm-op-power]').forEach(button => button.addEventListener('click', () => {

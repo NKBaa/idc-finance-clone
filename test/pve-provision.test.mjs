@@ -47,7 +47,7 @@ test('admin can auto-provision a dedicated cloud order with disk I/O limits thro
   try {
     const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Auto VM', kind: 'cloud', networkMode: 'dedicated', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 2, cpu: 2, memory: 2, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Auto VM', kind: 'cloud', networkMode: 'dedicated', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 2, cpu: 2, memory: 2, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
     const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;
@@ -200,7 +200,7 @@ test('node-scoped provisioning keeps SSH NAT pending until the router confirms t
     await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'hk-1', name: 'HK 1', driverType: 'mock', maxNatRulesPerInstance: 10, capacity: { cpuBase: 16, memMbBase: 32768, diskGbBase: 500 }, ikuai: { mode: 'mock', publicHost: '203.0.113.5', portRanges: '22000-22010' } } }, admin);
     await call(base, '/admin/network-bindings', { method: 'PUT', body: { nodeId: 'hk-1', natBridge: 'vmbr9', natType: 'linux-bridge', natVlanTag: 120 } }, admin);
     await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'hk-1', poolType: 'nat', addresses: '192.168.9.230', gateway: '192.168.9.1', prefix: 24 } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Node VM', kind: 'cloud', nodeId: 'hk-1', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Node VM', kind: 'cloud', nodeId: 'hk-1', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
     const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;
@@ -262,7 +262,7 @@ test('dedicated networkMode uses dedicatedBridge and public IP pool without crea
     await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'hk-dual', name: 'HK Dual', driverType: 'mock', capacity: { cpuBase: 16, memMbBase: 32768, diskGbBase: 500 }, ikuai: { mode: 'mock', publicHost: '203.0.113.5', portRanges: '22000-22010' } } }, admin);
     await call(base, '/admin/network-bindings', { method: 'PUT', body: { nodeId: 'hk-dual', dedicatedBridge: 'vmbr0', dedicatedType: 'linux-bridge', natBridge: 'vmbr1', natType: 'linux-bridge' } }, admin);
     await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'hk-dual', poolType: 'public', addresses: '203.0.113.88', gateway: '203.0.113.1', prefix: 24 } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Public VM', kind: 'cloud', nodeId: 'hk-dual', networkMode: 'dedicated', region: 'HK', family: 'General', monthlyPrice: 2000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Public VM', kind: 'cloud', nodeId: 'hk-dual', networkMode: 'dedicated', region: 'HK', family: 'General', monthlyPrice: 2000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
     const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;

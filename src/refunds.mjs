@@ -31,6 +31,15 @@ export function hasWalletDebit(db, order) {
     && refunds === Number(order.refundedAmount || 0);
 }
 
+export function returnUnpaidOrderStock(product, order) {
+  product.stock = Math.min(100000, Number(product.stock || 0) + Number(order.quantity || 0));
+  for (const [key, amount] of Object.entries(order.resourceReservation || {})) {
+    const resource = product.resources?.[key];
+    if (Number.isSafeInteger(resource?.stock) && Number.isSafeInteger(resource.stock + amount)) resource.stock += amount;
+  }
+  product.revision = Number(product.revision || 0) + 1;
+}
+
 export function returnInstanceStock(db, instance) {
   if (instance.stockReturnedAt || instance.status !== 'deleted') return;
   const order = db.orders.find(row => row.id === instance.orderId);

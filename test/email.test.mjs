@@ -52,7 +52,7 @@ test('verified email preferences and transactional notifications cover support, 
   assert.ok(verified.emailVerifiedAt);
   await request('/account',customer,{method:'PATCH',body:{email:'',currentPassword:'incorrect-password'},expected:403});
   await request('/account',customer,{method:'PATCH',body:{emailNotifications:false}});
-  const product = await request('/admin/products',admin,{method:'POST',body:{name:'邮件测试云主机',kind:'cloud',region:'香港',family:'通用',description:'隔离测试',monthlyPrice:1000,stock:2,cpu:1,memory:1,disk:15,bandwidth:100,traffic:100,images:['Debian-13'],active:true}});
+  const product = await request('/admin/products',admin,{method:'POST',body:{name:'邮件测试云主机',kind:'cloud',region:'香港',family:'通用',description:'隔离测试',monthlyPrice:1000,stock:2,cpu:1,memory:1,disk:15,bandwidth:100,traffic:100,images:['Debian-13'],maxNatRules:0,maxSnapshots:0,maxBackups:0,active:true}});
   const user = store.read().users.find(row=>row.username==='customer');
   await request(`/admin/users/${user.id}/credit`,admin,{method:'POST',body:{amount:5000,note:'测试充值',requestId:'email-credit-test-0001'}});
   assert.equal(store.read().emailOutbox.filter(row=>row.type==='recharge_credited').length,0,'opted-out customer must not receive credit emails');

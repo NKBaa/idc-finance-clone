@@ -220,7 +220,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。可划归的行带 `canReassignUser: true`，以 `userId`、`instanceId` 调用用户下的实例转移接口；模板、基础设施与未认领项不支持此操作。 |
 | GET | `/admin/pve/create-options` | `?nodeId=` | 节点的 VMID 建议值、存储、网桥、ISO、本地 `templates` 和云端 `cloudTemplates`（`key, name, alias, tag, cached, available`）。直连模式提供本地模板。 |
 | POST | `/admin/pve/vms` | `{ nodeId, mode, vmid, name, ... }`。自定义模式提交 `cores, memoryMB, diskGB, storage, bridge?, iso?`。模板模式提交 `templateVmid` 或 `cloudTemplateKey`，使用云端模板时可留空 `vmid`。 | `{ job }`（云端模板按需校验和导入，模板就绪后克隆） |
-| GET | `/admin/pve/vms/:nodeId/:vmid` | 无 | `VmDetail`（实时 PVE 状态、硬件配置、网卡与绑定实例详情） |
+| GET | `/admin/pve/vms/:nodeId/:vmid` | 无 | `VmDetail`（实时 PVE 状态、硬件配置、网卡与绑定实例详情，`capabilities.serial` 表示是否显示串口终端入口） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/vnc` | 无 | `{ token, wsUrl, expiresIn }`（直接打开未认领 VM 的 VNC 控制台） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/password` | `{ password, username? }` | `{ vmid, method }`（未认领 VM 重置密码） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/resize-disk` | `{ sizeGB }` | `{ vmid, sizeGB }`（未认领 VM 扩容磁盘） |
@@ -235,8 +235,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/pve/vms/batch-delete` | `{ targets: [{ nodeId, vmid }] }` | `{ count, results }`（批量销毁虚拟机） |
 | GET | `/admin/pve/claim-options` | `?nodeId=&vmid=` | `{ ikuaiConfigured, addresses, dnatRules, detectedSpecs }`（读取爱快在线 IP、NAT 规则，以及 PVE 识别的规格、网卡和网络模式） |
 | GET | `/admin/infra-vms` | 无 | `InfraVm[]`（已认领的基础设施虚拟机列表，如爱快软路由/网关等） |
-| DELETE | `/admin/infra-vms/:id` | 路径 id | `{ id, deleted: true }`（解除基础设施认领与销毁保护） |
-| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, ... }` | `{ instance?, order?, natRule?, natJobId?, infra? }`，认领存量 VM（支持客户/管理员实例或爱快等基础设施） |
+| DELETE | `/admin/infra-vms/:id` | 路径 id | `{ id, deleted: true }`（解除基础设施认领与销毁保护，清理节点上的虚拟机关联） |
+| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, managementUrl?, ... }` | `{ instance?, order?, natRule?, natJobId?, infra? }`。认领业务实例会占用地址池内匹配的 IPv4 和 IPv6。基础设施的管理入口省略协议时使用 `http://`，带端口的 IPv6 需加方括号。 |
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | `Instance` |

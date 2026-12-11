@@ -4,7 +4,7 @@ import { deleteRemoteNatRule } from './nat-service.mjs';
 import { requireLiveInstance, sameVmBinding, verifyVmBinding } from './instance-guard.mjs';
 import { cancelPendingInstanceOperations, instanceBusy, withInstanceLock } from './snapshot-backup.mjs';
 import { ensureManagedDiskIo } from './disk-io.mjs';
-import { returnInstanceStock, settleServiceRefund, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
+import { returnInstanceStock, returnUnpaidOrderStock, settleServiceRefund, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
 import { upgradeUnitPrice } from './pricing.mjs';
 
 const trafficStatuses = new Set(['active', 'running', 'stopped']);
@@ -45,11 +45,7 @@ export function runLifecycle(store, opts = {}) {
     for (const order of db.orders || []) {
       if (order.status !== 'unpaid' || !order.lockedUntil || Date.parse(order.lockedUntil) > currentTime) continue;
       const product = (db.products || []).find((row) => row.id === order.productId);
-      if (product) {
-        product.stock = Number(product.stock || 0) + Number(order.quantity || 0);
-        for (const [key, amount] of Object.entries(order.resourceReservation || {})) if (product.resources?.[key]) product.resources[key].stock += amount;
-        product.revision = Number(product.revision || 0) + 1;
-      }
+      if (product) returnUnpaidOrderStock(product, order);
       if (order.couponId) {
         const coupon = (db.coupons || []).find((row) => row.id === order.couponId);
         if (coupon && coupon.usedCount > 0) coupon.usedCount -= 1;

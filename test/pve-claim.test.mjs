@@ -112,7 +112,7 @@ test('admin can scan and claim an existing PVE VM once', async () => {
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
     const users = await call(base, '/admin/users', {}, admin);
     const customer = users.data.data.find(user => user.email === 'user@example.test');
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Claimed VM', kind: 'cloud', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 0, cpu: 4, memory: 4, disk: 32, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Claimed VM', kind: 'cloud', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 0, cpu: 4, memory: 4, disk: 32, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     const inventory = await call(base, '/admin/pve/inventory', {}, admin);
     assert.equal(inventory.data.data.vms.length, 1);
     assert.equal(inventory.data.data.vms[0].instanceId, null);
@@ -174,7 +174,7 @@ test('admins can extend finite claims without billing, while unlimited claims ke
   const post = (path, body, actor = admin) => call(base, path, { method: 'POST', body }, actor);
   await post('/login', { email: 'admin@example.test', password: 'admin-password-123' });
   await post('/login', { email: owner.email, password: 'owner-password-123' }, customer);
-  const product = await post('/admin/products', { name: 'Claimed VM', kind: 'cloud', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 0, cpu: 4, memory: 4, disk: 32, bandwidth: 100, traffic: 0, images: ['Ubuntu'], active: true });
+  const product = await post('/admin/products', { name: 'Claimed VM', kind: 'cloud', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 0, cpu: 4, memory: 4, disk: 32, bandwidth: 100, traffic: 0, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true });
   assert.equal(product.response.status, 200, JSON.stringify(product.data));
   const claim = { nodeId: 'direct', userId: owner.id };
   const fixed = await post('/admin/pve/claim', { ...claim, vmid: '101', expiryMode: 'fixed', months: 2 });
@@ -309,6 +309,8 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
 
   let vmDescription = '';
+  let ipv6OnlyDescription = '';
+  let reserveDuringConfigure = false;
   const pveServer = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     if (req.url === '/api2/json/nodes/pve/qemu') {
@@ -321,10 +323,25 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
       if (req.method === 'POST') {
         let raw = '';
         for await (const chunk of req) raw += chunk;
-        vmDescription = new URLSearchParams(raw).get('description') || '';
+        const patch = new URLSearchParams(raw);
+        if (patch.get('delete') === 'description') vmDescription = '';
+        else if (patch.has('description')) vmDescription = patch.get('description');
+        if (reserveDuringConfigure) {
+          reserveDuringConfigure = false;
+          store.write(db => Object.assign(db.ipAddresses.find(entry => entry.id === 'claim-dual-ipv6'), { status: 'reserved', orderId: 99 }));
+        }
         return res.end(JSON.stringify({ data: null }));
       }
-      return res.end(JSON.stringify({ data: { name: 'iKuai-VM', description: vmDescription, cores: 4, memory: 8192, scsi0: 'local-lvm:vm-104-disk-0,size=32G', net0: 'virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0', ostype: 'l26' } }));
+      return res.end(JSON.stringify({ data: { name: 'iKuai-VM', description: vmDescription, cores: 4, memory: 8192, scsi0: 'local-lvm:vm-104-disk-0,size=32G', net0: 'virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0', ipconfig0: 'ip6=2001:db8::104/64,gw6=2001:db8::1', ostype: 'l26' } }));
+    }
+    if (req.url === '/api2/json/nodes/pve/qemu/105/config') {
+      if (req.method === 'POST') {
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        ipv6OnlyDescription = new URLSearchParams(raw).get('description') || '';
+        return res.end(JSON.stringify({ data: null }));
+      }
+      return res.end(JSON.stringify({ data: { description: ipv6OnlyDescription, net0: 'virtio,bridge=vmbr1', ipconfig0: 'ip6=2001:db8::105/64,gw6=2001:db8::1' } }));
     }
     if (req.url.endsWith('/status/reboot')) {
       return res.end(JSON.stringify({ data: 'UPID:pve:0001:0001:0001:qmreboot:104:root@pam:' }));
@@ -346,7 +363,13 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
     pveToken: 'root@pam!auto=secret',
     ikuai: { mode: 'mock', publicHost: '203.0.113.10', wanInterface: 'wan1', portRanges: '22000-22050' },
   }, null, { vault });
-  store.write(db => { db.computeNodes.push(node); });
+  store.write(db => {
+    db.computeNodes.push(node);
+    for (const [id, ip, poolType] of [
+      ['claim-ipv4', '192.168.9.104', 'nat'], ['claim-dual-ipv6', '2001:0DB8:0:0:0:0:0:104', 'ipv6'],
+      ['claim-only-ipv6', '2001:db8::105', 'ipv6'],
+    ]) db.ipAddresses.push({ id, nodeId: node.id, ip, poolType, status: 'available' });
+  });
 
   const app = createApp({ store, vault, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -356,7 +379,7 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
     const users = await call(base, '/admin/users', {}, admin);
     const adminUser = users.data.data.find(user => user.email === 'admin@example.test');
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Claimed Node VM', kind: 'cloud', nodeId: 'hk-ikuai', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 0, cpu: 4, memory: 8, disk: 32, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Claimed Node VM', kind: 'cloud', nodeId: 'hk-ikuai', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 0, cpu: 4, memory: 8, disk: 32, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
 
     const opts = await call(base, '/admin/pve/claim-options?nodeId=hk-ikuai', {}, admin);
     assert.equal(opts.response.status, 200);
@@ -369,10 +392,22 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
     assert.equal((await claim({ privatePort: 65536 })).response.status, 400);
     assert.equal(vmDescription, '');
     assert.equal(store.read().instances.length, 0);
+    reserveDuringConfigure = true;
+    const busy = await claim({ publicPort: 23000 });
+    assert.equal(busy.response.status, 409, JSON.stringify(busy.data));
+    assert.equal(vmDescription, '');
+    assert.equal(store.read().instances.length, 0);
+    assert.equal(store.read().ipAddresses[1].orderId, 99);
+    store.write(db => Object.assign(db.ipAddresses[1], { status: 'available', orderId: null }));
     const claimed = await claim({ publicPort: 23000 });
     assert.equal(claimed.response.status, 200);
     assert.equal(claimed.data.data.instance.userId, adminUser.id);
     assert.equal(claimed.data.data.instance.ip, '192.168.9.104');
+    assert.equal(claimed.data.data.instance.ipv6, '2001:db8::104');
+    for (const entry of store.read().ipAddresses.slice(0, 2)) {
+      assert.equal(entry.status, 'allocated');
+      assert.equal(entry.instanceId, claimed.data.data.instance.id);
+    }
     assert.equal(Date.parse(claimed.data.data.instance.trafficResetAt) - Date.parse(claimed.data.data.instance.serviceStartedAt), 30 * 86400000);
     assert.equal(claimed.data.data.instance.natSyncStatus, 'failed');
     assert.equal(claimed.data.data.natRule, null);
@@ -394,6 +429,13 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
     const inv = await call(base, '/admin/pve/inventory', {}, admin);
     const vm105 = inv.data.data.vms.find(v => v.vmid === '105');
     assert.equal(vm105.instanceId, null);
+    const ipv6Only = await claim({ vmid: '105', networkMode: 'dedicated', ip: '', ikuaiAction: 'none' });
+    assert.equal(ipv6Only.response.status, 200, JSON.stringify(ipv6Only.data));
+    assert.equal(ipv6Only.data.data.instance.ip, '2001:db8::105');
+    assert.equal(store.read().ipAddresses[2].status, 'allocated');
+    assert.equal(store.read().ipAddresses[2].instanceId, ipv6Only.data.data.instance.id);
+    const { allocateAddress } = await import('../src/ipam.mjs');
+    assert.equal(store.write(db => allocateAddress(db, { nodeId: node.id, poolType: 'ipv6' })), null);
   } finally {
     server.close();
     pveServer.close();
@@ -446,7 +488,7 @@ test('PVE claim detects real VM specs & NIC rate (MB/s -> Mbps) and writes missi
   try {
     const admin = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const prod = await call(base, '/admin/products', { method: 'POST', body: { name: 'Template', kind: 'cloud', region: 'HK', family: 'KVM', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 50, traffic: 500, images: ['Debian-13'], active: true } }, admin);
+    const prod = await call(base, '/admin/products', { method: 'POST', body: { name: 'Template', kind: 'cloud', region: 'HK', family: 'KVM', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 50, traffic: 500, images: ['Debian-13'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     const opts = await call(base, '/admin/pve/claim-options?nodeId=direct&vmid=108', {}, admin);
     assert.equal(opts.data.data.detectedSpecs.cpus, 4);
     assert.equal(opts.data.data.detectedSpecs.bandwidthMbps, null);
@@ -495,7 +537,7 @@ test('admin can delete a VM from the PVE VM list and release its linked instance
   try {
     const admin = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const prod = await call(base, '/admin/products', { method: 'POST', body: { name: 'DelPlan', kind: 'cloud', region: 'HK', family: 'KVM', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 500, images: ['Ubuntu'], active: true } }, admin);
+    const prod = await call(base, '/admin/products', { method: 'POST', body: { name: 'DelPlan', kind: 'cloud', region: 'HK', family: 'KVM', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 500, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     const adminId = (await call(base, '/admin/users', {}, admin)).data.data[0].id;
     const claimed = await call(base, '/admin/pve/claim', {
       method: 'POST',
@@ -531,7 +573,7 @@ test('admin can claim a PVE VM (such as iKuai router) as protected infrastructur
     nodeName: 'pve',
     listVms: async () => [{ vmid: '101', name: 'iKuai-Router', status: 'running', cpus: 2, maxmem: 2 * 1024 ** 3, maxdisk: 8 * 1024 ** 3 }],
     config: async () => ({ cores: 2, memory: 2048, scsi0: 'local-lvm:vm-101-disk-0,size=8G', net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0' }),
-    status: async () => ({ status: 'running' }),
+    status: async () => ({ status: 'stopped' }),
     stop: async () => ({ status: 'stopped' }),
     destroy: async (vmid) => { destroyed.push(String(vmid)); return { vmid, deleted: true }; },
   };
@@ -543,25 +585,43 @@ test('admin can claim a PVE VM (such as iKuai router) as protected infrastructur
   try {
     const admin = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const claimRes = await call(base, '/admin/pve/claim', {
-      method: 'POST',
-      body: {
+    const claim = overrides => call(base, '/admin/pve/claim', {
+      method: 'POST', body: {
         claimType: 'infra',
         nodeId: 'direct',
         vmid: '101',
         role: 'ikuai',
         name: '主路由爱快',
         managementIp: '192.168.9.1',
-        managementUrl: 'https://192.168.9.1',
+        managementUrl: '192.168.9.1:8080',
         boundNodeId: 'pve-node-a',
         protected: true,
         syncToNode: true,
+        ...overrides,
       },
     }, admin);
+    for (const managementUrl of ['ftp://router.test', 'https://user:password@router.test', 'http:/router.test', '[2001:db8::1]:99999']) {
+      const invalidUrl = await claim({ managementUrl });
+      assert.equal(invalidUrl.response.status, 400, JSON.stringify(invalidUrl.data));
+      assert.equal(invalidUrl.data.error.field, 'managementUrl');
+    }
+    const claimRes = await claim();
     assert.equal(claimRes.response.status, 200, JSON.stringify(claimRes.data));
     assert.equal(claimRes.data.data.claimType, 'infra');
     assert.equal(claimRes.data.data.infra.role, 'ikuai');
-    assert.equal(store.read().computeNodes.find((n) => n.id === 'pve-node-a').ikuai.endpoint, 'https://192.168.9.1');
+    assert.equal(claimRes.data.data.infra.managementUrl, 'http://192.168.9.1:8080');
+    const router = () => store.read().computeNodes.find(n => n.id === 'pve-node-a').ikuai;
+    assert.equal(router().endpoint, 'http://192.168.9.1:8080');
+    assert.equal(router().infraVmId, claimRes.data.data.infra.id);
+    assert.equal(router().vmid, '101');
+    const editNode = await call(base, '/admin/compute-nodes/pve-node-a', { method: 'PATCH', body: { name: 'PVE A revised' } }, admin);
+    assert.equal(editNode.response.status, 200, JSON.stringify(editNode.data));
+    assert.equal(router().infraVmId, claimRes.data.data.infra.id);
+    assert.equal(router().vmid, '101');
+    store.write(db => { db.infraVms[0].managementUrl = '192.168.9.1:8080'; });
+    const details = await call(base, '/admin/pve/vms/direct/101', {}, admin);
+    assert.equal(details.response.status, 200, JSON.stringify(details.data));
+    assert.equal(details.data.data.infra.managementUrl, 'http://192.168.9.1:8080');
     const inventory = await call(base, '/admin/pve/inventory', {}, admin);
     const infraVm = inventory.data.data.vms.find(row => row.vmid === '101' && row.nodeId === 'direct');
     assert.equal(infraVm.infraProtected, true);
@@ -577,6 +637,19 @@ test('admin can claim a PVE VM (such as iKuai router) as protected infrastructur
     const unclaim = await call(base, `/admin/infra-vms/${claimRes.data.data.infra.id}`, { method: 'DELETE' }, admin);
     assert.equal(unclaim.response.status, 200);
     assert.equal(store.read().infraVms.length, 0);
+    assert.equal(router().infraVmId, undefined);
+    assert.equal(router().vmid, undefined);
+    assert.equal(router().endpoint, 'http://192.168.9.1:8080');
+
+    const reclaim = await claim({ managementUrl: '[2001:db8::1]:8080', protected: false });
+    assert.equal(reclaim.response.status, 200, JSON.stringify(reclaim.data));
+    assert.equal(reclaim.data.data.infra.managementUrl, 'http://[2001:db8::1]:8080');
+    const deleted = await call(base, '/admin/pve/vms/direct/101', { method: 'DELETE' }, admin);
+    assert.equal(deleted.response.status, 200, JSON.stringify(deleted.data));
+    assert.deepEqual(destroyed, ['101']);
+    assert.deepEqual(store.read().infraVms, []);
+    assert.equal(router().infraVmId, undefined);
+    assert.equal(router().vmid, undefined);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

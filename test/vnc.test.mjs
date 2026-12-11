@@ -55,7 +55,8 @@ test('customer can request a one-time noVNC console token for an owned instance'
   try {
     const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'VNC VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'VNC VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, maxNatRules: 10, maxSnapshots: 5, maxBackups: 3, images: ['Ubuntu'], active: true } }, admin);
+    assert.equal(product.response.status, 200, JSON.stringify(product.data.error));
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
     const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;

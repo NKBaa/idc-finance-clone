@@ -10,7 +10,10 @@ export const en = {
   "未配置快照上限，请先在实例、商品或节点中设置": "Set a snapshot limit on the instance, product, or node first.",
   "未配置备份上限，请先在实例、商品或节点中设置": "Set a backup limit on the instance, product, or node first.",
   "虚拟机配置已变更，请重新打开资源限制后再保存": "The VM configuration has changed. Reopen Resource Limits and try again.",
-  "所选节点未设置此上限，请在商品中配置": "The selected node has no limit. Set one on the product.",
+  "SFTP 需要填写登录用户名": "Enter the SFTP username.",
+  "商品上架前请在商品或计算节点中设置 NAT 端口映射上限": "Set a NAT port forwarding limit on the product or compute node before publishing.",
+  "商品上架前请在商品或计算节点中设置快照上限": "Set a snapshot limit on the product or compute node before publishing.",
+  "商品上架前请在商品或计算节点中设置备份上限": "Set a backup limit on the product or compute node before publishing.",
   "请填写此配置项": "Complete this field.",
   "请检查此项的值": "Check the value in this field.",
   "最大值减去最小值必须能被步长整除": "The difference between the maximum and minimum must be a multiple of the step.",
@@ -617,7 +620,19 @@ export const en = {
   "停机补跑": "Backfilled after downtime",
   "一并补跑 {count} 天：{from} 至 {to}": "Backfilled {count} days in the same run: {from} to {to}",
   // IP 地址池：地址统计
-// 基础设施：管理地址
+// 基础设施详情与管理地址
+  "基础设施管理": "Infrastructure management",
+  "认领状态": "Claim status",
+  "销毁保护": "Destruction protection",
+  "PVE 虚拟机名称": "PVE VM name",
+  "关联计算节点": "Linked compute node",
+  "管理地址": "Management addresses",
+  "管理入口": "Management console",
+  "管理入口须为有效的 HTTP(S) 地址": "Enter a valid HTTP(S) address for the management console.",
+  "认领未完成，且无法恢复 PVE 配置，请核对虚拟机身份标记后重试": "The claim could not be completed and the PVE configuration could not be restored. Check the VM identity marker before retrying.",
+  "打开爱快管理界面": "Open iKuai management console",
+  "打开管理界面": "Open management console",
+  "爱快软路由": "iKuai router",
   "管理内网 / 入口 IP（选填，可填多个）": "Management / entry IP addresses (optional, several allowed)",
   "支持 IPv4 和 IPv6，用空格、逗号或换行分隔，最多 20 个。同步到爱快时使用第一个地址。": "IPv4 and IPv6 are supported. Separate addresses with spaces, commas or line breaks, up to 20. The first address is used when syncing to iKuai.",
   "管理地址最多填写 20 个": "Enter at most 20 management addresses",
@@ -757,6 +772,7 @@ export const en = {
 };
 // 带变量的文案：按正则匹配中文原文，替换成带同样变量的英文。
 export const patterns = [
+  [/^IP 地址 (\S+) 已关联其他订单或实例$/, 'IP address $1 is already linked to another order or server.'],
   [/^实例 #(\d+) 手动延长 (\d+) 天，有效期从 (\S+) 延长至 (\S+)$/, 'Server #$1 manually extended by $2 day(s), from $3 to $4'],
   // IP 地址库的统计：数字会变，库名是 IPv6 或 IPv4 / NAT 之一。
   [/^全库 (IPv6|IPv4 \/ NAT) · 可用 (\d+) 个 · 已分配或预留 (\d+) 个$/, '$1 pool · $2 available · $3 assigned or reserved'],
@@ -822,6 +838,9 @@ export const patterns = [
   [/^内存安全上限 (\d+) GB$/, "memory limit of $1 GB"],
   [/^第 (\d+) 项：计算节点 (.+) 不存在$/, "Item $1: compute node $2 does not exist"],
   [/^第 (\d+) 项：已有订单不能变更商品类型$/, "Item $1: the product type cannot be changed once it has orders"],
+  [/^第 (\d+) 项：商品上架前请在商品或计算节点中设置 NAT 端口映射上限$/, "Item $1: set a NAT port forwarding limit on the product or compute node before publishing."],
+  [/^第 (\d+) 项：商品上架前请在商品或计算节点中设置快照上限$/, "Item $1: set a snapshot limit on the product or compute node before publishing."],
+  [/^第 (\d+) 项：商品上架前请在商品或计算节点中设置备份上限$/, "Item $1: set a backup limit on the product or compute node before publishing."],
   [/^#(\d+) 已关联实例或基础设施，无法从模板管理删除$/, "VM #$1 is linked to an instance or infrastructure and cannot be removed from the template manager"],
   [/^该节点上找不到模板 #(\d+)，请刷新列表$/, "Template #$1 was not found on this node. Refresh the list"],
   [/^#(\d+) 当前不是模板，请刷新列表$/, "VM #$1 is not a template. Refresh the list"],

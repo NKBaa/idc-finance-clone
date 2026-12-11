@@ -54,7 +54,7 @@ test('coupon discounts order total and refund restores usage', async () => {
   try {
     const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Coupon VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Coupon VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     const coupon = await call(base, '/admin/coupons', { method: 'POST', body: { code: 'SAVE10', discountType: 'percent', discountValue: 10, minAmount: 0, maxUses: 1, enabled: true } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);

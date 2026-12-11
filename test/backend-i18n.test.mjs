@@ -21,6 +21,7 @@ const SAMPLES = [
   [/\$\{label\}/g, '公网网桥'],
   [/\$\{name\}/g, 'EPAY_URL'],
   [/\$\{node\.id\}/g, 'pve-01'],
+  [/\$\{occupied\.ip\}/g, '2001:db8::1'],
   [/\$\{networkMode === 'dedicated' \? '独立公网' : 'NAT 私网'\}/g, 'NAT 私网'],
   [/\$\{storageId \|\| '（未配置）'\}/g, '（未配置）'],
   [/\$\{(?:item|patch\.nodeId|input\.nodeId|job\.type|max|limit)\}/g, '12'],

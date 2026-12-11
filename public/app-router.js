@@ -2,7 +2,7 @@ import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigEr
 import { brand, clearSession, defaultBranding, goTo, isAdmin, registerRouter, rerender, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
 import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmsPage, bindingModal, helpPage, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
-import { groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage, unboundVmDetail } from './app-home.js';
+import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage } from './app-home.js';
 import { adminSections } from './admin-nav.js';
 import { alertBox, area, btn, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
 import { language, setLanguage } from './i18n.js';
@@ -80,7 +80,7 @@ export async function render({ preserveScroll = false } = {}) {
         }
       } else if (/^\/orders\/order$/.test(path) && params.get('id')) page = await orderDetail(Number(params.get('id')));
       else if (/^\/(cloud|dedicated)-servers\/server$/.test(path) && params.get('id')) page = await serviceDetail(Number(params.get('id')));
-      else if (path === '/cloud-servers/server' && params.get('nodeId') && params.get('vmid')) page = await unboundVmDetail(params.get('nodeId'), params.get('vmid'));
+      else if (path === '/cloud-servers/server' && params.get('nodeId') && params.get('vmid')) page = await adminVmDetail(params.get('nodeId'), params.get('vmid'));
       else if (path === '/tickets/ticket' && params.get('id')) page = await ticketDetail(Number(params.get('id')));
       else if (path === '/notices/notice' && params.get('id')) page = await noticeDetail(Number(params.get('id')));
       else if (path === '/api-docs') { location.href = '/api-docs.md'; return; }
@@ -166,11 +166,10 @@ function dialogEvents() {
   });
 }
 document.addEventListener('click', async event => {
-  // 同一排可以有多个下拉菜单（远程控制、更多）。打开其中一个时收起其他的，避免两个菜单同时展开。
-  const menuSummary = event.target.closest('.z-more-menu > summary');
-  if (menuSummary) {
-    const menu = menuSummary.parentElement;
-    if (!menu.open) for (const other of document.querySelectorAll('.z-more-menu[open]')) if (other !== menu) other.removeAttribute('open');
+  const openMenu = document.querySelector('.z-more-menu[open]');
+  if (openMenu && (event.target.closest('.z-more-menu') !== openMenu
+    || event.target.closest('.z-more-dropdown :is(button:not(:disabled), a[href])'))) {
+    openMenu.open = false;
   }
   const anchor = event.target.closest('a[href]');
   if (event.defaultPrevented) return;
@@ -574,7 +573,14 @@ document.addEventListener('click', async event => {
 });
 window.addEventListener('popstate', () => transitionView(render));
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !dialog.open && document.querySelector('#sidebar.open')) setDrawer(false);
+  if (event.key !== 'Escape' || dialog.open || event.defaultPrevented) return;
+  const openMenu = document.querySelector('.z-more-menu[open]');
+  if (openMenu) {
+    openMenu.open = false;
+    openMenu.querySelector('summary')?.focus();
+    return;
+  }
+  if (document.querySelector('#sidebar.open')) setDrawer(false);
 });
 applyTheme(initialTheme()); dialogEvents();
 function readInjectedBranding() {

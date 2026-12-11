@@ -47,7 +47,7 @@ test('customers can power, reset password, resize and rescue their cloud instanc
   try {
     const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Ops VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Ops VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
     const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;
@@ -187,7 +187,7 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
     await login('user@example.test', 'user-password-1234', cust);
     const prod = await (await fetch(base + '/admin/products', {
       method: 'POST', headers: { cookie: admin.cookie, 'x-csrf-token': admin.csrf, 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'HK BGP', kind: 'cloud', region: '香港', family: 'BGP', monthlyPrice: 1980, stock: 5, cpu: 1, memory: 1, disk: 15, bandwidth: 1000, traffic: 2048, images: ['Ubuntu-22.04'], active: true, upgradeUnitPrices: { traffic: 1 } }),
+      body: JSON.stringify({ name: 'HK BGP', kind: 'cloud', region: '香港', family: 'BGP', monthlyPrice: 1980, stock: 5, cpu: 1, memory: 1, disk: 15, bandwidth: 1000, traffic: 2048, images: ['Ubuntu-22.04'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true, upgradeUnitPrices: { traffic: 1 } }),
     })).json();
     const order = await (await fetch(base + '/orders', {
       method: 'POST', headers: { cookie: cust.cookie, 'x-csrf-token': cust.csrf, 'content-type': 'application/json' },
@@ -254,7 +254,7 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
     const product = await call(base, '/admin/products', {
       method: 'POST',
-      body: { name: 'Upgrade VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 2, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true },
+      body: { name: 'Upgrade VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 2, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true },
     }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-1234' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
@@ -427,7 +427,7 @@ test('customer can attach and upgrade data disk with prorated wallet billing and
       body: {
         name: 'Disk VM', kind: 'cloud', region: 'HK', family: 'General',
         monthlyPrice: 1000, stock: 5, cpu: 2, memory: 2, disk: 20, bandwidth: 100, traffic: 1000,
-        images: ['Ubuntu-24.04'], active: true,
+        images: ['Ubuntu-24.04'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true,
         addonPrices: { dataDisk: 800, ipv4: 0, ipv6: 0, ddos: 0 },
       },
     }, admin);

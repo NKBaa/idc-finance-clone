@@ -97,7 +97,7 @@ test('IDENTITY_REQUIRED blocks orders until realname is approved', async () => {
   try {
     const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Gate VM', kind: 'cloud', region: 'HK', family: 'Gate', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Gate VM', kind: 'cloud', region: 'HK', family: 'Gate', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
     const customerId = users.data.data.find(row => row.email === 'user@example.test').id;

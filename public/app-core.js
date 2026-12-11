@@ -307,10 +307,10 @@ export function showFormError(form, error) {
   if (field) {
     const options = configErrorOptions.get(form);
     const name = field.replace(/^resources\./, '').replace(/\./g, '-');
-    const names = [field, name, `${name}Value`, `${name}Mode`];
-    const resolved = options?.resolveField?.(field);
-    const controls = [...(resolved || []), ...[...form.elements].filter(control => names.includes(control.name))];
-    const control = controls.find(candidate => canLocateConfigField(form, candidate));
+    const names = new Set([field, name, `${name}Value`, `${name}Mode`]);
+    const usable = candidate => canLocateConfigField(form, candidate);
+    const control = options?.resolveField?.(field)?.find(usable)
+      || [...names].flatMap(candidate => [...form.elements].filter(el => el.name === candidate)).find(usable);
     if (control) {
       showConfigError(control, t(inline ? '请检查此项的值' : error.message));
       return;

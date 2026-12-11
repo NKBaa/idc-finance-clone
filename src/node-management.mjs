@@ -132,7 +132,10 @@ export function normalizeIkuaiEndpoint(value) {
   const address = text(value);
   if (!address) return '';
   if (isIP(address) === 6) return endpoint(`http://[${address}]`, '爱快地址');
-  return endpoint(/^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}`, '爱快地址');
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(address);
+  const malformedScheme = /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(address) && !hasScheme;
+  if (/[\\\s]/.test(address) || malformedScheme) throw invalid('爱快地址格式不正确');
+  return endpoint(hasScheme ? address : `http://${address}`, '爱快地址');
 }
 
 function host(value, label) {
@@ -225,6 +228,7 @@ function validateBackup(ssh, sshAuthEnc, backup, backupAuth) {
     if (!backup.cloudConfig.endpoint) throw invalid('WebDAV 需要填写 Endpoint');
   } else if (protocol === 'sftp') {
     if (!backup.cloudConfig.host) throw invalid('SFTP 需要填写云端主机');
+    if (!backupAuth.username) throw invalid('SFTP 需要填写登录用户名', 'SFTP_BACKUP_USERNAME_REQUIRED');
     if (!backupAuth.password && !backupAuth.privateKey) throw invalid('SFTP 需要配置登录凭据或私钥', 'SFTP_BACKUP_CREDENTIALS_REQUIRED');
   } else if (protocol === 'ftp') {
     if (!backup.cloudConfig.host) throw invalid('FTP 需要填写云端主机');
@@ -359,6 +363,7 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
       vmPreferences: normalizeVmPreferences(pve.vmPreferences, existing ? existing.pve?.vmPreferences || DEFAULT_VM_PREFERENCES : MODERN_VM_PREFERENCES),
     },
     ikuai: {
+      ...(existing?.ikuai?.infraVmId != null && { infraVmId: existing.ikuai.infraVmId, vmid: existing.ikuai.vmid }),
       mode: ikuaiMode,
       endpoint: ikuaiEndpoint,
       wanInterface: text(ikuai.wanInterface, 'wan1'),
@@ -488,7 +493,7 @@ export function createIkuaiClient(node, vault) {
   const proxyViaSsh = node.ikuai.proxyViaSsh === true;
   return new IKuaiClient({
     mode: node.ikuai.mode,
-    baseUrl: node.ikuai.endpoint,
+    baseUrl: normalizeIkuaiEndpoint(node.ikuai.endpoint),
     apiToken: auth.token || '',
     username: auth.username || '',
     password: auth.password || '',

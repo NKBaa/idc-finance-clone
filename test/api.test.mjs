@@ -40,13 +40,15 @@ try {
   if (!Array.isArray(products.data.data) || products.data.data.length) throw new Error('新库商品目录应为空');
   const admin = {}, customer = {};
   await call(env.base, '/login', { method:'POST', body:{ email:'admin@example.test', password:'admin-password-123' } }, admin);
-  const product = await call(env.base, '/admin/products', { method:'POST', body:{ name:'测试云主机', kind:'cloud', region:'香港', family:'通用', description:'测试商品', monthlyPrice:1980, stock:1, cpu:1, memory:1, disk:15, bandwidth:1000, traffic:2048, images:['Debian-13'], active:true } }, admin);
+  const limits = { maxNatRules: 0, maxSnapshots: 0, maxBackups: 0 };
+  const productInput = { name:'测试云主机', kind:'cloud', region:'香港', family:'通用', description:'测试商品', monthlyPrice:1980, stock:1, cpu:1, memory:1, disk:15, bandwidth:1000, traffic:2048, images:['Debian-13'], active:true };
+  const product = await call(env.base, '/admin/products', { method:'POST', expect: 200, body:{ ...productInput, ...limits } }, admin);
   if (product.data.data.stock !== 1) throw new Error('商品创建失败');
   await call(env.base, '/login', { method:'POST', body:{ email:'user@example.test', password:'user-password-123' } }, customer);
   await call(env.base, '/admin/products', { expect:403 }, customer);
   const spare = (await call(env.base, '/admin/products', { method: 'POST', expect: 200, body: {
     name: '可删除商品', kind: 'cloud', region: '香港', family: '通用', monthlyPrice: 1000,
-    stock: 1, cpu: 1, memory: 1, disk: 15, bandwidth: 100, traffic: 100, images: ['Debian-13'], active: true,
+    stock: 1, cpu: 1, memory: 1, disk: 15, bandwidth: 100, traffic: 100, images: ['Debian-13'], active: true, ...limits,
   } }, admin)).data.data;
   const sparePath = '/admin/products/' + spare.id;
   await call(env.base, sparePath, { method: 'DELETE', expect: 403 }, customer);
@@ -126,7 +128,7 @@ try {
   };
   const dynamic = await request('/admin/products', admin, 'POST', {
     name:'弹性规格测试', kind:'cloud', region:'测试区', family:'弹性', monthlyPrice:500, stock:8, active:true,
-    cpu:1, memory:2, disk:20, bandwidth:10, traffic:0, images:['测试镜像'], billingMode:'dynamic', resources
+    cpu:1, memory:2, disk:20, bandwidth:10, traffic:0, images:['测试镜像'], billingMode:'dynamic', resources, ...limits
   });
   const invalidStep = await call(env.base, `/admin/products/${dynamic.id}`, {
     method: 'PATCH', expect: 400,
@@ -152,7 +154,7 @@ try {
     bandwidth:{ min:1, max:1, step:1, unitPrice:0, stock:null },
     traffic:{ min:0, max:1000000, step:1, unitPrice:12509998, stock:null }
   };
-  const edgeProduct = await request('/admin/products', admin, 'POST', { name:'金额边界商品', kind:'cloud', region:'测试区', family:'边界', monthlyPrice:1, stock:20, active:true, cpu:1, memory:1, disk:1, bandwidth:1, traffic:0, images:['边界镜像'], billingMode:'dynamic', resources:hugeResources, addonPrices:{ ipv6:1000000 } });
+  const edgeProduct = await request('/admin/products', admin, 'POST', { name:'金额边界商品', kind:'cloud', region:'测试区', family:'边界', monthlyPrice:1, stock:20, active:true, cpu:1, memory:1, disk:1, bandwidth:1, traffic:0, images:['边界镜像'], billingMode:'dynamic', resources:hugeResources, addonPrices:{ ipv6:1000000 }, ...limits });
   await request('/quote', {}, 'POST', { productId:edgeProduct.id, months:36, quantity:20, image:'边界镜像', config:{traffic:1000000}, options:{ipv6:1} }, 400);
   const edgeQuote = await request('/quote', {}, 'POST', { productId:edgeProduct.id, months:1, quantity:1, image:'边界镜像', options:{ddos:100} });
   assert.equal(edgeQuote.options.ddosProtectionLevel, undefined);
@@ -160,7 +162,7 @@ try {
   const trafficProduct = await request('/admin/products', admin, 'POST', {
     name:'不限流量自选套餐', kind:'cloud', region:'测试区', family:'弹性', monthlyPrice:500, stock:8, active:true,
     cpu:1, memory:2, disk:20, bandwidth:10, traffic:0, images:['测试镜像'], billingMode:'dynamic',
-    resources:{ ...resources, traffic:{ ...trafficRule, allowUnlimited:true } },
+    resources:{ ...resources, traffic:{ ...trafficRule, allowUnlimited:true } }, ...limits,
   });
   const trafficQuoteInput = { ...quoteInput, productId:trafficProduct.id, quantity:1 };
   const unlimited = await request('/quote', {}, 'POST', trafficQuoteInput);
@@ -297,7 +299,7 @@ try {
   const imported = await request('/admin/products/import', admin, 'POST', {
     mode: 'create',
     products: [
-      { name: 'JSON导入主机A', kind: 'cloud', region: '香港', family: '标准', monthlyPrice: 1200, stock: 5, cpu: 1, cpuModel: ' AMD EPYC 9654 ', memory: 1, disk: 10, bandwidth: 50, traffic: 500, images: ['Ubuntu-24.04'], active: true },
+      { name: 'JSON导入主机A', kind: 'cloud', region: '香港', family: '标准', monthlyPrice: 1200, stock: 5, cpu: 1, cpuModel: ' AMD EPYC 9654 ', memory: 1, disk: 10, bandwidth: 50, traffic: 500, images: ['Ubuntu-24.04'], active: true, ...limits },
       { name: 'JSON导入主机B', kind: 'cloud', region: '日本', family: '高频', monthlyPrice: 2400, stock: 8, cpu: 2, memory: 2, disk: 20, bandwidth: 100, traffic: 1024, images: ['Debian-12'], active: false },
     ],
   });
@@ -321,6 +323,58 @@ try {
   assert.equal(changedProduct.cpuModel, 'Intel Xeon Gold 6430');
   assert.equal((await request('/products?kind=cloud')).find(row => row.id === changedProduct.id).cpuModel, changedProduct.cpuModel);
   assert.equal((await request(importedProductPath, admin, 'PATCH', { cpuModel: '' })).cpuModel, '');
+
+  const missingLimitProduct = { ...productInput, name: '配额校验商品', stock: 0 };
+  for (const field of Object.keys(limits)) {
+    const rejected = await call(env.base, '/admin/products', {
+      method: 'POST', expect: 409, body: { ...missingLimitProduct, ...limits, [field]: null },
+    }, admin);
+    assert.equal(rejected.data.error.code, 'PRODUCT_RESOURCE_LIMIT_REQUIRED');
+    assert.equal(rejected.data.error.field, field);
+  }
+  const draft = imported.products[1];
+  const draftPath = `/admin/products/${draft.id}`;
+  const rejectedPatch = await call(env.base, draftPath, {
+    method: 'PATCH', expect: 409, body: { active: true, networkMode: 'dedicated', maxSnapshots: 0 },
+  }, admin);
+  assert.equal(rejectedPatch.data.error.field, 'maxBackups');
+  const rejectedImport = await call(env.base, '/admin/products/import', {
+    method: 'POST', expect: 409, body: { products: [
+      { ...missingLimitProduct, name: '应回滚的商品', ...limits },
+      missingLimitProduct,
+    ] },
+  }, admin);
+  assert.equal(rejectedImport.data.error.field, 'maxNatRules');
+  assert.match(rejectedImport.data.error.message, /^第 2 项：/);
+  assert.ok(!env.store.read().products.some(row => row.name === '应回滚的商品'));
+  const rejectedUpsert = await call(env.base, '/admin/products/import', {
+    method: 'POST', expect: 409, body: { mode: 'upsert', products: [{ id: draft.id, active: true }] },
+  }, admin);
+  assert.equal(rejectedUpsert.data.error.field, 'maxNatRules');
+  assert.equal(env.store.read().products.find(row => row.id === draft.id).active, false);
+  const dedicated = await request(draftPath, admin, 'PATCH', { active: true, networkMode: 'dedicated', maxSnapshots: 0, maxBackups: 2 });
+  assert.equal(dedicated.maxNatRules, null);
+  const node = await request('/admin/compute-nodes', admin, 'POST', {
+    id: 'quota-node', driverType: 'mock', maxNatRulesPerInstance: 0,
+    backup: { maxSnapshotsPerInstance: 5, maxBackupsPerInstance: 0 },
+  });
+  const inheritedLimits = await request('/admin/products', admin, 'POST', { ...missingLimitProduct, nodeId: node.id });
+  for (const field of Object.keys(limits)) assert.equal(inheritedLimits[field], null);
+
+  env.store.write(db => {
+    const legacy = db.products.find(row => row.id === imported.products[0].id);
+    for (const field of ['nodeId', 'networkMode', ...Object.keys(limits)]) delete legacy[field];
+  });
+  const legacyId = imported.products[0].id;
+  assert.equal((await request(importedProductPath, admin, 'PATCH', { name: '旧商品改名' })).name, '旧商品改名');
+  const legacyImport = await request('/admin/products/import', admin, 'POST', {
+    mode: 'upsert', products: [{ id: legacyId, description: '旧商品改描述' }],
+  });
+  assert.equal(legacyImport.products[0].description, '旧商品改描述');
+  await request(importedProductPath, admin, 'PATCH', { maxNatRules: 0 }, 409);
+  await request(importedProductPath, admin, 'PATCH', { active: false });
+  await request(importedProductPath, admin, 'PATCH', { active: true }, 409);
+  assert.equal((await request(importedProductPath, admin, 'PATCH', { active: true, ...limits })).active, true);
 
   const delivery = env.store.write(db => {
     const order = addRow(db, 'orders', {

@@ -176,7 +176,7 @@ test('IPv6 pool CIDR import, NAT->dedicated mode switch, and automated IPv4/IPv6
       body: {
         name: 'NAT Switchable', kind: 'cloud', region: 'HK', family: 'NAT', nodeId: 'node-auto',
         networkMode: 'nat', allowDedicatedSwitch: true, monthlyPrice: 1000, stock: 5,
-        cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true,
+        cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true,
         addonPrices: { dataDisk: 0, ipv4: 500, ipv6: 100, ddos: 0 },
       },
     }, admin);
@@ -263,7 +263,7 @@ test('per-instance maxNatRules overrides product and global limit and blocks exc
     await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'node-nat', poolType: 'nat', addresses: '10.10.1.10-10.10.1.12', gateway: '10.10.1.1', prefix: 24 } }, admin);
     const prodRes = await call(base, '/admin/products', {
       method: 'POST',
-      body: { name: 'NAT Limit 2', kind: 'cloud', region: 'HK', family: 'NAT', nodeId: 'node-nat', networkMode: 'nat', maxNatRules: 2, monthlyPrice: 1000, stock: 5, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true },
+      body: { name: 'NAT Limit 2', kind: 'cloud', region: 'HK', family: 'NAT', nodeId: 'node-nat', networkMode: 'nat', maxNatRules: 2, monthlyPrice: 1000, stock: 5, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxSnapshots: 0, maxBackups: 0, active: true },
     }, admin);
     assert.equal(prodRes.data.data.maxNatRules, 2);
 

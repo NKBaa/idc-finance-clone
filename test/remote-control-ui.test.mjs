@@ -3,28 +3,21 @@ import test from 'node:test';
 import { appSource } from './app-source.mjs';
 
 const remoteControlMenu = '<summary class="btn secondary">${icon(\'desktop\')}<span>远程控制</span></summary>';
-// The text of each top action bar, from where it starts to the first claim / renew action after it.
 const section = (startMarker, endMarker) => {
   const start = appSource.indexOf(startMarker);
   const end = appSource.indexOf(endMarker, start);
   assert.ok(start >= 0 && end > start, 'the section is found: ' + startMarker);
   return appSource.slice(start, end);
 };
-const unclaimedTopBar = section('<div class="z-hero-actions">', 'data-claim-node=');
 const instanceTopBar = section("item.kind === 'cloud' ? `<div class=\"z-hero-actions\">", 'data-renew');
 const instanceMenu = section('const serialAvailable = cap.serial', 'const heroHeader =');
 const instanceAccess = section('<h2>访问控制</h2>', '    disks:');
 
-test('the top action bars open one Remote control menu that lists VNC and the serial console', () => {
-  for (const [name, bar, vncButton, serialButton] of [
-    ['unclaimed VM page', unclaimedTopBar, "btn('VNC 控制台', 'text-btn', 'data-vm-op-vnc', 'desktop')", "btn('串口终端', 'text-btn', 'data-vm-op-serial', 'desktop')"],
-    ['instance page', instanceMenu, "btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop')", "btn('串口终端', 'text-btn', 'data-serial', 'desktop')"],
-  ]) {
-    assert.ok(bar.includes(remoteControlMenu), name + ': has a Remote control menu');
-    assert.ok(bar.includes(vncButton), name + ': the menu offers the VNC console');
-    assert.ok(bar.includes(serialButton), name + ': the menu offers the serial console');
-    assert.ok(!bar.includes("btn('VNC', 'secondary'"), name + ': the separate VNC button is gone');
-  }
+test('the instance action bar uses one Remote control menu', () => {
+  assert.ok(instanceMenu.includes(remoteControlMenu));
+  assert.ok(instanceMenu.includes("btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop')"));
+  assert.ok(instanceMenu.includes("btn('串口终端', 'text-btn', 'data-serial', 'desktop')"));
+  assert.ok(!instanceTopBar.includes("btn('VNC', 'secondary'"));
   assert.ok(instanceTopBar.includes('${remoteControlMenu}'), 'the instance action bar uses the shared menu');
 });
 
@@ -48,4 +41,36 @@ test('the menu items keep the attributes their click handlers are bound to', () 
   for (const selector of ['[data-vm-op-vnc]', '[data-vm-op-serial]', '[data-vnc]', '[data-serial]']) {
     assert.ok(appSource.includes("document.querySelectorAll('" + selector + "')"), 'a click handler is bound to ' + selector);
   }
+});
+
+test('remote-control menus close on selection, outside click, and Escape', async () => {
+  const clickListener = section("document.addEventListener('click', async event => {", "window.addEventListener('popstate'");
+  const keyListener = section("document.addEventListener('keydown', event => {", 'applyTheme(initialTheme())');
+  let summaryFocused = false;
+  const menu = { open: true, querySelector: () => ({ focus: () => { summaryFocused = true; } }) };
+  const handlers = {};
+  const document = {
+    addEventListener: (type, handler) => { handlers[type] = handler; },
+    querySelector: selector => selector === '.z-more-menu[open]' && menu.open ? menu : null,
+  };
+  new Function('document', 'dialog', clickListener + keyListener)(document, { open: false });
+  const click = async ({ parent = null, action = false } = {}) => handlers.click({ target: {
+    closest: selector => selector === '.z-more-menu' ? parent
+      : selector === '.z-more-dropdown :is(button:not(:disabled), a[href])' && action ? {} : null,
+  } });
+
+  await click({ parent: menu });
+  assert.equal(menu.open, true, 'clicking the summary leaves the native toggle in control');
+  await click({ parent: menu, action: true });
+  assert.equal(menu.open, false, 'selecting a console closes the menu');
+  menu.open = true;
+  await click();
+  assert.equal(menu.open, false, 'clicking outside closes the menu');
+  menu.open = true;
+  await click({ parent: { open: false } });
+  assert.equal(menu.open, false, 'opening another menu closes this one');
+  menu.open = true;
+  handlers.keydown({ key: 'Escape' });
+  assert.equal(menu.open, false);
+  assert.equal(summaryFocused, true);
 });

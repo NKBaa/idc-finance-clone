@@ -87,7 +87,7 @@ test('admin compute node CRUD encrypts credentials and tests mock nodes', async 
       ['network,disk', null, null, null, 'auto']);
     const product = await call(base, '/admin/products', { method: 'POST', body: {
       name: '节点带宽测试', kind: 'cloud', region: 'HK', family: 'General', nodeId: 'hk-1', monthlyPrice: 1000, stock: 1,
-      cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Debian'], active: true,
+      cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Debian'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true,
     } }, admin);
     assert.equal(product.response.status, 200);
     await call(base, '/admin/compute-nodes/hk-1', { method: 'PATCH', body: { bandwidth: { maxMbps: 50 } } }, admin);

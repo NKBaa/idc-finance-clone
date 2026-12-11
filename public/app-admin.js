@@ -6,6 +6,12 @@ import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel 
 import { t } from './i18n.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal, NIC_BANDWIDTH_MAX_MBPS } from './nic-allocation.js';
 import { brand, defaultBranding, goTo, rerender, session } from './context.js';
+const infrastructureRoles = new Map([
+  ['ikuai', '爱快软路由'], ['router', '路由器'], ['gateway', '网关 / 防火墙'], ['dns', 'DNS / 内网服务'],
+  ['storage', '存储 / 备份节点'], ['monitor', '监控 / 探针节点'], ['control', '控制台 / 管控节点'], ['other', '其他基础设施'],
+]);
+export const infraRoleLabel = role => infrastructureRoles.get(role) || '其他基础设施';
+
 function explicitLimitField(name, label, value, { inherit = false, min = 1, max = 1000000, step = 1, inheritLabel = '跟随上级设置' } = {}) {
   const mode = value == null ? (inherit ? 'inherit' : 'unlimited') : Number(value) === 0 ? 'unlimited' : 'limited';
   const choices = [...(inherit ? [['inherit', inheritLabel]] : []), ['unlimited', '无限制'], ['limited', '自定义数值']];
@@ -131,11 +137,10 @@ export async function adminPage(section = 'overview') {
         if (vm.sshEndpoint && vm.sshEndpoint !== vm.ip + ':22') addresses.push(vm.sshEndpoint);
         const networkCell = [addresses.length ? addresses.map(e).join('<br>') : e(vm.bridge || '—'),
           vm.planBandwidthMbps != null ? e(t('套餐带宽（Mbps）')) + ' · ' + e(vm.planBandwidthMbps) : ''].filter(Boolean).join('<br>');
-        const infraRoleMap = { ikuai: '爱快软路由', router: '路由器', gateway: '网关/防火墙', dns: 'DNS', storage: '存储节点', monitor: '监控节点', control: '管控面板', other: '基础设施' };
         const ownerCell = vm.instanceId
           ? `${e(vm.userId ? `${vm.ownerName ? vm.ownerName + ' · ' : '用户 '}#${vm.userId}` : '账户未登记')}<small>实例 #${e(vm.instanceId)}</small>`
           : vm.infraId
-            ? statusBadge('active', infraRoleMap[vm.infraRole] || '基础设施')
+            ? statusBadge('active', infraRoleLabel(vm.infraRole))
             : '未认领';
         const actions = [
           btn('查看详情', 'text-btn', `data-vm-detail="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-instance="${e(vm.instanceId || '')}"`),
@@ -999,7 +1004,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       ${field('基础设施名称', input('infraName', { value: d.name || name || `infra-${vmid}`, maxlength: 120, placeholder: '例如 主路由爱快' }))}
       ${field('关联服务节点', select('boundNodeId', [['', '不绑定特定节点'], ...allNodes.map(n => [n.id, `${n.name} (${n.id})`])], nodeId !== 'direct' ? nodeId : (allNodes[0]?.id || '')))}
       <label class="field"><span>管理内网 / 入口 IP ${zTipIcon(t('支持 IPv4 和 IPv6，用空格、逗号或换行分隔，最多 20 个。同步到爱快时使用第一个地址。'))}</span>${area('infraIp', '每行一个，例如\n192.168.9.1\n2001:db8::1', [d.ip, d.ipv6].filter(Boolean).join('\n'), false)}</label>
-      ${field('管理后台地址（选填）', input('infraUrl', { placeholder: '例如 https://192.168.9.1' }))}
+      ${field('管理后台地址（选填）', input('managementUrl', { maxlength: 300, placeholder: '例如 https://192.168.9.1' }))}
       ${field('备注说明（选填）', input('infraNotes', { maxlength: 500, placeholder: '例如 负责本节点 NAT 端口映射与网关路由' }))}
     </div>
     <div class="wizard-checks">
@@ -1022,7 +1027,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
         name: values.infraName || d.name || name,
         boundNodeId: values.boundNodeId || '',
         managementIp: values.infraIp || '',
-        managementUrl: values.infraUrl || '',
+        managementUrl: values.managementUrl || '',
         notes: values.infraNotes || '',
         protected: values.infraProtected === 'on',
         syncToNode: values.syncToNode === 'on',
@@ -1836,6 +1841,7 @@ export function nodeModal(existing, modernPreset) {
   };
   const showBackupCredentialError = error => {
     const field = {
+      SFTP_BACKUP_USERNAME_REQUIRED: 'backupUsername',
       SFTP_BACKUP_CREDENTIALS_REQUIRED: 'backupPassword',
       FTP_BACKUP_CREDENTIALS_REQUIRED: 'backupUsername',
     }[error.code];
@@ -4879,6 +4885,9 @@ export function productJsonImportModal(updateTable) {
       bandwidth: 100,
       traffic: 1024,
       images: ['Ubuntu-24.04'],
+      maxNatRules: 10,
+      maxSnapshots: 5,
+      maxBackups: 3,
       active: true,
     },
   ], null, 2);
@@ -5004,19 +5013,6 @@ export async function productModal(existing, onSaved, trigger) {
   </div></fieldset></div></details></div>`, existing ? '保存' : '创建', async values => {
     const { name, kind, region, family, billingMode, description } = values;
     const dynamic = billingMode === 'dynamic';
-    const selectedNode = nodes.nodes.find(node => node.id === values.nodeId);
-    if (kind === 'cloud' && values.active === 'on') {
-      const checks = [
-        ...(values.networkMode === 'dedicated' ? [] : [['maxNatRules', selectedNode?.maxNatRulesPerInstance]]),
-        ['maxSnapshots', selectedNode?.backup?.maxSnapshotsPerInstance],
-        ['maxBackups', selectedNode?.backup?.maxBackupsPerInstance],
-      ];
-      const missing = checks.find(([key, fallback]) => readExplicitLimit(values, key) === null && fallback == null);
-      if (missing) {
-        showConfigError(form.elements[missing[0] + 'Mode'], t('所选节点未设置此上限，请在商品中配置'));
-        return false;
-      }
-    }
     const monthlyPrice = Math.round(Number(dynamic ? values.dynamicMonthlyPrice : values.monthlyPrice) * 100);
     const selectedImages = values.images.split(',').map(x=>x.trim()).filter(Boolean);
     if (loadingTemplates && kind === 'cloud') throw new Error('节点模板正在加载');
@@ -5047,6 +5043,9 @@ export async function productModal(existing, onSaved, trigger) {
   bindExplicitLimitFields(form);
   const productErrorField = fieldName => {
     const controls = form.elements;
+    if (['maxNatRules', 'maxSnapshots', 'maxBackups'].includes(fieldName)) {
+      return [controls[`${fieldName}Mode`]];
+    }
     if (fieldName === 'images') {
       return [controls.images, form.querySelector('[data-product-template]:checked'), form.querySelector('[data-product-template]'), controls.nodeId];
     }

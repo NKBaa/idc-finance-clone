@@ -27,7 +27,8 @@ async function provision(server, store, app, directPve) {
   const base = `http://127.0.0.1:${server.address().port}`;
   const admin = {}, customer = {};
   await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-  const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Serial VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 10, traffic: 100, images: ['Ubuntu'], active: true } }, admin);
+  const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Serial VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 10, traffic: 100, maxNatRules: 10, maxSnapshots: 5, maxBackups: 3, images: ['Ubuntu'], active: true } }, admin);
+  assert.equal(product.response.status, 200, JSON.stringify(product.data.error));
   await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
   const users = await call(base, '/admin/users', {}, admin);
   const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;
@@ -108,10 +109,16 @@ test('customers get a one-time serial terminal ticket for their own instance', a
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
   store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
   store.write(db => addUser(db, { email: 'other@example.test', name: 'Other', password: 'other-password-123' }));
+  let vmDescription;
+  let consoleConfig = { serial0: 'socket', vga: 'std', ostype: 'l26' };
   const directPve = {
     nodeName: 'pve',
     nextVmId: async () => '200',
-    create: async (options) => ({ vmid: options.vmid, name: options.name }),
+    create: async (options) => {
+      vmDescription = `idc-instance:${options.vmIdentity}`;
+      return { vmid: options.vmid, name: options.name };
+    },
+    config: async () => ({ description: vmDescription, ...consoleConfig }),
     start: async () => ({}),
     vnc: async () => ({ port: 5900, ticket: 'ticket' }),
     serial: async () => ({ port: 5901, ticket: 'serial-ticket' }),
@@ -120,7 +127,7 @@ test('customers get a one-time serial terminal ticket for their own instance', a
   const app = createApp({ store, directPve, vncBroker: broker, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   try {
-    const { base, customer, instance } = await provision(server, store, app, directPve);
+    const { base, admin, customer, instance } = await provision(server, store, app, directPve);
     const detail = await call(base, `/instances/${instance.id}`, {}, customer);
     assert.equal(detail.response.status, 200);
     assert.equal(detail.data.data.capabilities.serial, true);
@@ -138,6 +145,25 @@ test('customers get a one-time serial terminal ticket for their own instance', a
     await call(base, '/login', { method: 'POST', body: { email: 'other@example.test', password: 'other-password-123' } }, other);
     assert.equal((await call(base, `/instances/${instance.id}/serial`, { method: 'POST', body: {} }, other)).response.status, 404);
 
+    for (const [description, config, serial] of [
+      ['no socket', { vga: 'std' }, false],
+      ['physical serial port', { serial0: '/dev/ttyS0', vga: 'std' }, false],
+      ['alternate socket', { serial2: 'socket', vga: 'std' }, true],
+      ['serial display', { serial1: 'socket', vga: 'type=serial1' }, true],
+      ['missing display socket', { serial0: 'socket', vga: 'serial1' }, false],
+      ['Windows guest', { serial0: 'socket', vga: 'std', ostype: 'win11' }, false],
+    ]) {
+      consoleConfig = config;
+      const { data } = await call(base, `/instances/${instance.id}`, {}, customer);
+      assert.equal(data.data.capabilities.serial, serial, description);
+      assert.equal(data.data.capabilities.console, true, description);
+      const vmid = store.read().instances.find(row => row.id === instance.id).pve.vmid;
+      const vm = await call(base, `/admin/pve/vms/direct/${vmid}`, {}, admin);
+      assert.equal(vm.response.status, 200, JSON.stringify(vm.data));
+      assert.equal(vm.data.data.capabilities.serial, serial, description);
+    }
+
+    consoleConfig = { serial0: 'socket', vga: 'std', ostype: 'l26' };
     // 节点报告实例没有串口时，返回可读的错误而不是原始报错。
     directPve.serial = async () => { throw new Error("No serial0 configured"); };
     const missing = await call(base, `/instances/${instance.id}/serial`, { method: 'POST', body: {} }, customer);

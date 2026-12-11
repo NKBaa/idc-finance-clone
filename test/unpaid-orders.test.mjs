@@ -31,7 +31,7 @@ test('deferred orders lock stock, pay or cancel cleanly and expire after timeout
   try {
     const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Deferred VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 3, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);
+    const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Deferred VM', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 3, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
     const users = await call(base, '/admin/users', {}, admin);
     const customerId = users.data.data.find((row) => row.email === 'user@example.test').id;
@@ -46,10 +46,32 @@ test('deferred orders lock stock, pay or cancel cleanly and expire after timeout
     await call(base, `/orders/${second.data.data.id}/cancel`, { method: 'POST', body: {} }, customer);
     assert.equal(store.read().products[0].stock, 2);
     const third = await call(base, '/orders', { method: 'POST', body: { productId: product.data.data.id, months: 1, quantity: 1, image: 'Ubuntu', deferPayment: true, requestId: 'unpaid-order-9012' } }, customer);
+    const productId = product.data.data.id;
+    for (const stock of [100000, 99999]) {
+      const edit = await call(base, `/admin/products/${productId}`, { method: 'PATCH', body: { stock } }, admin);
+      assert.equal(edit.response.status, 409);
+      const upsert = await call(base, '/admin/products/import', {
+        method: 'POST', body: { mode: 'upsert', products: [{ id: productId, stock }] },
+      }, admin);
+      assert.equal(upsert.response.status, 409);
+    }
+    const edit = await call(base, `/admin/products/${productId}`, { method: 'PATCH', body: { stock: 99998 } }, admin);
+    assert.equal(edit.response.status, 200, JSON.stringify(edit.data));
+    store.write(db => { db.orders.find(row => row.id === first.data.data.id).status = 'provisioning'; });
+    const whileProvisioning = await call(base, `/admin/products/${productId}`, { method: 'PATCH', body: { stock: 99999 } }, admin);
+    assert.equal(whileProvisioning.response.status, 409);
+    const importingWhileProvisioning = await call(base, '/admin/products/import', {
+      method: 'POST', body: { mode: 'upsert', products: [{ id: productId, stock: 99999 }] },
+    }, admin);
+    assert.equal(importingWhileProvisioning.response.status, 409);
     store.write(db => { db.orders.find((row) => row.id === third.data.data.id).lockedUntil = new Date(Date.now() - 1000).toISOString(); });
     const lifecycle = runLifecycle(store);
     assert.equal(lifecycle.expiredOrders, 1);
     assert.equal(store.read().orders.find((row) => row.id === third.data.data.id).status, 'cancelled');
+    assert.equal(store.read().products[0].stock, 99999);
+    const refunded = await call(base, `/admin/orders/${first.data.data.id}/decision`, { method: 'POST', body: { action: 'refund' } }, admin);
+    assert.equal(refunded.response.status, 200, JSON.stringify(refunded.data));
+    assert.equal(store.read().products[0].stock, 100000);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

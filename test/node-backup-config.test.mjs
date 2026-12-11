@@ -63,9 +63,12 @@ test('FTP and SFTP require credentials usable by the selected backup protocol', 
     ...credentials,
   }, previous, { vault });
   assert.throws(() => configure('sftp', { backupUsername: 'operator' }), { code: 'SFTP_BACKUP_CREDENTIALS_REQUIRED' });
+  assert.throws(() => configure('sftp', { backupPassword: 'password' }), { code: 'SFTP_BACKUP_USERNAME_REQUIRED' });
+  assert.throws(() => configure('sftp', { backupUsername: ' ', backupPrivateKey: 'key' }), { code: 'SFTP_BACKUP_USERNAME_REQUIRED' });
   assert.throws(() => configure('ftp', { backupPrivateKey: 'key-from-sftp' }), { code: 'FTP_BACKUP_CREDENTIALS_REQUIRED' });
-  const sftp = configure('sftp', { backupPrivateKey: 'saved-key' });
+  const sftp = configure('sftp', { backupUsername: 'operator', backupPrivateKey: 'saved-key' });
   assert.equal(configure('sftp', {}, sftp).backupAuthEnc, sftp.backupAuthEnc);
+  assert.equal(nodeBackupCredentials(configure('sftp', { backupUsername: 'operator', backupPassword: 'password' }), vault).auth.username, 'operator');
   const ftp = configure('ftp', { backupUsername: 'anonymous' });
   assert.equal(configure('ftp', {}, ftp).backupAuthEnc, ftp.backupAuthEnc);
 });
@@ -99,7 +102,7 @@ test('private key credentials are encrypted, decryptable and never exposed by pu
     ssh: { enabled: true, host: '192.0.2.20', username: 'root', authType: 'key' },
     sshPrivateKey: sshKey, sshPassphrase: 'ssh-passphrase-secret',
     backup: { storageMode: 'local_staging_cloud', localStorage: 'local', cloudProtocol: 'sftp', cloudConfig: { host: 'sftp.example.test', basePath: '/backups' } },
-    backupPrivateKey: backupKey, backupPassphrase: 'backup-passphrase-secret',
+    backupUsername: 'backup-user', backupPrivateKey: backupKey, backupPassphrase: 'backup-passphrase-secret',
   }, null, { vault });
   const publicNode = publicComputeNode(node);
   const publicJson = JSON.stringify(publicNode);

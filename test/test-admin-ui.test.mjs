@@ -186,7 +186,7 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
     addEventListener(type, listener) { documentEvents.set(type, listener); }
   };
   await vm.runInNewContext(source, {
-    ...i18nStubs, AbortController, URLSearchParams, document, location, matchMedia: () => ({ matches: false }),
+    ...i18nStubs, AbortController, URL, URLSearchParams, document, location, matchMedia: () => ({ matches: false }),
     window: { addEventListener: (type, listener) => windowEvents.set(type, listener) },
     localStorage: { getItem: () => null }, sessionStorage: new MapWithStorage(),
     history: { replaceState: go, pushState: go },
@@ -715,19 +715,69 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
   assert.doesNotMatch(ui.tableRows, /客户主机|网关主机|模板主机/);
 });
 
-test('administrator can open an unclaimed VM and navigate its detail tabs', async () => {
+test('administrator uses the same detail tabs and controls for unclaimed and infrastructure VMs', async () => {
   const path = '/cloud-servers/server?nodeId=pve-main&vmid=100&from=vms';
+  const detail = {
+    nodeName: '测试节点', summary: { name: '待认领主机' }, status: { status: 'running' },
+    config: { net0: 'virtio,bridge=vmbr0', scsi0: 'local:vm-100,size=10G' }, resourceLimitsAvailable: true,
+    capabilities: { serial: true },
+  };
   const ui = await boot(path, admin, { fixtures: {
-    '/api/v1/admin/pve/vms/pve-main/100': {
-      nodeName: '测试节点', summary: { name: '待认领主机' }, status: { status: 'running' },
-    },
+    '/api/v1/admin/pve/vms/pve-main/100': detail,
   } });
-  assert.match(ui.html, /<h1>待认领主机<\/h1>/);
+  assert.match(ui.html, /<h1[^>]*>待认领主机<\/h1>/);
   assert.match(ui.html, /返回虚拟机列表/);
-  assert.doesNotMatch(ui.html, /z-rescue-banner|加载失败/);
+  assert.match(ui.html, /data-claim-node="pve-main" data-claim-vmid="100"/);
+  assert.doesNotMatch(ui.html, /data-unclaim-infra|加载失败/);
+  const infra = {
+    id: 20, role: 'ikuai', name: '主路由爱快', boundNodeId: 'pve-main', managementIp: '192.0.2.10 2001:db8::10',
+    managementUrl: 'https://[2001:db8::10]:8443/admin', notes: '<ops>',
+  };
+  for (const claim of [null, infra]) {
+    detail.infra = claim;
+    await ui.visit(path);
+    assert.match(ui.html, /data-vm-op-power="stop"/);
+    assert.match(ui.html, /资源限制/);
+    assert.equal((ui.html.match(/<span>远程控制<\/span>/g) || []).length, 1);
+    if (claim) {
+      assert.match(ui.html, /<h1[^>]*>主路由爱快<\/h1>/);
+      assert.match(ui.html, /已开启销毁保护/);
+      assert.match(ui.html, /data-unclaim-infra="20" data-infra-name="主路由爱快"/);
+      assert.doesNotMatch(ui.html, /data-claim-node|>未认领</);
+    }
+    await ui.visit(path + '&tab=access');
+    assert.match(ui.html, /访问信息/);
+    assert.match(ui.html, /进入救援模式/);
+    const menus = Array.from(ui.html.matchAll(/<details class="z-more-menu">(?:(?!<\/details>)[\s\S])*?<span>远程控制<\/span>([\s\S]*?)<\/details>/g));
+    assert.equal(menus.length, 2);
+    for (const [, menu] of menus) assert.match(menu, /data-vm-op-vnc[\s\S]*data-vm-op-serial/);
+    if (claim) {
+      assert.match(ui.html, /基础设施管理[\s\S]*爱快软路由/);
+      assert.match(ui.html, /<code>192\.0\.2\.10<\/code><code>2001:db8::10<\/code>/);
+      assert.match(ui.html, /href="https:\/\/\[2001:db8::10\]:8443\/admin" target="_blank" rel="noopener noreferrer">打开爱快管理界面/);
+      assert.match(ui.html, /&lt;ops&gt;/);
+    } else assert.doesNotMatch(ui.html, /基础设施管理/);
+    await ui.visit(path + '&tab=disks');
+    assert.match(ui.html, /data-vm-op-resize/);
+    assert.match(ui.html, /local:vm-100,size=10G/);
+    await ui.visit(path + '&tab=network');
+    assert.match(ui.html, /virtio,bridge=vmbr0/);
+    await ui.visit(path + '&tab=backups');
+    assert.match(ui.html, /id="vm-snapshot-list"/);
+  }
+  infra.protected = false;
+  for (const url of ['javascript:alert(1)', 'https://user:password@router.test', '', 'router.test']) {
+    infra.managementUrl = url;
+    await ui.visit(path + '&tab=access');
+    assert.match(ui.html, /销毁保护[\s\S]*>未启用</);
+    assert.doesNotMatch(ui.html, /已开启销毁保护|管理入口|打开爱快管理界面|加载失败/);
+  }
+  detail.infra = null;
+  detail.capabilities.serial = false;
   await ui.visit(path + '&tab=access');
-  assert.match(ui.html, /访问信息/);
-  assert.match(ui.html, /进入救援模式/);
+  assert.match(ui.html, /data-claim-node="pve-main" data-claim-vmid="100"/);
+  assert.match(ui.html, /data-vm-op-vnc/);
+  assert.doesNotMatch(ui.html, /data-unclaim-infra|基础设施管理|data-vm-op-serial/);
 });
 
 test('claimed VM shows the rescue banner only in rescue mode', async () => {
@@ -737,6 +787,7 @@ test('claimed VM shows the rescue banner only in rescue mode', async () => {
   };
   const path = '/cloud-servers/server?id=1002&from=vms';
   const ui = await boot(path, admin, { fixtures: {
+    '/api/v1/admin/pve/vms/pve-main/100': { instance: { id: instance.id } },
     '/api/v1/instances/1002': instance,
     '/api/v1/instances/1002/metrics?timeframe=hour': { source: 'none', points: [] },
     '/api/v1/security/groups': [],
@@ -749,6 +800,9 @@ test('claimed VM shows the rescue banner only in rescue mode', async () => {
   assert.match(ui.html, /当前处于救援模式中（Windows PE）/);
   assert.match(ui.html, /data-rescue/);
   assert.match(ui.html, /退出救援模式/);
+  await ui.visit('/cloud-servers/server?nodeId=pve-main&vmid=100&from=vms&tab=access');
+  assert.match(ui.html, /<h1>已认领主机<\/h1>/);
+  assert.doesNotMatch(ui.html, /data-claim-node|基础设施管理|加载失败/);
 });
 
 test('template inventory stays separate from the VM list', async () => {
