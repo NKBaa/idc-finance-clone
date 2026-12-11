@@ -1,9 +1,9 @@
 import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, status, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, info, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
-import { rechargeModal, renderDonutSvg, renderSparklineSvg, serviceDetail, serviceState } from './app-customer.js';
+import { rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
-import { infraRoleLabel, pvePowerBadge, resourceLimitsButton } from './app-admin.js';
+import { infraRoleLabel, pvePowerBadge } from './app-admin.js';
 export async function homePage() {
   const data = await api('/dashboard');
   const instances = data.instances;
@@ -183,7 +183,14 @@ export async function serviceList(kind) {
   });
 }
 export async function adminVmDetail(nodeId, vmid) {
-  const detail = await api(`/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`);
+  const vmBase = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`;
+  const baseUrl = `/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(vmid)}&from=vms`;
+  const sections = [['overview', '概要'], ['monitor', '监控'], ['access', '访问控制'], ['disks', '硬盘'], ['network', '网络与安全'], ['backups', '备份与快照']];
+  const periods = [['hour', '1小时'], ['day', '24小时'], ['week', '7天'], ['month', '1个月'], ['year', '1年']];
+  const search = new URLSearchParams(location.search);
+  const active = sections.find(([value]) => value === search.get('tab'))?.[0] || 'overview';
+  const timeframe = periods.find(([value]) => value === search.get('tf'))?.[0] || 'hour';
+  const detail = await api(vmBase + (active === 'monitor' || active === 'overview' ? `?timeframe=${active === 'monitor' ? timeframe : 'hour'}` : ''));
   if (detail.instance?.id) return serviceDetail(detail.instance.id);
   const st = detail.status || {};
   const cfg = detail.config || {};
@@ -201,19 +208,35 @@ export async function adminVmDetail(nodeId, vmid) {
   const vmOsIcon = matchOsIcon(vmName, cfg.ostype);
   const vmStatus = st.status || sum.status || 'stopped';
   const isRunning = vmStatus === 'running';
-  const cpuPct = st.cpu != null ? Math.round(Number(st.cpu) * 100) : 0;
-  const totalMemGB = Math.max(1, Math.round((st.maxmem || sum.maxmem || (cfg.memory || 1024) * 1024 ** 2) / 1024 ** 3));
-  const usedMemGB = st.mem != null ? Number((st.mem / 1024 ** 3).toFixed(2)) : 0;
-  const memPct = totalMemGB > 0 ? Math.min(100, Math.round((usedMemGB / totalMemGB) * 100)) : 0;
-  const diskKeys = Object.keys(cfg).filter(k => /^(scsi|virtio|sata|ide)\d+$/.test(k) && !String(cfg[k]).includes('media=cdrom') && !String(cfg[k]).includes(':cloudinit'));
-  const netKeys = Object.keys(cfg).filter(k => /^net\d+$/.test(k));
-  const diskMatch = String(cfg[diskKeys[0]] || '').match(/(?:^|,)size=(\d+)G/i);
-  const currentDiskGB = diskMatch ? Number(diskMatch[1]) : Math.max(1, Math.round((sum.maxdisk || 10 * 1024 ** 3) / 1024 ** 3));
-  const sections = [['overview', '概要'], ['access', '访问控制'], ['disks', '硬盘'], ['network', '网络与安全'], ['backups', '备份与快照']];
-  const key = new URLSearchParams(location.search).get('tab');
-  const active = sections.some(([value]) => value === key) ? key : 'overview';
-  const vmBase = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`;
-  const baseUrl = `/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(vmid)}&from=vms`;
+  const vcpus = Number(sum.cpus || st.maxcpu) || Number(cfg.cores || 1) * Number(cfg.sockets || 1);
+  const memGB = bytes => Number((bytes / 1024 ** 3).toFixed(2));
+  const totalMemBytes = st.maxmem || sum.maxmem || (Number(cfg.memory) || 0) * 1024 ** 2;
+  const totalMemGB = memGB(totalMemBytes);
+  const cpuPct = st.cpu == null ? null : Math.round(Number(st.cpu) * 100);
+  const usedMemGB = st.mem == null ? null : memGB(st.mem);
+  const memPct = totalMemBytes && usedMemGB !== null ? Math.round(st.mem / totalMemBytes * 100) : null;
+  const diskRows = detail.disks || [];
+  const systemDisk = diskRows.find(disk => disk.system);
+  const currentDiskGB = systemDisk?.sizeGB ?? (sum.maxdisk > 0 ? sum.maxdisk / 1024 ** 3 : null);
+  const diskCapacity = size => size == null ? '—' : size < 1 ? `${Number((size * 1024).toFixed(2))} MiB` : `${Number(size.toFixed(2))} GB`;
+  const canResize = Boolean(systemDisk && (currentDiskGB ?? 0) < 4096);
+  const networkInterfaces = detail.networkInterfaces || [];
+  const metrics = detail.metrics || [];
+  const recentMetrics = metrics.slice(-24);
+  const nicPurpose = { public: '公网', nat: 'NAT IPv4', 'nat-public-v6': 'NAT IPv4 + IPv6', private: '内网通信', routed: '已配置路由' };
+  const configuredAddress = (address, prefix, automatic) => address
+    ? address + (Number.isInteger(prefix) ? `/${prefix}` : '')
+    : automatic || '—';
+  const nicRows = networkInterfaces.map(nic => `<tr>
+    <td><strong>${e(nic.slot)}</strong><br><code>${e(nic.bridge || '—')}${nic.vlanTag ? ` · VLAN ${e(nic.vlanTag)}` : ''}</code></td>
+    <td>${e(nicPurpose[nic.purpose] || '未记录')}</td>
+    <td><code>${e(configuredAddress(nic.ip, nic.prefix, nic.ipv4Auto && 'DHCP'))}</code></td>
+    <td><code>${e(configuredAddress(nic.ipv6, nic.ipv6Prefix, nic.ipv6Auto && 'SLAAC / DHCPv6'))}</code></td>
+    <td>${[nic.gateway, nic.ipv6Gateway].filter(Boolean).map(ip => `<div><code>${e(ip)}</code></div>`).join('') || '—'}</td>
+  </tr>`).join('');
+  const rawNetworkRows = Object.keys(cfg).filter(key => /^(net|ipconfig)\d+$/.test(key) || key === 'cicustom')
+    .map(key => zSettingRow(key === 'cicustom' ? 'Snippet' : key, `<code>${e(cfg[key])}</code>`));
+  const dns = [...new Set([cfg.nameserver, ...networkInterfaces.map(nic => nic.dns)].flatMap(value => String(value || '').split(/[\s,]+/).filter(Boolean)))];
   const remoteControlMenu = `<details class="z-more-menu">
     <summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary>
     <div class="z-more-dropdown">
@@ -230,7 +253,7 @@ export async function adminVmDetail(nodeId, vmid) {
         <div class="z-hero-title-row"><h1 data-i18n-skip>${e(displayName)}</h1><span class="z-hero-id">#${e(vmid)}</span>${infra && infra.protected !== false ? statusBadge('', '已开启销毁保护') : ''}</div>
         <div class="z-hero-facts">
           <div class="z-fact"><span>所属节点</span><strong data-i18n-skip>${e(detail.nodeName)}</strong></div>
-          <div class="z-fact"><span>系统配置</span><strong>${e(cfg.cores || sum.cpus || 1)}vCPU | ${totalMemGB}GB | ${currentDiskGB}GB</strong></div>
+          <div class="z-fact"><span>系统配置</span><strong>${vcpus}vCPU | ${totalMemGB ? totalMemGB + ' GB' : '—'} | ${diskCapacity(currentDiskGB)}</strong></div>
           <div class="z-fact"><span>实时状态</span><div>${pvePowerBadge(vmStatus)}</div></div>
           <div class="z-fact"><span>认领状态</span><div>${infra ? statusBadge('active', '基础设施') : statusBadge('pending', '未认领')}</div></div>
         </div>
@@ -240,13 +263,12 @@ export async function adminVmDetail(nodeId, vmid) {
       ${isRunning ? btn('关机', 'danger-solid', 'data-vm-op-power="stop"', 'power') : btn('开机', 'primary', 'data-vm-op-power="start"', 'power')}
       ${btn('重启', 'secondary', 'data-vm-op-power="reboot"', 'refresh')}
       ${remoteControlMenu}
-      ${detail.resourceLimitsAvailable ? resourceLimitsButton(nodeId, vmid, vmName) : ''}
       ${infra ? '' : btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
       <details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
         <div class="z-more-dropdown">
           ${btn('重置系统密码', 'text-btn', 'data-vm-op-password')}
-          ${btn('扩容系统盘', 'text-btn', 'data-vm-op-resize')}
+          ${canResize ? btn('扩容系统盘', 'text-btn', 'data-vm-op-resize') : ''}
           ${btn(detail.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-vm-op-rescue')}
           ${detail.capabilities?.reinstall ? btn('重装系统', 'text-btn danger', 'data-vm-op-reinstall') : ''}
           ${infra ? btn('解除基础设施认领', 'text-btn', `data-unclaim-infra="${e(infra.id)}" data-infra-name="${e(displayName)}"`) : ''}
@@ -257,20 +279,24 @@ export async function adminVmDetail(nodeId, vmid) {
   const navTabs = `<div class="z-server-tabs">${tabs(sections.map(([value, label]) => [value, label, baseUrl + (value === 'overview' ? '' : `&tab=${value}`)]), active)}</div>`;
 
   const pane = {
-    overview: `<div class="z-bento-grid">
-      <section class="tile z-card z-span-12">
-        <div class="z-card-head"><strong>资源</strong></div>
+    overview: `<div class="z-bento-grid z-vm-overview">
+      <section class="tile z-card">
+        <div class="z-card-head"><strong>资源</strong><a class="z-card-jump" href="${e(baseUrl)}&tab=monitor" aria-label="监控">${icon('next')}</a></div>
         <div class="z-card-body">
           <div>
-            <div class="z-res-chip"><span>${icon('pulse')} CPU</span><strong>${cfg.cores || sum.cpus || 1}核</strong></div>
-            <div class="z-res-row">${renderDonutSvg(cpuPct, 'CPU')}${renderSparklineSvg([cpuPct, cpuPct], '#60a5fa', '%')}</div>
+            <div class="z-res-chip"><span>${icon('pulse')} CPU</span><strong>${vcpus} vCPU</strong></div>
+            <div class="z-res-row">${cpuPct !== null ? renderDonutSvg(cpuPct, 'CPU') : ''}
+              ${recentMetrics.length >= 2 ? renderSparklineSvg(recentMetrics.map(point => point.cpu), '#60a5fa', '%') : '<span class="muted">暂无采样数据</span>'}
+            </div>
             <div class="z-divider"></div>
-            <div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${totalMemGB}GB</strong></div>
-            <div class="z-res-row">${renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`)}${renderSparklineSvg([usedMemGB, usedMemGB], '#4ade80', ' GB')}</div>
+            <div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${totalMemGB ? totalMemGB + ' GB' : '—'}</strong></div>
+            <div class="z-res-row">${memPct !== null ? renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`) : ''}
+              ${recentMetrics.length >= 2 ? renderSparklineSvg(recentMetrics.map(point => point.memUsedGB), '#4ade80', ' GB') : '<span class="muted">暂无采样数据</span>'}
+            </div>
           </div>
         </div>
       </section>
-      <section class="tile z-card z-span-8">
+      <section class="tile z-card">
         <div class="z-card-head"><strong>系统与引导</strong></div>
         <div class="z-card-body">
           <div class="z-kv-list">
@@ -282,14 +308,16 @@ export async function adminVmDetail(nodeId, vmid) {
           </div>
         </div>
       </section>
-      <section class="tile z-card z-span-5">
-        <div class="z-card-head"><strong>硬盘</strong><a class="z-card-jump" href="${e(baseUrl)}&tab=disks">${icon('next')}</a></div>
+      <section class="tile z-card">
+        <div class="z-card-head"><strong>硬盘</strong><a class="z-card-jump" href="${e(baseUrl)}&tab=disks" aria-label="硬盘管理">${icon('next')}</a></div>
         <div class="z-card-body">
-          <div class="z-res-chip"><span>${icon('server')} system</span><strong>${currentDiskGB}GB</strong></div>
+          <div class="z-disk-list">${diskRows.map(({ slot, sizeGB, system }) => `<div class="z-res-chip"><span>${icon('server')} ${e(slot)} <span>${system ? '系统盘' : '数据盘'}</span></span><strong>${diskCapacity(sizeGB)}</strong></div>`).join('') || '<span class="muted">暂无磁盘记录</span>'}</div>
           ${link(`${baseUrl}&tab=disks`, '硬盘管理', 'secondary w-full', 'next')}
         </div>
       </section>
     </div>`,
+    monitor: `<div class="z-tf-bar"><div class="segments">${periods.map(([value, label]) => `<a class="btn segment${timeframe === value ? ' is-selected' : ''}" href="${e(baseUrl)}&tab=monitor&tf=${value}" aria-pressed="${timeframe === value}">${label}</a>`).join('')}</div></div>
+      ${renderVmMonitorCharts(metrics)}`,
     access: `<div class="z-section-stack">
       <section class="z-section-block">
         <div class="z-section-head"><h2>访问信息</h2></div>
@@ -321,15 +349,20 @@ export async function adminVmDetail(nodeId, vmid) {
       </section>
     </div>`,
     disks: `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>硬盘</h2></div><div class="z-setting-panel">
-      ${zSettingRow('系统盘', `<div class="z-box" style="margin-bottom:0"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>设备</th><th>配置</th><th>容量</th></tr></thead><tbody>${diskKeys.map(k => `<tr><td><strong>${e(k)}</strong></td><td><code>${e(cfg[k])}</code></td><td>${currentDiskGB}GB</td></tr>`).join('') || '<tr><td colspan="3" class="empty-cell muted">暂无磁盘记录</td></tr>'}</tbody></table></div></div></div>`)}
-      ${zSettingRow('在线扩容', btn('扩容系统盘', 'primary', 'data-vm-op-resize', 'plus'))}
-    </div></section></div>`,
-    network: `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>网络与硬件</h2></div><div class="z-setting-panel">
-      ${netKeys.map(k => zSettingRow(k, `<code>${e(cfg[k])}</code>`)).join('') || zSettingRow('网卡', '<span class="muted">未配置网卡</span>')}
-      ${cfg.ipconfig0 ? zSettingRow('Cloud-Init IP', `<code>${e(cfg.ipconfig0)}</code>`) : ''}
-      ${cfg.nameserver ? zSettingRow('DNS', `<code>${e(cfg.nameserver)}</code>`) : ''}
-      ${cfg.cicustom ? zSettingRow('Snippet', `<code>${e(cfg.cicustom)}</code>`) : ''}
-    </div></section></div>`,
+      ${zSettingRow('磁盘设备', `<div class="table-wrap"><table><thead><tr><th scope="col">设备</th><th scope="col">用途</th><th scope="col">容量</th></tr></thead><tbody>
+        ${diskRows.map(({ slot, sizeGB, system }) => `<tr><td><strong>${e(slot)}</strong></td><td>${system ? '系统盘' : '数据盘'}</td><td>${diskCapacity(sizeGB)}</td></tr>`).join('') || '<tr><td colspan="3" class="empty-cell muted">暂无磁盘记录</td></tr>'}
+      </tbody></table></div>`)}
+      ${canResize ? zSettingRow('系统盘', btn('扩容系统盘', 'primary', 'data-vm-op-resize', 'plus')) : ''}
+    </div>
+    ${diskRows.length ? `<details class="z-vm-config"><summary>查看 PVE 磁盘配置</summary><div class="z-setting-panel">${diskRows.map(({ slot }) => zSettingRow(slot, `<code>${e(cfg[slot])}</code>`)).join('')}</div></details>` : ''}
+    </section></div>`,
+    network: `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>网络与安全</h2></div><div class="z-setting-panel">
+      ${nicRows ? zSettingRow('网卡', `<div class="table-wrap"><table><thead><tr><th scope="col">网卡 / 网桥</th><th scope="col">用途</th><th scope="col">IPv4 地址</th><th scope="col">IPv6 地址</th><th scope="col">网关</th></tr></thead><tbody>${nicRows}</tbody></table></div>`)
+        : zSettingRow('网卡', `<span class="muted">${detail.config ? '未配置网卡' : '无法读取 PVE 配置'}</span>`)}
+      ${dns.length ? zSettingRow('DNS', dns.map(ip => `<span class="z-ip-pill">${e(ip)}</span>`).join('')) : ''}
+    </div>
+    ${rawNetworkRows.length ? `<details class="z-vm-config"><summary>查看 Cloud-Init 与 PVE 原始配置</summary><div class="z-setting-panel">${rawNetworkRows.join('')}</div></details>` : ''}
+    </section></div>`,
     backups: `<div class="z-section-stack">${snapshotSection()}</div>`,
   };
 
@@ -351,7 +384,8 @@ export async function adminVmDetail(nodeId, vmid) {
       const result = await api(`${vmBase}/password`, 'POST', { username: values.username, password: values.password });
       dialog.close(); flash(passwordChangeMessage(result.method)); await rerender();
     }, { draft: false })));
-    document.querySelectorAll('[data-vm-op-resize]').forEach(btnEl => btnEl.addEventListener('click', () => modal('扩容系统盘', alertBox('系统盘扩容后容量不可缩减，请确认目标容量无误。', 'warning') + field('目标容量（GB）', input('sizeGB', { type: 'number', min: currentDiskGB + 1, max: 4096, value: currentDiskGB + 10, required: true })), '确认扩容', async values => {
+    const minDiskGB = Math.floor(currentDiskGB ?? 0) + 1;
+    document.querySelectorAll('[data-vm-op-resize]').forEach(btnEl => btnEl.addEventListener('click', () => modal('扩容系统盘', alertBox('系统盘扩容后容量不可缩减，请确认目标容量无误。', 'warning') + field('目标容量（GB）', input('sizeGB', { type: 'number', min: minDiskGB, max: 4096, value: currentDiskGB == null ? '' : Math.min(minDiskGB + 9, 4096), required: true })), '确认扩容', async values => {
       await api(`${vmBase}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB) });
       dialog.close(); flash('系统盘扩容已完成'); await rerender();
     }, { draft: false })));

@@ -185,7 +185,7 @@ export async function adminPage(section = 'overview') {
         cap ? (cap.available.cpu + '/' + cap.capacity.cpu + ' vCPU · ' + Math.floor(cap.available.memoryMB / 1024) + '/' + Math.floor(cap.capacity.memoryMB / 1024) + ' GB') : '未配置',
         `<div class="node-tpl-summary"><small>模板: <code>${e(node.pve?.templateVmid ? '#' + node.pve.templateVmid : '未设')}</code> · 映射 ${Object.keys(node.pve?.imageSources || {}).length} 项</small><small>救援: ${node.pve?.rescueIso ? `<code>${e(String(node.pve.rescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'} / ${node.pve?.winRescueIso ? `<code>${e(String(node.pve.winRescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'}</small></div>`,
         `<div class="node-monitor-cell">${statusBadge(node.enabled ? 'active' : 'pending', node.enabled ? '已启用' : '已停用')}${monitorBadge(node)}</div>`,
-        btn('编辑', 'text-btn', `data-edit-node="${node.id}"`) + btn('网卡绑定', 'text-btn', `data-binding-node="${node.id}"`) + btn('节点控制', 'text-btn', `data-control-node="${node.id}"`) + btn('模板与组件', 'text-btn', `data-components-node="${node.id}"`) + btn('连通性测试', 'text-btn', `data-test-all="${node.id}"`) + (['pbs','nfs','cifs'].includes(node.backup?.cloudProtocol) ? btn('同步存储', 'text-btn', `data-sync-storage="${node.id}"`) : '') + btn('探测', 'text-btn', `data-discover-node="${node.id}"`) + btn('删除', 'text-btn danger', `data-delete-node="${node.id}"`)
+        btn('编辑', 'text-btn', `data-edit-node="${node.id}"`) + btn('网卡绑定', 'text-btn', `data-binding-node="${node.id}"`) + btn('节点控制', 'text-btn', `data-control-node="${node.id}"`) + btn('模板与组件', 'text-btn', `data-components-node="${node.id}"`) + btn('节点综合测试', 'text-btn', `data-test-all="${e(node.id)}"`) + (['pbs','nfs','cifs'].includes(node.backup?.cloudProtocol) ? btn('同步存储', 'text-btn', `data-sync-storage="${node.id}"`) : '') + btn('删除', 'text-btn danger', `data-delete-node="${node.id}"`)
       ]);
     });
     return adminTab(section, {
@@ -1487,6 +1487,9 @@ export function nodeModal(existing, modernPreset) {
   // 记录各云端开关是否适用于当前选择，提交时据此决定是否沿用已保存的值。
   const backupSwitches = {};
   const k = existing?.ikuai || {};
+  const savedWanInterface = k.wanInterface || 'wan1';
+  let explicitWan = draft?.explicitWan ?? Boolean(k.wanInterface || draft?.values?.ikuaiWanInterface);
+  let autoPublicHost = draft?.autoPublicHost || '';
   const cap = existing?.capacity || {};
   const steps = [
     ['basic', '1. 基础与 PVE'],
@@ -1565,10 +1568,11 @@ export function nodeModal(existing, modernPreset) {
   </div>
   <div style="margin-bottom:12px">${btn('自动获取 WAN 口', 'secondary', 'data-ikuai-wan', 'refresh')}</div>
   ${fieldGroup('爱快（iKuai）联动配置', `<div class="modal-grid">
-  ${field('WAN 接口', select('ikuaiWanInterface', [[k.wanInterface || 'wan1', `${k.wanInterface || 'wan1'}（当前保存的接口）`], ['__manual__', '手动填写接口名…']], k.wanInterface || 'wan1'))}
+  ${field('WAN 接口', select('ikuaiWanInterface', [[savedWanInterface, `${savedWanInterface}（当前保存的接口）`], ['__manual__', '手动填写接口名…']], savedWanInterface))}
   <label class="field" data-ikuai-wan-manual hidden><span>WAN 接口名称</span>${input('ikuaiWanInterfaceManual', { value: '', placeholder: '例如 wan2' })}</label>
   ${field('公网入口', input('ikuaiPublicHost', { value: k.publicHost || '', placeholder: '自动填入所选 WAN 的地址' }))}
   </div>
+  <div class="alert warning" data-ikuai-wan-status role="status" hidden></div>
   <details class="wizard-advanced" data-ikuai-advanced>
   <summary>高级选项</summary>
   <div class="modal-grid">
@@ -1633,7 +1637,7 @@ export function nodeModal(existing, modernPreset) {
       </details>
       <div data-storage-test hidden>
         <div class="action-row">${btn('测试连接', 'secondary', 'data-test-backup-storage-config', 'pulse')}</div>
-        <p class="form-error" data-storage-test-result role="status"></p>
+        <p class="alert" data-storage-test-result role="status" hidden></p>
       </div>
       <div class="modal-grid">
         ${explicitLimitField('maxSnapshotsPerInstance', '快照上限', backup.maxSnapshotsPerInstance, { inherit: true, max: 1000, inheritLabel: '未设置' })}
@@ -1797,7 +1801,7 @@ export function nodeModal(existing, modernPreset) {
       if (!el.name || NODE_SECRET_KEYS.has(el.name)) continue;
       values[el.name] = el.type === 'checkbox' ? el.checked : el.value;
     }
-    saveNodeWizardDraft(draftKeyId, { step: steps[currentStep][0], values });
+    saveNodeWizardDraft(draftKeyId, { step: steps[currentStep][0], values, explicitWan, autoPublicHost });
   };
 
   const resetDraftBtn = document.createElement('button');
@@ -1935,12 +1939,14 @@ export function nodeModal(existing, modernPreset) {
     resetDraftBtn.hidden = false;
     persistDraft();
     storageTestRevision++;
+    storageTestResult.hidden = true;
     storageTestResult.textContent = '';
   };
   form.addEventListener('input', onWizardInput);
   form.addEventListener('change', onWizardInput);
 
   form.querySelector('[data-test-backup-storage-config]')?.addEventListener('click', ev => runAction(ev.currentTarget, async () => {
+    storageTestResult.hidden = true;
     storageTestResult.textContent = '';
     if (!validatePane(currentStep)) return;
     const revision = storageTestRevision;
@@ -1959,8 +1965,9 @@ export function nodeModal(existing, modernPreset) {
     }).catch(error => ({ ok: false, code: error.code, message: error.message }));
     if (storageTestRevision !== revision) return;
     if (!result.ok && showBackupCredentialError(result)) return;
-    storageTestResult.className = result.ok ? 'positive' : 'form-error';
+    storageTestResult.className = result.ok ? 'positive' : 'alert error';
     storageTestResult.textContent = t(result.message || (result.ok ? '云端连接成功' : '云端连接失败'));
+    storageTestResult.hidden = false;
   }, t('正在测试连接…')));
 
   storageMode?.addEventListener('change', syncConditional);
@@ -1988,26 +1995,58 @@ export function nodeModal(existing, modernPreset) {
   setStep(draftStep, Boolean(draft));
 
   let ikuaiWanInterfaces = [];
-  let autoPublicHost = '';
-  let explicitWan = Boolean(k.wanInterface || draft?.values?.ikuaiWanInterface);
-  let wanAutoLoadStarted = false;
+  let wanProbeRevision = 0;
+  let wanProbeAttempted = -1;
+  const wanProbeButton = form.querySelector('[data-ikuai-wan]');
+  const wanStatus = form.querySelector('[data-ikuai-wan-status]');
+  const publicHost = form.elements.ikuaiPublicHost;
+  const currentWan = () => ikuaiWanSelect.value === '__manual__' ? ikuaiWanName.value : ikuaiWanSelect.value;
+  const replaceWanOptions = options => {
+    const manualOption = ['__manual__', '手动填写接口名…'];
+    ikuaiWanSelect.replaceChildren(...[...options, manualOption].map(([value, label]) => new Option(t(label), value)));
+  };
+  const syncWanStatus = () => {
+    const missing = ikuaiWanInterfaces.length > 0 && !publicHost.value.trim();
+    wanStatus.hidden = !missing;
+    wanStatus.textContent = missing ? t('所选 WAN 未返回公网 IPv4，请手动填写公网入口。') : '';
+  };
+  publicHost.addEventListener('input', () => {
+    autoPublicHost = '';
+    syncWanStatus();
+  });
   const syncWanSelection = () => {
     syncWanManual();
     const picked = ikuaiWanInterfaces.find(item => item.name === ikuaiWanSelect.value);
-    const publicHost = form.elements.ikuaiPublicHost;
     if (!publicHost.value || publicHost.value === autoPublicHost) {
       autoPublicHost = picked?.enabled ? picked.publicAddress || '' : '';
       publicHost.value = autoPublicHost;
     }
+    syncWanStatus();
     persistDraft();
   };
+  const resetWanProbe = () => {
+    const current = currentWan();
+    wanProbeRevision++;
+    ikuaiWanInterfaces = [];
+    replaceWanOptions([[savedWanInterface, `${savedWanInterface}（当前保存的接口）`]]);
+    if (explicitWan && current !== savedWanInterface) {
+      ikuaiWanSelect.value = '__manual__';
+      ikuaiWanName.value = current;
+    } else {
+      ikuaiWanSelect.value = savedWanInterface;
+    }
+    syncWanSelection();
+  };
   ikuaiWanSelect.addEventListener('change', () => { explicitWan = true; syncWanSelection(); });
-  form.querySelector('[data-ikuai-wan]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
+  wanProbeButton.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
+    const revision = wanProbeRevision;
+    wanProbeAttempted = revision;
     const values = Object.fromEntries(new FormData(form));
     const credential = name => nodeWizardCredential(values, name);
     const authMethod = values.ikuaiAuthMethod;
     const proxyViaSsh = values.ikuaiAccessMethod === 'ssh';
-    const { interfaces } = await api('/admin/compute-nodes/ikuai/wan-interfaces', 'POST', {
+    const stillCurrent = () => revision === wanProbeRevision && form.isConnected && dialog.open;
+    const result = await api('/admin/compute-nodes/ikuai/wan-interfaces', 'POST', {
       endpoint: form.elements.ikuaiEndpoint.value.trim(),
       authMethod,
       ...(authMethod === 'token' ? { apiToken: credential('ikuaiToken') }
@@ -2016,22 +2055,25 @@ export function nodeModal(existing, modernPreset) {
       proxyViaSsh,
       ...(existing ? { nodeId: existing.id } : {}),
       ...(proxyViaSsh ? readNodeSshConnection(values) : {}),
+    }).catch(error => {
+      if (stillCurrent()) throw error;
     });
-    const current = ikuaiWanSelect.value === '__manual__' ? ikuaiWanName.value : ikuaiWanSelect.value;
+    if (!stillCurrent()) return;
+    const { interfaces } = result;
+    const current = currentWan();
     const picked = (explicitWan && interfaces.find(item => item.name === current))
       || interfaces.find(item => item.enabled && item.publicAddress) || interfaces.find(item => item.enabled) || interfaces[0];
     ikuaiWanInterfaces = interfaces;
     const options = interfaces.map(item => [item.name, `${item.name}${item.address ? ' · ' + item.address : ''}${item.enabled ? '' : '（未启用）'}`]);
-    options.push(['__manual__', '手动填写接口名…']);
-    ikuaiWanSelect.replaceChildren(...options.map(([value, label]) => new Option(t(label), value)));
-    const manual = explicitWan && current && !interfaces.some(item => item.name === current);
+    replaceWanOptions(options);
+    const manual = explicitWan && !interfaces.some(item => item.name === current);
     ikuaiWanSelect.value = manual ? '__manual__' : picked.name;
     if (manual) ikuaiWanName.value = current;
     syncWanSelection();
-    flash(`已读取 ${interfaces.length} 个 WAN 口，已选择 ${manual ? current : picked.name}`);
-  }, '正在读取…'));
+    flash(`已读取 ${interfaces.length} 个 WAN 口，已选择 ${(manual ? current : picked.name) || t('手动填写接口名…')}`);
+  }, '正在读取…').finally(() => autoLoadWanInterfaces()));
   autoLoadWanInterfaces = () => {
-    if (wanAutoLoadStarted || currentStep !== 3) return;
+    if (!form.isConnected || !dialog.open || wanProbeAttempted === wanProbeRevision || wanProbeButton.disabled || currentStep !== 3) return;
     const values = Object.fromEntries(new FormData(form));
     const method = values.ikuaiAuthMethod;
     const credentialReady = method === 'token'
@@ -2040,11 +2082,14 @@ export function nodeModal(existing, modernPreset) {
         ? Boolean(existing?.savedCredentials?.ikuaiPassword || nodeWizardCredential(values, 'ikuaiPassword'))
         : false;
     if (!form.elements.ikuaiEndpoint.value.trim() || !credentialReady) return;
-    wanAutoLoadStarted = true;
-    form.querySelector('[data-ikuai-wan]')?.click();
+    wanProbeButton.click();
   };
   form.addEventListener('change', event => {
-    if (['ikuaiEndpoint', 'ikuaiAuthMethod', 'ikuaiToken', 'ikuaiPassword'].includes(event.target?.name)) autoLoadWanInterfaces();
+    const name = event.target?.name;
+    if (!['ikuaiEndpoint', 'ikuaiAccessMethod', 'ikuaiAuthMethod', 'ikuaiToken', 'ikuaiUsername', 'ikuaiPassword', 'ikuaiTlsInsecure'].includes(name)
+      && !(name?.startsWith('ssh') && form.elements.ikuaiAccessMethod.value === 'ssh')) return;
+    resetWanProbe();
+    autoLoadWanInterfaces();
   });
   if (draftStep === 3) autoLoadWanInterfaces();
   form.querySelector('[data-ssh-host-key]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
@@ -2052,6 +2097,7 @@ export function nodeModal(existing, modernPreset) {
       host: form.elements.sshHost.value.trim(), port: Number(form.elements.sshPort.value || 22),
     });
     form.elements.sshHostKeyFingerprint.value = fingerprint;
+    if (form.elements.ikuaiAccessMethod.value === 'ssh') resetWanProbe();
     persistDraft();
     flash('已读取宿主机 SSH 主机指纹');
   }, '正在读取…'));
@@ -2298,7 +2344,7 @@ export async function adminResourceLimitsModal(nodeId, vmid, name, trigger, inst
         nic.bandwidthMbps, { min: 0.001, max: NIC_BANDWIDTH_MAX_MBPS, step: 0.001 })).join('')}</div>
       <div class="action-row"><output class="nic-bandwidth-total" data-resource-bandwidth-total></output>
       ${editPlan && state.nics.length > 1 ? btn('一键均分', 'secondary', 'data-resource-bandwidth-split') : ''}</div>
-      ${editPlan ? '<label class="check"><input type="checkbox" name="exceedPlan">解除套餐上限</label>' : ''}`
+      ${editPlan ? '<label class="check switch-check"><input type="checkbox" role="switch" name="exceedPlan"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>解除套餐上限</span></label>' : ''}`
     : alertBox('这台虚拟机没有网卡，无法设置带宽上限。');
   const diskFields = disk?.state ? instanceDiskIoFields(disk.state, true)
     : disk?.error ? alertBox(e(t(disk.error.message)), 'warning') : alertBox('该实例没有可设置磁盘 I/O 的节点');

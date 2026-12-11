@@ -124,6 +124,18 @@ function isDisabled(record) {
   return value === false || value === 0 || value === '0' || value === 'no' || value === 'false';
 }
 
+function normalizeWanInterface(row) {
+  const name = firstValue(row, ['interface', 'interface_name', 'ifname', 'wan_interface', 'name']).trim();
+  const addresses = ['pppoe_ip_addr', 'dhcp_ip_addr', 'wan_ipv4', 'ipv4_addr', 'pppoe_ip', 'dhcp_ip', 'current_ip',
+    'wan_ip', 'ip_addr', 'ipaddr', 'ip', 'address', 'inet']
+    .map(key => firstValue(row, [key]).split('/')[0].trim());
+  const publicAddress = addresses.find(isPublicIpv4) || '';
+  const address = publicAddress || addresses.find(ip => isIP(ip) && ip !== '0.0.0.0' && ip !== '::') || '';
+  const gateway = ['pppoe_gateway', 'dhcp_gateway', 'gateway', 'gw', 'next_hop']
+    .map(key => firstValue(row, [key]).trim()).find(ip => ip !== '0.0.0.0' && isIPv4(ip)) || '';
+  return { name, enabled: !isDisabled(row), address, ...(publicAddress && { publicAddress }), gateway };
+}
+
 function findIKuaiRows(payload, depth = 0) {
   if (Array.isArray(payload)) return payload;
   if (!payload || typeof payload !== 'object' || depth > 4) return null;
@@ -727,29 +739,39 @@ export class IKuaiClient {
     };
   }
 
-  // 读取 WAN 口列表，用于在节点向导里自动选择线路。
-  // 只返回接口名、是否启用和地址：爱快的原始数据里带有 PPPoE 账号和密码，不能返回给浏览器。
-  // 各固件版本的行字段名不一致，这里按多个候选名取值。
+  // 只返回线路元数据。原始爱快响应可能包含 PPPoE 凭据。
   async getWanInterfaces() {
     if (this.mode === 'mock') {
       return [{ name: this.config.interface || 'wan1', enabled: true, address: '', gateway: '' }];
     }
-    let rows;
     if (this.mode === 'v4') {
-      rows = await this.#v4List('/network/wan');
-    } else {
-      rows = await this.list('wan');
+      return (await this.#v4List('/network/wan')).map(normalizeWanInterface).filter(item => item.name);
     }
-    return rows.map((row) => {
-      const name = firstValue(row, ['interface', 'interface_name', 'ifname', 'wan_interface', 'name']);
-      const enabled = !isDisabled(row);
-      const addresses = ['wan_ipv4', 'ipv4_addr', 'pppoe_ip', 'dhcp_ip', 'current_ip', 'wan_ip', 'ip_addr', 'ipaddr', 'ip', 'address', 'inet']
-        .map(key => firstValue(row, [key]).split('/')[0].trim());
-      const publicAddress = addresses.find(isPublicIpv4) || '';
-      const address = publicAddress || addresses.find(ip => isIP(ip) && ip !== '0.0.0.0' && ip !== '::') || '';
-      const gateway = firstValue(row, ['gateway', 'gw', 'next_hop']);
-      return { name, enabled, address, ...(publicAddress && { publicAddress }), gateway: isIPv4(gateway) ? gateway : '' };
-    }).filter((item) => item.name);
+
+    let listError;
+    const rows = await this.list('wan').catch(error => {
+      if (error.code !== 'IKUAI_CALL_FAILED') throw error;
+      listError = error;
+      return [];
+    });
+    const interfaces = rows.map(normalizeWanInterface).filter(item => item.name);
+    const status = await this.call('monitor_iface', 'show', { TYPE: 'iface_check' }).catch(error => {
+      if (!interfaces.length) throw listError || error;
+      return null;
+    });
+    const statusRows = status?.Data?.iface_check ?? status?.data?.iface_check ?? status?.results?.iface_check;
+    const byName = new Map(interfaces.map(item => [item.name, item]));
+    for (const row of Array.isArray(statusRows) ? statusRows : []) {
+      const line = normalizeWanInterface(row);
+      const saved = byName.get(line.name);
+      if (!saved) {
+        if (/^wan\d/i.test(line.name)) byName.set(line.name, line);
+      } else if (saved.enabled && line.enabled && line.address) {
+        byName.set(line.name, { ...line, gateway: line.gateway || (saved.address === line.address ? saved.gateway : '') });
+      }
+    }
+    if (!byName.size && listError) throw listError;
+    return [...byName.values()];
   }
 
   async getNetworkAddressUsage() {

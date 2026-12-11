@@ -343,6 +343,14 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
       }
       return res.end(JSON.stringify({ data: { description: ipv6OnlyDescription, net0: 'virtio,bridge=vmbr1', ipconfig0: 'ip6=2001:db8::105/64,gw6=2001:db8::1' } }));
     }
+    if (req.url === '/api2/json/nodes/pve/qemu/106/config') {
+      return res.end(JSON.stringify({ data: {
+        net0: 'virtio,bridge=vmbr0,tag=50', ipconfig0: 'ip=dhcp',
+        net1: 'virtio,bridge=vmbr0,tag=50', ipconfig1: 'ip=192.168.9.106/24',
+        net2: 'virtio,bridge=vmbr0,tag=51', ipconfig2: 'ip=dhcp',
+        net3: 'virtio,bridge=vmbr1', ipconfig3: 'ip6=2001:db8::106/64,gw6=2001:db8::1',
+      } }));
+    }
     if (req.url.endsWith('/status/reboot')) {
       return res.end(JSON.stringify({ data: 'UPID:pve:0001:0001:0001:qmreboot:104:root@pam:' }));
     }
@@ -365,6 +373,7 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
   }, null, { vault });
   store.write(db => {
     db.computeNodes.push(node);
+    db.nodeNetworkBindings.push({ nodeId: node.id, natBridge: 'vmbr0', natVlanTag: 50 });
     for (const [id, ip, poolType] of [
       ['claim-ipv4', '192.168.9.104', 'nat'], ['claim-dual-ipv6', '2001:0DB8:0:0:0:0:0:104', 'ipv6'],
       ['claim-only-ipv6', '2001:db8::105', 'ipv6'],
@@ -417,6 +426,12 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
     assert.equal(vmDetail.response.status, 200);
     assert.equal(vmDetail.data.data.config.net0, 'virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0');
     assert.equal(vmDetail.data.data.instance.ownerName, 'Admin');
+
+    const networkDetail = await call(base, '/admin/pve/vms/hk-ikuai/106', {}, admin);
+    assert.equal(networkDetail.response.status, 200);
+    assert.deepEqual(networkDetail.data.data.networkInterfaces.map(nic => [nic.slot, nic.purpose]), [
+      ['net0', 'nat'], ['net1', 'private'], ['net2', 'private'], ['net3', 'public'],
+    ]);
 
     const powerRes = await call(base, '/admin/pve/vms/hk-ikuai/104/power', { method: 'POST', body: { action: 'reboot' } }, admin);
     assert.equal(powerRes.response.status, 200);

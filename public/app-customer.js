@@ -1266,6 +1266,15 @@ export function renderMonitorChart(title, points, series, unit = '') {
   const legend = series.map(s => `<span class="z-legend-item"><i style="background:${s.color}"></i>${e(s.label)}：<strong>${points.length ? Number(s.pick(points[points.length - 1]) || 0).toFixed(2) : '0.00'}${e(unit)}</strong></span>`).join('');
   return `<section class="tile z-monitor-card"><div class="tile-head"><strong>${e(title)}</strong><div class="z-legend">${legend}</div></div><svg viewBox="0 0 ${w} ${h}" class="z-chart-svg" preserveAspectRatio="none" aria-hidden="true"><line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="var(--line)" stroke-width="1"></line><line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--line)" stroke-dasharray="4 4" stroke-width="1"></line>${lines}</svg></section>`;
 }
+export function renderVmMonitorCharts(points) {
+  if (points.length < 2) return empty('暂无采样数据');
+  return `<div class="z-monitor-grid">
+    ${renderMonitorChart('CPU 占用率（%）', points, [{ label: 'CPU', color: '#60a5fa', pick: p => p.cpu }], '%')}
+    ${renderMonitorChart('内存使用量（GB）', points, [{ label: '已用内存', color: '#4ade80', pick: p => p.memUsedGB }, { label: '总内存', color: '#94a3b8', pick: p => p.memTotalGB }], ' GB')}
+    ${renderMonitorChart('网络上下行速率（Mbps）', points, [{ label: '下行', color: '#38bdf8', pick: p => p.netInMbps }, { label: '上行', color: '#fbbf24', pick: p => p.netOutMbps }], ' Mbps')}
+    ${renderMonitorChart('磁盘 I/O 速率（MB/s）', points, [{ label: '读取', color: '#a78bfa', pick: p => p.diskReadMBps }, { label: '写入', color: '#fb7185', pick: p => p.diskWriteMBps }], ' MB/s')}
+  </div>`;
+}
 export async function serviceDetail(id) {
   const search = new URLSearchParams(location.search);
   const ownerId = isAdmin(session.user) && /^[1-9]\d*$/.test(search.get('owner') || '') ? Number(search.get('owner')) : null;
@@ -1411,12 +1420,7 @@ export async function serviceDetail(id) {
 
   const pane = {
     overview: overviewBento,
-    monitor: tfBar + (metricsData.error ? '' : `<div class="z-monitor-grid">
-      ${renderMonitorChart('CPU 占用率（%）', pts, [{ label: 'CPU', color: '#60a5fa', pick: p => p.cpu }], '%')}
-      ${renderMonitorChart('内存使用量（GB）', pts, [{ label: '已用内存', color: '#4ade80', pick: p => p.memUsedGB }, { label: '总内存', color: '#94a3b8', pick: p => p.memTotalGB }], ' GB')}
-      ${renderMonitorChart('网络上下行速率（Mbps）', pts, [{ label: '下行', color: '#38bdf8', pick: p => p.netInMbps }, { label: '上行', color: '#fbbf24', pick: p => p.netOutMbps }], ' Mbps')}
-      ${renderMonitorChart('磁盘 I/O 速率（MB/s）', pts, [{ label: '读取', color: '#a78bfa', pick: p => p.diskReadMBps }, { label: '写入', color: '#fb7185', pick: p => p.diskWriteMBps }], ' MB/s')}
-    </div>`),
+    monitor: tfBar + (metricsData.error ? '' : renderVmMonitorCharts(pts)),
     access: `<div class="z-section-stack">
       <section class="z-section-block">
         <div class="z-section-head">

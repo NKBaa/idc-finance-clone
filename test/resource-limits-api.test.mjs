@@ -58,6 +58,19 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
   });
   const pve = fakePve({ vmid: '101', name: 'web', template: '0', net0: 'virtio=CA:FE:00:00:00:01,bridge=vmbr0,rate=12.5', net1: 'virtio=CA:FE:00:00:00:02,bridge=vmbr1,rate=12.5', cpuunits: '100' });
   pve.driver.nodeName = 'pve-a';
+  pve.driver.config = async () => ({
+    boot: 'order=ide2;virtio1;net0', ide2: 'local:cloudinit,media=cdrom',
+    scsi0: 'local:vm-101-data,size=1T', virtio1: 'local:vm-101-system,size=768M',
+    sata0: 'local:vm-101-extra', net0: 'virtio,bridge=vmbr0', net1: 'virtio,bridge=vmbr0',
+    ipconfig0: 'ip=8.8.4.4/29,gw=8.8.4.1,ip6=2602:294::100/64,gw6=2602:294::1',
+    ipconfig1: 'ip=10.0.0.2/24',
+    ...pve.config(),
+  });
+  const metricPeriods = [];
+  pve.driver.metrics = async (_vmid, timeframe) => {
+    metricPeriods.push(timeframe);
+    return [{ time: 1700000000 }, { time: 1700000060, cpu: 0.43, mem: 2 * 1024 ** 3 }];
+  };
   pve.driver.listVms = async () => [{ vmid: '101', name: 'web' }, { vmid: '103', name: 'super-admin-vm' }, { vmid: '104', name: 'legacy-super-admin-vm' }];
   const app = createApp({ store, directPve: pve.driver, secureCookie: false, bootstrapAdmin: false, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -71,6 +84,16 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
     assert.equal(inventory.data.data.vms.find(vm => vm.vmid === '101').resourceLimitsAvailable, true, 'direct PVE VMs expose resource limits');
     const vmDetail = await call(base, '/admin/pve/vms/direct/101', {}, admin);
     assert.equal(vmDetail.data.data.resourceLimitsAvailable, true);
+    assert.deepEqual(vmDetail.data.data.disks.map(({ slot, system, sizeGB }) => [slot, system, sizeGB]), [
+      ['scsi0', false, 1024], ['virtio1', true, 0.75], ['sata0', false, null],
+    ]);
+    assert.deepEqual(vmDetail.data.data.networkInterfaces.map(nic => [nic.slot, nic.purpose, nic.ip, nic.ipv6]), [
+      ['net0', 'public', '8.8.4.4', '2602:294::100'], ['net1', 'private', '10.0.0.2', ''],
+    ]);
+    assert.deepEqual(metricPeriods, [], 'non-monitor requests skip RRD');
+    const history = await call(base, '/admin/pve/vms/direct/101?timeframe=day', {}, admin);
+    assert.deepEqual(metricPeriods, ['day']);
+    assert.deepEqual(history.data.data.metrics.map(point => [point.time, point.cpu, point.memUsedGB]), [[1700000060000, 43, 2]]);
     const superInventory = await call(base, '/admin/pve/inventory', {}, superAdmin);
     const path = '/admin/pve/vms/direct/101/resource-limits';
     // Only an administrator may read or change the limits.

@@ -89,6 +89,22 @@ function primaryDisk(config = {}) {
   return key ? { key, value: disks.get(key) } : { key: 'scsi0', value: '' };
 }
 
+function pveDiskSizeGB(value) {
+  const match = String(value).match(/(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)(?:,|$)/i);
+  if (!match) return null;
+  const exponent = ['', 'K', 'M', 'G', 'T'].indexOf(match[2].toUpperCase()) - 3;
+  return Number(match[1]) * 1024 ** exponent;
+}
+
+export function pveVmDisks(config, summary = {}) {
+  const { key: systemDisk } = primaryDisk(config);
+  return pveDataDisks(config).map(([slot, value]) => {
+    const system = slot === systemDisk;
+    const sizeGB = pveDiskSizeGB(value) ?? (system && summary.maxdisk > 0 ? Number(summary.maxdisk) / 1024 ** 3 : null);
+    return { slot, system, sizeGB };
+  });
+}
+
 export function pveNetworkInterfaces(config) {
   const nics = pveNicSlots(config).map(slot => {
     const nic = pveProperties(config[slot]);
@@ -127,10 +143,9 @@ export function extractPveVmSpecs(config = {}, summary = {}) {
   let diskGB = 0;
   let dataDiskGB = 0;
   for (const [slot, value] of pveDataDisks(config)) {
-    const m = String(value).match(/(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)/i);
-    if (!m) continue;
-    const exp = ['', 'K', 'M', 'G', 'T'].indexOf(m[2].toUpperCase()) - 3;
-    const gb = Math.max(1, Math.round(Number(m[1]) * 1024 ** exp));
+    const sizeGB = pveDiskSizeGB(value);
+    if (sizeGB === null) continue;
+    const gb = Math.max(1, Math.round(sizeGB));
     if (slot === systemDisk) diskGB = gb;
     else dataDiskGB += gb;
   }
@@ -513,13 +528,10 @@ export class PveDriver {
     }
     const configureTask = await this.client.configureVm(this.nodeName, vmid, body);
     if (typeof configureTask === 'string' && configureTask.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, configureTask);
-    const size = disk.value.match(/(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)/i);
-    if (size) {
-      const exponent = ['', 'K', 'M', 'G', 'T'].indexOf(size[2].toUpperCase()) - 3;
-      if (options.diskGB > Number(size[1]) * 1024 ** exponent) {
-        const task = await this.client.resizeDisk(this.nodeName, vmid, disk.key, `${options.diskGB}G`);
-        if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
-      }
+    const sizeGB = pveDiskSizeGB(disk.value);
+    if (sizeGB !== null && options.diskGB > sizeGB) {
+      const task = await this.client.resizeDisk(this.nodeName, vmid, disk.key, `${options.diskGB}G`);
+      if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
     }
     if (options.diskIoLimits) {
       const [desired, active] = await Promise.all([this.config(vmid), this.currentConfig(vmid)]);

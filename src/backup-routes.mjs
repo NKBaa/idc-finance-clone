@@ -13,12 +13,13 @@ import { cancelJob } from './jobs.mjs';
 import { handleProvisionCancellation } from './provisioning.mjs';
 
 export function registerBackupRoutes(addRoute, helpers) {
-  const { get, notFound, fail, text, log, now } = helpers;
+  const { notFound, fail, text, log, now, instanceForActor, canManageInstanceAsOperator } = helpers;
 
-  const isAdminActor = (user) => ['admin', 'super_admin'].includes(user?.role);
-  const ownedInstance = (c) => get(c.db, 'instances', c.params.id, isAdminActor(c.user) ? undefined : c.user.id);
+  const instanceFor = (c) => instanceForActor(c.db, c.params.id, c.user);
+  const instanceBackups = (c, instance) => (c.db.instanceBackups || []).filter(row =>
+    row.instanceId === instance.id && (canManageInstanceAsOperator(instance, c.user) || row.userId === c.user.id));
   const backupFor = (c) => {
-    const row = (c.db.instanceBackups || []).find((item) => item.id === c.params.backupId && (isAdminActor(c.user) || item.userId === c.user.id) && item.instanceId === c.params.id);
+    const row = instanceBackups(c, instanceFor(c)).find(item => item.id === c.params.backupId);
     if (!row) notFound();
     return row;
   };
@@ -30,13 +31,13 @@ export function registerBackupRoutes(addRoute, helpers) {
   };
 
   addRoute('GET', '/instances/:id/snapshots', 'customer', '无 → { snapshots }', async (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     const node = resolveInstanceNode(c.db, instance);
     const maxSnapshots = resolveSnapshotLimit(node, instance, c.db);
     return { maxSnapshots, snapshots: await listSnapshots(backupContext(c), instance) };
   });
   addRoute('POST', '/instances/:id/snapshots', 'customer', '{ name, description?, vmstate? } → Snapshot|{ queued, job }', async (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     const payload = {
       name: text(c.body.name, 'name', 1, 40),
       description: text(c.body.description ?? '', 'description', 0, 300),
@@ -50,7 +51,7 @@ export function registerBackupRoutes(addRoute, helpers) {
     return createSnapshot({ ...backupContext(c), user: c.user }, instance, payload);
   });
   addRoute('POST', '/instances/:id/snapshots/:snapName/rollback', 'customer', '{} → { rolledBack }|{ queued, job }', async (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     if (instanceBusy(c.store, instance.id)) {
       const job = enqueueSnapshotOperation(c.store, { type: 'snapshot_rollback', instance, user: c.user, payload: { snapName: c.params.snapName } });
       c.write(db => log(db, c.user, `实例 #${instance.id} 快照回滚已自动加入队列 (任务 #${job.id})`, { instanceId: instance.id }));
@@ -59,7 +60,7 @@ export function registerBackupRoutes(addRoute, helpers) {
     return rollbackSnapshot({ ...backupContext(c), user: c.user }, instance, c.params.snapName);
   });
   addRoute('DELETE', '/instances/:id/snapshots/:snapName', 'customer', '路径 snapName → { deleted }|{ queued, job }', async (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     if (instanceBusy(c.store, instance.id)) {
       const job = enqueueSnapshotOperation(c.store, { type: 'snapshot_delete', instance, user: c.user, payload: { snapName: c.params.snapName } });
       c.write(db => log(db, c.user, `实例 #${instance.id} 快照删除已自动加入队列 (任务 #${job.id})`, { instanceId: instance.id }));
@@ -69,24 +70,24 @@ export function registerBackupRoutes(addRoute, helpers) {
   });
 
   addRoute('GET', '/instances/:id/tasks', 'customer', '无 → { tasks }', (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     return { tasks: listInstanceTasks(c.store, instance.id) };
   });
   addRoute('POST', '/instances/:id/tasks/:jobId/cancel', 'customer', '{} → { task }', (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     const task = cancelInstanceTask(c.store, instance.id, c.params.jobId, c.user);
     return { task };
   });
 
   addRoute('GET', '/instances/:id/backups', 'customer', '无 → { backups }', (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     const node = resolveInstanceNode(c.db, instance);
     const maxBackups = resolveBackupLimit(node, instance, c.db);
     const storageMode = node?.backup?.storageMode || 'local';
-    return { maxBackups, storageMode, backups: (c.db.instanceBackups || []).filter((row) => row.instanceId === instance.id && (isAdminActor(c.user) || row.userId === c.user.id)).map(publicBackup) };
+    return { maxBackups, storageMode, backups: instanceBackups(c, instance).map(publicBackup) };
   });
   addRoute('POST', '/instances/:id/backups', 'customer', '{ name? } → { backup, job }', async (c) => {
-    const instance = ownedInstance(c);
+    const instance = instanceFor(c);
     if (instance.status === 'deleted' || instance.lifecycleAction) throw fail(409, 'INSTANCE_NOT_OPERABLE', '实例正在销毁或已删除，不能创建备份');
     if (!instance.pve?.vmid) throw fail(409, 'PVE_VM_REQUIRED', '实例没有可用的 PVE 虚拟机');
     const node = resolveInstanceNode(c.db, instance);
@@ -96,7 +97,6 @@ export function registerBackupRoutes(addRoute, helpers) {
     return { backup, job, queued };
   });
   addRoute('POST', '/instances/:id/backups/:backupId/retry', 'customer', '{} → { backup, job }', (c) => {
-    ownedInstance(c);
     const backup = backupFor(c);
     if (backup.status !== 'failed') throw fail(409, 'BACKUP_NOT_RETRYABLE', '仅失败状态可以重试');
     const type = ['backup_restore', 'backup_delete'].includes(backup.lastOperation) ? backup.lastOperation
@@ -105,14 +105,12 @@ export function registerBackupRoutes(addRoute, helpers) {
     return { backup: publicBackup(backup), job };
   });
   addRoute('POST', '/instances/:id/backups/:backupId/restore', 'customer', '{} → { backup, job }', (c) => {
-    ownedInstance(c);
     const backup = backupFor(c);
     if (backup.status !== 'completed') throw fail(409, 'BACKUP_NOT_READY', '备份尚未完成，不能恢复');
     const job = enqueueBackup(c.store, backup.id, 'backup_restore');
     return { backup: publicBackup(backup), job };
   });
   addRoute('DELETE', '/instances/:id/backups/:backupId', 'customer', '路径 backupId → { backup, job }', (c) => {
-    ownedInstance(c);
     const backup = backupFor(c);
     if (backup.status === 'deleted') return { backup: publicBackup(backup), job: null };
     const job = enqueueBackup(c.store, backup.id, 'backup_delete');

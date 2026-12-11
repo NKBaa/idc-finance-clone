@@ -5,7 +5,7 @@ import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, a
 import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage } from './app-home.js';
 import { adminSections } from './admin-nav.js';
 import { alertBox, area, btn, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
-import { language, setLanguage } from './i18n.js';
+import { language, setLanguage, t } from './i18n.js';
 export async function render({ preserveScroll = false } = {}) {
   const scrollX = preserveScroll && typeof window !== 'undefined' ? (window.scrollX || 0) : 0;
   const scrollY = preserveScroll && typeof window !== 'undefined' ? (window.scrollY || 0) : 0;
@@ -340,21 +340,20 @@ document.addEventListener('click', async event => {
       const node = (data.nodes || []).find(item => item.id === el.dataset.editNode);
       if (node || !el.dataset.editNode) nodeModal(node, data.vmPreferencePreset);
     }
-    if (el.matches('[data-discover-node]')) {
-      const result = await api(`/admin/compute-nodes/${el.dataset.discoverNode}/discover`, 'POST', {});
-      modal('节点探测结果', info([['PVE 节点', e(result.node)],['网卡', e((result.networks || []).map(row => row.iface + (row.bridge ? ` → ${row.bridge}` : '')).join('、') || '—')],['存储', e((result.storage || []).map(row => `${row.storage} ${Math.floor(row.avail / 1024 ** 3)}GB 可用`).join('、') || '—')]]) + alertBox('探测结果用于核对节点真实网桥和存储；修改网卡绑定后请重新检查。'), '关闭', async () => dialog.close(), { draft: false });
-    }
     if (el.matches('[data-test-all]')) {
       const nodeId = el.dataset.testAll;
+      const path = `/admin/compute-nodes/${encodeURIComponent(nodeId)}`;
+      const title = t('节点综合测试 · {node}', { node: nodeId });
       const runSuite = async () => {
-        modal(`节点综合测试 · ${nodeId}`, '<div class="dialog-busy-bar" role="status"><span class="btn-spinner" aria-hidden="true"></span><span>正在并发检测 PVE API、节点 SSH 与备份存储…</span></div>', '重新测试', async () => {}, { draft: false });
+        modal(title, '<div class="dialog-busy-bar" role="status"><span class="btn-spinner" aria-hidden="true"></span><span>正在检测连接并探测节点资源…</span></div>', '重新测试', runSuite, { draft: false });
         dialog.classList.add('wizard-dialog');
-        const [pveRes, sshRes, storeRes] = await Promise.all([
-          api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/test`, 'POST', {}).catch(err => ({ ok: false, message: err.message })),
-          api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/ssh/test`, 'POST', {}).catch(err => ({ ok: false, message: err.message })),
-          api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/backup-storage/test`, 'POST', {}).catch(err => ({ ok: false, message: err.message })),
+        dialog.querySelector('[type="submit"]').disabled = true;
+        const pending = dialog.querySelector('.dialog-busy-bar');
+        const check = suffix => api(path + suffix, 'POST', {}).catch(error => ({ ok: false, message: error.message }));
+        const [pveRes, sshRes, storeRes, discovery] = await Promise.all([
+          check('/test'), check('/ssh/test'), check('/backup-storage/test'), check('/discover'),
         ]);
-        if (!dialog?.open) return;
+        if (!dialog.open || !pending.isConnected) return;
         const pveBadge = pveRes.ok ? statusBadge('active', '连接正常') : statusBadge('pending', '连接失败');
         const pveDesc = pveRes.ok
           ? `节点 ${e(pveRes.nodeName || nodeId)} 在线${pveRes.nodeCount ? `（集群共 ${pveRes.nodeCount} 节点）` : ''}`
@@ -368,15 +367,25 @@ document.addEventListener('click', async event => {
         const storeDesc = storeRes.ok
           ? `${e(storeRes.message || '可用')}${storeRes.protocol ? ` (${e(storeRes.protocol)})` : ''}`
           : e(storeRes.message || '备份存储不可用');
-        const allOk = Boolean(pveRes.ok && (sshRes.ok || sshDisabled) && storeRes.ok);
-        modal(`节点综合测试 · ${nodeId}`,
-          alertBox(allOk ? '当前节点各项基础链路检测通过。' : '部分检测项未通过，请根据下方提示检查对应配置。', allOk ? 'info' : 'warning')
+        const discovered = discovery.ok !== false;
+        const resourceRows = discovered ? [
+          ['PVE 节点', e(discovery.node || nodeId)],
+          ['网卡', e((discovery.networks || []).map(row => row.iface + (row.bridge ? ` → ${row.bridge}` : '')).join('、') || '—')],
+          ['节点存储（可用空间）', e((discovery.storage || []).map(row => {
+            const available = Number(row.avail ?? NaN);
+            return `${row.storage} · ${Number.isFinite(available) && available >= 0 ? `${Math.floor(available / 1024 ** 3)} GB` : '—'}`;
+          }).join('、') || '—')],
+        ] : [['节点资源探测', e(discovery.message || '无法读取节点网卡和存储')]];
+        const allOk = pveRes.ok && (sshRes.ok || sshDisabled) && storeRes.ok && discovered;
+        modal(title,
+          alertBox(allOk ? '节点连接测试和资源探测均已通过。' : '部分检测项未通过，请根据下方提示检查对应配置。', allOk ? 'info' : 'warning')
           + zPanel([
-            ['PVE API (:8006)', `<div class="node-ver-row">${pveBadge}<span>${pveDesc}</span></div>`],
+            ['PVE API', `<div class="node-ver-row">${pveBadge}<span>${pveDesc}</span></div>`],
             ['节点 SSH 直传', `<div class="node-ver-row">${sshBadge}<span>${sshDesc}</span></div>`],
             ['备份存储链路', `<div class="node-ver-row">${storeBadge}<span>${storeDesc}</span></div>`],
+            ...resourceRows,
           ]),
-          '重新测试', async () => { await runSuite(); }, { draft: false }
+          '重新测试', runSuite, { draft: false }
         );
         dialog.classList.add('wizard-dialog');
         const closeBtn = dialog.querySelector('.modal-footer [data-close-dialog]');

@@ -204,3 +204,76 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('administrators manage their own VM in instance detail with the same permissions as customers', async t => {
+  const store = await createTestStore();
+  const roles = ['customer', 'admin', 'super_admin'];
+  const fixtures = store.write(db => roles.map((role, index) => {
+    const email = role + '@self-vm.test';
+    const user = addUser(db, { email, name: role, role, password: 'self-vm-test-password' });
+    const group = addRow(db, 'groups', { userId: user.id, name: 'Own firewall', rules: [] });
+    const instance = addRow(db, 'instances', {
+      userId: user.id, kind: 'cloud', status: 'active', name: 'Plan VM', networkMode: 'nat',
+      productId: 20, product: { bandwidth: 100, allowDedicatedSwitch: false },
+      pve: { nodeId: 'direct', vmid: String(100 + index) },
+    });
+    const claimed = addRow(db, 'instances', {
+      userId: user.id, kind: 'cloud', status: 'active', name: 'Claimed VM', productId: 0,
+      product: { bandwidth: 100 }, securityGroupId: group.id,
+      pve: { nodeId: 'direct', vmid: String(200 + index) },
+    });
+    for (const [userId, label] of [[user.id, 'owner'], [null, 'system']]) {
+      addRow(db, 'logs', { userId, instanceId: instance.id, description: label });
+      db.natRules.push({ id: label, userId, instanceId: instance.id, publicPort: label === 'owner' ? 22001 : 22002 });
+      addRow(db, 'instanceBackups', { userId, instanceId: instance.id, name: label, status: 'completed' });
+    }
+    return { role, email, userId: user.id, instanceId: instance.id, claimedId: claimed.id, groupId: group.id,
+      systemBackupId: db.instanceBackups[0].id };
+  }));
+  const directPve = {
+    nodeName: 'pve',
+    config: async () => ({ net0: 'virtio,bridge=vmbr0,rate=6.25', net1: 'virtio,bridge=vmbr1,rate=6.25' }),
+    configure: async () => {},
+    setResourceLimits: async () => {},
+    setDiskIoLimits: async () => {},
+  };
+  const app = createApp({ store, directPve, bootstrapAdmin: false, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
+  const server = createServer(app);
+  t.after(() => server.close());
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port;
+
+  for (const { role, email, userId, instanceId, claimedId, groupId, systemBackupId } of fixtures) {
+    const session = {};
+    await request(base, '/login', session, 'POST', { email, password: 'self-vm-test-password' });
+    const path = '/instances/' + instanceId;
+    const claimedPath = '/instances/' + claimedId;
+    const detail = await request(base, path, session);
+    assert.equal(detail.capabilities.nicBandwidth, true, role);
+    for (const field of ['resourceLimitsTarget', 'resourceLimitsVmid', 'diskIoAvailable']) {
+      assert.equal(Object.hasOwn(detail, field), false, role);
+    }
+    assert.deepEqual(detail.activity.map(row => row.description), ['owner'], role);
+    assert.deepEqual((await request(base, path + '/nat-rules', session)).rules.map(row => row.id), ['owner'], role);
+    assert.deepEqual((await request(base, path + '/backups', session)).backups.map(row => row.name), ['owner'], role);
+    await request(base, path + '/nat-rules/system', session, 'DELETE', undefined, 404);
+    await request(base, path + '/backups/' + systemBackupId + '/restore', session, 'POST', {}, 404);
+    await assert.rejects(request(base, path + '/network-mode', session, 'POST', {}), /403 .*DEDICATED_SWITCH_DISABLED/);
+    await assert.rejects(request(base, path + '/network-bandwidth', session, 'PATCH', { allocation: { net0: 60, net1: 50 } }), /400 .*NIC_BANDWIDTH_EXCEEDS_PLAN/);
+    assert.equal((await request(base, path + '/network-bandwidth', session)).totalMbps, 100);
+    assert.equal((await request(base, claimedPath, session)).capabilities.config, false, role);
+    await assert.rejects(request(base, claimedPath, session, 'PATCH', { name: 'New name' }), /403 .*INSTANCE_CONFIG_ADMIN_ONLY/);
+    await assert.rejects(request(base, '/security/groups/' + groupId, session, 'PATCH', { rules: [] }), /403 .*INSTANCE_CONFIG_ADMIN_ONLY/);
+
+    if (role === 'customer') continue;
+    const scopedPath = '/admin/users/' + userId + path;
+    assert.deepEqual(await request(base, scopedPath, session), detail, role);
+    const ledger = await request(base, '/admin/instances', session);
+    assert.equal(ledger.find(row => row.id === instanceId).resourceLimitsTarget, 'direct');
+    const other = await request(base, '/instances/' + fixtures[0].instanceId, session);
+    assert.equal(other.resourceLimitsTarget, 'direct');
+    assert.deepEqual(other.activity.map(row => row.description), ['system', 'owner']);
+    assert.equal((await request(base, scopedPath, session, 'PATCH', { name: 'Admin edit' })).name, 'Admin edit');
+  }
+});

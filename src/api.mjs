@@ -13,7 +13,7 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { detectedPveNetworkMode, extractPveVmSpecs, hasPveSerialConsole, pveNetworkInterfaces } from './compute/pve-driver.mjs';
+import { detectedPveNetworkMode, extractPveVmSpecs, hasPveSerialConsole, pveNetworkInterfaces, pveVmDisks } from './compute/pve-driver.mjs';
 import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
 import { normalizeCoupon, couponAvailable } from './coupons.mjs';
 import { addPendingJob, enqueueJob, runJobs, wakeJobWorkers } from './jobs.mjs';
@@ -280,9 +280,10 @@ function quote(db, body) {
   return { productId: product.id, months, quantity, monthlyPrice, optionMonthlyPrice, discount, couponId, total, config, options, resourceReservation, available, quoteKey };
 }
 const noticeAudience = (row, user) => row.userId === null || row.userId === user.id;
-const serviceActivity = (db, instance, user) => (isOperator(user) ? db.logs : ownerRows(db, 'logs', user)).filter(row => row.instanceId === instance.id).slice(0, 50)
+const serviceActivity = (db, instance, user) => (canManageInstanceAsOperator(instance, user) ? db.logs : ownerRows(db, 'logs', user)).filter(row => row.instanceId === instance.id).slice(0, 50)
   .map(({ id, createdAt, description }) => ({ id, createdAt, description }));
 const isOperator = user => ['admin', 'super_admin'].includes(user?.role);
+const canManageInstanceAsOperator = (instance, actor) => isOperator(actor) && instance.userId !== actor.id;
 const canManageUserVmOwner = (actor, owner) => owner.role !== 'super_admin' || actor.role === 'super_admin';
 const instanceForActor = (db, id, user) => get(db, 'instances', id, isOperator(user) ? undefined : user.id);
 const isProductlessVm = instance => instance.productId === 0 && Boolean(instance.pve?.vmid);
@@ -290,7 +291,7 @@ const isClaimedVm = (db, instance) => instance.provisionMode === 'pve'
   && (!instance.orderId || db.orders.some(order => order.id === instance.orderId && order.type === '人工订单'));
 const hasUnlimitedTerm = instance => instance.expiresAt === '';
 const unlimitedTermBilling = () => conflict('无限期实例无需续费，按剩余有效期计费的配置变更请联系管理员');
-const canEditInstanceConfig = (instance, actor) => !isProductlessVm(instance) || isOperator(actor);
+const canEditInstanceConfig = (instance, actor) => !isProductlessVm(instance) || canManageInstanceAsOperator(instance, actor);
 const requireInstanceConfigAccess = (instance, actor) => {
   if (!canEditInstanceConfig(instance, actor)) throw fail(403, 'INSTANCE_CONFIG_ADMIN_ONLY', '未关联商品的虚拟机仅管理员可更改配置');
 };
@@ -322,7 +323,7 @@ const visibleInstance = async (c, instance) => {
   const hasTermBilling = !productless && !hasUnlimitedTerm(instance);
   const config = canEditInstanceConfig(instance, user);
   const owner = instance.userId === user.id;
-  const limitsTarget = instanceResourceLimitsTarget(c, instance);
+  const limitsTarget = canManageInstanceAsOperator(instance, user) && instanceResourceLimitsTarget(c, instance);
   const originalOrder = owner && db.orders.find(row => row.id === instance.orderId && row.userId === user.id);
   const live = canOperate && typeof driver?.config === 'function'
     ? await verifyVmBinding(db, instance, driver).catch(() => null) : null;
@@ -737,7 +738,7 @@ addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => 
   });
 });
 registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, integer, get, now, log });
-registerBackupRoutes(addRoute, { fail, notFound, conflict, text, integer, choose, get, now, log });
+registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator });
 registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer });
 addRoute('POST', '/logout', 'customer', '{} → { ok: true }', async c => { await c.logout(); return { ok: true }; });
 function localCheckoutNode(db, product, image) {
@@ -1602,9 +1603,21 @@ addRoute('POST', '/instances/:id/password', 'customer', '{ password } → Instan
     return customerInstance(row);
   });
 });
+const vmMetricTimeframes = ['hour', 'day', 'week', 'month', 'year'];
+const vmMetricPoints = (rrd, maxMemory) => Array.isArray(rrd) ? rrd.filter(p => p?.time).map(p => ({
+  time: Number(p.time) * 1000,
+  cpu: Math.round(Number(p.cpu || 0) * 10000) / 100,
+  memUsedGB: Number(((p.mem || 0) / 1024 ** 3).toFixed(2)),
+  memTotalGB: Number(((p.maxmem || maxMemory) / 1024 ** 3).toFixed(2)),
+  netInMbps: Number((((p.netin || 0) * 8) / 1e6).toFixed(3)),
+  netOutMbps: Number((((p.netout || 0) * 8) / 1e6).toFixed(3)),
+  diskReadMBps: Number(((p.diskread || 0) / 1048576).toFixed(2)),
+  diskWriteMBps: Number(((p.diskwrite || 0) / 1048576).toFixed(2)),
+})) : [];
+
 addRoute('GET', '/instances/:id/metrics', 'customer', '?timeframe=hour|day|week|month|year → InstanceMetrics', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
-  const timeframe = choose(c.url.searchParams.get('timeframe') || 'hour', 'timeframe', ['hour', 'day', 'week', 'month', 'year']);
+  const timeframe = choose(c.url.searchParams.get('timeframe') || 'hour', 'timeframe', vmMetricTimeframes);
   const driver = instanceDriverFor(c, instance);
   let points = [];
   let source = 'none';
@@ -1628,16 +1641,7 @@ addRoute('GET', '/instances/:id/metrics', 'customer', '?timeframe=hour|day|week|
       }
       if (Array.isArray(rrd) && rrd.length) {
         source = 'pve';
-        points = rrd.filter(p => p && p.time).map(p => ({
-          time: Number(p.time) * 1000,
-          cpu: Math.round(Number(p.cpu || 0) * 10000) / 100,
-          memUsedGB: Number(((p.mem || 0) / 1024 ** 3).toFixed(2)),
-          memTotalGB: Number(((p.maxmem || (instance.product?.memory || 1) * 1024 ** 3) / 1024 ** 3).toFixed(2)),
-          netInMbps: Number((((p.netin || 0) * 8) / 1e6).toFixed(3)),
-          netOutMbps: Number((((p.netout || 0) * 8) / 1e6).toFixed(3)),
-          diskReadMBps: Number(((p.diskread || 0) / 1048576).toFixed(2)),
-          diskWriteMBps: Number(((p.diskwrite || 0) / 1048576).toFixed(2)),
-        }));
+        points = vmMetricPoints(rrd, (instance.product?.memory || 1) * 1024 ** 3);
       }
     } catch { /* fallback below */ }
   }
@@ -1878,7 +1882,7 @@ addRoute('GET', '/instances/:id/nat-rules', 'customer', '无 → { maxRules, rul
   const instance = instanceForActor(c.db, c.params.id, c.user);
   const node = instanceNodeFor(c.db, instance);
   const instanceId = Number(c.params.id);
-  return { maxRules: resolveNatRuleLimit(instance, node, c.db), rules: (c.db.natRules || []).filter((row) => Number(row.instanceId) === instanceId && (isOperator(c.user) || row.userId === c.user.id)) };
+  return { maxRules: resolveNatRuleLimit(instance, node, c.db), rules: (c.db.natRules || []).filter((row) => Number(row.instanceId) === instanceId && (canManageInstanceAsOperator(instance, c.user) || row.userId === c.user.id)) };
 });
 addRoute('POST', '/instances/:id/nat-rules', 'customer', '{ publicPort?, privatePort?, privateIp?, protocol? } → NatRule', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -1891,7 +1895,7 @@ addRoute('POST', '/instances/:id/nat-rules', 'customer', '{ publicPort?, private
 });
 addRoute('DELETE', '/instances/:id/nat-rules/:ruleId', 'customer', '路径 ruleId → { id }', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
-  const rule = (c.db.natRules || []).find((row) => row.id === c.params.ruleId && row.instanceId === instance.id && (isOperator(c.user) || row.userId === c.user.id));
+  const rule = (c.db.natRules || []).find((row) => row.id === c.params.ruleId && row.instanceId === instance.id && (canManageInstanceAsOperator(instance, c.user) || row.userId === c.user.id));
   if (!rule) notFound();
   return removeNatMapping(c.store, (node) => createIkuaiClient(node, c.vault), rule);
 });
@@ -2283,7 +2287,7 @@ addRoute('POST', '/instances/:id/network-mode', 'customer', '{ networkMode: dedi
   const targetMode = choose(c.body?.networkMode || 'dedicated', 'networkMode', ['dedicated']);
   if (instance.networkMode === targetMode) conflict('实例当前已是独立公网 IP 模式');
   const product = c.db.products.find((row) => row.id === instance.productId) || instance.product;
-  if (!isOperator(c.user) && !product?.allowDedicatedSwitch) {
+  if (!canManageInstanceAsOperator(instance, c.user) && !product?.allowDedicatedSwitch) {
     throw fail(403, 'DEDICATED_SWITCH_DISABLED', '当前商品未开放切换为独立公网 IP 模式');
   }
   const node = instanceNodeFor(c.db, instance);
@@ -2641,9 +2645,9 @@ addRoute('GET', '/security/groups/:id', 'customer', '路径 id → Group', c => 
 addRoute('PATCH', '/security/groups/:id', 'customer', '{ name?, description?, rules? } → Group', async c => {
   const row = c.write(db => {
     const target = get(db, 'groups', c.params.id, c.user.id);
-    if (Object.hasOwn(c.body, 'rules') && !isOperator(c.user)) {
+    if (Object.hasOwn(c.body, 'rules')) {
       const locked = db.instances.find(instance => instance.securityGroupId === target.id
-        && instance.status !== 'deleted' && isProductlessVm(instance));
+        && instance.status !== 'deleted' && !canEditInstanceConfig(instance, c.user));
       if (locked) requireInstanceConfigAccess(locked, c.user);
     }
     if (Object.hasOwn(c.body, 'name')) target.name = text(c.body.name, 'name');
@@ -3898,6 +3902,19 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
   }
   const owner = instance ? (c.db.users || []).find((u) => u.id === instance.userId) : null;
   const natRules = instance ? (c.db.natRules || []).filter((r) => r.instanceId === instance.id) : [];
+  const requestedTimeframe = c.url.searchParams.get('timeframe');
+  const timeframe = requestedTimeframe && choose(requestedTimeframe, 'timeframe', vmMetricTimeframes);
+  const rrd = timeframe && !instance ? await driver.metrics?.(vmid, timeframe).catch(() => []) : [];
+  const natNetwork = node ? resolveNodeNetwork(c.db, nodeId) : null;
+  const networkInterfaces = vmConfig ? pveNetworkInterfaces(vmConfig).map(nic => {
+    const publicIpv4 = isPublicIpv4(nic.ip);
+    const hasAddress = nic.ip || nic.ipv6 || nic.ipv4Auto || nic.ipv6Auto;
+    const nat = !publicIpv4 && (nic.ipv4Auto || (nic.ip && (nic.gateway || nic.dns)))
+      && nic.bridge === natNetwork?.bridge && nic.vlanTag === natNetwork.vlanTag;
+    const purpose = nat ? (nic.publicIpv6 ? 'nat-public-v6' : 'nat')
+      : publicIpv4 || nic.publicIpv6 ? 'public' : nic.routed ? 'routed' : hasAddress ? 'private' : '';
+    return { ...nic, purpose };
+  }) : [];
   return {
     nodeId,
     nodeName: node?.name || summary?.node || driver.nodeName || 'pve',
@@ -3905,6 +3922,13 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
     summary,
     status: vmStatus,
     config: vmConfig,
+    networkInterfaces,
+    disks: vmConfig ? pveVmDisks(vmConfig, summary || {}) : [],
+    ...(timeframe && !instance && { metrics: vmMetricPoints(
+      Array.isArray(rrd) ? rrd.filter(point => point?.cpu != null || point?.mem != null || point?.netin != null
+        || point?.netout != null || point?.diskread != null || point?.diskwrite != null) : [],
+      vmStatus?.maxmem || summary?.maxmem || (Number(vmConfig?.memory) || 0) * 1024 ** 2,
+    ) }),
     instance: instance ? { ...customerInstance(instance), ownerName: owner?.name || '' } : null,
     resourceLimitsAvailable: Boolean(vmConfig && driver.setResourceLimits && !summary?.template && !Number(vmConfig.template)
       && !isNodeTemplateVm(node, vmid) && (!instance || instanceResourceLimitsTarget(c, instance, node))),

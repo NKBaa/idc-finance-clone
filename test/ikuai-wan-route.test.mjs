@@ -26,6 +26,7 @@ async function startIkuai(mode) {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/Action/login') return res.end('{"Result":30000,"ErrMsg":"Success"}');
       if (parsed?.func_name === 'wan') return res.end(JSON.stringify({ Result: 30000, ErrMsg: 'Success', Data: { data: rows, total: rows.length } }));
+      if (parsed?.func_name === 'monitor_iface') return res.end(JSON.stringify({ Result: 30000, Data: { iface_check: [{ interface: 'wan1', ip_addr: '203.0.113.2' }] } }));
       if (mode === 'v4' && req.url.startsWith('/api/v4.0/network/wan')) return res.end(JSON.stringify({ code: 0, message: 'Success', results: { total: rows.length, data: rows } }));
       res.end('{"code":0,"message":"Success"}');
     });
@@ -62,7 +63,7 @@ test('the admin can read WAN interfaces with the details typed into the node wiz
     // The address may be typed without a scheme; the line's account and password never reach the browser.
     const ok = await call('POST', '/admin/compute-nodes/ikuai/wan-interfaces', { endpoint: `127.0.0.1:${remote.port}`, authMethod: 'password', username: 'admin', password: 'router-password' });
     assert.equal(ok.status, 200);
-    assert.deepEqual(ok.data.data, { interfaces: [{ name: 'wan1', enabled: true, address: '203.0.113.1', publicAddress: '203.0.113.1', gateway: '' }] });
+    assert.deepEqual(ok.data.data, { interfaces: [{ name: 'wan1', enabled: true, address: '203.0.113.2', publicAddress: '203.0.113.2', gateway: '' }] });
     assert.ok(!JSON.stringify(ok.data).includes('line-secret'));
 
     // Each version asks for its own login details before contacting the router.
@@ -128,6 +129,7 @@ test('WAN discovery and the saved iKuai client send requests through the configu
     const previewBody = await preview.json();
     assert.equal(preview.status, 200, JSON.stringify(previewBody));
     assert.equal(previewBody.data.interfaces[0].name, 'wan1');
+    assert.equal(previewBody.data.interfaces[0].publicAddress, '203.0.113.2');
     const saved = await post('/admin/compute-nodes', {
       id: 'ssh-proxy', name: 'SSH Proxy', ikuai: { endpoint, proxyViaSsh: true }, ikuaiAuthMethod: 'password', ikuaiPassword: 'router-password',
       ssh: sshConfig, sshAuth: body.sshAuth,
@@ -138,7 +140,7 @@ test('WAN discovery and the saved iKuai client send requests through the configu
     const node = env.store.read().computeNodes.find(row => row.id === 'ssh-proxy');
     const router = createIkuaiClient(node, env.vault);
     assert.equal((await router.getWanInterfaces())[0].name, 'wan1');
-    assert.deepEqual(forwards, Array.from({ length: 6 }, () => ['ikuai.internal.invalid', 8080]));
+    assert.deepEqual(forwards, Array.from({ length: 9 }, () => ['ikuai.internal.invalid', 8080]));
     const refused = await post(probe, { ...body, endpoint: 'http://unreachable.internal.invalid:8080' });
     assert.equal(refused.status, 502);
     assert.equal((await refused.json()).error.code, 'IKUAI_SSH_FORWARD_FAILED');

@@ -240,6 +240,140 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
   };
 }
 
+test('compute node diagnostics combines connectivity checks and resource discovery', async () => {
+  const ui = await boot('/admin/compute-nodes', admin, { fixtures: {
+    '/api/v1/admin/compute-nodes': { nodes: [{ id: 'pve-main', name: '测试节点', driverType: 'pve', enabled: true }] },
+    '/api/v1/admin/capacity': [],
+  } });
+  assert.equal((ui.tableRows.match(/data-test-all="pve-main"/g) || []).length, 1);
+  assert.match(ui.tableRows, /节点综合测试/);
+  assert.doesNotMatch(ui.tableRows, /data-discover-node/);
+
+  const start = source.indexOf("    if (el.matches('[data-test-all]'))");
+  const end = source.indexOf("    if (el.matches('[data-sync-storage]'))", start);
+  assert.ok(start >= 0 && end > start);
+  const calls = [];
+  const submit = {};
+  const pending = { isConnected: true };
+  let result;
+  let discoveryFails = false;
+  const run = vm.runInNewContext(`(async () => {${source.slice(start, end)}})`, {
+    el: { matches: selector => selector === '[data-test-all]', dataset: { testAll: 'pve-main' } },
+    dialog: {
+      open: true, classList: { add() {} },
+      querySelector: selector => ({ '[type="submit"]': submit, '.dialog-busy-bar': pending })[selector],
+    },
+    runAction: (_button, action) => action(),
+    t: (message, { node }) => message.replace('{node}', node),
+    e: String, statusBadge: (_status, label) => label,
+    alertBox: (label, status) => `${status}: ${label}`,
+    zPanel: rows => rows.map(row => row.join(' ')).join('\n'),
+    modal: (title, html, button, retry) => { result = { title, html, button, retry }; },
+    async api(path, method, body) {
+      assert.equal(method, 'POST');
+      assert.equal(Object.keys(body).length, 0);
+      const suffix = path.slice('/admin/compute-nodes/pve-main'.length);
+      calls.push(suffix);
+      if (suffix === '/test') return { ok: true, nodeName: 'pve-main' };
+      if (suffix === '/ssh/test') return { ok: false, message: '节点 SSH 未启用' };
+      if (suffix === '/backup-storage/test') return { ok: true, protocol: 'nfs' };
+      if (suffix !== '/discover') assert.fail(path);
+      if (discoveryFails) throw new Error('无权读取节点网卡');
+      return { node: 'pve-main', networks: [{ iface: 'vmbr0', bridge: 'eno1' }], storage: [{ storage: 'local', avail: 90 * 1024 ** 3 }, { storage: 'archive' }] };
+    },
+  });
+  const runPromise = run();
+  assert.equal(submit.disabled, true);
+  assert.match(result.html, /正在检测连接并探测节点资源/);
+  await runPromise;
+  assert.equal(result.title, '节点综合测试 · pve-main');
+  assert.match(result.html, /info: 节点连接测试和资源探测均已通过/);
+  assert.match(result.html, /vmbr0 → eno1/);
+  assert.match(result.html, /local · 90 GB/);
+  assert.match(result.html, /archive · —/);
+  assert.equal(result.button, '重新测试');
+
+  discoveryFails = true;
+  await result.retry();
+  assert.deepEqual(calls, ['/test', '/ssh/test', '/backup-storage/test', '/discover', '/test', '/ssh/test', '/backup-storage/test', '/discover']);
+  assert.match(result.html, /warning: 部分检测项未通过/);
+  assert.match(result.html, /PVE API.*连接正常/);
+  assert.match(result.html, /备份存储链路.*存储可用/);
+  assert.match(result.html, /节点资源探测 无权读取节点网卡/);
+});
+
+test('the node wizard discards outdated WAN results and keeps manual entries', async () => {
+  const start = source.indexOf('  let ikuaiWanInterfaces = [];');
+  const end = source.indexOf("  form.querySelector('[data-ssh-host-key]')", start);
+  assert.ok(start >= 0 && end > start);
+  const control = value => ({ value, addEventListener(type, handler) { this[type] = handler; } });
+  const wan = Object.assign(control('wan1'), { replaceChildren(...options) { this.options = options; } });
+  const host = control('');
+  const status = {};
+  const requests = [];
+  const dialog = { open: true };
+  const button = control();
+  button.addEventListener = (_type, handler) => { button.listener = handler; };
+  button.click = () => { button.pending = button.listener({ currentTarget: button }); };
+  const form = Object.assign(control(), {
+    isConnected: true,
+    elements: {
+      ikuaiPublicHost: host, ikuaiEndpoint: control('first-router'), ikuaiTlsInsecure: {}, ikuaiAccessMethod: control('direct'),
+    },
+    querySelector: selector => selector === '[data-ikuai-wan]' ? button : status,
+  });
+  vm.runInNewContext(`(() => {
+    let autoLoadWanInterfaces, autoPublicHost = '', explicitWan = false;
+    ${source.slice(start, end)}
+  })()`, {
+    form, dialog, savedWanInterface: 'wan1', ikuaiWanSelect: wan, ikuaiWanName: control(''), existing: null,
+    draftStep: 3, currentStep: 3,
+    Option: class { constructor(label, value) { Object.assign(this, { label, value }); } },
+    FormData: class { *[Symbol.iterator]() { yield ['ikuaiAuthMethod', 'password']; yield ['ikuaiPassword', 'draft-password']; } },
+    nodeWizardCredential: (values, name) => values[name],
+    persistDraft() {}, syncWanManual() {}, flash() {}, t: String,
+    api: (_path, _method, body) => new Promise(resolve => requests.push({ body, resolve })),
+    async runAction(trigger, action) {
+      trigger.disabled = true;
+      try { await action(); } finally { trigger.disabled = false; }
+    },
+  });
+  const complete = async (index, name, address) => {
+    requests[index].resolve({ interfaces: [{ name, address, publicAddress: address, enabled: true }] });
+    await button.pending;
+  };
+  const switchRouter = value => {
+    form.elements.ikuaiEndpoint.value = value;
+    form.change({ target: { name: 'ikuaiEndpoint' } });
+  };
+  await complete(0, 'wan2', '203.0.113.8');
+  assert.equal(wan.value, 'wan2');
+  assert.equal(host.value, '203.0.113.8');
+
+  switchRouter('second-router');
+  assert.deepEqual(wan.options.map(option => option.value), ['wan1', '__manual__']);
+  assert.equal(host.value, '');
+  switchRouter('third-router');
+  await complete(1, 'wan4', '198.51.100.12');
+  assert.equal(requests[2].body.endpoint, 'third-router');
+  assert.deepEqual(wan.options.map(option => option.value), ['wan1', '__manual__']);
+  assert.equal(host.value, '');
+
+  host.value = 'custom.example.test';
+  host.input();
+  await complete(2, 'wan3', '198.51.100.16');
+  wan.change();
+  assert.equal(host.value, 'custom.example.test');
+  switchRouter('fourth-router');
+  assert.equal(wan.value, '__manual__');
+  switchRouter('fifth-router');
+  dialog.open = false;
+  await complete(3, 'wan5', '198.51.100.20');
+  assert.equal(requests.length, 4);
+  assert.equal(wan.value, '__manual__');
+  assert.equal(host.value, 'custom.example.test');
+});
+
 class MapWithStorage extends Map {
   getItem(key) { return this.get(key); }
   setItem(key, value) { this.set(key, value); }
@@ -718,17 +852,33 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
 test('administrator uses the same detail tabs and controls for unclaimed and infrastructure VMs', async () => {
   const path = '/cloud-servers/server?nodeId=pve-main&vmid=100&from=vms';
   const detail = {
-    nodeName: '测试节点', summary: { name: '待认领主机' }, status: { status: 'running' },
-    config: { net0: 'virtio,bridge=vmbr0', scsi0: 'local:vm-100,size=10G' }, resourceLimitsAvailable: true,
+    nodeName: '测试节点', summary: { name: '待认领主机' }, status: { status: 'running', cpu: 0.12 },
+    config: { net0: 'virtio,bridge=vmbr0', scsi0: 'local:vm-100,size=10G', scsi1: 'local:vm-100-data,size=32G', nameserver: '1.1.1.1 8.8.8.8' },
+    networkInterfaces: [{ slot: 'net0', bridge: 'vmbr0', purpose: 'public', ip: '38.147.105.194', prefix: 29, gateway: '38.147.105.193', ipv6: '2602:294::100', ipv6Prefix: 64, ipv6Gateway: '2602:294::1' }],
+    disks: [{ slot: 'scsi0', system: true, sizeGB: 10 }, { slot: 'scsi1', system: false, sizeGB: 32 }],
+    resourceLimitsAvailable: true,
     capabilities: { serial: true },
   };
+  const detailPath = '/api/v1/admin/pve/vms/pve-main/100';
   const ui = await boot(path, admin, { fixtures: {
-    '/api/v1/admin/pve/vms/pve-main/100': detail,
+    [detailPath]: detail,
+    [detailPath + '?timeframe=hour']: detail,
+    [detailPath + '?timeframe=day']: { ...detail, metrics: [{ cpu: 10, memUsedGB: 0.7 }, { cpu: 29, memUsedGB: 1.4 }] },
   } });
   assert.match(ui.html, /<h1[^>]*>待认领主机<\/h1>/);
   assert.match(ui.html, /返回虚拟机列表/);
   assert.match(ui.html, /data-claim-node="pve-main" data-claim-vmid="100"/);
   assert.doesNotMatch(ui.html, /data-unclaim-infra|加载失败/);
+  assert.match(ui.html, /scsi0[\s\S]*10 GB[\s\S]*scsi1[\s\S]*32 GB/);
+  assert.doesNotMatch(ui.html, /z-spark-svg/);
+  await ui.visit(path + '&tab=monitor');
+  assert.match(ui.html, /暂无采样数据/);
+  assert.doesNotMatch(ui.html, /z-chart-svg/);
+  await ui.visit(path + '&tab=monitor&tf=day');
+  assert.ok(ui.requests.includes(detailPath + '?timeframe=day'));
+  assert.match(ui.html, /24小时<\/a>/);
+  assert.equal((ui.html.match(/z-chart-svg/g) || []).length, 4);
+  assert.match(ui.html, /29\.00%/);
   const infra = {
     id: 20, role: 'ikuai', name: '主路由爱快', boundNodeId: 'pve-main', managementIp: '192.0.2.10 2001:db8::10',
     managementUrl: 'https://[2001:db8::10]:8443/admin', notes: '<ops>',
@@ -737,7 +887,7 @@ test('administrator uses the same detail tabs and controls for unclaimed and inf
     detail.infra = claim;
     await ui.visit(path);
     assert.match(ui.html, /data-vm-op-power="stop"/);
-    assert.match(ui.html, /资源限制/);
+    assert.doesNotMatch(ui.html, /data-resource-limits=/);
     assert.equal((ui.html.match(/<span>远程控制<\/span>/g) || []).length, 1);
     if (claim) {
       assert.match(ui.html, /<h1[^>]*>主路由爱快<\/h1>/);
@@ -759,9 +909,13 @@ test('administrator uses the same detail tabs and controls for unclaimed and inf
     } else assert.doesNotMatch(ui.html, /基础设施管理/);
     await ui.visit(path + '&tab=disks');
     assert.match(ui.html, /data-vm-op-resize/);
-    assert.match(ui.html, /local:vm-100,size=10G/);
+    assert.match(ui.html, /scsi0<\/strong><\/td><td>系统盘<\/td><td>10 GB/);
+    assert.match(ui.html, /scsi1<\/strong><\/td><td>数据盘<\/td><td>32 GB/);
+    assert.match(ui.html, /<details class="z-vm-config"><summary>查看 PVE 磁盘配置[\s\S]*local:vm-100,size=10G/);
     await ui.visit(path + '&tab=network');
-    assert.match(ui.html, /virtio,bridge=vmbr0/);
+    assert.match(ui.html, /公网[\s\S]*38\.147\.105\.194\/29[\s\S]*2602:294::100\/64[\s\S]*38\.147\.105\.193[\s\S]*2602:294::1/);
+    assert.match(ui.html, /1\.1\.1\.1<\/span>.*8\.8\.8\.8<\/span>/);
+    assert.match(ui.html, /<details class="z-vm-config"><summary>查看 Cloud-Init 与 PVE 原始配置[\s\S]*virtio,bridge=vmbr0/);
     await ui.visit(path + '&tab=backups');
     assert.match(ui.html, /id="vm-snapshot-list"/);
   }
@@ -803,6 +957,28 @@ test('claimed VM shows the rescue banner only in rescue mode', async () => {
   await ui.visit('/cloud-servers/server?nodeId=pve-main&vmid=100&from=vms&tab=access');
   assert.match(ui.html, /<h1>已认领主机<\/h1>/);
   assert.doesNotMatch(ui.html, /data-claim-node|基础设施管理|加载失败/);
+});
+
+test('an administrator sees the customer bandwidth controls from every own VM detail entry', async () => {
+  const instance = {
+    id: 1002, userId: admin.id, name: '自有虚拟机', kind: 'cloud', status: 'active', networkMode: 'nat',
+    product: { cpu: 2, memory: 4, disk: 40, bandwidth: 100 },
+    capabilities: { nodeControls: true, nicBandwidth: true, config: true },
+  };
+  const path = '/cloud-servers/server?tab=network';
+  const ui = await boot(path + '&id=1002', admin, { fixtures: {
+    '/api/v1/admin/pve/vms/pve-main/100': { instance: { id: instance.id } },
+    ['/api/v1/admin/users/' + admin.id + '/instances/1002']: instance,
+    '/api/v1/instances/1002': instance,
+    '/api/v1/instances/1002/metrics?timeframe=hour': { source: 'none', points: [] },
+    '/api/v1/instances/1002/security-groups': [],
+    '/api/v1/instances/1002/nat-rules': { maxRules: 1, rules: [] },
+  } });
+  for (const entry of ['&id=1002', '&id=1002&from=vms', '&nodeId=pve-main&vmid=100&from=vms', '&id=1002&owner=' + admin.id]) {
+    await ui.visit(path + entry);
+    assert.match(ui.html, /data-nic-bandwidth/);
+    assert.doesNotMatch(ui.html, /data-resource-limits=|加载失败/);
+  }
 });
 
 test('template inventory stays separate from the VM list', async () => {
