@@ -6,7 +6,7 @@ import { createApp } from '../server.mjs';
 import { PveDriver } from '../src/compute/pve-driver.mjs';
 import { runJobs } from '../src/jobs.mjs';
 import { normalizeComputeNode } from '../src/node-management.mjs';
-import { addUser } from '../src/store.mjs';
+import { addRow, addUser } from '../src/store.mjs';
 import { approvedCloudTemplates, cacheKeyFor, importedTemplateName, templateJobInUse } from '../src/template-delivery.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { createTestStore } from './test-store.mjs';
@@ -20,6 +20,7 @@ async function listen(t, server) {
 
 test('administrators can queue a custom VM or clone a real PVE template and resume polling the PVE task', async t => {
   const writes = [];
+  const vmConfigs = new Map();
   const vms = [{ vmid: 900, name: 'debian-template', template: 1 }, { vmid: 901, name: 'regular-vm' }];
   let settled = false;
   const remote = await listen(t, createServer(async (req, res) => {
@@ -30,6 +31,7 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
       for await (const chunk of req) chunks.push(chunk);
       const body = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString()));
       writes.push({ path, body });
+      vmConfigs.set(body.vmid || body.newid, { ...body, scsi0: `${body.scsi0},size=32G` });
       data = 'UPID:test:' + (body.vmid || body.newid);
     } else if (path === '/cluster/nextid') data = 100;
     else if (path.endsWith('/qemu')) data = vms;
@@ -40,6 +42,8 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
       { storage: 'offline', active: 0, content: 'images' },
     ];
     else if (path.endsWith('/content')) data = [{ content: 'iso', volid: 'local:iso/debian.iso' }];
+    else if (path.endsWith('/config')) data = vmConfigs.get(path.split('/').at(-2));
+    else if (path.endsWith('/status/current')) data = { status: 'stopped' };
     else if (path.includes('/tasks/')) data = settled ? { status: 'stopped', exitstatus: 'OK' } : { status: 'running' };
     else { res.writeHead(404).end(); return; }
     res.setHeader('content-type', 'application/json');
@@ -50,6 +54,9 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   store.write(db => {
     addUser(db, { name: 'Admin', email: 'admin@example.test', role: 'admin', password: 'admin-password-123' });
     addUser(db, { name: 'Customer', email: 'customer@example.test', password: 'customer-password-123' });
+    addRow(db, 'products', { name: 'Basic cloud', kind: 'cloud', stock: 7, cpu: 2, memory: 4, disk: 40, bandwidth: 100, traffic: 0, monthlyPrice: 20, images: ['Debian 12'] });
+    addRow(db, 'instances', { status: 'deleted', pve: { nodeId: 'direct', vmid: '103' } });
+    addUser(db, { name: 'Super admin', email: 'super@example.test', role: 'super_admin', password: 'super-password-123' });
   });
   const directPve = new PveDriver({ endpoint: remote, nodeName: 'pve', apiToken: 'root@pam!test=token', bridge: 'vmbr1' });
   const app = createApp({ store, directPve, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
@@ -72,11 +79,16 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   assert.equal(inventory.data.nodes[0].canCreate, true);
   const options = '/admin/pve/create-options?nodeId=direct';
   assert.equal((await call(options, null, customer)).status, 403);
-  assert.deepEqual((await call(options, null, admin)).data, {
+  const creationOptions = (await call(options, null, admin)).data;
+  const { users: assignableUsers, products: assignableProducts, ...pveOptions } = creationOptions;
+  assert.deepEqual(pveOptions, {
     storages: ['local-lvm'], bridges: ['vmbr1'], isos: ['local:iso/debian.iso'],
     templates: [{ vmid: '900', name: 'debian-template' }], isoListIncomplete: false,
     defaultBridge: 'vmbr1', defaultStorage: 'local-lvm', vmid: '100',
   });
+  assert.equal(assignableUsers.some(row => row.email === 'customer@example.test'), true);
+  assert.equal(assignableUsers.some(row => row.email === 'super@example.test'), false);
+  assert.equal(assignableProducts[0].name, 'Basic cloud');
   const custom = { nodeId: 'direct', mode: 'custom', vmid: '100', name: 'vm-custom', cores: 4, memoryMB: 4096,
     diskGB: 32, storage: 'local-lvm', bridge: 'vmbr1', iso: 'local:iso/debian.iso' };
   const path = '/admin/pve/vms';
@@ -87,6 +99,8 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   const duplicate = await call(path, custom, admin);
   assert.equal(duplicate.error?.code, 'VM_CREATE_VMID_TAKEN');
   const cloned = await call(path, { nodeId: 'direct', mode: 'template', vmid: '101', name: 'vm-clone', templateVmid: '900' }, admin);
+  const assigned = await call(path, { ...custom, vmid: '103', name: 'vm-assigned', userId: 1002, productId: 1003, expiresAt: '2027-01-15' }, admin);
+  assert.equal((await call(path, { ...custom, vmid: '104', userId: 1005, productId: 1003, expiresAt: '' }, admin)).error?.code, 'USER_NOT_FOUND');
   const invalidTemplate = await call(path, { nodeId: 'direct', mode: 'template', vmid: '102', name: 'bad-source', templateVmid: '901' }, admin);
   assert.equal(writes.length, 0);
   await runJobs(store, app.jobHandlers);
@@ -97,7 +111,7 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   assert.equal(getJob(cloneJob).status, 'pending');
   assert.equal(getJob(invalidTemplate.data.job.id).status, 'failed');
   assert.equal((await call('/admin/jobs/' + cloneJob + '/cancel', {}, admin)).status, 409);
-  assert.equal(writes.length, 2);
+  assert.equal(writes.length, 3);
   const createRequest = writes.find(row => row.path === '/nodes/pve/qemu');
   assert.equal(createRequest.body.scsi0, 'local-lvm:32');
   assert.equal(createRequest.body.net0, 'virtio,bridge=vmbr1,firewall=1');
@@ -111,11 +125,23 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
     for (const job of db.asyncJobs.filter(row => row.status === 'pending')) job.nextRunAt = new Date(0).toISOString();
   });
   await runJobs(store, app.jobHandlers);
-  assert.equal(writes.length, 2, 'polling must only read the previous UPID');
+  assert.equal(writes.length, 3, 'polling must only read the previous UPID');
   assert.deepEqual(getJob(cloneJob).result, { nodeId: 'direct', vmid: '101', name: 'vm-clone' });
   assert.equal(getJob(customJob).status, 'completed');
   assert.equal(store.read().orders.length, 0);
-  assert.equal(store.read().instances.length, 0);
+  const instance = store.read().instances.find(row => row.pve?.vmid === '103');
+  assert.equal(instance.userId, 1002);
+  assert.equal(instance.orderId, null);
+  assert.equal(instance.expiresAt, '2027-01-15T15:59:59.999Z');
+  assert.deepEqual(instance.spec, { cpu: 4, memory: 4, disk: 32, bandwidth: 100 });
+  assert.equal(instance.status, 'stopped');
+  assert.ok(vmConfigs.get('103').description.includes(`idc-instance:${instance.pve.identity}`));
+  assert.equal(getJob(assigned.data.job.id).result.instanceId, instance.id);
+  assert.equal(store.read().products[0].stock, 7, 'direct creation must not consume product stock');
+  assert.equal(store.read().instances.length, 2);
+  const retried = await app.jobHandlers.admin_vm_create(getJob(assigned.data.job.id));
+  assert.equal(retried.instanceId, instance.id);
+  assert.equal(store.read().instances.length, 2);
 });
 
 test('a cloud template is prepared on the selected node before the VMID is allocated and cloned', async t => {

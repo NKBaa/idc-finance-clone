@@ -1,7 +1,7 @@
-import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, sidebar, status, switchTheme, theme, ticketPriorityLabel, transitionView, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, sidebar, status, switchTheme, theme, ticketPriorityLabel, transitionView, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, goTo, isAdmin, registerRouter, rerender, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
-import { adjustBalanceModal, adminDiskIoModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmsPage, bindingModal, helpPage, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
+import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmsPage, bindingModal, helpPage, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
 import { groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage, unboundVmDetail } from './app-home.js';
 import { adminSections } from './admin-nav.js';
 import { alertBox, area, btn, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
@@ -137,6 +137,7 @@ function dialogEvents() {
     event.preventDefault();
     const form = event.target, submit = form.querySelector('[type="submit"]'), errorBox = form.querySelector('.form-error');
     if (!handler || !submit || submit.disabled) return;
+    clearConfigError(form);
     if (errorBox) errorBox.textContent = '';
     const cancelBtn = form.querySelector('[data-close-dialog]:not(.bare)');
     if (cancelBtn) cancelBtn.disabled = true;
@@ -151,11 +152,11 @@ function dialogEvents() {
       form.appendChild(busyBar);
     }, 180) : null;
     try {
-      await handler(Object.fromEntries(new FormData(form)), form);
+      if (await handler(Object.fromEntries(new FormData(form)), form) === false) return;
       clearModalDraft(activeModalDraftKey);
       activeModalIsDirty.value = false;
     }
-    catch (error) { if (errorBox) errorBox.textContent = error.message; else flash(error.message,true); }
+    catch (error) { if (form.isConnected && dialog.open) showFormError(form, error); }
     finally {
       if (slowTimer && typeof clearTimeout === 'function') clearTimeout(slowTimer);
       busyBar?.remove?.();
@@ -489,10 +490,6 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-resource-limits]')) {
       const [nodeId, vmid] = el.dataset.resourceLimits.split(':');
       await runAction(el, () => adminResourceLimitsModal(nodeId, vmid, el.dataset.resourceLimitsName || vmid, el, el.dataset.resourceLimitsInstance), '读取配置…');
-      return;
-    }
-    if (el.matches('[data-disk-io-instance]')) {
-      await runAction(el, () => adminDiskIoModal(el.dataset.diskIoInstance, el), '读取磁盘…');
       return;
     }
     if (el.matches('[data-user-vm-edit]')) {

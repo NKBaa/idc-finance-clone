@@ -389,17 +389,9 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
       { slot: 'net1', bandwidthMbps: 30.5, currentMbps: 30.5 },
     ]);
     await call(base, '/login', { method: 'POST', body: { email: 'admin@split.test', password: 'admin-password-123' } }, admin);
-    const adminPath = `/admin/instances/${instance.id}`;
-    const downgrade = await call(base, adminPath, { method: 'PATCH', body: { bandwidth: 81 } }, admin);
-    assert.equal(downgrade.response.status, 200, JSON.stringify(downgrade.data));
-    assert.equal(store.read().instances[0].nicBandwidthAllocation, undefined);
-    assert.deepEqual((await call(base, path, {}, customer)).data.data.nics, [
-      { slot: 'net0', bandwidthMbps: 40.5, currentMbps: 40.5 },
-      { slot: 'net1', bandwidthMbps: 40.5, currentMbps: 40.5 },
-    ]);
-    const upgrade = await call(base, adminPath, { method: 'PATCH', body: { bandwidth: 100 } }, admin);
-    assert.equal(upgrade.response.status, 200, JSON.stringify(upgrade.data));
-    assert.deepEqual((await call(base, path, {}, customer)).data.data.nics.map(nic => nic.currentMbps), [50, 50]);
+    const oldRoute = await call(base, '/admin/instances/' + instance.id, { method: 'PATCH', body: { bandwidth: 81 } }, admin);
+    assert.equal(oldRoute.response.status, 400);
+    assert.equal(store.read().instances[0].product.bandwidth, 100);
   } finally {
     server.close();
   }

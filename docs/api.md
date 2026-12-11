@@ -24,7 +24,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | 403 | `PASSWORD_CHANGE_REQUIRED` | 当前会话须先修改初始密码 |
 | 404 | `NOT_FOUND` | 资源不存在或当前用户不可见 |
 | 405 | `METHOD_NOT_ALLOWED` | 路径存在但请求方法不支持 |
-| 409 | `CONFLICT` / `OUT_OF_STOCK` / `INSUFFICIENT_FUNDS` / `QUOTE_CHANGED` / `GLOBAL_RESOURCE_CAP_EXCEEDED` / `NODE_BANDWIDTH_LIMIT_EXCEEDED` | 状态、幂等、库存、余额、报价、全局规格上限或节点带宽上限冲突 |
+| 409 | `CONFLICT` / `OUT_OF_STOCK` / `INSUFFICIENT_FUNDS` / `QUOTE_CHANGED` / `UPGRADE_PRICE_NOT_CONFIGURED` / `NODE_BANDWIDTH_LIMIT_EXCEEDED` | 状态、幂等、库存、余额、报价、商品缺少单价或节点带宽上限冲突 |
 | 413 | `BODY_LIMIT` | JSON 请求体超过 64 KiB |
 | 415 | `CONTENT_TYPE` | 写请求不是 `application/json` |
 | 429 | `RATE_LIMITED` | 注册、登录或提交登录验证码的请求频率过高 |
@@ -88,7 +88,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/instances/:id/data-disk` | `{ sizeGB, requestId? }` | `{ instance, order, chargedCents, monthlyDelta, action, disk }`。按 100 GB 档新增或扩容数据盘，购买实例与认领实例均可使用。关联商品的固定期限实例按剩余周期折算，并调整续费月价。无限期或未关联商品的认领实例按档一次性收费。 |
 | POST | `/instances/:id/rescue` | `{ mode: enter\|exit }` | `Instance` |
 | POST | `/instances/:id/reinstall` | `{ image?, password?, sshKeyId? }` | `Instance`，仅支持声明安全重装能力的驱动 |
-| GET | `/instances/:id/nat-rules` | 无 | `{ maxRules, rules }`（当前实例 NAT 规则与上限） |
+| GET | `/instances/:id/nat-rules` | 无 | `{ maxRules, rules }`（上限为 `null` 表示未配置，为 `0` 表示不限） |
 | POST | `/instances/:id/nat-rules` | `{ publicPort?, privatePort?, privateIp?, protocol? }` | `NatRule` |
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |
 | POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents }`（仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init） |
@@ -192,8 +192,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | PATCH | `/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth` | `{ totalMbps?: number\|null, totalInMbps?: number\|null }` | `{ name, totalMbps, totalInMbps }`（设置单个物理网口的出口/入口总带宽，仅用于占用率显示，不修改网卡限速；入口 `null` 继承出口） |
 | PATCH | `/admin/compute-nodes/:id/bandwidth-total` | `{ totalMbps?, totalInMbps? }` | **旧版兼容接口**。全节点值只在检测到恰好一个物理网卡且没有逐网口配置时沿用；多网卡请用逐网口接口。 |
 | POST | `/admin/compute-nodes/ikuai/wan-interfaces` | `{ endpoint, authMethod?, mode?, username?, password?, apiToken?, tlsInsecure?, nodeId?, proxyViaSsh?, ssh?, sshAuth? }` | `{ interfaces: [{ name, enabled, address, publicAddress?, gateway }] }`，读取 WAN 口以便选择线路。向导用选定线路的公网 IPv4 填充公网入口，保留手填值。`authMethod` 接受 `token` 或 `password`，也接受旧字段 `mode` 的 `v4` 或 `legacy`。 |
-| GET | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | 路径 nodeId, vmid | `{ nics: [{ slot, bandwidthMbps }], cpuUnits, cpuLimit, planBandwidthMbps? }`，返回节点上的 CPU 和各网卡实际限制。有关联实例时一并返回实例的套餐带宽。网卡限速为 0 表示不限。 |
-| PATCH | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | `{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, planBandwidthMbps?, cpuUnits?, cpuLimit? }` | 返回格式同 GET。可按网卡设置限速（Mbps，0 表示不限，最多三位小数），也可用 `bandwidthMbps` 对所有网卡设置相同值。修改 `planBandwidthMbps` 会同步关联实例的套餐带宽，并为未明确设置限速的网卡沿用有效分配或重新均分。CPU 权重为 1–10000，CPU 性能上限为 0–128 核、最多两位小数，0 表示不限。变更无需重启。 |
+| GET | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | 路径 nodeId, vmid | `{ nics: [{ slot, bandwidthMbps }], cpuUnits, cpuLimit, planBandwidthMbps?, planRequired?, sources }`，返回节点上的 CPU 和各网卡实际限制。有关联实例时一并返回实例的套餐带宽。`sources` 提供各项配置来源，网卡限速为 0 表示不限。 |
+| PATCH | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | `{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, planBandwidthMbps?, exceedPlan?, cpuUnits?, cpuLimit? }` | 返回格式同 GET。可按网卡设置限速（Mbps，0 表示不限，最多三位小数），也可用 `bandwidthMbps` 对所有网卡设置相同值。修改 `planBandwidthMbps` 会同步关联实例的套餐带宽，并为未明确设置限速的网卡沿用有效分配或重新均分。套餐带宽大于 0 时，各网卡限速须大于 0 且合计不得超出套餐。管理员显式提交 `exceedPlan: true` 可解除本次保存的约束。CPU 权重为 1–10000，CPU 性能上限为 0–128 核、最多两位小数，0 表示不限。变更无需重启。 |
 | POST | `/admin/compute-nodes/ssh/host-key` | `{ host, port? }` | `{ fingerprint }`，只完成 SSH 握手读取宿主机公钥指纹（`SHA256:...`），不发送用户名或凭据，用于新建节点时填写主机指纹 |
 | POST | `/admin/compute-nodes/:id/ssh/test` | `{}` | SSH、Python、pvesm 可用性 |
 | POST | `/admin/compute-nodes/:id/backup-storage/test` | `{}` | 节点备份存储测试 |
@@ -236,12 +236,12 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/pve/claim-options` | `?nodeId=&vmid=` | `{ ikuaiConfigured, addresses, dnatRules, detectedSpecs }`（读取爱快在线 IP、NAT 规则，以及 PVE 识别的规格、网卡和网络模式） |
 | GET | `/admin/infra-vms` | 无 | `InfraVm[]`（已认领的基础设施虚拟机列表，如爱快软路由/网关等） |
 | DELETE | `/admin/infra-vms/:id` | 路径 id | `{ id, deleted: true }`（解除基础设施认领与销毁保护） |
-| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, expiryMode?: fixed\|unlimited, months?, ... }` | `{ instance?, order?, natRule?, natJobId?, infra? }`，认领存量 VM（支持客户/管理员实例或爱快等基础设施） |
+| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, ... }` | `{ instance?, order?, natRule?, natJobId?, infra? }`，认领存量 VM（支持客户/管理员实例或爱快等基础设施） |
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
-| PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups?, extendDays? }` | `Instance` |
+| PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | `Instance` |
 | DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
-| GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
+| GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks, source }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |
 | POST | `/admin/instances/:id/firewall/sync` | `{}` | 同步 PVE 防火墙后的 `Instance` |
 | GET | `/admin/ip-changes` | 无 | `AdminIpChange[]` |
@@ -283,7 +283,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/users/:id` | 路径 id | 管理员查看用户详情、第三方绑定与近期流水 |
 | GET | `/admin/users/:userId/instances` | 路径 userId | `{ owner, instances }`，当前归属该账户的未删除云虚拟机 |
 | GET | `/admin/users/:userId/instances/:id` | 路径 userId、id | 实例及活动记录 |
-| PATCH | `/admin/users/:userId/instances/:id` | `{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups?, extendDays? }` | 更新后的实例 |
+| PATCH | `/admin/users/:userId/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | 更新后的实例 |
 | POST | `/admin/users/:userId/instances/:id/transfer` | `{ recipientId }` | 已完成的 `Transfer`，记录操作管理员 `actorId` |
 | POST | `/admin/users/:id/adjust-balance` | `{ mode: add\|subtract\|set, amount, note? }` | `{ user, transaction }`，支持增加/减少/覆盖调整额度 |
 | POST | `/admin/users` | `{ name, email?, username?, password, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`（管理员创建账户） |
@@ -521,7 +521,7 @@ SSH 凭据只通过 SSH stdin 注入节点，不写入命令行参数、日志�
 
 ## 已有 VM 认领与手工登记
 
-- `POST /admin/pve/claim` 将指定节点的存量 VM 认领给账户。关联商品时生成独立的人工订单。业务实例的 `expiryMode` 可选 `fixed`（`months` 为 1～36，每月 30 天）或 `unlimited`（`expiresAt` 为空字符串）。省略时，有商品默认固定期限，无商品默认无限期。无限期实例跳过到期停机、回收与续费。`dataDiskUnitPrice` 为每 100 GB 的价格（分），可覆盖关联商品的价格。管理员需核对 VMID、登录信息、网络和实际规格，模板不能认领为普通实例。
+- `POST /admin/pve/claim` 将指定节点的存量 VM 认领给账户。关联商品时生成独立的人工订单。业务实例可选传入 `currentPassword`，服务端使用 Vault 加密保存，用户可在实例详情查看登录凭据。业务实例的 `expiryMode` 可选 `fixed`（`months` 为 1～36，每月 30 天）或 `unlimited`（`expiresAt` 为空字符串）。省略时，有商品默认固定期限，无商品默认无限期。无限期实例跳过到期停机、回收与续费。`dataDiskUnitPrice` 为每 100 GB 的价格（分），可覆盖关联商品的价格。管理员需核对 VMID、登录信息、网络和实际规格，模板不能认领为普通实例。
 - 商品订单中的实例销毁确认后，返还该实例占用的可售台数与下单时扣减的资源库存。已达 100000 台的商品维持台数上限，资源库存仍按原扣减量回补。人工认领未占用商品库存。
 - 认领时请求新建 NAT 映射会返回 `natJobId`。映射任务失败时仍返回已认领的实例，后台可按任务编号查看重试状态。
 - 管理员可用实例编辑接口的 `extendDays` 字段给有限期虚拟机免费延期。值为 1～36500 的整数，从当前到期时间与操作时间中较晚的一项起算。已到期且处于宽限期的实例可恢复服务状态，已停机的实例需手动开机。正在退款或回收的实例不可延期。

@@ -141,13 +141,12 @@ test('a group whose fields are all hidden is hidden together with its title', ()
 test('an invalid control inside the collapsed Advanced section opens it before the browser reports the control', () => {
   // A control inside a closed <details> cannot be focused, so the browser blocks the submit silently.
   // The wizard's capture-phase "invalid" handler has to open that section first.
-  const source = appSource.slice(appSource.indexOf('function nodeModal('));
-  const handler = source.slice(source.indexOf("form.addEventListener('invalid',"), source.indexOf('const storageMode ='));
-  assert.ok(
-    handler.includes("event.target.closest('details:not([open])')?.setAttribute('open', '')"),
-    'the invalid handler opens the collapsed section that contains the control'
-  );
-  assert.ok(handler.trimEnd().endsWith('}, true);'), 'the handler runs in the capture phase, before the browser reports the control');
+  const show = appSource.slice(appSource.indexOf('function showConfigError('), appSource.indexOf('function bindConfigErrors('));
+  const handler = appSource.slice(appSource.indexOf('function bindConfigErrors('), appSource.indexOf('async function adminUserVmsPage('));
+  assert.match(show, /if \(el\.tagName === 'DETAILS'\) el\.open = true/);
+  assert.match(show, /control\.focus\(/);
+  assert.match(show, /control\.scrollIntoView\(/);
+  assert.match(handler, /addEventListener\('invalid',[\s\S]*?\}, true\);/);
 });
 test('uploading from the node requires node SSH, matching the server-side rule', () => {
   assert.equal(uploadRequiresSsh('local_staging_cloud', false), true);
@@ -158,7 +157,7 @@ test('uploading from the node requires node SSH, matching the server-side rule',
   const source = appSource.slice(appSource.indexOf('function nodeModal('));
   const validatePane = source.slice(source.indexOf('const validatePane = idx => {'), source.indexOf('const draftKeyId'));
   assert.ok(validatePane.includes("uploadRequiresSsh(storageMode.value, sshEnabled.checked)"), 'the backup step is checked');
-  assert.ok(validatePane.includes("setStep(steps.findIndex(([key]) => key === 'ssh'), false)"), 'the admin is sent back to the SSH step');
+  assert.ok(validatePane.includes("showConfigError(sshEnabled, t('通用协议上传需要启用节点 SSH'), revealStep)"), 'the admin is sent back to the SSH step');
   assert.match(source, /\['ssh', '3\. 节点 SSH'\],\s*\['network', '4\. 爱快与网络'\]/);
   const panes = [...source.matchAll(/<section class="wizard-pane" data-wizard-pane="(\d)"(?: hidden)?>([\s\S]*?)<\/section>/g)];
   assert.match(panes[2][2], /name="sshEnabled"/, 'step 3 renders SSH settings');
@@ -170,6 +169,22 @@ test('the backup wizard tests current cloud settings without requiring an initia
   assert.match(fullPageSource, /\/admin\/compute-nodes\/backup-storage\/test-config/);
   assert.match(fullPageSource, /正在测试连接/);
   assert.match(fullPageSource, /value !== SAVED_SECRET_MASK \? value : undefined/);
+});
+
+test('missing backup credentials reveal the storage step and locate the corresponding input', () => {
+  const start = appSource.indexOf('const showBackupCredentialError =');
+  const end = appSource.indexOf('bindConfigErrors(form, revealStep);', start);
+  const form = { elements: { backupPassword: { disabled: false }, backupUsername: { disabled: false } } };
+  const revealed = [];
+  const showError = runInNewContext(appSource.slice(start, end) + '\nshowBackupCredentialError', {
+    form, t: String,
+    showConfigError(control, message, reveal) { reveal(control); revealed.push(message); },
+    revealStep(control) { revealed.push(control); },
+  });
+  assert.equal(showError({ code: 'SFTP_BACKUP_CREDENTIALS_REQUIRED', message: 'SFTP' }), true);
+  assert.equal(showError({ code: 'FTP_BACKUP_CREDENTIALS_REQUIRED', message: 'FTP' }), true);
+  assert.equal(showError({ code: 'OTHER_ERROR' }), false);
+  assert.deepEqual(revealed, [form.elements.backupPassword, 'SFTP', form.elements.backupUsername, 'FTP']);
 });
 
 test('the host control dialog explains why physical ports could not be read, and SSH requires a host key', () => {

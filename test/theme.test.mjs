@@ -101,6 +101,7 @@ test('nodeModal declares p, ssh, backup, cloud, k and cap before building form',
   }
   assert.ok(!body.includes('pveImageSources'), 'nodeModal should not render manual pveImageSources textarea');
   assert.ok(body.includes('data-node-autofill'), 'nodeModal should allow autofill for both new and existing nodes');
+  assert.match(body, /class="ssh-host-key-row"/);
   assert.ok(body.includes('进入模板与组件'), 'new node creation should guide to nodeComponentsModal');
   assert.ok(source.includes('nc-summary-grid'), 'nodeComponentsModal should render read-only defaults summary');
   assert.ok(source.includes('node-tpl-summary'), 'compute-nodes table should render read-only template/rescue summary');

@@ -69,7 +69,7 @@ test('snapshot and backup API covers ownership, lifecycle, retries, concurrency 
     await call(base, '/login', { method: 'POST', body: { email: 'other@example.test', password: 'other-password-123' } }, other);
     const deniedDraftTest = await call(base, '/admin/compute-nodes/backup-storage/test-config', { method: 'POST', body: {} }, owner);
     assert.equal(deniedDraftTest.response.status, 403);
-    const node = await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'api-node', name: 'API Node', driverType: 'mock', backup: { storageMode: 'local', localStorage: 'local', maxBackupsPerInstance: 10 } } }, admin);
+    const node = await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'api-node', name: 'API Node', driverType: 'mock', backup: { storageMode: 'local', localStorage: 'local', maxBackupsPerInstance: 10, maxSnapshotsPerInstance: 5 } } }, admin);
     assert.equal(node.response.status, 200);
     const sshTest = await call(base, '/admin/compute-nodes/api-node/ssh/test', { method: 'POST', body: {} }, admin);
     assert.equal(sshTest.response.status, 200);
@@ -105,10 +105,14 @@ test('snapshot and backup API covers ownership, lifecycle, retries, concurrency 
     const ownerId = store.read().users.find((user) => user.email === 'owner@example.test').id;
     const instance = store.write(db => addRow(db, 'instances', { userId: ownerId, kind: 'cloud', name: 'API VM', status: 'active', node: 'api-node', pve: { nodeId: 'api-node', node: 'pve', vmid: '100' }, product: { name: 'API Product', cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 0 }, region: 'test', monthlyPrice: 100, expiresAt: new Date(Date.now() + 86400000).toISOString() }));
     const snapshotInstance = store.write(db => addRow(db, 'instances', { userId: ownerId, kind: 'cloud', name: 'Snapshot VM', status: 'active', node: 'direct', pve: { nodeId: 'direct', node: 'pve', vmid: '101' }, product: { name: 'Snapshot Product' }, region: 'test', monthlyPrice: 100, expiresAt: new Date(Date.now() + 86400000).toISOString() }));
-    const missingNodeInstance = store.write(db => addRow(db, 'instances', { userId: ownerId, kind: 'cloud', name: 'Missing Node', status: 'active', node: 'missing-node', pve: { nodeId: 'missing-node', node: 'pve', vmid: '101' } }));
+    const missingNodeInstance = store.write(db => addRow(db, 'instances', { userId: ownerId, kind: 'cloud', name: 'Missing Node', maxSnapshots: 5, status: 'active', node: 'missing-node', pve: { nodeId: 'missing-node', node: 'pve', vmid: '101' } }));
     const missingNode = await call(base, `/instances/${missingNodeInstance.id}/snapshots`, { method: 'POST', body: { name: 'must-not-touch-other-node' } }, owner);
     assert.equal(missingNode.response.status, 503);
 
+    const noSnapshotLimit = await call(base, '/instances/' + snapshotInstance.id + '/snapshots', { method: 'POST', body: { name: 'needs-limit' } }, owner);
+    assert.equal(noSnapshotLimit.response.status, 409);
+    assert.equal(noSnapshotLimit.data.error.code, 'SNAPSHOT_LIMIT_NOT_CONFIGURED');
+    store.write(db => { db.instances.find(row => row.id === snapshotInstance.id).maxSnapshots = 0; });
     const snapshot = await call(base, `/instances/${snapshotInstance.id}/snapshots`, { method: 'POST', body: { name: 'before-test', description: 'test' } }, owner);
     assert.equal(snapshot.response.status, 200);
     const snapshots = await call(base, `/instances/${snapshotInstance.id}/snapshots`, {}, owner);

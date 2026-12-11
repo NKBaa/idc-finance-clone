@@ -2,12 +2,14 @@ const RESOURCE_FIELDS = Object.freeze({ cpu: 1024, memory: 1048576, disk: 104857
 const resourceKeys = Object.keys(RESOURCE_FIELDS);
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 
-export function upgradeUnitPrice(product, key, fallback) {
+// 升降级与自动购流单价只来自商品：固定规格看 upgradeUnitPrices，自选规格看对应资源的 unitPrice。
+// 两者都没有配置时返回 null，由调用方拒绝操作并提示补全商品配置，而不是悄悄按某个默认价收费。
+export function upgradeUnitPrice(product, key) {
   const custom = product?.upgradeUnitPrices?.[key];
   if (Number.isSafeInteger(custom) && custom >= 0) return custom;
   const dynamic = product?.resources?.[key]?.unitPrice;
   if (product?.billingMode === 'dynamic' && Number.isSafeInteger(dynamic) && dynamic >= 0) return dynamic;
-  return fallback;
+  return null;
 }
 
 export function normalizePricing(value, mode, integer, invalid) {
@@ -25,7 +27,7 @@ export function normalizePricing(value, mode, integer, invalid) {
       if (!Array.isArray(rule.choices) || !rule.choices.length || rule.choices.length > 8) invalid(`${key}.choices`);
       choices = [...new Set(rule.choices.map(choice => integer(choice, `${key}.choices`, min, max)))].sort((a, b) => a - b);
       if (choices[0] !== min || choices.at(-1) !== max) invalid(`${key}.choices`);
-    } else if ((max - min) % step) invalid(`${key}.step`);
+    } else if ((max - min) % step) invalid(`${key}.step`, '最大值减去最小值必须能被步长整除');
     return [key, {
       min, max, step, unitPrice: integer(rule.unitPrice, `${key}.unitPrice`, 0, 100000000),
       stock: rule.stock == null ? null : integer(rule.stock, `${key}.stock`, 0, Number.MAX_SAFE_INTEGER),

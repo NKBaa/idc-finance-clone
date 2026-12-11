@@ -20,8 +20,14 @@ async function boot(path, load, role = 'customer', moduleTest) {
     }
   };
   const dialogEvents = new Map();
+  const submit = {}, errorBox = {};
+  const form = {
+    isConnected: true, addEventListener() {},
+    querySelector: selector => ({ '[type="submit"]': submit, '.form-error': errorBox })[selector],
+  };
   const dialog = {
     classList: { remove() {} }, setAttribute() {}, addEventListener(type, handler) { dialogEvents.set(type, handler); },
+    querySelector: selector => selector === 'form' ? form : null,
     showModal() { this.open = true; }
   };
   const app = {}, status = {}, tbody = {}, pager = {};
@@ -57,7 +63,7 @@ async function boot(path, load, role = 'customer', moduleTest) {
   } else {
     await vm.runInNewContext(source, { ...i18nStubs, AbortController, URL, URLSearchParams, ...globals });
   }
-  return { app, dialog, list, tbody, requests, location, dialogEvents, topupButton };
+  return { app, dialog, form, errorBox, list, tbody, requests, location, dialogEvents, topupButton };
 }
 
 test('wallet return queries local payment state without trusting the return status', async () => {
@@ -99,11 +105,10 @@ test('wallet creates an integer-cent payment and retries with the same request i
   ui.topupButton.click();
   assert.match(ui.dialog.innerHTML, /在线充值/);
   assert.match(ui.dialog.innerHTML, /支付宝/);
-  const submit = {}, errorBox = {};
-  const form = { values: { amount: '10.01', channel: 'alipay' }, querySelector: selector => ({ '[type="submit"]': submit, '.form-error': errorBox })[selector] };
-  const event = { target: form, preventDefault() {} };
+  ui.form.values = { amount: '10.01', channel: 'alipay' };
+  const event = { target: ui.form, preventDefault() {} };
   await ui.dialogEvents.get('submit')(event);
-  assert.equal(errorBox.textContent, '测试网络中断');
+  assert.equal(ui.errorBox.textContent, '测试网络中断');
   await ui.dialogEvents.get('submit')(event);
   assert.deepEqual(bodies, Array(2).fill({ amount: 1001, channel: 'alipay', requestId: 'test-recharge-uuid' }));
   assert.deepEqual(visited, ['https://checkout.example.test/submit.php']);

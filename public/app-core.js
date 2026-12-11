@@ -228,9 +228,97 @@ export async function api(path, method = 'GET', body) {
   const response = await fetch('/api/v1' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result) {
-    throw Object.assign(new Error(result?.error?.message || '服务暂时不可用，请刷新后重试。'), { code: result?.error?.code, status: response.status });
+    throw Object.assign(new Error(result?.error?.message || '服务暂时不可用，请刷新后重试。'), {
+      code: result?.error?.code, field: result?.error?.field, status: response.status,
+    });
   }
   return result.data;
+}
+const configErrorOptions = new WeakMap();
+const activeConfigErrors = new WeakMap();
+let configErrorId = 0;
+
+export function clearConfigError(form) {
+  activeConfigErrors.get(form)?.();
+  activeConfigErrors.delete(form);
+}
+
+export function showConfigError(control, message, reveal) {
+  const form = control.closest('form');
+  clearConfigError(form);
+  const formError = form.querySelector('.form-error');
+  if (formError) formError.textContent = '';
+  const revealField = reveal || configErrorOptions.get(form)?.reveal;
+  revealField?.(control);
+  for (let el = control.parentElement; el && el !== form; el = el.parentElement) {
+    if (el.tagName === 'DETAILS') el.open = true;
+  }
+  const error = document.createElement('small');
+  error.id = `config-field-error-${++configErrorId}`;
+  error.className = 'config-field-error';
+  error.setAttribute('role', 'alert');
+  error.textContent = message;
+  const wrapper = control.closest('.field');
+  if (wrapper) wrapper.append(error);
+  else (control.closest('label') || control).after(error);
+  const invalid = control.getAttribute('aria-invalid');
+  const describedBy = control.getAttribute('aria-describedby');
+  control.setAttribute('aria-invalid', 'true');
+  control.setAttribute('aria-describedby', [describedBy, error.id].filter(Boolean).join(' '));
+  control.setAttribute('data-field-invalid', '');
+  const dismiss = () => clearConfigError(form);
+  for (const event of ['input', 'change']) control.addEventListener(event, dismiss);
+  activeConfigErrors.set(form, () => {
+    error.remove();
+    for (const [attribute, previous] of [['aria-invalid', invalid], ['aria-describedby', describedBy]]) {
+      if (previous === null) control.removeAttribute(attribute);
+      else control.setAttribute(attribute, previous);
+    }
+    control.removeAttribute('data-field-invalid');
+    for (const event of ['input', 'change']) control.removeEventListener(event, dismiss);
+  });
+  control.focus({ preventScroll: true });
+  control.scrollIntoView({ block: 'center' });
+}
+
+export function bindConfigErrors(form, reveal, resolveField) {
+  const previous = configErrorOptions.get(form);
+  configErrorOptions.set(form, { reveal: reveal || previous?.reveal, resolveField: resolveField || previous?.resolveField });
+  if (previous) return;
+  form.addEventListener('invalid', event => {
+    event.preventDefault();
+    const control = event.target;
+    const invalidControls = [...form.querySelectorAll(':is(input, select, textarea):invalid')];
+    const firstField = invalidControls.find(field => canLocateConfigField(form, field));
+    if (firstField === control) showConfigError(control, control.validity.valueMissing ? t('请填写此配置项') : control.validationMessage);
+    else if (!firstField && invalidControls[0] === control) showFormError(form, { message: control.validationMessage });
+  }, true);
+}
+
+function canLocateConfigField(form, control) {
+  return control?.matches(':is(input, select, textarea):not([type="hidden"]):not(:disabled)')
+    && !control.closest('[hidden]:not([data-wizard-pane])')
+    && (configErrorOptions.get(form)?.reveal || !control.closest('[data-wizard-pane][hidden]'));
+}
+
+export function showFormError(form, error) {
+  const inline = error.code === 'INVALID_INPUT' && /^字段\s+(\S+)\s+无效$/.exec(error.message);
+  const field = error.field || inline?.[1];
+  if (field) {
+    const options = configErrorOptions.get(form);
+    const name = field.replace(/^resources\./, '').replace(/\./g, '-');
+    const names = [field, name, `${name}Value`, `${name}Mode`];
+    const resolved = options?.resolveField?.(field);
+    const controls = [...(resolved || []), ...[...form.elements].filter(control => names.includes(control.name))];
+    const control = controls.find(candidate => canLocateConfigField(form, candidate));
+    if (control) {
+      showConfigError(control, t(inline ? '请检查此项的值' : error.message));
+      return;
+    }
+  }
+  const target = form.querySelector('.form-error');
+  if (target) target.textContent = t(error.message);
+  else flash(error.message, true);
 }
 export function initialTheme() {
   try {
@@ -409,6 +497,8 @@ export function modal(title, fields, submitTitle, onSubmit, options = {}) {
   dialog.classList.remove('notifications-dialog', 'wizard-dialog');
   dialog.setAttribute('aria-labelledby', 'dialog-title');
   dialog.innerHTML = `<form><div class="modal-head"><h2 id="dialog-title">${e(title)}</h2>${btn('', 'bare', 'data-close-dialog aria-label="关闭"', 'close')}</div><div class="modal-content">${fields}</div><div class="modal-footer">${btn('取消', 'secondary', 'data-close-dialog')}<button class="btn primary" type="submit">${e(submitTitle)}</button></div><p class="form-error" role="alert"></p></form>`;
+  const form = dialog.querySelector('form');
+  bindConfigErrors(form);
   if (!dialog.open) dialog.showModal();
 
   const isFormModal = modalHasFormFields();
@@ -417,8 +507,6 @@ export function modal(title, fields, submitTitle, onSubmit, options = {}) {
   activeModalDraftKey = draftKey;
   if (!draftKey) return;
 
-  const form = dialog?.querySelector?.('form');
-  if (!form) return;
   const footer = form.querySelector('.modal-footer');
   const clearBtn = document.createElement('button');
   clearBtn.type = 'button';
@@ -538,15 +626,20 @@ export function vmDeletionModal({ nodeId, vmid, name, instanceId, template = fal
 }
 export function setupForm(selector, handler) {
   const form = document.querySelector(selector);
-  form?.addEventListener('submit', async event => {
+  if (!form) return;
+  bindConfigErrors(form);
+  form.addEventListener('submit', async event => {
     event.preventDefault();
     const submit = form.querySelector('[type="submit"]');
     const logout = form.querySelector('[data-logout]');
     if (submit?.disabled || submit?.matches?.(':disabled') || logout?.disabled) return;
+    clearConfigError(form);
+    const errorBox = form.querySelector('.form-error');
+    if (errorBox) errorBox.textContent = '';
     if (submit) setBtnLoading(submit, true);
     if (logout) logout.disabled = true;
     try { await handler(Object.fromEntries(new FormData(form)), form); }
-    catch (error) { const target = form.querySelector('.form-error'); if (target) target.textContent = error.message; else flash(error.message, true); }
+    catch (error) { if (form.isConnected) showFormError(form, error); }
     finally {
       if (submit) setBtnLoading(submit, false);
       if (logout) logout.disabled = false;

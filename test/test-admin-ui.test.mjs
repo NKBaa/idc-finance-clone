@@ -7,6 +7,11 @@ const source = appSource;
 const guest = { user: null, csrf: null };
 const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin', role: 'admin', mustChangePassword: true }, csrf: 'initial-csrf' };
 const admin = { user: { ...restricted.user, mustChangePassword: false }, csrf: 'changed-csrf' };
+const explicitLimitTestHelpers = {
+  explicitLimitField: (name, label) => `<label>${label}<select name="${name}Mode"></select><input name="${name}Value"></label>`,
+  bindExplicitLimitFields() {},
+  readExplicitLimit: (values, name) => values[`${name}Mode`] === 'inherit' ? null : values[`${name}Mode`] === 'unlimited' ? 0 : Number(values[`${name}Value`]),
+};
 
 test('the instance ledger removes an archived record only after confirmation', async () => {
   const start = source.indexOf("  if (section === 'instances') {");
@@ -165,7 +170,8 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
   const logout = {};
   const formError = {};
   const form = {
-    addEventListener(type, listener) { assert.equal(type, 'submit'); this.submit = listener; },
+    isConnected: true,
+    addEventListener(type, listener) { assert.ok(['invalid', 'submit'].includes(type)); this[type] = listener; },
     querySelector: selector => ({ '[type="submit"]': submit, '[data-logout]': logout, '.form-error': formError })[selector],
   };
   const document = {
@@ -196,7 +202,7 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
       if (path === '/api/v1/session') data = currentSession;
       else if (path === '/api/v1/login') {
         const credentials = JSON.parse(options.body);
-        if (credentials.password !== 'admin') return { ok: false, status: 401, json: async () => ({ error: { code: 'INVALID_CREDENTIALS', message: '账号或密码不正确' } }) };
+        if (credentials.password !== 'admin') return { ok: false, status: 401, json: async () => ({ error: { code: 'INVALID_CREDENTIALS', message: '密码错误' } }) };
         assert.deepEqual(credentials, { account: 'admin', password: 'admin' });
         data = emailVerification ? { requiresEmailVerification: true, challengeId: 'challenge', maskedEmail: 'a***@example.test', expiresIn: 600 } : restricted;
       } else if (path === '/api/v1/login/verification/confirm') {
@@ -375,6 +381,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   };
   const claimSource = source.slice(source.indexOf('async function pveClaimModal('), source.indexOf('const nodeWizardDraftKey'));
   await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
+    ...explicitLimitTestHelpers,
     t: String, zTipIcon: () => '',
     api(path, method, body) {
       if (path === '/admin/pve/claim') {
@@ -395,12 +402,13 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
     },
     e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
     select: (name, choices, value) => name === 'productId' ? `<select value="${value}">${choices.map(([, label]) => label)}</select>` : '',
-    input: () => '', area: () => '', info: () => '', flash() {}, rerender() {}, goTo() {}, periods: [],
+    input: (name, { type = 'text' } = {}) => `<input name="${name}" type="${type}">`, area: () => '', info: () => '', flash() {}, rerender() {}, goTo() {}, periods: [],
   });
   assert.match(markup, /<input type="checkbox" name="applyPveBandwidth">/);
+  assert.match(markup, /name="currentPassword" type="password"/);
   assert.match(markup, /<select value="0">不关联商品<\/select>/);
   const values = { claimType: 'instance', userId: '1', productId: '0', expiryMode: 'unlimited', months: '1', cpu: '1', memory: '1', disk: '10', networkMode: 'nat',
-    maxNatRules: '', maxSnapshots: '', maxBackups: '', ikuaiAction: 'none' };
+    maxNatRulesMode: 'inherit', maxNatRulesValue: '', maxSnapshotsMode: 'inherit', maxSnapshotsValue: '', maxBackupsMode: 'inherit', maxBackupsValue: '', ikuaiAction: 'none' };
   await submit({ ...values, bandwidth: '' });
   assert.equal(requests[0].method, 'POST');
   assert.equal(requests[0].productId, 0);
@@ -410,17 +418,21 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   assert.equal(Object.hasOwn(requests[0], 'bandwidth'), false);
   assert.equal(requests[0].applyPveBandwidth, false);
   assert.equal(Object.hasOwn(requests[0], 'maxNatRules'), false);
-  await submit({ ...values, bandwidth: '200', applyPveBandwidth: 'on', deletionLocked: 'on' });
+  assert.equal(Object.hasOwn(requests[0], 'currentPassword'), false);
+  await submit({ ...values, bandwidth: '200', applyPveBandwidth: 'on', deletionLocked: 'on', currentPassword: 'Existing-VM-Password' });
   assert.equal(requests[1].bandwidth, 200);
   assert.equal(requests[1].applyPveBandwidth, true);
   assert.equal(requests[1].deletionLocked, true);
+  assert.equal(requests[1].currentPassword, 'Existing-VM-Password');
   await submit({ ...values, expiryMode: 'fixed', months: '3' });
   assert.equal(requests[2].expiryMode, 'fixed');
   assert.equal(requests[2].months, 3);
   await submit({ ...values, networkMode: 'dedicated', maxNatRules: '4' });
   assert.equal(Object.hasOwn(requests[3], 'maxNatRules'), false);
-  await submit({ ...values, maxNatRules: '0' });
+  await submit({ ...values, maxNatRulesMode: 'unlimited' });
   assert.equal(requests[4].maxNatRules, 0);
+  await submit({ ...values, maxSnapshotsMode: 'limited', maxSnapshotsValue: '4' });
+  assert.equal(requests[5].maxSnapshots, 4);
 });
 
 test('claim form shows the iKuai IP picker and port mapping quota only for NAT and honors the selected validity mode', async () => {
@@ -430,7 +442,7 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   const expiry = control('unlimited');
   const term = {}, billing = {};
   const picker = {};
-  const natLimit = {}, natLimitInput = { value: '4' };
+  const natLimit = { disabled: false };
   const controls = new Map([
     ['[name="productId"]', product],
     ['[name="expiryMode"]', expiry],
@@ -439,7 +451,6 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
     ['[name="networkMode"]', networkMode],
     ['[data-claim-ikuai-ip-wrap]', picker],
     ['[data-claim-nat-limit]', natLimit],
-    ['[name="maxNatRules"]', natLimitInput],
   ]);
   const products = [
     { id: 2, name: 'Public VM', kind: 'cloud', networkMode: 'dedicated' },
@@ -447,6 +458,7 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   ];
   const claimSource = source.slice(source.indexOf('async function pveClaimModal('), source.indexOf('const nodeWizardDraftKey'));
   await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
+    ...explicitLimitTestHelpers,
     t: String, zTipIcon: () => '',
     api: async path => path === '/admin/products' ? products : path === '/admin/users' ? [] : {},
     modal() {},
@@ -456,13 +468,13 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   });
   assert.equal(picker.hidden, true);
   assert.equal(natLimit.hidden, true);
-  assert.equal(natLimitInput.disabled, true);
+  assert.equal(natLimit.disabled, true);
   assert.equal(term.hidden, true);
   networkMode.value = 'nat';
   networkMode.change();
   assert.equal(picker.hidden, false);
   assert.equal(natLimit.hidden, false);
-  assert.equal(natLimitInput.disabled, false);
+  assert.equal(natLimit.disabled, false);
   networkMode.value = 'dedicated';
   networkMode.change();
   assert.equal(picker.hidden, true);
@@ -470,7 +482,6 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   product.change();
   assert.equal(picker.hidden, false);
   assert.equal(natLimit.hidden, false);
-  assert.equal(natLimitInput.value, '4');
   assert.equal(expiry.value, 'fixed');
   assert.equal(term.hidden, false);
   assert.equal(billing.hidden, false);
@@ -482,15 +493,37 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   product.change();
   assert.equal(picker.hidden, true);
   assert.equal(natLimit.hidden, true);
-  assert.equal(natLimitInput.disabled, true);
+  assert.equal(natLimit.disabled, true);
   assert.equal(expiry.value, 'unlimited');
+});
+
+test('disk I/O allows unlimited values per metric without entering zero', () => {
+  const start = source.indexOf('const DISK_IO_FORM_FIELDS');
+  const end = source.indexOf('const VM_PREFERENCE_FIELDS', start);
+  const diskHelpers = vm.runInNewContext(source.slice(start, end) + '\n({ diskIoFields, readDiskIoFields })', {
+    explicitLimitField: (name, label) => `<label>${label}<select name="${name}Mode"></select><input name="${name}Value"></label>`,
+    field: (_label, content) => content,
+    select: (name, _choices, selected) => `<select name="${name}" data-selected="${selected}"></select>`,
+    input: (name, options) => `<input name="${name}" value="${options.value}">`,
+    readExplicitLimit: (values, name) => values[`${name}Mode`] === 'unlimited' ? 0 : Number(values[`${name}Value`]),
+  });
+  const markup = diskHelpers.diskIoFields({ readMiB: 0, writeMiB: 50, readIops: 0, writeIops: 1500 }, {}, '使用预设');
+  assert.match(markup, /name="diskIo-readMiBMode"/);
+  assert.match(markup, /name="diskIo-writeMiBValue"/);
+  assert.deepEqual({ ...diskHelpers.readDiskIoFields({ diskIoMode: 'custom',
+    'diskIo-readMiBMode': 'unlimited', 'diskIo-writeMiBMode': 'limited', 'diskIo-writeMiBValue': '25',
+    'diskIo-readIopsMode': 'limited', 'diskIo-readIopsValue': '2000', 'diskIo-writeIopsMode': 'unlimited' }) },
+  { readMiB: 0, writeMiB: 25, readIops: 2000, writeIops: 0 });
 });
 
 test('admin VM settings only submit an explicitly entered extension for a finite term', async () => {
   const modalSource = source.slice(source.indexOf('function adminInstanceEditModal('), source.indexOf('async function adminUserVmTransferModal('));
   let submit, markup, draftExclude;
   const patches = [];
+  const errors = [];
+  const form = { elements: { maxSnapshotsMode: {} } };
   const render = vm.runInNewContext(modalSource + '\nadminInstanceEditModal;', {
+    ...explicitLimitTestHelpers,
     e: String,
     t: String,
     field: (label, control) => label + control,
@@ -503,8 +536,13 @@ test('admin VM settings only submit an explicitly entered extension for a finite
       submit = handler;
       draftExclude = options.draftExclude;
     },
-    api: async (path, method, body) => patches.push({ path, method, ...body }),
-    dialog: { close() {} }, flash() {}, rerender() {},
+    api: async (path, method, body) => {
+      if (body.maxSnapshots === null) throw Object.assign(new Error('未配置快照上限'), { code: 'SNAPSHOT_LIMIT_NOT_CONFIGURED' });
+      patches.push({ path, method, ...body });
+    },
+    bindConfigErrors() {},
+    showConfigError: (control, message) => errors.push({ control, message }),
+    dialog: { close() {}, querySelector: () => form }, flash() {}, rerender() {},
   });
   const instance = { id: 3, kind: 'cloud', name: 'VM', expiresAt: '2027-01-10T00:00:00.000Z' };
   const path = '/admin/instances/3';
@@ -515,6 +553,8 @@ test('admin VM settings only submit an explicitly entered extension for a finite
   await submit({ extendDays: '' });
   await submit({ extendDays: '4' });
   assert.deepEqual(patches, [{ path, method: 'PATCH' }, { path, method: 'PATCH', extendDays: 4 }]);
+  assert.equal(await submit({ maxSnapshotsMode: 'inherit' }, form), false);
+  assert.deepEqual(errors, [{ control: form.elements.maxSnapshotsMode, message: '未配置快照上限' }]);
   render({ ...instance, expiresAt: '' }, path);
   assert.match(markup, /当前有效期无限期/);
   assert.doesNotMatch(markup, /name="extendDays"/);
@@ -595,7 +635,7 @@ test('login accepts the initial password and blocks direct navigation until it i
   assert.doesNotMatch(ui.html, /name="password"[^>]*minlength/);
   assert.match(ui.html, /type="submit">登录<\/button>\s*<p class="form-error auth-form-error" role="alert"><\/p>/);
   await ui.submit({ account: 'admin', password: 'incorrect-password' });
-  assert.equal(ui.error, '账号或密码不正确');
+  assert.equal(ui.error, '密码错误');
   await ui.submit({ account: 'admin', password: 'admin' });
   assert.equal(ui.error, '');
   assertLocked(ui);
@@ -649,7 +689,7 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
   const vmRow = { nodeId: 'pve-main', nodeName: '测试节点', status: 'stopped', cpus: 1, maxmem: 2 ** 30, maxdisk: 20 * 2 ** 30 };
   const ui = await boot('/admin/pve-direct', admin, { fixtures: {
     '/api/v1/admin/pve/inventory': {
-      nodes: [{ nodeName: '测试节点', ok: true }],
+      nodes: [{ nodeName: '测试节点', ok: true }, { nodeName: '离线节点', ok: false, error: '连接超时' }],
       vms: [
         { ...vmRow, vmid: 100, name: '客户主机', instanceId: 1 },
         { ...vmRow, vmid: 101, name: '网关主机', infraId: 2, infraRole: 'gateway', infraProtected: true },
@@ -659,6 +699,8 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
     },
   } });
   assert.equal(ui.location.pathname, '/admin/vms');
+  assert.doesNotMatch(ui.html, /全平台虚拟机总览|运行中 \/ 已停止|模板镜像 \(Template\)/);
+  assert.match(ui.html, /部分节点扫描失败：离线节点: 连接超时/);
   assert.doesNotMatch(ui.html, /href="\/admin\/pve-direct"/);
   assert.doesNotMatch(ui.html, /模板主机/);
   assert.match(ui.tableMarkup, /name="claimStatus"[\s\S]*>全部认领状态<.*>已认领<.*>未认领</);
@@ -721,7 +763,7 @@ test('template inventory stays separate from the VM list', async () => {
     '/api/v1/admin/pve/inventory': { nodes: [], vms: templates },
   } });
   assert.doesNotMatch(ui.html, /template-200|mirror_AlmaLinux9|Rocky-Linux-9|private-appliance/);
-  assert.match(ui.html, /模板镜像 \(Template\)/);
+  assert.match(ui.html, /<h1>虚拟机列表<\/h1>/);
   assert.doesNotMatch(ui.html, /加载失败/);
 });
 

@@ -23,7 +23,7 @@ function fakePve(initial) {
         calls.push(['resource-limits', vmid, limits]);
         const patch = {};
         for (const [slot, bandwidthMbps] of Object.entries(limits.bandwidth || {})) {
-          const rate = bandwidthMbps > 0 ? `rate=${Number((bandwidthMbps / 8).toFixed(2))}` : '';
+          const rate = bandwidthMbps > 0 ? `rate=${Number((bandwidthMbps / 8).toFixed(6))}` : '';
           patch[slot] = [String(config[slot]).split(',').filter(part => !part.startsWith('rate=')), rate].filter(Boolean).join(',');
         }
         if (limits.cpuUnits !== undefined) patch.cpuunits = String(limits.cpuUnits);
@@ -69,6 +69,8 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
     await call(base, '/login', { method: 'POST', body: { email: 'super@example.test', password: 'super-password-123' } }, superAdmin);
     const inventory = await call(base, '/admin/pve/inventory', {}, admin);
     assert.equal(inventory.data.data.vms.find(vm => vm.vmid === '101').resourceLimitsAvailable, true, 'direct PVE VMs expose resource limits');
+    const vmDetail = await call(base, '/admin/pve/vms/direct/101', {}, admin);
+    assert.equal(vmDetail.data.data.resourceLimitsAvailable, true);
     const superInventory = await call(base, '/admin/pve/inventory', {}, superAdmin);
     const path = '/admin/pve/vms/direct/101/resource-limits';
     // Only an administrator may read or change the limits.
@@ -84,12 +86,12 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
     }
     // 12.5 MB/s is read back as 100 Mbps.
     const before = await call(base, path, {}, admin);
-    assert.deepEqual(before.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 100 }, { slot: 'net1', bandwidthMbps: 100 }], cpuUnits: 100, cpuLimit: 0 });
+    assert.deepEqual(before.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 100 }, { slot: 'net1', bandwidthMbps: 100 }], cpuUnits: 100, cpuLimit: 0, sources: { planBandwidth: 'unset', nics: { net0: 'override', net1: 'override' }, cpuUnits: 'override', cpuLimit: 'default' } });
     // Set both values.
     const set = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5 } }, admin);
-    assert.deepEqual(set.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5 });
+    assert.deepEqual(set.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5, sources: { planBandwidth: 'unset', nics: { net0: 'override', net1: 'override' }, cpuUnits: 'override', cpuLimit: 'override' } });
     assert.deepEqual(pve.calls, [['resource-limits', '101', { bandwidth: { net0: 200, net1: 500 }, cpuUnits: 500, cpuLimit: 2.5 }]]);
-    assert.deepEqual((await call(base, path, {}, admin)).data.data, { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5 });
+    assert.deepEqual((await call(base, path, {}, admin)).data.data, set.data.data);
     // 0 removes the bandwidth limit.
     await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 0 }], cpuUnits: 100, cpuLimit: 0 } }, admin);
     assert.deepEqual((await call(base, path, {}, admin)).data.data.nics, [{ slot: 'net0', bandwidthMbps: 0 }, { slot: 'net1', bandwidthMbps: 500 }]);
@@ -135,6 +137,26 @@ test('changing one interface leaves a different limit on the other interface unt
   await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 50 }, { slot: 'net1', bandwidthMbps: 500 }] } }, admin);
   assert.deepEqual(pve.calls, [['resource-limits', '102', { bandwidth: { net0: 50, net1: 500 } }]]);
   assert.ok(pve.config().net0.endsWith('rate=6.25') && pve.config().net1.endsWith('rate=62.5'));
+  const instance = store.write(db => {
+    const owner = addUser(db, { email: 'owner@limits.test', name: 'Owner', password: 'customer-password-123' });
+    const row = { id: 902, userId: owner.id, productId: 90, kind: 'cloud', status: 'active',
+      product: { name: '100 Mbps', bandwidth: 100 }, node: 'direct', pve: { nodeId: 'direct', vmid: '102' } };
+    db.products.push({ id: 90, bandwidth: 100 });
+    db.instances.push(row);
+    return row;
+  });
+  assert.equal((await call(base, path, {}, admin)).data.data.sources.planBandwidth, 'product');
+  const downgraded = (await call(base, path, { method: 'PATCH', body: { planBandwidthMbps: 81 } }, admin)).data.data;
+  assert.deepEqual(downgraded.nics.map(nic => nic.bandwidthMbps), [40.5, 40.5]);
+  assert.equal(downgraded.sources.planBandwidth, 'override');
+  assert.equal(store.read().instances.find(row => row.id === instance.id).spec.bandwidth, 81);
+  const wrongTotal = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 41 }] }, expect: 400 }, admin);
+  assert.equal(wrongTotal.data.error.code, 'NIC_BANDWIDTH_EXCEEDS_PLAN');
+  const zero = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 0 }] }, expect: 400 }, admin);
+  assert.equal(zero.data.error.code, 'NIC_BANDWIDTH_UNLIMITED');
+  const override = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 0 }], exceedPlan: true } }, admin);
+  assert.deepEqual(override.data.data.nics.map(nic => nic.bandwidthMbps), [0, 40.5]);
+  assert.equal(override.data.data.planBandwidthMbps, 81);
   } finally {
   server.close();
   await rm(root, { recursive: true, force: true });

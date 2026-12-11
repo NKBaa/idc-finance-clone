@@ -107,8 +107,16 @@ test('password login is blocked while locked, the owner is emailed and admins ca
   const signIn = (account, password, ip) => post('/login', { account, password }, { ip });
   const USER = '203.0.113.10', ATTACKER = '198.51.100.66';
 
+  const shortPassword = await signIn('alice', 'wrong', ATTACKER);
+  assert.equal(shortPassword.status, 400);
+  assert.equal(shortPassword.body.error.message, '密码错误');
+
   // 攻击者知道账号：在同一来源连续输错会锁定「账号 + 攻击者 IP」，Alice 在自己的 IP 上仍可正常登录。
-  for (let attempt = 0; attempt < 5; attempt += 1) assert.equal((await signIn('alice', 'wrong-password', ATTACKER)).status, 401);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const failed = await signIn('alice', 'wrong-password', ATTACKER);
+    assert.equal(failed.status, 401);
+    assert.equal(failed.body.error.message, '密码错误');
+  }
   const locked = await signIn('alice', 'correct-password-123', ATTACKER);
   assert.equal(locked.status, 423);
   assert.equal(locked.body.error?.code ?? locked.body.code, 'LOGIN_LOCKED');

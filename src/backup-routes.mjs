@@ -32,7 +32,7 @@ export function registerBackupRoutes(addRoute, helpers) {
   addRoute('GET', '/instances/:id/snapshots', 'customer', '无 → { snapshots }', async (c) => {
     const instance = ownedInstance(c);
     const node = resolveInstanceNode(c.db, instance);
-    const maxSnapshots = resolveSnapshotLimit(node, process.env, instance, c.db);
+    const maxSnapshots = resolveSnapshotLimit(node, instance, c.db);
     return { maxSnapshots, snapshots: await listSnapshots(backupContext(c), instance) };
   });
   addRoute('POST', '/instances/:id/snapshots', 'customer', '{ name, description?, vmstate? } → Snapshot|{ queued, job }', async (c) => {
@@ -81,7 +81,7 @@ export function registerBackupRoutes(addRoute, helpers) {
   addRoute('GET', '/instances/:id/backups', 'customer', '无 → { backups }', (c) => {
     const instance = ownedInstance(c);
     const node = resolveInstanceNode(c.db, instance);
-    const maxBackups = resolveBackupLimit(node, process.env, instance, c.db);
+    const maxBackups = resolveBackupLimit(node, instance, c.db);
     const storageMode = node?.backup?.storageMode || 'local';
     return { maxBackups, storageMode, backups: (c.db.instanceBackups || []).filter((row) => row.instanceId === instance.id && (isAdminActor(c.user) || row.userId === c.user.id)).map(publicBackup) };
   });

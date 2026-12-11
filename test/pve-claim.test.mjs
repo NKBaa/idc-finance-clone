@@ -9,6 +9,7 @@ import { createApp } from '../server.mjs';
 import { runLifecycle, processLifecycleActions } from '../src/lifecycle.mjs';
 import { runAutoRenew } from '../src/auto-renew.mjs';
 import { addUser } from '../src/store.mjs';
+import { SecretVault } from '../src/vault.mjs';
 import { createTestStore } from './test-store.mjs';
 
 async function call(base, path, options = {}, state = {}) {
@@ -28,6 +29,7 @@ test('claim without a product preserves customer access and enforces deletion pr
     return addUser(db, { email: 'owner@example.test', name: 'Owner', password: 'owner-password-123' });
   });
   const destroyed = [];
+  const vault = new SecretVault('pve-claim-test-vault-key-32bytes-long');
   const config = { name: 'claimed-vm', cores: 4, memory: 4096, scsi0: 'local:vm-103-disk-0,size=32G' };
   const directPve = {
     nodeName: 'pve',
@@ -37,7 +39,7 @@ test('claim without a product preserves customer access and enforces deletion pr
     configure: async (_vmid, patch) => Object.assign(config, patch),
     destroy: async vmid => destroyed.push(vmid),
   };
-  const app = createApp({ store, directPve, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const app = createApp({ store, directPve, vault, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
   const server = createServer(app);
   t.after(() => server.close());
   server.listen(0, '127.0.0.1');
@@ -47,7 +49,8 @@ test('claim without a product preserves customer access and enforces deletion pr
   await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
   await call(base, '/login', { method: 'POST', body: { email: owner.email, password: 'owner-password-123' } }, customer);
 
-  const claimed = await call(base, '/admin/pve/claim', { method: 'POST', body: { vmid: '103', nodeId: 'direct', userId: owner.id, deletionLocked: true } }, admin);
+  const currentPassword = ' Existing-VM-Password ';
+  const claimed = await call(base, '/admin/pve/claim', { method: 'POST', body: { vmid: '103', nodeId: 'direct', userId: owner.id, currentPassword, deletionLocked: true } }, admin);
   assert.equal(claimed.response.status, 200, JSON.stringify(claimed.data));
   const { instance, order } = claimed.data.data;
   assert.equal(order, null);
@@ -55,10 +58,17 @@ test('claim without a product preserves customer access and enforces deletion pr
   assert.equal(instance.productId, 0);
   assert.equal(instance.expiresAt, '');
   assert.equal(instance.product.cpu, 4);
+  assert.equal('initialPasswordEnc' in instance, false);
+  assert.equal('cipassword' in config, false);
+  assert.equal(vault.decrypt(store.read().instances.find(row => row.id === instance.id).initialPasswordEnc), currentPassword);
+  const credentials = await call(base, `/instances/${instance.id}/credentials`, {}, customer);
+  assert.equal(credentials.data.data.password, currentPassword);
   assert.equal(store.read().orders.length, 0);
 
   const path = `/instances/${instance.id}`;
   const detail = (await call(base, path, {}, customer)).data.data;
+  assert.equal(detail.hasInitialPassword, true);
+  assert.equal('initialPasswordEnc' in detail, false);
   assert.equal(detail.capabilities.config, false);
   assert.equal(detail.capabilities.nodeControls, true);
   assert.equal(detail.capabilities.renew, false);

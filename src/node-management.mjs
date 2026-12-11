@@ -202,7 +202,7 @@ function normalizedCloudConfig(input, existing) {
   return result;
 }
 
-function validateBackup(ssh, sshAuthEnc, backup, backupAuthEnc) {
+function validateBackup(ssh, sshAuthEnc, backup, backupAuth) {
   const mode = backup.storageMode;
   const protocol = backup.cloudProtocol;
   if (!STORAGE_MODES.has(mode)) throw invalid('备份存储模式无效');
@@ -225,10 +225,10 @@ function validateBackup(ssh, sshAuthEnc, backup, backupAuthEnc) {
     if (!backup.cloudConfig.endpoint) throw invalid('WebDAV 需要填写 Endpoint');
   } else if (protocol === 'sftp') {
     if (!backup.cloudConfig.host) throw invalid('SFTP 需要填写云端主机');
-    if (!backupAuthEnc) throw invalid('SFTP 需要配置登录凭据或私钥');
+    if (!backupAuth.password && !backupAuth.privateKey) throw invalid('SFTP 需要配置登录凭据或私钥', 'SFTP_BACKUP_CREDENTIALS_REQUIRED');
   } else if (protocol === 'ftp') {
     if (!backup.cloudConfig.host) throw invalid('FTP 需要填写云端主机');
-    if (!backupAuthEnc) throw invalid('FTP 需要配置登录凭据');
+    if (!backupAuth.username && !backupAuth.password) throw invalid('FTP 需要配置登录凭据', 'FTP_BACKUP_CREDENTIALS_REQUIRED');
   }
 }
 
@@ -325,7 +325,7 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
     maxBackupsPerInstance: optionalInteger(backupInput.maxBackupsPerInstance, '备份上限', 0, 1000),
   };
   if (!backup.localStorage) backup.localStorage = 'local';
-  validateBackup(ssh, sshAuthEnc, backup, backupAuthEnc);
+  validateBackup(ssh, sshAuthEnc, backup, backupAuth);
 
   return {
     id,

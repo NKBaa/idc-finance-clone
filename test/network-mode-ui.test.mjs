@@ -21,13 +21,13 @@ test('dedicated IPv4 with a second IPv6 NIC is not mislabeled as NAT', () => {
     ],
   });
   assert.equal(fields.networkModeLabel, '独立公网 IPv4 + IPv6 · 多网卡');
-  assert.doesNotMatch(fields.nicRows, /NAT/);
-  assert.match(fields.nicRows, /vmbr0/);
-  assert.match(fields.nicRows, /vmbr1/);
+  assert.doesNotMatch(fields.nicRows, /NAT|vmbr[01]/);
+  assert.match(fields.nicRows, /<td>net0<\/td>\s*<td>公网<\/td>\s*<td>38\.147\.105\.185<\/td>/);
+  assert.match(fields.nicRows, /<td>net1<\/td>\s*<td>公网<\/td>\s*<td>2602:294:0:bc05::2<\/td>/);
   assert.match(fields.v4Rows, /255\.255\.255\.240 \/28/);
 });
 
-test('NAT with IPv6 keeps its NAT mode label and correct bridge labels', () => {
+test('NAT with IPv6 displays each NIC purpose without bridge names', () => {
   const fields = renderNetworkFields({
     networkMode: 'nat', dualNic: true, bridge: 'vmbr0', bridge1: 'vmbr1',
     ipv4: '10.0.0.2', ipv6: '2602:294::2', networkProfile: { prefix: 24 },
@@ -37,8 +37,9 @@ test('NAT with IPv6 keeps its NAT mode label and correct bridge labels', () => {
     ],
   });
   assert.equal(fields.networkModeLabel, '双网卡 (NAT IPv4 + IPv6)');
-  assert.match(fields.nicRows, /vmbr0<\/td>\s*<td>NAT IPv4/);
-  assert.match(fields.nicRows, /vmbr1<\/td>\s*<td>公网/);
+  assert.doesNotMatch(fields.nicRows, /vmbr[01]/);
+  assert.match(fields.nicRows, /<td>net0<\/td>\s*<td>NAT IPv4<\/td>/);
+  assert.match(fields.nicRows, /<td>net1<\/td>\s*<td>公网<\/td>/);
   assert.match(fields.v4Rows, /255\.255\.255\.0 \/24/);
 });
 

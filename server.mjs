@@ -17,6 +17,7 @@ import { runLifecycle, collectPveTraffic, processLifecycleActions } from './src/
 import { runAutoRenew, autoRenewEnabled } from './src/auto-renew.mjs';
 import { VncSessionBroker, attachVncWebSocket } from './src/vnc-proxy.mjs';
 import { createConfigCenter } from './src/config-center.mjs';
+import { migrateResourceSettings } from './src/resource-settings-migration.mjs';
 import { startJobWorker } from './src/jobs.mjs';
 import { reconcilePendingPayments } from './src/payment-reconcile.mjs';
 import { createProvisionJobHandlers, retireUpstreamJobs } from './src/provisioning.mjs';
@@ -33,7 +34,7 @@ const assets = new Map([
   ['/app.js', 'text/javascript'], ['/app-core.js', 'text/javascript'], ['/app-home.js', 'text/javascript'], ['/app-customer.js', 'text/javascript'], ['/app-admin.js', 'text/javascript'], ['/app-router.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
   ['/console.html', 'text/html'], ['/console.js', 'text/javascript'], ['/console.css', 'text/css'],
   ['/terminal.html', 'text/html'], ['/terminal.js', 'text/javascript'],
-  ['/ui.js', 'text/javascript'], ['/catalog.js', 'text/javascript'], ['/admin-nav.js', 'text/javascript'], ['/context.js', 'text/javascript'], ['/i18n.js', 'text/javascript'], ['/i18n-core.js', 'text/javascript'], ['/i18n-en.js', 'text/javascript'], ['/i18n-auto.js', 'text/javascript'],
+  ['/ui.js', 'text/javascript'], ['/catalog.js', 'text/javascript'], ['/nic-allocation.js', 'text/javascript'], ['/admin-nav.js', 'text/javascript'], ['/context.js', 'text/javascript'], ['/i18n.js', 'text/javascript'], ['/i18n-core.js', 'text/javascript'], ['/i18n-en.js', 'text/javascript'], ['/i18n-auto.js', 'text/javascript'],
 ]);
 for (const name of [
   'AlmaLinux', 'Alpine', 'Arch', 'CentOS', 'Debian', 'Deepin', 'Fedora', 'FreeBSD', 'Kali', 'Linux',
@@ -128,6 +129,7 @@ export async function createProductionApp({ bootstrapAdmin = process.env.IDC_BOO
   const vault = createRuntimeVault();
   const configCenter = createConfigCenter(db, vault);
   await configCenter.applyToEnv();
+  await migrateResourceSettings(store);
   const identity = createIdentityService(process.env);
   let directPve = createDirectPveDriver(process.env);
   const epay = createEpay(process.env);

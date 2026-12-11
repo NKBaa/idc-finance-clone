@@ -20,5 +20,5 @@ test('product editor separates fixed and dynamic configuration panels', () => {
   assert.match(productEditor, /if \(dynamic\) body\.resources = Object\.fromEntries/);
   assert.match(productEditor, /draft\?\.billingMode === 'dynamic' && !Object\.hasOwn\(draft, 'dynamicMonthlyPrice'\)/);
   assert.match(productEditor, /高级选项 <small>网络限制、硬件信息、附加项及升降级价格<\/small>/);
-  assert.match(productEditor, /form\.addEventListener\('invalid',[\s\S]*?section\.open = true/);
+  assert.match(productEditor, /bindConfigErrors\(form, undefined, productErrorField\)/);
 });

@@ -197,7 +197,7 @@ test('node-scoped provisioning keeps SSH NAT pending until the router confirms t
   try {
     const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
-    await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'hk-1', name: 'HK 1', driverType: 'mock', capacity: { cpuBase: 16, memMbBase: 32768, diskGbBase: 500 }, ikuai: { mode: 'mock', publicHost: '203.0.113.5', portRanges: '22000-22010' } } }, admin);
+    await call(base, '/admin/compute-nodes', { method: 'POST', body: { id: 'hk-1', name: 'HK 1', driverType: 'mock', maxNatRulesPerInstance: 10, capacity: { cpuBase: 16, memMbBase: 32768, diskGbBase: 500 }, ikuai: { mode: 'mock', publicHost: '203.0.113.5', portRanges: '22000-22010' } } }, admin);
     await call(base, '/admin/network-bindings', { method: 'PUT', body: { nodeId: 'hk-1', natBridge: 'vmbr9', natType: 'linux-bridge', natVlanTag: 120 } }, admin);
     await call(base, '/admin/ip-addresses', { method: 'POST', body: { nodeId: 'hk-1', poolType: 'nat', addresses: '192.168.9.230', gateway: '192.168.9.1', prefix: 24 } }, admin);
     const product = await call(base, '/admin/products', { method: 'POST', body: { name: 'Node VM', kind: 'cloud', nodeId: 'hk-1', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1, cpu: 1, memory: 1, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true } }, admin);

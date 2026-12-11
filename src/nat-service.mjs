@@ -80,13 +80,13 @@ function nextPort(state, node, protocol, requested) {
   return null;
 }
 
-export function resolveNatRuleLimit(instance = null, env = process.env, node = null, db = null) {
+export function resolveNatRuleLimit(instance = null, node = null, db = null) {
   const instVal = instance?.maxNatRules;
   if (instVal !== undefined && instVal !== null && instVal !== '' && Number.isFinite(Number(instVal)) && Number(instVal) >= 0) {
     return Math.trunc(Number(instVal));
   }
   const product = db?.products?.find((row) => row.id === instance?.productId) || instance?.product;
-  const prodVal = (db?.products || []).find((row) => row.id === instance?.productId)?.maxNatRules ?? product?.maxNatRules;
+  const prodVal = product?.maxNatRules;
   if (prodVal !== undefined && prodVal !== null && prodVal !== '' && Number.isFinite(Number(prodVal)) && Number(prodVal) >= 0) {
     return Math.trunc(Number(prodVal));
   }
@@ -94,11 +94,7 @@ export function resolveNatRuleLimit(instance = null, env = process.env, node = n
   if (nodeVal !== undefined && nodeVal !== null && nodeVal !== '' && Number.isFinite(Number(nodeVal)) && Number(nodeVal) >= 0) {
     return Math.trunc(Number(nodeVal));
   }
-  const raw = env.GLOBAL_MAX_NAT_RULES_PER_INSTANCE;
-  if (raw !== undefined && String(raw).trim() !== '' && Number.isFinite(Number(raw)) && Number(raw) >= 0) {
-    return Math.trunc(Number(raw));
-  }
-  return 10;
+  return null;
 }
 
 export async function createNatMapping(store, ikuaiFactory, node, instance, input = {}, { automaticSsh = false, jobId = null } = {}) {
@@ -124,7 +120,8 @@ export async function createNatMapping(store, ikuaiFactory, node, instance, inpu
   if (existing?.status === 'active') return existing;
   let rule = existing;
   if (!rule) {
-    const natLimit = resolveNatRuleLimit(instance, process.env, node, state);
+    const natLimit = resolveNatRuleLimit(instance, node, state);
+    if (natLimit === null) throw Object.assign(new Error('未配置 NAT 端口映射上限，请先在实例、商品或节点中设置'), { status: 409, code: 'NAT_LIMIT_NOT_CONFIGURED' });
     const existingNatCount = state.natRules.filter(row => row.instanceId === instance.id).length;
     if (natLimit > 0 && existingNatCount >= natLimit) {
       throw Object.assign(new Error(`每个实例最多创建 ${natLimit} 条 NAT 端口转发规则`), { status: 409, code: 'NAT_LIMIT_REACHED' });

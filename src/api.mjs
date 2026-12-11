@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
-import { priceEnvStrict, configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError, upgradeUnitPrice } from './pricing.mjs';
+import { configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError, upgradeUnitPrice } from './pricing.mjs';
+import { nicAllocationProblem, NIC_BANDWIDTH_MAX_MBPS } from '../public/nic-allocation.js';
 import { createHash } from 'node:crypto';
 import { createEpay, notifyPath, parseEpayMoney } from './epay.mjs';
 import { autoRenewDaysBefore, autoRenewEnabled } from './auto-renew.mjs';
@@ -47,10 +48,12 @@ const CATEGORIES = ['售前咨询', '技术支持', '订单财务', '服务投�
 const TICKET_SLA_HOURS = { low: 24, normal: 8, high: 2, urgent: 0.5 };
 const ticketSlaDue = (priority, from = Date.now()) => new Date(from + (TICKET_SLA_HOURS[priority] ?? TICKET_SLA_HOURS.normal) * 3600000).toISOString();
 const fail = (status, code, message) => Object.assign(new Error(message), { status, code });
-const invalid = field => { throw fail(400, 'INVALID_INPUT', `字段 ${field} 无效`); };
+const invalid = (field, message = `字段 ${field} 无效`) => {
+  throw Object.assign(fail(400, 'INVALID_INPUT', message), { field });
+};
 const notFound = () => { throw fail(404, 'NOT_FOUND', '记录不存在'); };
 const forbidden = () => { throw fail(403, 'FORBIDDEN', '没有操作权限'); };
-const conflict = message => { throw fail(409, 'CONFLICT', message); };
+const conflict = (message, field) => { throw Object.assign(fail(409, 'CONFLICT', message), { field }); };
 const text = (value, field, min = 1, max = 120) => {
   if (typeof value !== 'string' || value.trim().length < min || value.trim().length > max) invalid(field);
   return value.trim();
@@ -91,8 +94,9 @@ const address = value => {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(result)) invalid('email');
   return result;
 };
+const validPasswordLength = value => typeof value === 'string' && value.length >= 12 && value.length <= 128;
 const password = value => {
-  if (typeof value !== 'string' || value.length < 12 || value.length > 128) invalid('password');
+  if (!validPasswordLength(value)) invalid('password');
   return value;
 };
 function assignableUsername(db, value, ownId) {
@@ -154,17 +158,16 @@ function productInput(body, old = {}) {
     description: text(value.description ?? '', 'description', 0, 1000), monthlyPrice: integer(value.monthlyPrice, 'monthlyPrice', 1),
     stock: integer(value.stock, 'stock', 0, 100000), cpu: integer(value.cpu, 'cpu', 1, 1024), memory: integer(value.memory, 'memory', 1, 1048576),
     disk: integer(value.disk, 'disk', 1, 1048576),
-    bandwidth: integer(value.bandwidth ?? resolveBandwidthPolicy().defaultBw, 'bandwidth', 1, 1000000),
+    bandwidth: integer(value.bandwidth, 'bandwidth', 1, 1000000),
     traffic: integer(value.traffic, 'traffic'),
     images: Array.isArray(value.images) && value.images.length > 0 && value.images.length <= 30 ? [...new Set(value.images.map(item => text(item, 'images', 1, 80)))] : invalid('images'),
     active: choose(value.active ?? false, 'active', [true, false])
   };
   for (const [key, limit] of Object.entries(resourceSafetyCaps())) {
-    const newMax = product.resources?.[key]?.max;
-    const oldMax = old.resources?.[key]?.max;
-    if (limit && ((product[key] > limit && product[key] !== old[key]) || (newMax > limit && newMax !== oldMax))) {
-      throw resourceCapError(key, limit);
-    }
+    const max = product.resources?.[key]?.max;
+    if (!limit) continue;
+    if (product[key] > limit && product[key] !== old[key]) throw Object.assign(resourceCapError(key, limit), { field: key });
+    if (max > limit && max !== old.resources?.[key]?.max) throw Object.assign(resourceCapError(key, limit), { field: `${key}.max` });
   }
   configuration(product, null, integer, invalid);
   if (billingMode === 'dynamic') configuration(product, Object.fromEntries(Object.entries(product.resources).map(([key, rule]) => [key, rule.max])), integer, invalid);
@@ -177,7 +180,7 @@ function assertProductNodeBandwidth(db, product, previous = {}) {
   const previousMax = previous.resources?.bandwidth?.max ?? previous.bandwidth;
   if (product.nodeId === previous.nodeId && !previous.providerId && configuredMax === previousMax && product.bandwidth === previous.bandwidth) return;
   const bandwidthError = nodeBandwidthError(node, configuredMax);
-  if (bandwidthError) throw bandwidthError;
+  if (bandwidthError) throw Object.assign(bandwidthError, { field: product.resources ? 'bandwidth.max' : 'bandwidth' });
 }
 function productImage(product, value) {
   const selected = typeof value === 'string' && product.images.find(image => imageKey(image) === imageKey(value));
@@ -275,8 +278,7 @@ const visibleInstance = async (c, instance) => {
   if (instance.recordRemovedAt) notFound();
   const { db, user } = c;
   const latestProduct = (db.products || []).find(p => p.id === instance.productId) || instance.product;
-  const trafficUnitCents = upgradeUnitPrice(latestProduct || instance.product, 'traffic',
-    priceEnvStrict(process.env, 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1));
+  const trafficUnitCents = upgradeUnitPrice(latestProduct, 'traffic');
   const legacyDdosRenewalReview = hasLegacyDdosCharge(db.orders.find(order => Number(order.id) === Number(instance.orderId)));
   const driver = instance.pve?.vmid ? instanceDriverFor(c, instance) : null;
   const canOperate = !instance.lifecycleAction && ['active', 'running', 'stopped'].includes(instance.status);
@@ -284,6 +286,7 @@ const visibleInstance = async (c, instance) => {
   const hasTermBilling = !productless && !hasUnlimitedTerm(instance);
   const config = canEditInstanceConfig(instance, user);
   const owner = instance.userId === user.id;
+  const limitsTarget = instanceResourceLimitsTarget(c, instance);
   const originalOrder = owner && db.orders.find(row => row.id === instance.orderId && row.userId === user.id);
   const live = canOperate && typeof driver?.config === 'function'
     ? await verifyVmBinding(db, instance, driver).catch(() => null) : null;
@@ -298,13 +301,14 @@ const visibleInstance = async (c, instance) => {
     && Number.isSafeInteger(instance.autoTrafficCycleLimitCents) && instance.autoTrafficCycleLimitCents > 0;
   return {
     ...customerInstance(instance),
+    ...(limitsTarget && { resourceLimitsTarget: limitsTarget, resourceLimitsVmid: instance.pve.vmid, diskIoAvailable: diskIoAvailable(c, instance) }),
     ...((hasLiveConfig || nics.length) && { networkNics: nicsWithPurpose, dualNic: nics.length > 1 }),
     ...(detectedDisks && { options: { ...instance.options, dataDisk: detectedDisks.dataDiskGB } }),
     productless,
     ...(productless && { reinstallImages }),
     autoTrafficPurchase: Boolean(instance.autoTrafficPurchase && autoTrafficConfigured),
     autoTrafficUnitPriceCents: trafficUnitCents,
-    autoTrafficPackagePriceCents: Number.isSafeInteger(trafficUnitCents * Number(instance.autoTrafficPackageGB || 0))
+    autoTrafficPackagePriceCents: trafficUnitCents !== null && Number.isSafeInteger(trafficUnitCents * Number(instance.autoTrafficPackageGB || 0))
       ? trafficUnitCents * Number(instance.autoTrafficPackageGB || 0) : null,
     allowDedicatedSwitch: Boolean(latestProduct?.allowDedicatedSwitch),
     capabilities: {
@@ -614,8 +618,9 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
   if (lockedSeconds) {
     throw fail(423, 'LOGIN_LOCKED', `密码错误次数过多，登录已临时锁定，请约 ${Math.max(1, Math.ceil(lockedSeconds / 60))} 分钟后再试`);
   }
-  const usingInitialPassword = !byEmail && identifier === INITIAL_ADMIN_USERNAME && c.body.password === INITIAL_ADMIN_PASSWORD;
-  const pass = usingInitialPassword ? c.body.password : password(c.body.password);
+  const pass = c.body.password;
+  const usingInitialPassword = !byEmail && identifier === INITIAL_ADMIN_USERNAME && pass === INITIAL_ADMIN_PASSWORD;
+  if (!usingInitialPassword && !validPasswordLength(pass)) throw fail(400, 'INVALID_INPUT', '密码错误');
   const verified = verifyPassword(pass, candidate?.passwordHash || c.dummyHash);
   if (candidate?.disabled) throw fail(403, 'ACCOUNT_DISABLED', '该账户已被禁用，请联系管理员');
   if (!authCfg.passwordLoginEnabled && !['admin', 'super_admin'].includes(candidate?.role)) {
@@ -628,7 +633,7 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
     if (lockedUntil && candidate) {
       c.write(db => enqueueEmail(db, c.email, { type: 'login_locked', eventId: `${candidate.id}:${lockedUntil}`, userId: candidate.id }));
     }
-    throw fail(401, 'INVALID_CREDENTIALS', '账号或密码不正确');
+    throw fail(401, 'INVALID_CREDENTIALS', '密码错误');
   }
   c.loginGuard.reset(loginKey, c.ip);
   const totpChallenge = c.issueTotpChallenge(candidate);
@@ -886,12 +891,12 @@ function parseEnvNonNegInt(raw, fallback) {
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
 }
 
-function resourceSafetyCaps(env = process.env) {
+function resourceSafetyCaps() {
   const cap = (raw, max) => {
     const value = Number(raw);
     return Number.isSafeInteger(value) && value > 0 && value <= max ? value : 0;
   };
-  return { cpu: cap(env.GLOBAL_MAX_CPU_CORES, 1024), memory: cap(env.GLOBAL_MAX_MEMORY_GB, 1048576) };
+  return { cpu: cap(process.env.GLOBAL_MAX_CPU_CORES, 1024), memory: cap(process.env.GLOBAL_MAX_MEMORY_GB, 1048576) };
 }
 
 function resourceCapError(key, limit) {
@@ -899,38 +904,25 @@ function resourceCapError(key, limit) {
   return fail(409, 'GLOBAL_RESOURCE_CAP_EXCEEDED', `所选规格超过平台${label}`);
 }
 
-export function resolveBandwidthPolicy(product = null, instance = null, env = process.env, node = null) {
-  const defaultBw = Math.max(1, parseEnvNonNegInt(env.GLOBAL_DEFAULT_BANDWIDTH_MBPS, 100));
-  const globalMin = Math.max(1, parseEnvNonNegInt(env.GLOBAL_MIN_BANDWIDTH_MBPS, 10));
-  const globalMaxRaw = parseEnvNonNegInt(env.GLOBAL_MAX_BANDWIDTH_MBPS, 1000);
-  const globalStep = Math.max(1, parseEnvNonNegInt(env.GLOBAL_BANDWIDTH_STEP_MBPS, 10));
-  const globalUnitPrice = priceEnvStrict(env, 'GLOBAL_BANDWIDTH_UNIT_PRICE', 20);
-  const nodeMax = nodeBandwidthLimit(node);
-  const maxMbps = nodeMax ? (globalMaxRaw > 0 ? Math.min(globalMaxRaw, nodeMax) : nodeMax) : globalMaxRaw;
-  const curBw = Number(instance?.product?.bandwidth ?? product?.bandwidth ?? defaultBw);
-  return { defaultBw, globalMin, globalMaxRaw, globalStep, globalUnitPrice, curBw, maxMbps };
-}
-
 function resolveUpgradeRules(product, instance, node = null) {
   const curCpu = Number(instance.product?.cpu ?? product?.cpu ?? 1);
   const curMem = Number(instance.product?.memory ?? product?.memory ?? 1);
-  const bwPolicy = resolveBandwidthPolicy(product, instance, process.env, node);
-  const curBw = bwPolicy.curBw;
+  const curBw = Number(instance.product?.bandwidth ?? product?.bandwidth ?? 0);
+  const maxBandwidth = Math.min(nodeBandwidthLimit(node) || NIC_BANDWIDTH_MAX_MBPS,
+    parseEnvNonNegInt(process.env.GLOBAL_MAX_BANDWIDTH_MBPS, 0) || NIC_BANDWIDTH_MAX_MBPS);
   const curTraffic = Number(instance.product?.traffic ?? product?.traffic ?? 0);
   const curDataDisk = Number(instance.options?.dataDisk ?? 0);
-  const caps = resourceSafetyCaps();
 
   const uniqSorted = (arr) => [...new Set(arr.filter((v) => Number.isFinite(v) && v >= 0).map(Number))].sort((a, b) => a - b);
 
   let cpuChoices = uniqSorted([curCpu, product?.cpu, 1, 2, 4, 8, 16, 32]);
   let memoryChoices = uniqSorted([curMem, product?.memory, 1, 2, 4, 8, 16, 32, 64]);
-  const effectiveGlobalMax = bwPolicy.maxMbps || 1000000;
   let bwRule = {
     type: 'step',
-    min: bwPolicy.globalMin,
-    max: effectiveGlobalMax,
-    step: bwPolicy.globalStep,
-    base: bwPolicy.globalMin,
+    min: 1,
+    max: maxBandwidth,
+    step: 1,
+    base: 1,
     choices: null,
   };
   let trafficChoices = uniqSorted([curTraffic, product?.traffic, 500, 1024, 2048, 4096, 8192, 10240].filter((v) => v > 0));
@@ -944,14 +936,14 @@ function resolveUpgradeRules(product, instance, node = null) {
       memoryChoices = r.memory.choices ? uniqSorted([curMem, ...r.memory.choices]) : uniqSorted([curMem, ...Array.from({ length: Math.min(12, Math.floor((r.memory.max - r.memory.min) / r.memory.step) + 1) }, (_, i) => r.memory.min + i * r.memory.step)]);
     }
     if (r.bandwidth) {
-      const capMax = bwPolicy.maxMbps > 0 ? Math.min(r.bandwidth.max, bwPolicy.maxMbps) : r.bandwidth.max;
+      const capMax = Math.min(r.bandwidth.max, maxBandwidth);
       bwRule = {
         type: r.bandwidth.choices ? 'radio' : 'step',
-        min: Math.max(bwPolicy.globalMin, r.bandwidth.min),
+        min: r.bandwidth.min,
         max: capMax,
-        step: r.bandwidth.step || bwPolicy.globalStep,
+        step: r.bandwidth.step,
         base: r.bandwidth.min,
-        choices: r.bandwidth.choices ? uniqSorted([curBw, ...r.bandwidth.choices.filter(v => v >= bwPolicy.globalMin && v <= capMax)]) : null,
+        choices: r.bandwidth.choices ? uniqSorted([curBw, ...r.bandwidth.choices.filter(v => v <= capMax)]) : null,
       };
     }
     if (r.traffic) {
@@ -967,11 +959,12 @@ function resolveUpgradeRules(product, instance, node = null) {
     bwRule.max = last;
     if (first > last) bwRule.choices = [curBw];
   }
+  const caps = resourceSafetyCaps();
   return {
     current: { cpu: curCpu, memory: curMem, bandwidth: curBw, traffic: curTraffic, dataDisk: curDataDisk },
     options: {
-      cpu: cpuChoices.filter(value => !caps.cpu || value <= Math.max(caps.cpu, curCpu)),
-      memory: memoryChoices.filter(value => !caps.memory || value <= Math.max(caps.memory, curMem)),
+      cpu: caps.cpu ? cpuChoices.filter(value => value <= Math.max(caps.cpu, curCpu)) : cpuChoices,
+      memory: caps.memory ? memoryChoices.filter(value => value <= Math.max(caps.memory, curMem)) : memoryChoices,
       bandwidth: bwRule,
       traffic: [...trafficChoices, 0],
     },
@@ -1001,28 +994,19 @@ function computeUpgradePricing(db, instance, input = {}) {
     targetBw < bandwidthRule.min || targetBw > bandwidthRule.max || (targetBw - bandwidthRule.base) % bandwidthRule.step !== 0)) invalid('bandwidth');
   if (!rules.options.traffic.includes(targetTraffic)) invalid('traffic');
 
-  const unitPriceFor = (key, fallbackPerUnit = 0) => {
-    const dyn = latestProduct?.resources?.[key]?.unitPrice;
-    const custom = latestProduct?.upgradeUnitPrices?.[key];
-    if (Number.isSafeInteger(custom) && custom >= 0) return custom;
-    if (latestProduct?.billingMode === 'dynamic' && Number.isSafeInteger(dyn) && dyn >= 0) return dyn;
-    return fallbackPerUnit;
+  const priced = (key, amount) => {
+    if (!amount) return 0;
+    const price = upgradeUnitPrice(latestProduct, key);
+    if (price === null) throw fail(409, 'UPGRADE_PRICE_NOT_CONFIGURED', '商品未配置对应的升降级单价，请联系管理员');
+    return price * amount;
   };
-
-  // Default unit prices (cents per unit/month) if fixed product doesn't define dynamic pricing
-  const cpuUnit = unitPriceFor('cpu', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_CPU_UNIT_PRICE', 500));
-  const memUnit = unitPriceFor('memory', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE', 300));
-  const bwUnit = unitPriceFor('bandwidth', resolveBandwidthPolicy().globalUnitPrice);
-  const trafficUnit = unitPriceFor('traffic', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1));
-  const unlimitedTrafficPrice = unitPriceFor('unlimitedTraffic', priceEnvStrict(process.env, 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE', 5000));
-
-  const trafficMonthlyCost = (gb) => (Number(gb) === 0 ? unlimitedTrafficPrice : Number(gb) * trafficUnit);
+  const trafficDelta = targetTraffic === cur.traffic ? 0
+    : targetTraffic && cur.traffic ? priced('traffic', targetTraffic - cur.traffic)
+    : priced(targetTraffic ? 'traffic' : 'unlimitedTraffic', targetTraffic || 1)
+      - priced(cur.traffic ? 'traffic' : 'unlimitedTraffic', cur.traffic || 1);
   const curMonthly = Number(instance.monthlyPrice ?? latestProduct.monthlyPrice ?? 0);
-  const monthlyDelta =
-    (targetCpu - cur.cpu) * cpuUnit +
-    (targetMem - cur.memory) * memUnit +
-    (targetBw - cur.bandwidth) * bwUnit +
-    (trafficMonthlyCost(targetTraffic) - trafficMonthlyCost(cur.traffic));
+  const monthlyDelta = priced('cpu', targetCpu - cur.cpu) + priced('memory', targetMem - cur.memory)
+    + priced('bandwidth', targetBw - cur.bandwidth) + trafficDelta;
   const newMonthly = Math.max(Math.min(100, curMonthly), curMonthly + monthlyDelta);
   const actualMonthlyDelta = newMonthly - curMonthly;
 
@@ -1501,7 +1485,9 @@ addRoute('PATCH', '/instances/:id', 'customer', '{ name?, autoRenew?, autoTraffi
   if (c.body.autoTrafficPackageGB !== undefined) instance.autoTrafficPackageGB = integer(c.body.autoTrafficPackageGB, 'autoTrafficPackageGB', 1, 10000);
   if (c.body.autoTrafficCycleLimitCents !== undefined) instance.autoTrafficCycleLimitCents = integer(c.body.autoTrafficCycleLimitCents, 'autoTrafficCycleLimitCents', 1, 100000000);
   if (instance.autoTrafficPurchase && (!instance.autoTrafficPackageGB || !instance.autoTrafficCycleLimitCents)) conflict('请先设置每次购买流量和周期消费上限，再启用自动购流');
-  if (c.body.autoTrafficPurchase === false) instance.autoTrafficPurchase = false;
+  if (c.body.autoTrafficPurchase === true && upgradeUnitPrice(
+    db.products.find(product => product.id === instance.productId) || instance.product, 'traffic',
+  ) === null) conflict('商品未配置流量单价，请联系管理员');
   log(db, c.user, `更新实例 #${instance.id} 设置`, { instanceId: instance.id }); return customerInstance(instance);
 }));
 addRoute('POST', '/instances/:id/power', 'customer', '{ action: start|stop|reboot } → Instance', async c => {
@@ -1859,7 +1845,7 @@ addRoute('GET', '/instances/:id/nat-rules', 'customer', '无 → { maxRules, rul
   const instance = instanceForActor(c.db, c.params.id, c.user);
   const node = instanceNodeFor(c.db, instance);
   const instanceId = Number(c.params.id);
-  return { maxRules: resolveNatRuleLimit(instance, process.env, node, c.db), rules: (c.db.natRules || []).filter((row) => Number(row.instanceId) === instanceId && (isOperator(c.user) || row.userId === c.user.id)) };
+  return { maxRules: resolveNatRuleLimit(instance, node, c.db), rules: (c.db.natRules || []).filter((row) => Number(row.instanceId) === instanceId && (isOperator(c.user) || row.userId === c.user.id)) };
 });
 addRoute('POST', '/instances/:id/nat-rules', 'customer', '{ publicPort?, privatePort?, privateIp?, protocol? } → NatRule', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -2017,6 +2003,14 @@ async function assignInstanceAddress(c, family) {
 addRoute('POST', '/instances/:id/ipv4', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 4));
 addRoute('POST', '/instances/:id/ipv6', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 6));
 
+function validateNicAllocation(allocation, totalMbps, exceedPlan = false) {
+  const bounded = !exceedPlan && Number(totalMbps) > 0;
+  const problem = nicAllocationProblem(allocation, bounded ? totalMbps : Infinity, { requirePositive: bounded });
+  if (problem === 'NIC_BANDWIDTH_EXCEEDS_PLAN') throw fail(400, problem, '各网卡带宽之和不能超过套餐上限');
+  if (problem === 'NIC_BANDWIDTH_UNLIMITED') throw fail(400, problem, '受套餐带宽限制的网卡必须设置大于 0 的限速');
+  if (problem) invalid('bandwidthMbps');
+}
+
 async function nicAllocationTarget(c) {
   const instance = requireLiveInstance(instanceForActor(c.db, c.params.id, c.user));
   if (instance.userId !== c.user.id) forbidden();
@@ -2044,13 +2038,8 @@ addRoute('PATCH', '/instances/:id/network-bandwidth', 'customer', '{ allocation:
   const requested = c.body?.allocation;
   if (!requested || typeof requested !== 'object' || Array.isArray(requested)
       || Object.keys(requested).length !== slots.length || slots.some(slot => !Object.hasOwn(requested, slot))) invalid('allocation');
-  const allocation = Object.fromEntries(slots.map(slot => {
-    if (typeof requested[slot] !== 'number') invalid(slot);
-    return [slot, decimal(requested[slot], slot, 0.001, totalMbps, 3)];
-  }));
-  if (Object.values(allocation).reduce((sum, value) => sum + Math.round(value * 1000), 0) > totalMbps * 1000) {
-    throw fail(400, 'NIC_BANDWIDTH_EXCEEDS_PLAN', '各网卡带宽之和不能超过套餐上限');
-  }
+  const allocation = Object.fromEntries(slots.map(slot => [slot, requested[slot]]));
+  validateNicAllocation(allocation, totalMbps);
   const patch = Object.fromEntries(slots.map(slot => [slot, pveNicBandwidth(config[slot], allocation[slot])]));
   if (slots.some(slot => patch[slot] !== config[slot])) {
     await driver.configure(instance.pve.vmid, { ...patch, ...(config.digest ? { digest: config.digest } : {}) });
@@ -2235,6 +2224,7 @@ function settleUpgrade(db, row, order, actor) {
     monthlyPrice: q.newMonthlyPrice,
   };
   row.spec = { ...(row.spec || {}), cpu: q.target.cpu, memory: q.target.memory, bandwidth: q.target.bandwidth };
+  if (q.target.bandwidth !== q.current.bandwidth) delete row.planBandwidthOverridden;
   row.monthlyPrice = q.newMonthlyPrice;
   const upgradedTrafficLimit = Number(q.target.traffic || 0) * 1024 ** 3;
   const autoTrafficAddedBytes = Number(row.autoTrafficAddedBytes || 0);
@@ -2871,7 +2861,7 @@ function assertProductImages(db, product, previous = {}) {
   for (const image of product.images) {
     const isCloud = approvedCloudTemplates(db).some(item => imageKey(item.alias) === imageKey(image));
     if ((isCloud || node?.pve?.cloudTemplateBindings) && (!product.nodeId || !options.has(imageKey(image)))) {
-      throw fail(409, 'PVE_TEMPLATE_UNAVAILABLE', `「${image}」尚未绑定到该计算节点，请在节点模板管理中绑定后再添加`);
+      throw Object.assign(fail(409, 'PVE_TEMPLATE_UNAVAILABLE', `「${image}」尚未绑定到该计算节点，请在节点模板管理中绑定后再添加`), { field: 'images' });
     }
   }
 }
@@ -2884,7 +2874,7 @@ addRoute('GET', '/admin/product-template-options', 'admin', '?nodeId= → { temp
 addRoute('GET', '/admin/products', 'admin', '无 → Product[]（含下架）', c => c.db.products);
 addRoute('POST', '/admin/products', 'admin', 'ProductInput → Product', c => c.write(db => {
   const input = productInput(c.body);
-  if (input.nodeId && !(db.computeNodes || []).some((node) => node.id === input.nodeId)) conflict('商品绑定的计算节点不存在');
+  if (input.nodeId && !(db.computeNodes || []).some((node) => node.id === input.nodeId)) conflict('商品绑定的计算节点不存在', 'nodeId');
   assertProductNodeBandwidth(db, input);
   assertProductImages(db, input);
   const row = addRow(db, 'products', { ...input, revision: 0 });
@@ -2897,7 +2887,7 @@ addRoute('PATCH', '/admin/products/:id', 'admin', 'Partial<ProductInput> & { exp
     conflict('商品或可用库存已有变化，请重新打开编辑表单');
   }
   const update = productInput(c.body, row);
-  if (update.nodeId && !(db.computeNodes || []).some((node) => node.id === update.nodeId)) conflict('商品绑定的计算节点不存在');
+  if (update.nodeId && !(db.computeNodes || []).some((node) => node.id === update.nodeId)) conflict('商品绑定的计算节点不存在', 'nodeId');
   assertProductNodeBandwidth(db, update, row);
   assertProductImages(db, update, row);
   if (update.kind !== row.kind && db.orders.some(order => order.productId === row.id)) conflict('已有订单，不能变更商品类型');
@@ -3886,6 +3876,8 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
     status: vmStatus,
     config: vmConfig,
     instance: instance ? { ...customerInstance(instance), ownerName: owner?.name || '' } : null,
+    resourceLimitsAvailable: Boolean(vmConfig && driver.setResourceLimits && !summary?.template && !Number(vmConfig.template)
+      && !isNodeTemplateVm(node, vmid) && (!instance || instanceResourceLimitsTarget(c, instance, node))),
     infra,
     natRules,
     rescueMode: Boolean(instance?.rescueMode || instance?.rescuePlan || c.db.unmanagedVmRescue?.[`${nodeId}:${vmid}`]),
@@ -4228,7 +4220,7 @@ function managementUrlFor(address) {
   return `http://${isIP(address) === 6 ? `[${address}]` : address}`;
 }
 
-addRoute('POST', '/admin/pve/claim', 'admin', '{ claimType?: instance|infra, nodeId?, vmid, userId?, productId?, expiryMode?: fixed|unlimited, months?, deletionLocked?, role?, managementIp?, managementUrl?, boundNodeId?, syncToNode?, ... } → { instance?, order?, natRule?, natJobId?, infra? }', async c => {
+addRoute('POST', '/admin/pve/claim', 'admin', '{ claimType?: instance|infra, nodeId?, vmid, userId?, productId?, currentPassword?, expiryMode?: fixed|unlimited, months?, deletionLocked?, role?, managementIp?, managementUrl?, boundNodeId?, syncToNode?, ... } → { instance?, order?, natRule?, natJobId?, infra? }', async c => {
   const vmid = String(c.body.vmid || '');
   if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
   return withRawVmLock(c.store, String(c.body.nodeId || 'direct'), vmid, () => claimAdminVm(c, vmid));
@@ -4307,6 +4299,10 @@ async function claimAdminVm(c, vmid) {
   const product = productId ? get(c.db, 'products', productId) : { id: 0, name: '独立管理虚拟机',
     kind: 'cloud', region: '', family: 'KVM', cpu: 1, memory: 1, disk: 10, bandwidth: 0, traffic: 0, monthlyPrice: 0, images: [] };
   if (product.kind !== 'cloud') conflict('仅云服务器商品可认领 PVE 虚拟机');
+  const currentPassword = c.body.currentPassword ?? '';
+  if (typeof currentPassword !== 'string' || currentPassword.length > 1024) invalid('currentPassword');
+  if (currentPassword && !c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '暂时无法安全保存登录密码');
+  const encryptedPassword = currentPassword ? c.vault.encrypt(currentPassword) : '';
   if (c.body.deletionLocked != null && typeof c.body.deletionLocked !== 'boolean') invalid('deletionLocked');
 
   const expiryMode = choose(c.body.expiryMode ?? (productId ? 'fixed' : 'unlimited'), 'expiryMode', ['fixed', 'unlimited']);
@@ -4415,6 +4411,7 @@ async function claimAdminVm(c, vmid) {
       ...(ipv6 ? { ipv6, ipv6Addresses: [ipv6] } : {}),
       ...(detected.nics.length ? { networkNics: detected.nics, dualNic: detected.nics.length > 1, bridge1: detected.bridge1 } : {}),
       initialUser: detected.cloudUser || 'root',
+      ...(encryptedPassword ? { initialPasswordEnc: encryptedPassword } : {}),
       ...(claimMaxNat !== null ? { maxNatRules: claimMaxNat } : {}),
       ...(claimMaxSnaps !== null ? { maxSnapshots: claimMaxSnaps } : {}),
       ...(claimMaxBackups !== null ? { maxBackups: claimMaxBackups } : {}),
@@ -4463,13 +4460,14 @@ async function claimAdminVm(c, vmid) {
     return { instance, order, natRule: natRecord, natJob };
   });
   const { instance, order, natRule, natJob } = createdResult;
-  if (!natJob) return { instance, order, natRule };
+  const claimInstance = ({ initialPasswordEnc, ...record }) => record;
+  if (!natJob) return { instance: claimInstance(instance), order, natRule };
   await runJobs(c.store, {
     [NAT_SYNC_JOB]: job => syncInstanceNat(c.store, target => createIkuaiClient(target, c.vault), job,
       target => createNodeDriver(target, c.vault)),
   }, { matches: job => job.id === natJob.id, limit: 1 });
   const latest = c.store.read();
-  return { instance: latest.instances.find(row => row.id === instance.id), order,
+  return { instance: claimInstance(latest.instances.find(row => row.id === instance.id) || instance), order,
     natRule: latest.natRules.find(row => row.natJobId === natJob.id) ?? null,
     natJobId: natJob.id };
 }
@@ -4674,20 +4672,18 @@ addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => c.d
   const canManage = Boolean(owner && canManageUserVmOwner(c.user, owner));
   return {
     ...instance,
-    resourceLimitsTarget: canManage && instance.pve?.vmid && resourceLimitsInstanceActive(instance)
-      ? (node?.driverType === 'pve' ? node.id : !node && c.directPve?.setResourceLimits
-        && (instance.pve.nodeId === 'direct' || !instance.pve.nodeId && c.directPve.nodeName === instance.pve.node) ? 'direct' : '') : '',
+    resourceLimitsTarget: instanceResourceLimitsTarget(c, instance, node),
     diskIoAvailable: canManage && diskIoAvailable(c, instance, node),
     canRemoveRecord: canManage && instance.status === 'deleted',
     ownerName: owner?.name ?? '',
     effectiveLimits: {
-      maxNatRules: resolveNatRuleLimit(instance, process.env, node, c.db),
-      maxSnapshots: resolveSnapshotLimit(node, process.env, instance, c.db),
-      maxBackups: resolveBackupLimit(node, process.env, instance, c.db),
+      maxNatRules: resolveNatRuleLimit(instance, node, c.db),
+      maxSnapshots: resolveSnapshotLimit(node, instance, c.db),
+      maxBackups: resolveBackupLimit(node, instance, c.db),
     },
   };
 }));
-const adminInstanceFields = '{ name?, remark?, ip?, bandwidth?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? } → Instance';
+const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? } → Instance';
 addRoute('PATCH', '/admin/instances/:id', 'admin', adminInstanceFields, updateAdminInstance);
 addRoute('DELETE', '/admin/instances/:id', 'admin', '路径 id → { id }（移除已删除实例的列表记录）', c => c.write(db => {
   const instance = get(db, 'instances', c.params.id);
@@ -4700,6 +4696,15 @@ addRoute('DELETE', '/admin/instances/:id', 'admin', '路径 id → { id }（移�
   }
   return { id: instance.id };
 }));
+function instanceResourceLimitsTarget(c, instance, node = instanceNodeFor(c.db, instance)) {
+  if (!isOperator(c.user) || !instance.pve?.vmid || !resourceLimitsInstanceActive(instance)) return '';
+  const owner = c.db.users.find(user => user.id === instance.userId);
+  if (!owner || !canManageUserVmOwner(c.user, owner)) return '';
+  if (isNodeTemplateVm(node, instance.pve.vmid)) return '';
+  if (node?.driverType === 'pve') return node.id;
+  return !node && c.directPve?.setResourceLimits
+    && (instance.pve.nodeId === 'direct' || !instance.pve.nodeId && c.directPve.nodeName === instance.pve.node) ? 'direct' : '';
+}
 function diskIoAvailable(c, instance, node = instanceNodeFor(c.db, instance)) {
   return Boolean(['active', 'running', 'stopped'].includes(instance.status) && !instance.lifecycleAction && instance.pve?.vmid
     && (node ? node.driverType === 'pve' : (!instance.pve.nodeId || instance.pve.nodeId === 'direct') && c.directPve?.setDiskIoLimits));
@@ -4712,7 +4717,10 @@ function adminDiskIoInstance(c) {
 function adminDiskIoDefault(c, instance) {
   const node = instanceNodeFor(c.db, instance);
   const product = c.db.products.find(row => row.id === instance.productId) || instance.product;
-  return instanceDiskIoDefault(node, instance, product) ?? UNLIMITED_DISK_IO;
+  const mode = instance.product?.networkMode || instance.networkMode;
+  const nodeLimits = mode === 'dedicated' ? node?.pve?.dedicatedDiskIoLimits : node?.pve?.natDiskIoLimits;
+  const source = product?.diskIoLimits != null ? 'product' : nodeLimits != null ? 'node' : 'preset';
+  return { limits: instanceDiskIoDefault(node, instance, product) ?? UNLIMITED_DISK_IO, source };
 }
 addRoute('GET', '/admin/instances/:id/disk-io', 'admin', '路径 id → { limits, defaults, override, status, disks }', async c => {
   const instance = adminDiskIoInstance(c);
@@ -4720,8 +4728,9 @@ addRoute('GET', '/admin/instances/:id/disk-io', 'admin', '路径 id → { limits
   if (!instance.pve?.vmid || !driver?.diskIoStatus) throw fail(409, 'DISK_IO_UNAVAILABLE', '该实例没有可设置磁盘 I/O 的节点');
   const config = await verifyVmBinding(c.db, instance, driver);
   const limits = instanceDiskIoLimits(instance);
-  return { limits, defaults: adminDiskIoDefault(c, instance), override: instance.diskIoOverride ?? null,
-    name: instance.name,
+  const defaults = adminDiskIoDefault(c, instance);
+  return { limits, defaults: defaults.limits, override: instance.diskIoOverride ?? null,
+    source: instance.diskIoOverride != null ? 'override' : defaults.source, name: instance.name,
     ...await driver.diskIoStatus(instance.pve.vmid, limits, config) };
 });
 addRoute('PATCH', '/admin/instances/:id/disk-io', 'admin', '{ limits: object|null } → { limits, status, disks }', async c => {
@@ -4732,7 +4741,7 @@ addRoute('PATCH', '/admin/instances/:id/disk-io', 'admin', '{ limits: object|nul
   const driver = instanceDriverFor(c, instance);
   if (!instance.pve?.vmid || !driver?.setDiskIoLimits) throw fail(409, 'DISK_IO_UNAVAILABLE', '该实例没有可设置磁盘 I/O 的节点');
   const verifiedConfig = await verifyVmBinding(c.db, instance, driver);
-  const limits = override ?? adminDiskIoDefault(c, instance);
+  const limits = override ?? adminDiskIoDefault(c, instance).limits;
   const { nodeId, vmid, identity } = instance.pve;
   const result = await withRawVmLock(c.store, nodeId || instance.node || 'direct', String(vmid),
     () => driver.setDiskIoLimits(vmid, limits, { vmIdentity: identity, verifiedConfig }));
@@ -4747,6 +4756,11 @@ addRoute('PATCH', '/admin/instances/:id/disk-io', 'admin', '{ limits: object|nul
 const adminVmResourceLimitsRoute = '/admin/pve/vms/:nodeId/:vmid/resource-limits';
 // 找到虚拟机所属的节点驱动，并确认它是一台可以修改的真实虚拟机（不是模板）。
 // 按节点和虚拟机编号定位，因此尚未认领成实例的虚拟机也可以设置。
+function isNodeTemplateVm(node, vmid) {
+  const sources = [node?.pve?.defaultTemplateVmid, ...Object.values(node?.pve?.imageSources || {})];
+  return sources.some(source => String(source ?? '').replace(/^template:/, '') === String(vmid));
+}
+
 async function adminVmResourceTarget(c) {
   const nodeId = text(c.params.nodeId, 'nodeId', 1, 64);
   const vmid = String(c.params.vmid || '');
@@ -4762,8 +4776,8 @@ async function adminVmResourceTarget(c) {
   if (!driver?.config || !driver?.setResourceLimits) throw fail(409, 'RESOURCE_LIMITS_UNSUPPORTED', '该节点不支持设置资源限制');
   const config = c.liveVmConfig || (instance ? await verifyVmBinding(c.db, instance, driver) : await driver.config(vmid));
   if (!config) notFound();
-  if (Number(config.template)) throw fail(409, 'RESOURCE_LIMITS_TEMPLATE', '模板不能设置资源限制');
-  return { nodeId, vmid, driver, config, instance };
+  if (Number(config.template) || isNodeTemplateVm(node, vmid)) throw fail(409, 'RESOURCE_LIMITS_TEMPLATE', '模板不能设置资源限制');
+  return { nodeId, vmid, driver, config, instance, node };
 }
 
 // 读取每块网卡各自的限速。创建时按 Mbps / 8 写入 rate，这里换算回 Mbps；未设限速的网卡为 0。
@@ -4776,16 +4790,39 @@ function resourceLimitsView(config) {
     cpuLimit: Number(config?.cpulimit || 0),
   };
 }
+function adminResourceLimitsView(db, { node, instance }, config) {
+  const state = resourceLimitsView(config);
+  const plan = instance?.product?.bandwidth ?? null;
+  const product = db.products.find(row => row.id === instance?.productId);
+  const order = instance?.orderId && db.orders.find(row => row.id === instance.orderId);
+  const matchesProduct = instance?.productId && !instance.planBandwidthOverridden
+    && (order?.product?.bandwidth ?? product?.bandwidth ?? instance.product?.bandwidth) === plan;
+  const expectedNics = nicBandwidthLimits(plan, state.nics.map(nic => nic.slot));
+  const defaultWeight = node?.pve?.vmPreferences?.cpuUnits;
+  return {
+    ...state,
+    ...(instance && { planBandwidthMbps: plan, planRequired: Boolean(instance.productId) }),
+    sources: {
+      planBandwidth: matchesProduct ? 'product' : plan > 0 ? 'override' : 'unset',
+      nics: Object.fromEntries(state.nics.map(nic => [nic.slot,
+        plan > 0 && nic.bandwidthMbps === expectedNics[nic.slot] && !Object.hasOwn(instance?.nicBandwidthAllocation || {}, nic.slot) ? 'plan' : nic.bandwidthMbps > 0 || plan > 0 ? 'override' : 'default'])),
+      cpuUnits: defaultWeight != null && state.cpuUnits === defaultWeight ? 'node'
+        : config?.cpuunits != null ? 'override' : 'default',
+      cpuLimit: state.cpuLimit > 0 ? 'override' : 'default',
+    },
+  };
+}
 addRoute('GET', adminVmResourceLimitsRoute, 'admin', '路径 nodeId, vmid → { nics, cpuUnits, cpuLimit, planBandwidthMbps? }', async c => {
-  const { config, instance } = await adminVmResourceTarget(c);
-  return { ...resourceLimitsView(config), ...(instance && { planBandwidthMbps: instance.product?.bandwidth ?? null }) };
+  const target = await adminVmResourceTarget(c);
+  return adminResourceLimitsView(c.db, target, target.config);
 });
-addRoute('PATCH', adminVmResourceLimitsRoute, 'admin', '{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, planBandwidthMbps?, cpuUnits?, cpuLimit? } → { nics, cpuUnits, cpuLimit, planBandwidthMbps? }', async c => {
+addRoute('PATCH', adminVmResourceLimitsRoute, 'admin', '{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, planBandwidthMbps?, exceedPlan?, cpuUnits?, cpuLimit? } → { nics, cpuUnits, cpuLimit, planBandwidthMbps? }', async c => {
   const target = await adminVmResourceTarget(c);
   const { nodeId, vmid, driver, instance } = target;
   const body = c.body || {};
   const hasNicLimits = Object.hasOwn(body, 'nics');
   const hasPlan = Object.hasOwn(body, 'planBandwidthMbps');
+  if (Object.hasOwn(body, 'exceedPlan') && typeof body.exceedPlan !== 'boolean') invalid('exceedPlan');
   if (!hasNicLimits && !hasPlan && !Object.hasOwn(body, 'bandwidthMbps') && !Object.hasOwn(body, 'cpuUnits') && !Object.hasOwn(body, 'cpuLimit')) invalid('limits');
   // 只提交其中一项时，另一项沿用当前值。
   const current = resourceLimitsView(target.config);
@@ -4803,47 +4840,60 @@ addRoute('PATCH', adminVmResourceLimitsRoute, 'admin', '{ nics?: [{ slot, bandwi
   const nicLimits = planChanged ? nicBandwidthLimits(planBandwidth, current.nics.map(nic => nic.slot), instance.nicBandwidthAllocation) : {};
   if (hasNicLimits) {
     if (!Array.isArray(body.nics)) invalid('nics');
+    const seen = new Set();
     for (const nic of body.nics) {
       if (!nic || typeof nic.slot !== 'string' || !/^net\d+$/.test(nic.slot)) invalid('nics');
       if (!current.nics.some(existing => existing.slot === nic.slot)) invalid('nics');
       if (typeof nic.bandwidthMbps !== 'number') invalid('bandwidthMbps');
-      nicLimits[nic.slot] = decimal(nic.bandwidthMbps, 'bandwidthMbps', 0, 1000000, 3);
+      if (seen.has(nic.slot)) invalid('nics');
+      seen.add(nic.slot);
+      nicLimits[nic.slot] = nic.bandwidthMbps;
     }
     if (!body.nics.length) invalid('nics');
   } else if (Object.hasOwn(body, 'bandwidthMbps')) {
     if (typeof body.bandwidthMbps !== 'number') invalid('bandwidthMbps');
-    const all = decimal(body.bandwidthMbps, 'bandwidthMbps', 0, 1000000, 3);
+    const all = body.bandwidthMbps;
     for (const nic of current.nics) nicLimits[nic.slot] = all;
   }
   const cpuUnits = Object.hasOwn(body, 'cpuUnits') ? integer(body.cpuUnits, 'cpuUnits', 1, 10000) : null;
   // cpulimit 以核心为单位，允许小数（例如 1.5）。
   const cpuLimit = Object.hasOwn(body, 'cpuLimit') ? decimal(body.cpuLimit, 'cpuLimit', 0, 128) : null;
   if (Object.hasOwn(body, 'bandwidthMbps') && !hasNicLimits && !current.nics.length) throw fail(409, 'PVE_VM_NICS_NOT_FOUND', '虚拟机没有可设置带宽的网卡');
+  const plan = planChanged ? planBandwidth : instance?.product?.bandwidth;
+  if (Object.keys(nicLimits).length) {
+    if (instance?.productId && !(Number(plan) > 0)) {
+      throw fail(409, 'PLAN_BANDWIDTH_NOT_CONFIGURED', '请先填写套餐带宽');
+    }
+    const allocation = Object.fromEntries(current.nics.map(nic => [nic.slot, nicLimits[nic.slot] ?? nic.bandwidthMbps]));
+    validateNicAllocation(allocation, plan, body.exceedPlan);
+  }
   const applied = await driver.setResourceLimits(vmid, {
     ...(Object.keys(nicLimits).length ? { bandwidth: nicLimits } : {}),
     ...(cpuUnits === null ? {} : { cpuUnits }),
     ...(cpuLimit === null ? {} : { cpuLimit }),
-  }, { vmIdentity: instance?.pve?.identity, includeConfig: true });
-  const result = resourceLimitsView(applied?.config || await driver.config(vmid));
-  c.write(db => {
+  }, { vmIdentity: instance?.pve?.identity, includeConfig: true, expectedDigest: target.config.digest });
+  const resultConfig = applied?.config || await driver.config(vmid);
+  const result = resourceLimitsView(resultConfig);
+  const saved = c.write(db => {
     const nics = result.nics.map(nic => `${nic.slot} ${nic.bandwidthMbps ? nic.bandwidthMbps + ' Mbps' : '不限'}`).join('，');
     const row = instance && db.instances.find(item => item.id === instance.id);
     if (row && planChanged) {
       row.product = { ...row.product, bandwidth: planBandwidth };
       row.spec = { ...row.spec, bandwidth: planBandwidth };
+      row.planBandwidthOverridden = true;
       row.updatedAt = now();
       log(db, c.user, `实例 #${row.id} 设置套餐带宽 ${planBandwidth} Mbps`, { instanceId: row.id });
     }
     if (row && Object.keys(nicLimits).length && (hasNicLimits || Object.hasOwn(body, 'bandwidthMbps') || row.nicBandwidthAllocation)) {
       const rates = Object.fromEntries(result.nics.map(nic => [nic.slot, nic.bandwidthMbps]));
-      if (result.nics.every(nic => nic.bandwidthMbps > 0)
-        && result.nics.reduce((sum, nic) => sum + Math.round(nic.bandwidthMbps * 1000), 0) <= Number(row.product?.bandwidth) * 1000) {
+      if (Number(plan) > 0 && !nicAllocationProblem(rates, plan, { requirePositive: true })) {
         row.nicBandwidthAllocation = rates;
       } else delete row.nicBandwidthAllocation;
     }
     log(db, c.user, `虚拟机 ${nodeId} #${vmid} 设置带宽上限 ${nics}，CPU 权重 ${result.cpuUnits}，CPU 性能上限 ${result.cpuLimit ? result.cpuLimit + ' 核' : '不限'}${instance ? '（实例 #' + instance.id + '）' : ''}`);
+    return adminResourceLimitsView(db, { ...target, instance: row }, resultConfig);
   });
-  return { ...result, ...(instance && { planBandwidthMbps: planChanged ? planBandwidth : instance.product?.bandwidth ?? null }) };
+  return saved;
 });
 
 function checkAdminExtension(instance) {
@@ -4885,33 +4935,26 @@ async function updateAdminInstance(c) {
   const quotaFields = [['maxNatRules', '端口映射上限'], ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限']]
     .filter(([field]) => Object.hasOwn(c.body, field))
     .map(([field, label]) => [field, label, optionalLimit(c.body[field], field)]);
-  let targetBandwidth = null;
-  let appliedNetwork;
-  if (Object.hasOwn(c.body, 'bandwidth') && c.body.bandwidth !== null && c.body.bandwidth !== '') {
-    targetBandwidth = integer(Number(c.body.bandwidth), 'bandwidth', 1, 1000000);
-  }
-  if (targetBandwidth > Number(current.product?.bandwidth || 0)) {
-    const bandwidthError = nodeBandwidthError(instanceNodeFor(c.db, current), targetBandwidth);
-    if (bandwidthError) throw bandwidthError;
-  }
-  if (targetBandwidth !== null && targetBandwidth !== Number(current.product?.bandwidth || 0) && current.pve?.vmid) {
-    const driver = instanceDriverFor(c, current);
-    if (!driver?.config || !driver?.configure) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属驱动无法同步网卡限速');
-    let cfg;
-    requireLiveInstance(current);
-    if (current.pendingBillingChange || current.pendingNetworkChange) conflict('实例有配置操作待核对');
-    try { cfg = await verifyVmBinding(c.db, current, driver); }
-    catch (error) { if (error.status === 409) throw error; throw fail(502, 'PVE_BANDWIDTH_SYNC_FAILED', '读取 PVE 网卡配置失败'); }
-    const adminNicSlots = pveNicSlots(cfg);
-    const adminNicRates = nicBandwidthLimits(targetBandwidth, adminNicSlots, current.nicBandwidthAllocation);
-    const patch = Object.fromEntries(adminNicSlots.map(key => [key, pveNicBandwidth(cfg[key], adminNicRates[key])]));
-    if (!Object.keys(patch).length) conflict('未识别到可应用带宽上限的 PVE 网卡');
-    try { await driver.configure(current.pve.vmid, { ...(cfg.digest ? { digest: cfg.digest } : {}), ...patch }); }
-    catch { throw fail(502, 'PVE_BANDWIDTH_SYNC_FAILED', '写入 PVE 网卡限速失败'); }
-    appliedNetwork = patch;
-  }
+  if (Object.hasOwn(c.body, 'bandwidth')) invalid('bandwidth');
   return c.write(db => {
     const instance = lookup(db);
+    if (quotaFields.some(([, , value]) => value === null)) {
+      const node = instanceNodeFor(db, instance);
+      const inherited = { ...instance, ...Object.fromEntries(quotaFields.map(([field, , value]) => [field, value])) };
+      for (const [field, , value] of quotaFields) {
+        if (value !== null) continue;
+        if (field === 'maxNatRules' && (instance.networkMode || instance.product?.networkMode) !== 'dedicated'
+          && resolveNatRuleLimit(inherited, node, db) === null) {
+          throw fail(409, 'NAT_LIMIT_NOT_CONFIGURED', '未配置 NAT 端口映射上限，请先在实例、商品或节点中设置');
+        }
+        if (field === 'maxSnapshots' && resolveSnapshotLimit(node, inherited, db) === null) {
+          throw fail(409, 'SNAPSHOT_LIMIT_NOT_CONFIGURED', '未配置快照上限，请先在实例、商品或节点中设置');
+        }
+        if (field === 'maxBackups' && resolveBackupLimit(node, inherited, db) === null) {
+          throw fail(409, 'BACKUP_LIMIT_NOT_CONFIGURED', '未配置备份上限，请先在实例、商品或节点中设置');
+        }
+      }
+    }
     const changed = [];
     if (extendDays !== null) {
       const oldExpiry = checkAdminExtension(instance);
@@ -4944,12 +4987,6 @@ async function updateAdminInstance(c) {
     if (name !== undefined && name !== instance.name) { instance.name = name; changed.push('名称'); }
     if (remark !== undefined && remark !== (instance.remark || '')) { instance.remark = remark; changed.push('备注'); }
     if (ip !== undefined && ip !== instance.ip) { instance.ip = ip; changed.push('网络地址'); }
-    if (targetBandwidth !== null && targetBandwidth !== Number(instance.product?.bandwidth || 0)) {
-      instance.product = { ...(instance.product || {}), bandwidth: targetBandwidth };
-      instance.spec = { ...(instance.spec || {}), bandwidth: targetBandwidth };
-      clearSupersededNicAllocation(instance, appliedNetwork);
-      changed.push(`带宽上限(${targetBandwidth}Mbps)`);
-    }
     for (const [field, label, nextMax] of quotaFields) {
       if (nextMax !== (instance[field] ?? null)) {
         if (nextMax === null) delete instance[field];
@@ -5014,6 +5051,7 @@ addRoute('GET', '/admin/users/:userId/instances', 'admin', '路径 userId → { 
     ip: row.ip || row.ipv4 || '', ipv6: row.ipv6 || '', networkMode: row.networkMode || 'nat',
     cpu: row.product?.cpu || 0, memory: row.product?.memory || 0, disk: row.product?.disk || 0,
     nodeName: nodes.get(row.pve?.nodeId || row.node) || row.pve?.node || '', vmid: row.pve?.vmid || '',
+    resourceLimitsTarget: instanceResourceLimitsTarget(c, row),
     diskIoAvailable: diskIoAvailable(c, row),
   }));
   return { owner: { id: owner.id, name: owner.name, username: owner.username || '' }, instances };
@@ -5523,7 +5561,10 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
       send(res, 200, { data: result });
     } catch (e) {
       if (!e.status) console.error(e.message);
-      send(res, e.status || 500, { error: { code: e.status ? e.code : 'INTERNAL_ERROR', message: e.status ? e.message : '服务器错误' } });
+      send(res, e.status || 500, { error: {
+        code: e.status ? e.code : 'INTERNAL_ERROR', message: e.status ? e.message : '服务器错误',
+        ...(e.status >= 400 && e.status < 500 && typeof e.field === 'string' && { field: e.field }),
+      } });
     }
   };
 }

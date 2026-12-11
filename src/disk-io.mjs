@@ -1,3 +1,5 @@
+import { nicAllocationProblem } from '../public/nic-allocation.js';
+
 const DISK_IO_FIELDS = Object.freeze({ readMiB: 100000, writeMiB: 100000, readIops: 1000000, writeIops: 1000000 });
 export const DEFAULT_NAT_DISK_IO = Object.freeze({ readMiB: 100, writeMiB: 50, readIops: 3000, writeIops: 1500 });
 export const DEFAULT_DEDICATED_DISK_IO = DEFAULT_NAT_DISK_IO;
@@ -25,11 +27,9 @@ export function nicBandwidthLimits(totalMbps, slots, allocation) {
   const total = Math.max(0, Math.floor(Number(totalMbps) || 0));
   const validAllocation = allocation !== null && typeof allocation === 'object' && !Array.isArray(allocation)
     && Object.keys(allocation).length === slots.length && slots.every(slot => Object.hasOwn(allocation, slot));
-  const values = validAllocation ? slots.map(slot => allocation[slot]) : [];
-  const usable = validAllocation
-    && values.every(value => Number.isFinite(value) && value > 0 && Number(value.toFixed(3)) === value)
-    && values.reduce((sum, value) => sum + Math.round(value * 1000), 0) <= total * 1000;
-  if (usable) return Object.fromEntries(slots.map((slot, index) => [slot, values[index]]));
+  if (validAllocation && !nicAllocationProblem(allocation, total, { requirePositive: true })) {
+    return Object.fromEntries(slots.map(slot => [slot, allocation[slot]]));
+  }
   const share = Math.floor(total * 1000 / slots.length) / 1000;
   return Object.fromEntries(slots.map(slot => [slot, share]));
 }

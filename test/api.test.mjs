@@ -128,28 +128,15 @@ try {
     name:'弹性规格测试', kind:'cloud', region:'测试区', family:'弹性', monthlyPrice:500, stock:8, active:true,
     cpu:1, memory:2, disk:20, bandwidth:10, traffic:0, images:['测试镜像'], billingMode:'dynamic', resources
   });
+  const invalidStep = await call(env.base, `/admin/products/${dynamic.id}`, {
+    method: 'PATCH', expect: 400,
+    body: { resources: { ...resources, traffic: { ...resources.traffic, step: 3 } } },
+  }, admin);
+  assert.deepEqual(invalidStep.data.error, {
+    code: 'INVALID_INPUT', field: 'traffic.step', message: '最大值减去最小值必须能被步长整除',
+  });
   const quoteInput = { productId:dynamic.id, months:1, quantity:2, image:'测试镜像', config:{ cpu:3, memory:4 } };
   const quote = await request('/quote', {}, 'POST', quoteInput);
-  const oldCpuCap = process.env.GLOBAL_MAX_CPU_CORES;
-  const oldMemoryCap = process.env.GLOBAL_MAX_MEMORY_GB;
-  try {
-    process.env.GLOBAL_MAX_CPU_CORES = '4';
-    process.env.GLOBAL_MAX_MEMORY_GB = '4';
-    await request('/quote', {}, 'POST', quoteInput);
-    const overCpu = await call(env.base, '/quote', { method:'POST', expect:409, body:{ ...quoteInput, config:{ cpu:5, memory:4 } } });
-    assert.equal(overCpu.data.error.code, 'GLOBAL_RESOURCE_CAP_EXCEEDED');
-    const overMemory = await call(env.base, '/orders', { method:'POST', expect:409, body:{ ...quoteInput, config:{ cpu:3, memory:6 }, requestId:'capped-dynamic-order' } }, customer);
-    assert.equal(overMemory.data.error.code, 'GLOBAL_RESOURCE_CAP_EXCEEDED');
-    await request('/admin/products', admin, 'POST', {
-      name:'超过安全上限的动态规格', kind:'cloud', region:'测试区', family:'弹性', monthlyPrice:500, stock:8, active:true,
-      cpu:1, memory:2, disk:20, bandwidth:10, traffic:0, images:['测试镜像'], billingMode:'dynamic', resources,
-    }, 409);
-  } finally {
-    if (oldCpuCap === undefined) delete process.env.GLOBAL_MAX_CPU_CORES;
-    else process.env.GLOBAL_MAX_CPU_CORES = oldCpuCap;
-    if (oldMemoryCap === undefined) delete process.env.GLOBAL_MAX_MEMORY_GB;
-    else process.env.GLOBAL_MAX_MEMORY_GB = oldMemoryCap;
-  }
   assert.deepEqual(quote.config, { cpu:3, memory:4, disk:20, bandwidth:10, traffic:0 });
   assert.deepEqual(quote.resourceReservation, { cpu:6 });
   assert.equal(quote.monthlyPrice, 960);

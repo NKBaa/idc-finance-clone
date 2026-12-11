@@ -1,9 +1,21 @@
 import { now } from './store.mjs';
-import { parsePriceYuan } from './pricing.mjs';
 
-const bandwidthRange = { min: 1, max: 1000000 };
-const priceRange = { min: 0, max: 1000000 };
-const countRange = { min: 0, max: 1000 };
+export const LEGACY_UPGRADE_PRICES = {
+  cpu: ['GLOBAL_UPGRADE_CPU_UNIT_PRICE', 500], memory: ['GLOBAL_UPGRADE_MEMORY_UNIT_PRICE', 300],
+  bandwidth: ['GLOBAL_BANDWIDTH_UNIT_PRICE', 20], traffic: ['GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1],
+  unlimitedTraffic: ['GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE', 5000],
+};
+export const LEGACY_QUOTAS = {
+  maxNatRules: ['GLOBAL_MAX_NAT_RULES_PER_INSTANCE', 10],
+  maxSnapshots: ['GLOBAL_MAX_SNAPSHOTS_PER_INSTANCE', 5],
+  maxBackups: ['GLOBAL_MAX_BACKUPS_PER_INSTANCE', 3],
+};
+const legacyResourceKeys = new Set([
+  'GLOBAL_MAX_CPU_CORES', 'GLOBAL_MAX_MEMORY_GB', 'GLOBAL_MAX_BANDWIDTH_MBPS',
+  ...Object.values(LEGACY_QUOTAS).map(([key]) => key),
+  ...Object.values(LEGACY_UPGRADE_PRICES).flatMap(([key]) => [key + '_YUAN', key + '_CENTS']),
+]);
+
 const dayRange = { min: 0, max: 3650 };
 const minuteRange = { min: 0, max: 525600 };
 
@@ -55,22 +67,6 @@ export const CONFIG_FIELDS = [
   // 社交账户（可选）
   { key: 'SOCIAL_TELEGRAM_ENABLED', label: '启用 Telegram 社交账户关联', group: 'social', type: 'boolean', hotReload: true },
 
-  // 全局资源默认值与配额
-  { key: 'GLOBAL_MAX_CPU_CORES', label: '单实例 CPU 安全上限（核，0 不限）', group: 'quotas', type: 'number', min: 0, max: 1024, placeholder: '0', hotReload: true },
-  { key: 'GLOBAL_MAX_MEMORY_GB', label: '单实例内存安全上限（GB，0 不限）', group: 'quotas', type: 'number', min: 0, max: 1048576, placeholder: '0', hotReload: true },
-  { key: 'GLOBAL_DEFAULT_BANDWIDTH_MBPS', label: '新商品默认带宽（Mbps）', group: 'quotas', type: 'number', ...bandwidthRange, placeholder: '100', hotReload: true },
-  { key: 'GLOBAL_MIN_BANDWIDTH_MBPS', label: '升降级最小带宽（Mbps）', group: 'quotas', type: 'number', ...bandwidthRange, placeholder: '10', hotReload: true },
-  { key: 'GLOBAL_MAX_BANDWIDTH_MBPS', label: '升降级最大带宽（Mbps，0 不限）', group: 'quotas', type: 'number', ...bandwidthRange, min: 0, placeholder: '1000', hotReload: true },
-  { key: 'GLOBAL_BANDWIDTH_STEP_MBPS', label: '带宽调整步长（Mbps）', group: 'quotas', type: 'number', ...bandwidthRange, placeholder: '10', hotReload: true },
-  { key: 'GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN', label: '带宽升降级单价（元 / Mbps / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '0.2', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN', label: 'CPU 升降级单价（元 / 核 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '5', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_YUAN', label: '内存升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '3', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_YUAN', label: '流量升降级单价（元 / GB / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '0.01', hotReload: true },
-  { key: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_YUAN', label: '升级无限流量月附加费（元 / 月）', group: 'quotas', type: 'number', ...priceRange, step: 0.01, placeholder: '50', hotReload: true },
-  { key: 'GLOBAL_MAX_SNAPSHOTS_PER_INSTANCE', label: '快照默认上限（个 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '5', hotReload: true },
-  { key: 'GLOBAL_MAX_BACKUPS_PER_INSTANCE', label: '备份默认上限（个 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '3', hotReload: true },
-  { key: 'GLOBAL_MAX_NAT_RULES_PER_INSTANCE', label: 'NAT 端口映射默认上限（条 / 实例，0 不限）', group: 'quotas', type: 'number', ...countRange, placeholder: '10', hotReload: true },
-
   // 全局交付策略
   { key: 'AUTO_PROVISION_ON_PAYMENT', label: '支付后自动开通', group: 'delivery', type: 'boolean', defaultValue: '0', hotReload: true },
   { key: 'UNPAID_ORDER_LOCK_MINUTES', label: '未支付订单占用库存时间（分钟）', group: 'delivery', type: 'number', ...minuteRange, min: 1, placeholder: '15', hotReload: true },
@@ -117,44 +113,22 @@ function secretEnvInfo() {
   };
 }
 
-// 旧版价格键以「分」保存；读取时换算为「元」并归到新键，新键已有值时以新键为准。
-const LEGACY_PRICE_KEYS = {
-  GLOBAL_BANDWIDTH_UNIT_PRICE_CENTS: 'GLOBAL_BANDWIDTH_UNIT_PRICE_YUAN',
-  GLOBAL_UPGRADE_CPU_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_CPU_UNIT_PRICE_YUAN',
-  GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_MEMORY_UNIT_PRICE_YUAN',
-  GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_CENTS: 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE_YUAN',
-  GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_CENTS: 'GLOBAL_UPGRADE_UNLIMITED_TRAFFIC_PRICE_YUAN',
-};
-
 export function createConfigCenter(db, vault) {
   if (!vault) throw new Error('配置中心需要 VAULT_KEY');
   // values 为已保存的值；cleared 为被管理员清空的键。
-  async function storedValues() {
+  async function storedValues({ includeLegacy = false } = {}) {
     const rows = await db.all('SELECT config_key, encrypted_value FROM system_configs');
     const values = {};
     const cleared = new Set();
     for (const row of rows) {
-      const key = FIELD_MAP.has(row.config_key) ? row.config_key : LEGACY_PRICE_KEYS[row.config_key];
-      if (!key) continue;
+      const key = row.config_key;
+      if (!FIELD_MAP.has(key) && !(includeLegacy && legacyResourceKeys.has(key))) continue;
       if (!row.encrypted_value) {
         cleared.add(key);
         continue;
       }
       try {
-        const value = vault.decrypt(row.encrypted_value);
-        if (key !== row.config_key) {
-          if (values[key] !== undefined) continue;
-          const raw = value.trim();
-          const legacy = Number(raw);
-          if (/^\d+$/.test(raw) || (raw && Number.isSafeInteger(legacy) && legacy >= 0)) {
-            const cents = /^\d+$/.test(raw) ? BigInt(raw) : BigInt(legacy);
-            const fraction = String(cents % 100n).padStart(2, '0').replace(/0+$/, '');
-            values[key] = fraction ? `${cents / 100n}.${fraction}` : String(cents / 100n);
-          } else {
-            // 保留非法旧值以便报价校验报错，避免换算时把它当作合法金额。
-            values[key] = `${value}¢`;
-          }
-        } else values[key] = value;
+        values[key] = vault.decrypt(row.encrypted_value);
       } catch { /* ignore corrupted entry */ }
     }
     return { values, cleared };
@@ -171,29 +145,20 @@ export function createConfigCenter(db, vault) {
       if (field.secret && value === '__KEEP__') continue;
       if (value === '__CLEAR__') value = '';
       if (key === 'GITHUB_TOKEN' && value && !/^[A-Za-z0-9_]{1,255}$/.test(value)) {
-        throw Object.assign(new Error('请输入有效格式的 GitHub API 令牌'), { status: 400, code: 'INVALID_INPUT' });
+        throw Object.assign(new Error('请输入有效格式的 GitHub API 令牌'), { status: 400, code: 'INVALID_INPUT', field: key });
       }
       if (value !== '' && field.type === 'number' && field.min !== undefined) {
         const number = Number(value);
         // 只接受普通十进制写法：拒绝 1e3、0x10、Infinity 这类 Number() 能解析但运营看不懂、
         // 与后续按字符串换算价格的逻辑也不一致的值。
         const plainDecimal = /^[+-]?\d+(?:\.\d+)?$/.test(value);
-        const invalidPrice = key.endsWith('_PRICE_YUAN') && parsePriceYuan(value).error;
-        if (!plainDecimal || invalidPrice || !Number.isFinite(number) || number < field.min || number > field.max || (!field.step && !Number.isSafeInteger(number))) {
-          throw Object.assign(new Error(`${field.label}的有效范围为 ${field.min}–${field.max}`), { status: 400, code: 'INVALID_INPUT' });
+        if (!plainDecimal || !Number.isFinite(number) || number < field.min || number > field.max || (!field.step && !Number.isSafeInteger(number))) {
+          throw Object.assign(new Error(`${field.label}的有效范围为 ${field.min}–${field.max}`), { status: 400, code: 'INVALID_INPUT', field: key });
         }
       }
       changes.push({ field, value });
     }
     if (!changes.length) return [];
-    const bounds = Object.fromEntries(changes.map(({ field, value }) => [field.key, value]));
-    if (Object.hasOwn(bounds, 'GLOBAL_MIN_BANDWIDTH_MBPS') || Object.hasOwn(bounds, 'GLOBAL_MAX_BANDWIDTH_MBPS')) {
-      const min = Number((bounds.GLOBAL_MIN_BANDWIDTH_MBPS ?? process.env.GLOBAL_MIN_BANDWIDTH_MBPS) || 10);
-      const max = Number((bounds.GLOBAL_MAX_BANDWIDTH_MBPS ?? process.env.GLOBAL_MAX_BANDWIDTH_MBPS) || 1000);
-      if (max > 0 && max < min) {
-        throw Object.assign(new Error('升降级最大带宽须大于或等于最小带宽'), { status: 400, code: 'INVALID_INPUT' });
-      }
-    }
     await db.transaction(async (tx) => {
       for (const { field, value } of changes) {
         const encrypted = value === '' ? '' : vault.encrypt(value);
@@ -221,7 +186,6 @@ export function createConfigCenter(db, vault) {
         { id: 'identity', name: '实名认证', description: '第三方实名渠道与强制实名开关；保存后立即热重载。' },
         { id: 'security', name: '安全与反代', description: '反向代理与 Cookie 安全策略。' },
         { id: 'social', name: '社交账户（可选）', description: '控制个人资料页是否允许关联 Telegram 等社交账户；保存后立即生效。' },
-        { id: 'quotas', name: '带宽、计数与上限（全局）', description: 'CPU 和内存规格由商品定义；安全上限仅限制新购买和升配，不改动已有实例，也不替代节点容量校验。快照、备份和 NAT 上限可单独覆盖；带宽仍受节点上限约束。' },
         { id: 'delivery', name: '全局交付设置', description: '自动开通按商品、节点、全局的优先级生效。关闭自动开通的订单可在「订单交付」手动开通。' },
         { id: 'monitoring', name: '节点监控告警', description: '定时探测已启用的计算节点；节点连续探测失败判定为离线，以及恢复在线时，邮件通知管理员和 SMTP 中配置的运营收件人。' },
         { id: 'reconcile', name: '资金对账', description: '每天按北京时间汇总前一天的订单、钱包流水和在线充值，核对流水连续性、订单扣款与支付网关，并把报告发给管理员和运营收件人。' },
@@ -250,11 +214,30 @@ export function createConfigCenter(db, vault) {
     return lines.join('\n') + '\n';
   }
   async function applyToEnv() {
-    const { values, cleared } = await storedValues();
+    const { values, cleared } = await storedValues({ includeLegacy: true });
     for (const field of CONFIG_FIELDS) {
       if (field.requiresRestart) continue;
       if (Object.hasOwn(values, field.key)) process.env[field.key] = values[field.key];
       else if (cleared.has(field.key)) delete process.env[field.key];
+    }
+    for (const key of legacyResourceKeys) {
+      if (cleared.has(key)) delete process.env[key];
+      else if (Object.hasOwn(values, key)) process.env[key] = values[key];
+    }
+    for (const [key] of Object.values(LEGACY_UPGRADE_PRICES)) {
+      const yuan = key + '_YUAN';
+      const cents = key + '_CENTS';
+      if (cleared.has(yuan)) delete process.env[cents];
+      else if (!Object.hasOwn(values, yuan) && Object.hasOwn(values, cents)) {
+        const raw = values[cents].trim();
+        const amount = Number(raw);
+        if (raw && Number.isSafeInteger(amount) && amount >= 0) {
+          const exact = BigInt(amount);
+          process.env[yuan] = `${exact / 100n}.${String(exact % 100n).padStart(2, '0')}`;
+        } else {
+          process.env[yuan] = `${raw}¢`;
+        }
+      } else if (cleared.has(cents) && !Object.hasOwn(values, yuan)) delete process.env[yuan];
     }
     return values;
   }

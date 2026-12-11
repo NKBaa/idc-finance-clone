@@ -5,7 +5,7 @@ import { requireLiveInstance, sameVmBinding, verifyVmBinding } from './instance-
 import { cancelPendingInstanceOperations, instanceBusy, withInstanceLock } from './snapshot-backup.mjs';
 import { ensureManagedDiskIo } from './disk-io.mjs';
 import { returnInstanceStock, settleServiceRefund, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
-import { priceEnvStrict, upgradeUnitPrice } from './pricing.mjs';
+import { upgradeUnitPrice } from './pricing.mjs';
 
 const trafficStatuses = new Set(['active', 'running', 'stopped']);
 
@@ -131,9 +131,8 @@ export function runLifecycle(store, opts = {}) {
         && instance.autoTrafficPurchase && Number.isSafeInteger(instance.autoTrafficPackageGB) && instance.autoTrafficPackageGB > 0
         && Number.isSafeInteger(instance.autoTrafficCycleLimitCents) && instance.autoTrafficCycleLimitCents > 0) {
         const product = (db.products || []).find(row => row.id === instance.productId) || instance.product;
-        const unitPrice = upgradeUnitPrice(product, 'traffic',
-          priceEnvStrict(process.env, 'GLOBAL_UPGRADE_TRAFFIC_UNIT_PRICE', 1));
-        const price = unitPrice * instance.autoTrafficPackageGB;
+        const unitPrice = upgradeUnitPrice(product, 'traffic');
+        const price = unitPrice === null ? null : unitPrice * instance.autoTrafficPackageGB;
         const spent = Number(instance.trafficPurchaseSpentCents || 0);
         const user = db.users.find(row => row.id === instance.userId);
         const packageBytes = instance.autoTrafficPackageGB * 1024 ** 3;
@@ -167,7 +166,8 @@ export function runLifecycle(store, opts = {}) {
           trafficPurchases += 1;
           continue;
         }
-        if (Number.isSafeInteger(price) && spent + price > instance.autoTrafficCycleLimitCents) instance.trafficPurchaseError = '已达到本周期自动购流消费上限';
+        if (price === null) instance.trafficPurchaseError = '商品未配置流量单价，请联系管理员';
+        else if (Number.isSafeInteger(price) && spent + price > instance.autoTrafficCycleLimitCents) instance.trafficPurchaseError = '已达到本周期自动购流消费上限';
         else if (user && Number.isSafeInteger(price) && user.balance < price) instance.trafficPurchaseError = '钱包余额不足';
       }
       if (trafficStatuses.has(instance.status) && instance.pve?.vmid && trafficLimit > 0 && trafficUsed >= trafficLimit && !instance.lifecycleAction) {

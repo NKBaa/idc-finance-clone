@@ -18,7 +18,7 @@ test('backup upload persists resume state and retries without re-running vzdump'
     id: 'node-1', name: 'Node 1', driverType: 'mock',
     ssh: { enabled: true, host: '192.0.2.1', username: 'root', authType: 'password' },
     sshPassword: 'test-password',
-    backup: { storageMode: 'local_staging_cloud', localStorage: 'local', cloudProtocol: 's3', cloudConfig: { endpoint: 'https://s3.example.test', bucket: 'bucket' } },
+    backup: { maxBackupsPerInstance: 10, storageMode: 'local_staging_cloud', localStorage: 'local', cloudProtocol: 's3', cloudConfig: { endpoint: 'https://s3.example.test', bucket: 'bucket' } },
     backupAccessKey: 'key', backupSecretKey: 'secret',
   }, null, { vault });
   const user = store.write(db => { const row = addUser(db, { email: 'backup@example.test', name: 'Backup', password: 'backup-password-123' }); db.computeNodes.push(node); return row; });
@@ -65,7 +65,7 @@ test('backup lookup refuses to adopt another VM archive on shared PVE storage', 
   const root = await mkdtemp(join(tmpdir(), 'idc-backup-vmid-isolation-'));
   try {
     const store = await createTestStore();
-    const node = normalizeComputeNode({ id: 'node-vmid', name: 'Node VMID', driverType: 'mock', backup: { storageMode: 'local', localStorage: 'local' } });
+    const node = normalizeComputeNode({ id: 'node-vmid', name: 'Node VMID', driverType: 'mock', backup: { maxBackupsPerInstance: 10, storageMode: 'local', localStorage: 'local' } });
     const { user, instance } = store.write(db => {
       db.computeNodes.push(node);
       const user = addUser(db, { email: 'vmid@example.test', name: 'VMID', password: 'vmid-test-password' });
@@ -91,7 +91,7 @@ test('backup lookup refuses to adopt another VM archive on shared PVE storage', 
 test('destroy cleanup respects deleteCloudBackupsOnDestroy', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-backup-cleanup-'));
   const store = await createTestStore();
-  const node = normalizeComputeNode({ id: 'node-2', name: 'Node 2', driverType: 'mock', backup: { storageMode: 'local', localStorage: 'local', deleteCloudBackupsOnDestroy: false } });
+  const node = normalizeComputeNode({ id: 'node-2', name: 'Node 2', driverType: 'mock', backup: { maxBackupsPerInstance: 10, storageMode: 'local', localStorage: 'local', deleteCloudBackupsOnDestroy: false } });
   const user = store.write(db => { const row = addUser(db, { email: 'cleanup@example.test', name: 'Cleanup', password: 'cleanup-password-123' }); db.computeNodes.push(node); return row; });
   const instance = store.write(db => addRow(db, 'instances', { userId: user.id, kind: 'cloud', name: 'VM 101', status: 'active', node: 'node-2', pve: { nodeId: 'node-2', node: 'pve', vmid: '101' }, product: { name: 'Test' }, expiresAt: new Date().toISOString() }));
   const backup = createBackupRecord(store, { instance, node, user, name: 'backup-retain' });
@@ -115,7 +115,7 @@ test('destroy retention removes restore partials without touching retained backu
       id: 'node-retain-temp', name: 'Retain Temp', driverType: 'mock',
       ssh: { enabled: true, host: '192.0.2.11', username: 'root', authType: 'password' },
       sshPassword: 'test-password',
-      backup: { storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', deleteCloudBackupsOnDestroy: false, cloudProtocol: 'webdav', cloudConfig: { endpoint: 'https://dav.example.test' } },
+      backup: { maxBackupsPerInstance: 10, storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', deleteCloudBackupsOnDestroy: false, cloudProtocol: 'webdav', cloudConfig: { endpoint: 'https://dav.example.test' } },
       backupPassword: 'test-webdav-password',
     }, null, { vault });
     const { user, instance } = store.write(db => {
@@ -156,7 +156,7 @@ test('restore downloads the exact remote archive name and removes the node temp 
     id: 'node-restore', name: 'Restore Node', driverType: 'mock',
     ssh: { enabled: true, host: '192.0.2.2', username: 'root', authType: 'password' },
     sshPassword: 'test-password',
-    backup: { storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', cloudProtocol: 's3', cloudConfig: { endpoint: 'https://s3.example.test', bucket: 'bucket' } },
+    backup: { maxBackupsPerInstance: 10, storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', cloudProtocol: 's3', cloudConfig: { endpoint: 'https://s3.example.test', bucket: 'bucket' } },
     backupAccessKey: 'key', backupSecretKey: 'secret',
   }, null, { vault });
   const user = store.write(db => { const row = addUser(db, { email: 'restore@example.test', name: 'Restore', password: 'restore-password-123' }); db.computeNodes.push(node); return row; });
@@ -226,7 +226,7 @@ test('restore stops a running target VM and updates the saved instance status be
       id: 'node-restore-running', name: 'Node restore running', driverType: 'mock',
       ssh: { enabled: true, host: '192.0.2.3', username: 'root', authType: 'password' },
       sshPassword: 'test-password',
-      backup: { storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', cloudProtocol: 'webdav', cloudConfig: { endpoint: 'https://webdav.example.test/root' } },
+      backup: { maxBackupsPerInstance: 10, storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', cloudProtocol: 'webdav', cloudConfig: { endpoint: 'https://webdav.example.test/root' } },
       backupPassword: 'webdav-password',
     }, null, { vault });
     const user = store.write(db => {
@@ -288,7 +288,7 @@ test('restore task progress reports the active stage and does not borrow the bac
     const node = normalizeComputeNode({
       id: 'node-task-progress', name: 'Progress Node', driverType: 'mock',
       ssh: { enabled: true, host: '192.0.2.12', username: 'root', authType: 'password' }, sshPassword: 'test-password',
-      backup: { storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', cloudProtocol: 'webdav', cloudConfig: { endpoint: 'https://dav.example.test/root' } },
+      backup: { maxBackupsPerInstance: 10, storageMode: 'local_staging_cloud', localStorage: 'local', localDumpDir: '/var/lib/vz/dump', cloudProtocol: 'webdav', cloudConfig: { endpoint: 'https://dav.example.test/root' } },
       backupPassword: 'webdav-password',
     }, null, { vault });
     const { user, instance } = store.write(db => {
@@ -332,7 +332,7 @@ test('restore task progress reports the active stage and does not borrow the bac
 test('an active backup job creates an instance-level concurrency guard', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-backup-lock-'));
   const store = await createTestStore();
-  const node = normalizeComputeNode({ id: 'node-lock', name: 'Lock Node', driverType: 'mock', backup: { storageMode: 'local', localStorage: 'local' } });
+  const node = normalizeComputeNode({ id: 'node-lock', name: 'Lock Node', driverType: 'mock', backup: { maxBackupsPerInstance: 10, storageMode: 'local', localStorage: 'local' } });
   const user = store.write(db => { const row = addUser(db, { email: 'lock@example.test', name: 'Lock', password: 'lock-password-123' }); db.computeNodes.push(node); return row; });
   const instance = store.write(db => addRow(db, 'instances', { userId: user.id, kind: 'cloud', name: 'VM 100', status: 'active', node: 'node-lock', pve: { nodeId: 'node-lock', node: 'pve', vmid: '100' }, product: { name: 'Test' }, expiresAt: new Date(Date.now() + 86400000).toISOString() }));
   const backup = createBackupRecord(store, { instance, node, user, name: 'lock-one' });
@@ -350,7 +350,7 @@ test('backup cleanup uses the original storage and retries only the unconfirmed 
   const node = normalizeComputeNode({
     id: 'node-cleanup', name: 'Backup node', driverType: 'mock',
     ssh: { enabled: true, host: '192.0.2.7', username: 'root', authType: 'password' }, sshPassword: 'test-password',
-    backup: { storageMode: 'local_staging_cloud', localStorage: 'local', cloudProtocol: 'webdav', cloudConfig: { endpoint: original } }, backupPassword: 'test-webdav-password',
+    backup: { maxBackupsPerInstance: 10, storageMode: 'local_staging_cloud', localStorage: 'local', cloudProtocol: 'webdav', cloudConfig: { endpoint: original } }, backupPassword: 'test-webdav-password',
   }, null, { vault });
   const { user, instance } = store.write(db => {
     db.computeNodes.push(node);

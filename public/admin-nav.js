@@ -45,7 +45,7 @@ export const adminGroups = [
   ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings', 'reconcile']],
   ['marketing', '营销推广', 'notice', ['coupons']],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:quotas', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
+  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
 export const adminEntryMeta = {
@@ -55,7 +55,6 @@ export const adminEntryMeta = {
   'config:social': ['config:social', '社交账户开关', '/admin/system-config?group=social'],
   'config:runtime': ['config:runtime', '服务运行参数', '/admin/system-config?group=runtime'],
   'config:delivery': ['config:delivery', '全局交付设置', '/admin/system-config?group=delivery'],
-  'config:quotas': ['config:quotas', '带宽与上限设置', '/admin/system-config?group=quotas'],
   'config:lifecycle': ['config:lifecycle', '生命周期与冷却', '/admin/system-config?group=lifecycle'],
   'config:monitoring': ['config:monitoring', '节点监控告警', '/admin/system-config?group=monitoring'],
   'config:reconcile': ['config:reconcile', '资金对账设置', '/admin/system-config?group=reconcile'],

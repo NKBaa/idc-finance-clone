@@ -285,8 +285,8 @@ export class PveDriver {
     };
   }
 
-  submitVmCreation({ vmid, name, mode, templateVmid, cores, memoryMB, diskGB, storage, bridge, iso }) {
-    const description = 'Created from the IDC administration console';
+  submitVmCreation({ vmid, name, mode, templateVmid, cores, memoryMB, diskGB, storage, bridge, iso, identity }) {
+    const description = ['Created from the IDC administration console', ...(identity ? [vmIdentityDescription(identity)] : [])].join('\n');
     if (mode === 'template') {
       return this.client.cloneVm(this.nodeName, templateVmid, { vmid, name, full: true, target: this.nodeName, description });
     }
@@ -557,11 +557,14 @@ export class PveDriver {
     return { vmid: String(vmid), ...state, changed };
   }
   // 在单个 PVE 请求中应用所有资源限制，避免带宽成功后 CPU 权重失败造成半应用状态。
-  async setResourceLimits(vmid, { bandwidth, cpuUnits, cpuLimit } = {}, { vmIdentity, includeConfig = false } = {}) {
+  async setResourceLimits(vmid, { bandwidth, cpuUnits, cpuLimit } = {}, { vmIdentity, includeConfig = false, expectedDigest } = {}) {
     const [config, current] = await Promise.all([this.config(vmid), this.currentConfig(vmid)]);
     if (!config || !current || Number(config.template) || Number(current.template)
         || (vmIdentity && (!matchesVmIdentity(config, vmIdentity) || !matchesVmIdentity(current, vmIdentity)))) {
       throw new PveError('无法核对虚拟机身份或状态，未修改资源限制', { status: 409, code: 'PVE_VM_IDENTITY_MISMATCH' });
+    }
+    if (expectedDigest && config.digest !== expectedDigest) {
+      throw new PveError('虚拟机配置已变更，请重新打开资源限制后再保存', { status: 409, code: 'PVE_VM_CONFIG_CHANGED' });
     }
     const patch = {};
     if (bandwidth !== undefined) {

@@ -187,7 +187,7 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
     await login('user@example.test', 'user-password-1234', cust);
     const prod = await (await fetch(base + '/admin/products', {
       method: 'POST', headers: { cookie: admin.cookie, 'x-csrf-token': admin.csrf, 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'HK BGP', kind: 'cloud', region: '香港', family: 'BGP', monthlyPrice: 1980, stock: 5, cpu: 1, memory: 1, disk: 15, bandwidth: 1000, traffic: 2048, images: ['Ubuntu-22.04'], active: true }),
+      body: JSON.stringify({ name: 'HK BGP', kind: 'cloud', region: '香港', family: 'BGP', monthlyPrice: 1980, stock: 5, cpu: 1, memory: 1, disk: 15, bandwidth: 1000, traffic: 2048, images: ['Ubuntu-22.04'], active: true, upgradeUnitPrices: { traffic: 1 } }),
     })).json();
     const order = await (await fetch(base + '/orders', {
       method: 'POST', headers: { cookie: cust.cookie, 'x-csrf-token': cust.csrf, 'content-type': 'application/json' },
@@ -272,36 +272,15 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     const optsRes = await call(base, `/instances/${inst.id}/upgrade-options`, {}, customer);
     assert.equal(optsRes.response.status, 200);
     assert.equal(optsRes.data.data.current.bandwidth, 100);
-    const oldCpuCap = process.env.GLOBAL_MAX_CPU_CORES;
-    const oldMemoryCap = process.env.GLOBAL_MAX_MEMORY_GB;
-    try {
-      process.env.GLOBAL_MAX_CPU_CORES = '2';
-      process.env.GLOBAL_MAX_MEMORY_GB = '2';
-      const cappedOptions = await call(base, `/instances/${inst.id}/upgrade-options`, {}, customer);
-      assert.ok(cappedOptions.data.data.options.cpu.includes(2));
-      assert.ok(!cappedOptions.data.data.options.cpu.includes(4));
-      assert.ok(!cappedOptions.data.data.options.memory.includes(4));
-      const cappedQuote = await call(base, `/instances/${inst.id}/upgrade/quote`, { method: 'POST', body: { cpu: 4 } }, customer);
-      assert.equal(cappedQuote.response.status, 409);
-      const cappedProduct = await call(base, '/admin/products', { method: 'POST', body: {
-        name: '超过安全上限', kind: 'cloud', region: 'HK', family: 'General', monthlyPrice: 1000, stock: 1,
-        cpu: 4, memory: 4, disk: 10, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], active: true,
-      } }, admin);
-      assert.equal(cappedProduct.response.status, 409);
-      const unrelatedEdit = await call(base, `/admin/products/${product.data.data.id}`, { method: 'PATCH', body: { stock: 3 } }, admin);
-      assert.equal(unrelatedEdit.response.status, 200, 'lowering the cap must not block unrelated edits to existing products');
-    } finally {
-      if (oldCpuCap === undefined) delete process.env.GLOBAL_MAX_CPU_CORES;
-      else process.env.GLOBAL_MAX_CPU_CORES = oldCpuCap;
-      if (oldMemoryCap === undefined) delete process.env.GLOBAL_MAX_MEMORY_GB;
-      else process.env.GLOBAL_MAX_MEMORY_GB = oldMemoryCap;
-    }
-    const stepMismatch = await call(base, `/instances/${inst.id}/upgrade/quote`, {
-      method: 'POST', body: { bandwidth: 105 },
+    const beforeUnpriced = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    const unpriced = await call(base, '/instances/' + inst.id + '/upgrade', {
+      method: 'POST', body: { bandwidth: 105, requestId: 'unpriced-bandwidth-001' },
     }, customer);
-    assert.equal(stepMismatch.response.status, 400);
+    assert.equal(unpriced.response.status, 409);
+    assert.equal(unpriced.data.error.code, 'UPGRADE_PRICE_NOT_CONFIGURED');
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, beforeUnpriced);
     await call(base, `/admin/products/${product.data.data.id}`, {
-      method: 'PATCH', body: { upgradeUnitPrices: { bandwidth: 0 } },
+      method: 'PATCH', body: { upgradeUnitPrices: { cpu: 500, memory: 300, bandwidth: 0, traffic: 1, unlimitedTraffic: 5000 } },
     }, admin);
     const freeBandwidth = await call(base, `/instances/${inst.id}/upgrade/quote`, {
       method: 'POST', body: { bandwidth: 200 },
@@ -339,23 +318,9 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     assert.equal(calls.at(-1).body.memory, 4096);
     assert.match(calls.at(-1).body.net0, /rate=25/);
 
-    try {
-      process.env.GLOBAL_MAX_CPU_CORES = '1';
-      process.env.GLOBAL_MAX_MEMORY_GB = '2';
-      const grandfathered = await call(base, `/instances/${inst.id}/upgrade-options`, {}, customer);
-      assert.equal(grandfathered.data.data.current.cpu, 4);
-      assert.ok(grandfathered.data.data.options.cpu.includes(4));
-      assert.ok(!grandfathered.data.data.options.cpu.includes(8));
-      const partialDowngrade = await call(base, `/instances/${inst.id}/upgrade/quote`, { method: 'POST', body: { cpu: 2 } }, customer);
-      assert.equal(partialDowngrade.response.status, 200);
-      assert.equal(partialDowngrade.data.data.target.memory, 4);
-    } finally {
-      if (oldCpuCap === undefined) delete process.env.GLOBAL_MAX_CPU_CORES;
-      else process.env.GLOBAL_MAX_CPU_CORES = oldCpuCap;
-      if (oldMemoryCap === undefined) delete process.env.GLOBAL_MAX_MEMORY_GB;
-      else process.env.GLOBAL_MAX_MEMORY_GB = oldMemoryCap;
-    }
-
+    const partialDowngrade = await call(base, '/instances/' + inst.id + '/upgrade/quote', { method: 'POST', body: { cpu: 2 } }, customer);
+    assert.equal(partialDowngrade.response.status, 200);
+    assert.equal(partialDowngrade.data.data.target.memory, 4);
     // Execute Downgrade & verify wallet refund + PVE net0 rate update
     const beforeWallet = (await call(base, '/wallet', {}, customer)).data.data.balance;
     store.write(db => { db.instances.find(row => row.id === inst.id).nicBandwidthAllocation = { net0: 150 }; });

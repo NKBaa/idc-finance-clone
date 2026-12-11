@@ -134,7 +134,20 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     await request(base, '/admin/users/' + ids.oldOwner + '/instances/' + ids.instance, admin, 'PATCH', {
       name: '已编辑名称', remark: '管理员备注', ip: '192.0.2.21', maxNatRules: 0, maxSnapshots: 4, maxBackups: 2,
     });
-    assert.equal((await request(base, '/admin/users/' + ids.oldOwner + '/instances/' + ids.instance, admin)).name, '已编辑名称');
+    const scopedPath = `/admin/users/${ids.oldOwner}/instances/${ids.instance}`;
+    for (const [path, quota, limit] of [
+      [`/admin/instances/${ids.instance}`, 'maxNatRules', 0],
+      [scopedPath, 'maxSnapshots', 4],
+      [scopedPath, 'maxBackups', 2],
+    ]) {
+      await request(base, path, admin, 'PATCH', { name: '不应保存', [quota]: null }, 409);
+      const row = store.read().instances.find(row => row.id === ids.instance);
+      assert.equal(row.name, '已编辑名称');
+      assert.equal(row[quota], limit);
+    }
+    store.write(db => { db.instances.find(row => row.id === ids.instance).product.maxSnapshots = 0; });
+    assert.equal((await request(base, scopedPath, admin, 'PATCH', { maxSnapshots: null })).maxSnapshots, undefined);
+    assert.equal(store.read().instances.find(row => row.id === ids.instance).maxSnapshots, undefined);
     await request(base, '/admin/users/' + ids.oldOwner + '/instances/' + ids.instance, admin, 'PATCH', { ip: 'not-an-ip' }, 400);
 
     const { vms } = await request(base, '/admin/pve/inventory', admin);

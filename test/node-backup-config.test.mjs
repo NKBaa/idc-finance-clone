@@ -52,6 +52,24 @@ test('cloud direct-write mode accepts only PVE native PBS, NFS and CIFS storage'
   }
 });
 
+test('FTP and SFTP require credentials usable by the selected backup protocol', () => {
+  const vault = new SecretVault('node-backup-test-vault-key-32-bytes');
+  const existing = normalizeComputeNode({
+    id: 'backup-auth', driverType: 'mock', ssh: { enabled: true, host: '192.0.2.10', username: 'root' },
+    sshPassword: 'node-password', backupAccessKey: 'previous-s3-key',
+  }, null, { vault });
+  const configure = (protocol, credentials, previous = existing) => normalizeComputeNode({
+    backup: { storageMode: 'local_staging_cloud', cloudProtocol: protocol, cloudConfig: { host: 'backup.example.test' } },
+    ...credentials,
+  }, previous, { vault });
+  assert.throws(() => configure('sftp', { backupUsername: 'operator' }), { code: 'SFTP_BACKUP_CREDENTIALS_REQUIRED' });
+  assert.throws(() => configure('ftp', { backupPrivateKey: 'key-from-sftp' }), { code: 'FTP_BACKUP_CREDENTIALS_REQUIRED' });
+  const sftp = configure('sftp', { backupPrivateKey: 'saved-key' });
+  assert.equal(configure('sftp', {}, sftp).backupAuthEnc, sftp.backupAuthEnc);
+  const ftp = configure('ftp', { backupUsername: 'anonymous' });
+  assert.equal(configure('ftp', {}, ftp).backupAuthEnc, ftp.backupAuthEnc);
+});
+
 test('node limits, cooldown and switches preserve explicit zero or false and can return to inheritance', () => {
   const node = normalizeComputeNode({
     id: 'regional', driverType: 'mock', maxNatRulesPerInstance: 0, ipCooldownMinutes: 0,

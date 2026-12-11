@@ -19,13 +19,13 @@ function locksFor(store) {
 }
 const fail = (status, code, message) => Object.assign(new Error(message), { status, code });
 
-export function resolveSnapshotLimit(node, env = process.env, instance = null, db = null) {
+export function resolveSnapshotLimit(node, instance = null, db = null) {
   const instVal = instance?.maxSnapshots;
   if (instVal !== undefined && instVal !== null && instVal !== '' && Number.isFinite(Number(instVal)) && Number(instVal) >= 0) {
     return Math.trunc(Number(instVal));
   }
   const product = db?.products?.find((row) => row.id === instance?.productId) || instance?.product;
-  const prodVal = (db?.products || []).find((row) => row.id === instance?.productId)?.maxSnapshots ?? product?.maxSnapshots;
+  const prodVal = product?.maxSnapshots;
   if (prodVal !== undefined && prodVal !== null && prodVal !== '' && Number.isFinite(Number(prodVal)) && Number(prodVal) >= 0) {
     return Math.trunc(Number(prodVal));
   }
@@ -33,20 +33,17 @@ export function resolveSnapshotLimit(node, env = process.env, instance = null, d
   if (nodeVal !== undefined && nodeVal !== null && nodeVal !== '' && Number.isFinite(Number(nodeVal)) && Number(nodeVal) >= 0) {
     return Math.trunc(Number(nodeVal));
   }
-  const globalVal = env.GLOBAL_MAX_SNAPSHOTS_PER_INSTANCE;
-  if (globalVal !== undefined && String(globalVal).trim() !== '' && Number.isFinite(Number(globalVal)) && Number(globalVal) >= 0) {
-    return Math.trunc(Number(globalVal));
-  }
-  return 5;
+  // 实例、商品、节点三层都没有设置时返回 null，由调用方提示「未配置」，而不是悄悄套用一个默认上限。
+  return null;
 }
 
-export function resolveBackupLimit(node, env = process.env, instance = null, db = null) {
+export function resolveBackupLimit(node, instance = null, db = null) {
   const instVal = instance?.maxBackups;
   if (instVal !== undefined && instVal !== null && instVal !== '' && Number.isFinite(Number(instVal)) && Number(instVal) >= 0) {
     return Math.trunc(Number(instVal));
   }
   const product = db?.products?.find((row) => row.id === instance?.productId) || instance?.product;
-  const prodVal = (db?.products || []).find((row) => row.id === instance?.productId)?.maxBackups ?? product?.maxBackups;
+  const prodVal = product?.maxBackups;
   if (prodVal !== undefined && prodVal !== null && prodVal !== '' && Number.isFinite(Number(prodVal)) && Number(prodVal) >= 0) {
     return Math.trunc(Number(prodVal));
   }
@@ -54,11 +51,7 @@ export function resolveBackupLimit(node, env = process.env, instance = null, db 
   if (nodeVal !== undefined && nodeVal !== null && nodeVal !== '' && Number.isFinite(Number(nodeVal)) && Number(nodeVal) >= 0) {
     return Math.trunc(Number(nodeVal));
   }
-  const globalVal = env.GLOBAL_MAX_BACKUPS_PER_INSTANCE;
-  if (globalVal !== undefined && String(globalVal).trim() !== '' && Number.isFinite(Number(globalVal)) && Number(globalVal) >= 0) {
-    return Math.trunc(Number(globalVal));
-  }
-  return 3;
+  return null;
 }
 
 function jobMatchesInstance(db, job, instanceId) {
@@ -174,7 +167,8 @@ async function createSnapshotUnlocked({ store, vault, directPve = null, driverFa
   if (!instance.pve?.vmid) throw fail(409, 'PVE_VM_REQUIRED', '实例没有可用的 PVE 虚拟机');
   const db = store.read();
   const node = resolveInstanceNode(db, instance);
-  const limit = resolveSnapshotLimit(node, process.env, instance, db);
+  const limit = resolveSnapshotLimit(node, instance, db);
+  if (limit === null) throw fail(409, 'SNAPSHOT_LIMIT_NOT_CONFIGURED', '未配置快照上限，请先在实例、商品或节点中设置');
   const existing = limit > 0 ? (await listSnapshots({ store, vault, directPve, driverFactory }, instance)).filter((row) => row.status !== 'deleted') : [];
   if (limit > 0 && existing.length >= limit) throw fail(409, 'SNAPSHOT_LIMIT_REACHED', `每个实例最多保留 ${limit} 个快照`);
   const { driver } = instanceDriver({ store, vault, directPve, driverFactory }, instance);
@@ -249,7 +243,8 @@ function createBackupRecordUnlocked(store, { instance, node, user, name, request
   const rowName = backupName(instance.pve?.vmid, name);
   return store.write((db) => {
     if ((db.instanceBackups || []).some((row) => row.instanceId === instance.id && row.name === rowName && row.status !== 'deleted')) throw fail(409, 'BACKUP_NAME_EXISTS', '备份名称已存在');
-    const limit = resolveBackupLimit(node, process.env, instance, db);
+    const limit = resolveBackupLimit(node, instance, db);
+    if (limit === null) throw fail(409, 'BACKUP_LIMIT_NOT_CONFIGURED', '未配置备份上限，请先在实例、商品或节点中设置');
     const current = (db.instanceBackups || []).filter((row) => row.instanceId === instance.id && row.status !== 'deleted');
     if (limit > 0 && current.length >= limit) throw fail(409, 'BACKUP_LIMIT_REACHED', `每个实例最多保留 ${limit} 个备份`);
     const row = addRow(db, 'instanceBackups', {
@@ -711,7 +706,8 @@ export function enqueueSnapshotOperation(store, { type, instance, user, payload 
     const snapName = snapshotName(payload.name);
     const db = store.read();
     const node = resolveInstanceNode(db, instance);
-    const limit = resolveSnapshotLimit(node, process.env, instance, db);
+    const limit = resolveSnapshotLimit(node, instance, db);
+    if (limit === null) throw fail(409, 'SNAPSHOT_LIMIT_NOT_CONFIGURED', '未配置快照上限，请先在实例、商品或节点中设置');
     const pendingCreates = (db.asyncJobs || []).filter((j) => j.type === 'snapshot_create' && ACTIVE_JOB.has(j.status) && jobMatchesInstance(db, j, instance.id));
     const existingLocal = (db.instanceSnapshots || []).filter((r) => r.instanceId === instance.id && r.status !== 'deleted');
     if (limit > 0 && existingLocal.length + pendingCreates.length >= limit) {

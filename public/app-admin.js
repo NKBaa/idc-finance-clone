@@ -1,10 +1,41 @@
-import { activeModalDraftKey, api, attachTable, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, sidebar, status, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, sidebar, status, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, canManageUserVms, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, categories, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, optionalBoolean, overrideSelect, pageHead, pillToggle, requestId, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods } from './admin-nav.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
+import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal, NIC_BANDWIDTH_MAX_MBPS } from './nic-allocation.js';
 import { brand, defaultBranding, goTo, rerender, session } from './context.js';
+function explicitLimitField(name, label, value, { inherit = false, min = 1, max = 1000000, step = 1, inheritLabel = '跟随上级设置' } = {}) {
+  const mode = value == null ? (inherit ? 'inherit' : 'unlimited') : Number(value) === 0 ? 'unlimited' : 'limited';
+  const choices = [...(inherit ? [['inherit', inheritLabel]] : []), ['unlimited', '无限制'], ['limited', '自定义数值']];
+  return field(label, `<div class="explicit-limit-control" data-explicit-limit="${e(name)}">
+    ${select(`${name}Mode`, choices, mode)}
+    <span data-explicit-limit-value>${input(`${name}Value`, { type: 'number', min, max, step, value: value > 0 ? value : '', placeholder: '输入上限' })}</span>
+  </div>`);
+}
+function bindExplicitLimitFields(root) {
+  for (const wrapper of root.querySelectorAll('[data-explicit-limit]')) {
+    const name = wrapper.dataset.explicitLimit;
+    const mode = wrapper.querySelector(`[name="${name}Mode"]`);
+    const value = wrapper.querySelector(`[name="${name}Value"]`);
+    const valueWrap = wrapper.querySelector('[data-explicit-limit-value]');
+    const sync = () => {
+      const custom = mode.value === 'limited';
+      valueWrap.hidden = !custom;
+      value.disabled = !custom;
+      value.required = custom;
+    };
+    mode.addEventListener('change', sync);
+    sync();
+  }
+}
+function readExplicitLimit(values, name) {
+  if (values[`${name}Mode`] === 'inherit') return null;
+  if (values[`${name}Mode`] === 'unlimited') return 0;
+  const value = values[`${name}Value`];
+  return value == null || value === '' ? NaN : Number(value);
+}
 export async function adminUserVmsPage(userId) {
   const { owner, instances } = await api(userVmsPath(userId));
   const base = userVmsPath(owner.id);
@@ -27,7 +58,7 @@ export async function adminUserVmsPage(userId) {
         expiryDate(row.expiresAt),
         link(detail, '查看详情', 'text-btn')
           + btn('修改', 'text-btn', `data-user-vm-edit="${e(path)}"`)
-          + (row.diskIoAvailable ? diskIoButton(row.id) : '')
+          + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
           + btn('转移', 'text-btn', `data-user-vm-transfer="${e(path)}"`),
       ]);
     }),
@@ -41,19 +72,8 @@ export async function adminPage(section = 'overview') {
     const nodes = inventory.nodes || [];
     const allVms = inventory.vms || [];
     const isTemplateVm = vm => Boolean(vm.template || (Array.isArray(vm.templateAliases) && vm.templateAliases.length > 0));
-    const templates = allVms.filter(isTemplateVm);
     const vms = allVms.filter(vm => !isTemplateVm(vm));
-    const runningCount = vms.filter(vm => vm.status === 'running').length;
-    const boundCount = vms.filter(vm => vm.instanceId).length;
-    const infraCount = vms.filter(vm => vm.infraId).length;
     const failed = nodes.filter(node => !node.ok).map(node => `${node.nodeName}: ${node.error}`).join('；');
-    const summaryCard = tile('全平台虚拟机总览', info([
-      ['在线节点', `${nodes.filter(n => n.ok).length} / ${nodes.length}`],
-      ['实例虚拟机', vms.length],
-      ['运行中 / 已停止', `${runningCount} / ${vms.length - runningCount}`],
-      ['实例 / 基础设施 / 未认领', `${boundCount} / ${infraCount} / ${vms.length - boundCount - infraCount}`],
-      ['模板镜像 (Template)', `${templates.length} 个`],
-    ]) + (failed ? alertBox(e(`部分节点扫描失败：${failed}`), 'warning') : ''));
     const nodeFilters = [...new Set(vms.map(vm => vm.nodeName).filter(Boolean))].map(n => [n, n]);
     return adminTab(section, {
       title: '虚拟机列表',
@@ -95,7 +115,7 @@ export async function adminPage(section = 'overview') {
           if (event.target.closest('[data-create-admin-vm]')) adminVmCreationModal(nodes.filter(node => node.canCreate));
         });
       },
-      afterNavigation: summaryCard,
+      afterNavigation: failed ? alertBox(e(`部分节点扫描失败：${failed}`), 'warning') : '',
       placeholder: '搜索 VMID、名称、节点、IP 或客户',
       filters: [
         filters('claimStatus', '全部认领状态', [['claimed', '已认领'], ['unclaimed', '未认领']]),
@@ -211,7 +231,7 @@ export async function adminPage(section = 'overview') {
         ? (row.canRemoveRecord ? btn('删除记录', 'text-btn danger', `data-remove-instance-record="${row.id}"`) : '—')
         : btn('实例设置', 'text-btn', `data-register-ip="${row.id}"`)
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '')
-            : row.diskIoAvailable ? diskIoButton(row.id) : '');
+            : '');
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
@@ -759,6 +779,10 @@ function adminVmCreationModal(nodes) {
   modal('创建虚拟机', `
     <div class="modal-grid">
       ${field('计算节点', select('nodeId', nodes.map(node => [node.nodeId, node.nodeId === node.nodeName ? node.nodeName : `${node.nodeName} · ${node.nodeId}`]), nodes[0].nodeId, '', { id: 'create-vm-node' }))}
+      ${field('归属用户', select('userId', [], '', '', { id: 'create-vm-user', required: true }))}
+      ${field('商品规格', select('productId', [], '', '', { id: 'create-vm-product', required: true }))}
+      ${field('有效期', select('expiryMode', [['fixed','设置到期日'],['permanent','永久有效']], 'permanent'))}
+      <div data-create-vm-expiry hidden>${field('到期日', input('expiresAt', { type: 'date' }))}</div>
       ${field('创建方式', select('mode', [['custom', '自定义'], ['template', '从模板创建']], 'custom', '', { id: 'create-vm-mode' }))}
       ${field('虚拟机名称', input('name', { required: true, maxlength: 63, placeholder: 'vm-01', pattern: '[A-Za-z0-9](?:[A-Za-z0-9\\-]*[A-Za-z0-9])?' }))}
       ${field('VMID', input('vmid', { type: 'number', min: 100, max: 999999999, required: true }))}
@@ -791,17 +815,27 @@ function adminVmCreationModal(nodes) {
       cores: Number(values.cores), memoryMB: Number(values.memoryMB), diskGB: Number(values.diskGB),
       storage: values.storage, bridge: values.bridge, iso: values.iso,
     };
-    await api('/admin/pve/vms', 'POST', { nodeId, mode, vmid, name, ...spec });
+    await api('/admin/pve/vms', 'POST', { nodeId, mode, vmid, name, userId: Number(values.userId), productId: Number(values.productId), expiresAt: values.expiryMode === 'permanent' ? '' : values.expiresAt, ...spec });
     dialog.close();
     flash('虚拟机创建任务已提交');
     await goTo('/admin/jobs');
   }, { draft: false });
 
   const form = dialog.querySelector('form');
-  const { nodeId, mode, vmid, storage, bridge, iso, templateSource, templateGroup, templateChoice } = form.elements;
+  const { nodeId, mode, vmid, storage, bridge, iso, templateSource, templateGroup, templateChoice, userId, productId, expiresAt } = form.elements;
   const submit = form.querySelector('[type=submit]');
   const statusBox = form.querySelector('[data-create-vm-status]');
   const customFields = form.querySelector('[data-create-vm-custom]');
+  const expiryFields = form.querySelector('[data-create-vm-expiry]');
+  const expiryInput = form.elements.expiresAt;
+  const syncExpiry = () => {
+    const permanent = form.elements.expiryMode.value === 'permanent';
+    expiryFields.hidden = permanent;
+    expiryInput.disabled = permanent;
+    expiryInput.required = !permanent;
+  };
+  form.elements.expiryMode.addEventListener('change', syncExpiry);
+  syncExpiry();
   const templateFields = form.querySelector('[data-create-vm-template]');
   const preview = form.querySelector('[data-create-vm-template-preview]');
   let revision = 0;
@@ -831,9 +865,11 @@ function adminVmCreationModal(nodes) {
     vmid.placeholder = useCloud ? t('自动分配 VMID') : '';
     const selected = groupRows().find(row => row.value === templateChoice.value && row.available);
     preview.innerHTML = useTemplate && selected ? templateOsLabel(selected.name, [selected.alias].filter(Boolean)) : '';
-    const available = Boolean(options && (useTemplate ? selected : options.storages.length));
+    const hasAssignment = Boolean(userId.value && productId.value);
+    const available = Boolean(options && hasAssignment && (useTemplate ? selected : options.storages.length));
     if (!submit.classList.contains('is-loading')) submit.disabled = !available;
     const message = loadError || (!options ? '正在读取节点配置…'
+      : !hasAssignment ? '此节点没有可用的归属用户或商品'
       : !available ? (useCloud ? '此节点没有可用的云端模板，请检查节点 SSH 配置'
         : useTemplate ? '此节点没有可用的 PVE 模板' : '此节点没有可用的磁盘存储')
       : useCloud && !selected.cached ? '提交后自动下载、校验和导入模板，再创建虚拟机'
@@ -866,6 +902,8 @@ function adminVmCreationModal(nodes) {
       options = result;
       vmid.value = options.vmid;
       vmid.dataset.suggested = options.vmid;
+      setOptions(userId, (options.users || []).map(row => [row.id, `${row.name}${row.email ? ` · ${row.email}` : ''}`]));
+      setOptions(productId, (options.products || []).map(row => [row.id, row.name]));
       setOptions(storage, options.storages.map(id => [id, id]), options.defaultStorage);
       setOptions(bridge, [['', t('不添加网卡')], ...options.bridges.map(id => [id, id])], options.defaultBridge);
       setOptions(iso, [['', t('不挂载 ISO')], ...options.isos.map(id => [id, id])]);
@@ -921,6 +959,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       + field('关联商品', select('productId', [['0', '不关联商品'], ...cloudProducts.map(product => [String(product.id), product.name])], '0'))
       + field('有效期', select('expiryMode', [['fixed', '固定期限'], ['unlimited', '无限期']], 'unlimited'))
       + `<div data-claim-term hidden>${field('服务周期', select('months', periods, '1'))}</div>`
+      + field('当前虚拟机密码（选填）', input('currentPassword', { type: 'password', maxlength: 1024, autocomplete: 'new-password', placeholder: '填写后将加密保存，供用户查看登录凭据' }))
       + field('网络模式', select('networkMode', [['nat', 'NAT 内网映射（爱快）'], ['dedicated', '独立公网直连']], defaultNetworkMode))
       + `<div data-claim-ikuai-ip-wrap>${field('从爱快选择在线 IP', select('ikuaiIpPick', ipChoices, ''))}</div>`
       + field('实例 IP（优先识别 Cloud-Init）', input('ip', { value: defaultNetwork.ip, placeholder: '192.168.x.x 或公网 IP' }))
@@ -932,13 +971,13 @@ export async function pveClaimModal(nodeId, vmid, name) {
         ${field('内存（GB）', input('memory', { type: 'number', min: 1, max: 1048576, value: d.memoryGB || 1 }))}
         ${field('系统盘（GB）', input('disk', { type: 'number', min: 1, max: 1048576, value: d.diskGB || 10 }))}
         ${field('带宽上限（Mbps，选填）', input('bandwidth', { type: 'number', min: 1, max: 1000000, value: d.bandwidthMbps || '', placeholder: '留空沿用识别值或所选商品的带宽' }))}
-        ${field('流量配额（GB，0 为不限）', input('traffic', { type: 'number', min: 0, max: 100000000, value: 0 }))}
+        ${explicitLimitField('traffic', '流量配额（GB）', 0, { max: 100000000 })}
         <div data-claim-billing hidden>${field('续费月价（元）', input('monthlyPrice', { type: 'number', min: 0, step: 0.01, value: '0.00' }))}</div>
         ${field('数据盘单价（元 / 100 GB）', input('dataDiskUnitPrice', { type: 'number', min: 0, max: 1000000, step: 0.01, placeholder: '沿用商品价格' }))}
         ${field('操作系统名称（选填）', input('image', { placeholder: '例如 Debian-13 / Ubuntu-22.04' }))}
-        <div data-claim-nat-limit>${field('端口映射上限（0 不限）', input('maxNatRules', { type: 'number', min: 0, max: 1000, placeholder: '跟随商品、节点或全局' }))}</div>
-        ${field('快照上限（0 不限）', input('maxSnapshots', { type: 'number', min: 0, max: 1000, placeholder: '跟随商品、节点或全局' }))}
-        ${field('备份上限（0 不限）', input('maxBackups', { type: 'number', min: 0, max: 1000, placeholder: '跟随商品、节点或全局' }))}
+        <fieldset class="claim-fields" data-claim-nat-limit>${explicitLimitField('maxNatRules', '端口映射上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}</fieldset>
+        ${explicitLimitField('maxSnapshots', '快照上限', null, { inherit: true, max: 1000 })}
+        ${explicitLimitField('maxBackups', '备份上限', null, { inherit: true, max: 1000 })}
       </div><label class="check switch-check" style="margin-top:8px"><input type="checkbox" name="applyPveBandwidth"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>将生效的带宽上限同步到虚拟网卡限速（rate）</span></label>`)
       + '<label class="check switch-check"><input type="checkbox" name="deletionLocked"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>开启销毁保护</span></label>'
       + fieldGroup('爱快 NAT 联动', `<div class="modal-grid">
@@ -971,8 +1010,8 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const defaultClaimType = guessInfraRole === 'ikuai' ? 'infra' : 'instance';
   modal(`认领 PVE 虚拟机 #${vmid}`, info(detectedSummary)
     + field('认领类型', select('claimType', [['instance', '业务实例（分配给客户或管理员账户）'], ['infra', '基础设施（爱快软路由 / 网关 / 管控节点等）']], defaultClaimType))
-    + `<div data-claim-pane="instance">${instancePane}</div>`
-    + `<div data-claim-pane="infra">${infraPane}</div>`,
+    + `<fieldset class="claim-fields" data-claim-pane="instance">${instancePane}</fieldset>`
+    + `<fieldset class="claim-fields" data-claim-pane="infra">${infraPane}</fieldset>`,
   '确认认领', async values => {
     if (values.claimType === 'infra') {
       const result = await api('/admin/pve/claim', 'POST', {
@@ -1003,6 +1042,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       productId,
       expiryMode: values.expiryMode,
       ...(values.expiryMode === 'fixed' ? { months: Number(values.months) } : {}),
+      ...(values.currentPassword ? { currentPassword: values.currentPassword } : {}),
       ...(productId && values.expiryMode === 'fixed' ? { monthlyPrice: Math.round(Number(values.monthlyPrice || 0) * 100) } : {}),
       ...(values.dataDiskUnitPrice ? { dataDiskUnitPrice: Math.round(Number(values.dataDiskUnitPrice) * 100) } : {}),
       deletionLocked: values.deletionLocked === 'on',
@@ -1015,12 +1055,12 @@ export async function pveClaimModal(nodeId, vmid, name) {
       memory: Number(values.memory),
       disk: Number(values.disk),
       ...(values.bandwidth ? { bandwidth: Number(values.bandwidth) } : {}),
-      traffic: Number(values.traffic || 0),
+      traffic: readExplicitLimit(values, 'traffic'),
       image: values.image || '',
-      ...(values.networkMode === 'nat' && values.maxNatRules != null && values.maxNatRules !== ''
-        ? { maxNatRules: Number(values.maxNatRules) } : {}),
-      ...(values.maxSnapshots !== '' ? { maxSnapshots: Number(values.maxSnapshots) } : {}),
-      ...(values.maxBackups !== '' ? { maxBackups: Number(values.maxBackups) } : {}),
+      ...(values.networkMode === 'nat' && values.maxNatRulesMode !== 'inherit'
+        ? { maxNatRules: readExplicitLimit(values, 'maxNatRules') } : {}),
+      ...(values.maxSnapshotsMode !== 'inherit' ? { maxSnapshots: readExplicitLimit(values, 'maxSnapshots') } : {}),
+      ...(values.maxBackupsMode !== 'inherit' ? { maxBackups: readExplicitLimit(values, 'maxBackups') } : {}),
       applyPveBandwidth: values.applyPveBandwidth === 'on',
       ikuaiAction: values.ikuaiAction,
       ...(values.ikuaiAction === 'bind_existing' && values.ikuaiRuleId ? { ikuaiRuleId: Number(values.ikuaiRuleId) } : {}),
@@ -1032,6 +1072,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       : `已认领为实例 #${result.instance.id}`);
     await rerender();
   }, { draft: false });
+  bindExplicitLimitFields(dialog);
   dialog.classList.add('wizard-dialog');
 
   const typeSel = dialog.querySelector('[name="claimType"]');
@@ -1039,8 +1080,8 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const paneInfra = dialog.querySelector('[data-claim-pane="infra"]');
   const syncClaimType = () => {
     const isInfra = typeSel?.value === 'infra';
-    if (paneInst) paneInst.hidden = isInfra;
-    if (paneInfra) paneInfra.hidden = !isInfra;
+    if (paneInst) paneInst.disabled = paneInst.hidden = isInfra;
+    if (paneInfra) paneInfra.disabled = paneInfra.hidden = !isInfra;
   };
   typeSel?.addEventListener('change', syncClaimType);
   syncClaimType();
@@ -1063,7 +1104,6 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const networkModeSelect = dialog.querySelector('[name="networkMode"]');
   const ikuaiIpWrap = dialog.querySelector('[data-claim-ikuai-ip-wrap]');
   const natLimitWrap = dialog.querySelector('[data-claim-nat-limit]');
-  const natLimitInput = dialog.querySelector('[name="maxNatRules"]');
   const ipSelect = dialog.querySelector('[name="ikuaiIpPick"]');
   const ipInput = dialog.querySelector('[name="ip"]');
   const gatewayInput = dialog.querySelector('[name="gateway"]');
@@ -1080,8 +1120,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
     if (gatewayInput?.value === lastNetwork.gateway) gatewayInput.value = nextNetwork.gateway;
     lastNetwork = nextNetwork;
     if (ikuaiIpWrap) ikuaiIpWrap.hidden = !isNat;
-    if (natLimitWrap) natLimitWrap.hidden = !isNat;
-    if (natLimitInput) natLimitInput.disabled = !isNat;
+    if (natLimitWrap) natLimitWrap.disabled = natLimitWrap.hidden = !isNat;
   };
   networkModeSelect?.addEventListener('change', syncNetworkMode);
   syncNetworkMode();
@@ -1092,8 +1131,13 @@ export async function pveClaimModal(nodeId, vmid, name) {
     if (!selProd) return;
     if (networkModeSelect && !d.networkMode) networkModeSelect.value = selProd.networkMode || 'nat';
     syncNetworkMode();
-    const trEl = dialog.querySelector('[name="traffic"]');
-    if (trEl) trEl.value = String(selProd.traffic ?? 0);
+    const trafficMode = dialog.querySelector('[name="trafficMode"]');
+    const trafficValue = dialog.querySelector('[name="trafficValue"]');
+    if (trafficMode && trafficValue) {
+      trafficValue.value = selProd.traffic > 0 ? String(selProd.traffic) : '';
+      trafficMode.value = selProd.traffic > 0 ? 'limited' : 'unlimited';
+      trafficMode.dispatchEvent(new Event('change'));
+    }
     const mpEl = dialog.querySelector('[name="monthlyPrice"]');
     if (mpEl) mpEl.value = ((selProd.monthlyPrice || 0) / 100).toFixed(2);
     const imgEl = dialog.querySelector('[name="image"]');
@@ -1134,8 +1178,7 @@ export const DISK_IO_FORM_FIELDS = [
   ['readIops', '读取 IOPS', 1000000], ['writeIops', '写入 IOPS', 1000000],
 ];
 export const DISK_IO_PRESET = { readMiB: 100, writeMiB: 50, readIops: 3000, writeIops: 1500 };
-export const diskIoHelp = '系统盘和数据盘分别限速，多块盘的上限可叠加。单项填 0 表示不限。';
-export const diskIoButton = id => btn('磁盘 I/O', 'text-btn', `data-disk-io-instance="${e(id)}"`);
+export const diskIoHelp = '系统盘和数据盘分别限速，多块盘的上限可叠加。每项可单独选择不限速。';
 export const diskIoSummary = limits => limits ? DISK_IO_FORM_FIELDS.map(([key]) => limits[key] || '不限') : [];
 export function diskIoFields(custom, inherited, inheritLabel, scope = 'diskIo', keepCurrent = false) {
   const mode = keepCurrent ? 'keep' : !custom ? 'inherit' : DISK_IO_FORM_FIELDS.some(([key]) => custom[key] > 0) ? 'custom' : 'unlimited';
@@ -1143,9 +1186,8 @@ export function diskIoFields(custom, inherited, inheritLabel, scope = 'diskIo', 
   if (keepCurrent) choices.unshift(['keep', '保持当前设置']);
   return field('限速策略', select(scope + 'Mode', choices, mode))
     + `<fieldset class="config-field" aria-label="读写上限" data-disk-io-values="${scope}" ${mode === 'custom' ? '' : 'disabled hidden'}>${
-      DISK_IO_FORM_FIELDS.map(([key, title, max]) => field(title, input(`${scope}-${key}`, {
-        type: 'number', min: 0, max, value: custom?.[key] ?? inherited?.[key] ?? 0, required: true,
-      }))).join('')
+      DISK_IO_FORM_FIELDS.map(([key, title, max]) => explicitLimitField(`${scope}-${key}`, title,
+        custom?.[key] ?? inherited?.[key] ?? 0, { min: 1, max })).join('')
     }</fieldset>`;
 }
 export function syncDiskIoFields(form, available = true, scope = 'diskIo') {
@@ -1158,7 +1200,7 @@ export function syncDiskIoFields(form, available = true, scope = 'diskIo') {
 export function readDiskIoFields(values, scope = 'diskIo') {
   const mode = values[scope + 'Mode'];
   if (mode !== 'custom' && mode !== 'unlimited') return null;
-  return Object.fromEntries(DISK_IO_FORM_FIELDS.map(([key]) => [key, mode === 'unlimited' ? 0 : Number(values[`${scope}-${key}`])]));
+  return Object.fromEntries(DISK_IO_FORM_FIELDS.map(([key]) => [key, mode === 'unlimited' ? 0 : readExplicitLimit(values, `${scope}-${key}`)]));
 }
 
 export const VM_PREFERENCE_FIELDS = {
@@ -1208,7 +1250,7 @@ export function nodeVmPreferenceFields() {
   </div>`)}
   ${fieldGroup('处理器、内存与显示', `<div class="modal-grid">
     ${choice('cpuType', 'CPU 类型', [inherit, ['x86-64-v2','x86-64-v2'], ['x86-64-v2-AES','x86-64-v2-AES（推荐）'], ['x86-64-v3','x86-64-v3'], ['x86-64-v4','x86-64-v4'], ['host','host（透传宿主机指令集）'], ['kvm64','kvm64'], ['qemu64','qemu64']])}
-    ${number('cpuUnits', 'CPU 调度权重', 1, 10000, '跟随模板')}
+    ${number('cpuUnits', '新建虚拟机默认 CPU 权重', 1, 10000, '跟随模板')}
     ${choice('osType', '系统类型', [inherit, ['l26','Linux（现代内核）'], ['l24','Linux 2.4'], ['win11','Windows 11 / Server 2022、2025'], ['win10','Windows 10 / Server 2016、2019'], ['win8','Windows 8 / Server 2012'], ['win7','Windows 7 / Server 2008 R2'], ['w2k8','Windows Server 2008'], ['wvista','Windows Vista'], ['w2k3','Windows Server 2003'], ['w2k','Windows 2000'], ['wxp','Windows XP'], ['solaris','Solaris'], ['other','其他']])}
     ${choice('vga', '显示模式', [['auto','自动（无模板用标准 VGA）'], inherit, ['std','标准 VGA（VNC）'], ['virtio','VirtIO GPU'], ['qxl','QXL（SPICE）'], ['serial0','串口终端'], ['vmware','VMware 兼容'], ['none','无显示设备']])}
   </div><div class="wizard-checks">
@@ -1335,6 +1377,10 @@ export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storage
     label.hidden = !show;
     control.disabled = !show;
   }
+  for (const name of ['cloudStorageId', 'cloudEndpoint', 'cloudBucket', 'cloudHost']) {
+    const control = form.elements[name];
+    if (control) control.required = !control.disabled;
+  }
   // 分组内所有字段都隐藏时，连同分组标题一起隐藏，避免留下空标题。
   for (const group of form.querySelectorAll('fieldset')) {
     const scoped = [...group.querySelectorAll('[data-cloud]')];
@@ -1367,8 +1413,8 @@ function readNodeBackup(values, switches) {
     storageMode: values.storageMode, localStorage: values.localStorage, localDumpDir: values.localDumpDir,
     cloudProtocol: values.cloudProtocol, cloudStorageId: values.cloudStorageId, compression: values.compression,
     chunkSizeMB: Number(values.chunkSizeMB),
-    maxSnapshotsPerInstance: values.maxSnapshotsPerInstance === '' ? null : Number(values.maxSnapshotsPerInstance),
-    maxBackupsPerInstance: values.maxBackupsPerInstance === '' ? null : Number(values.maxBackupsPerInstance),
+    maxSnapshotsPerInstance: readExplicitLimit(values, 'maxSnapshotsPerInstance'),
+    maxBackupsPerInstance: readExplicitLimit(values, 'maxBackupsPerInstance'),
     keepLocalAfterUpload: values.keepLocalAfterUpload === 'on',
     deleteCloudBackupsOnDestroy: optionalBoolean(values.deleteCloudBackupsOnDestroy),
     cloudConfig: {
@@ -1446,6 +1492,7 @@ export function nodeModal(existing, modernPreset) {
     ['capacity', '6. 容量与启用'],
   ];
   let currentStep = 0;
+  let autoLoadWanInterfaces = null;
   const idField = existing ? '' : field('节点编号', input('id', { value: '', required: true, pattern: '[a-z0-9][a-z0-9-]{0,63}', placeholder: 'hk-1' }));
 
   modal(existing ? '编辑计算节点 · ' + existing.id : '添加计算节点（向导）', `
@@ -1484,7 +1531,7 @@ export function nodeModal(existing, modernPreset) {
         <fieldset class="config-field"><legend>独立 IP 磁盘 I/O 默认限制</legend>
           ${diskIoFields(p.dedicatedDiskIoLimits, p.effectiveDedicatedDiskIoLimits || DISK_IO_PRESET, '使用预设', 'dedicatedDiskIo')}
         </fieldset>
-        <p class="muted">每盘预设读 / 写 100 / 50 MiB/s、3000 / 1500 IOPS。单项填 0 表示不限。修改仅影响之后的交付。</p>
+        <p class="muted">每盘预设读 / 写 100 / 50 MiB/s、3000 / 1500 IOPS。每项可单独选择不限速。修改仅影响之后的交付。</p>
       </div>
     </section>
 
@@ -1494,8 +1541,8 @@ export function nodeModal(existing, modernPreset) {
         ${field('SSH 端口', input('sshPort', { type: 'number', value: ssh.port || 22, min: 1, max: 65535 }))}
         ${field('SSH 用户名', input('sshUsername', { value: ssh.username || '', placeholder: 'root' }))}
         ${field('认证方式', select('sshAuthType', [['password','密码'],['key','私钥']], ssh.authType || 'password'))}
-        <label class="field"><span>SSH 主机指纹</span>${input('sshHostKeyFingerprint', { value: ssh.hostKeyFingerprint || '', placeholder: 'SHA256:...', required: ssh.enabled })}${btn('自动获取', 'text-btn', 'data-ssh-host-key', 'refresh')}</label>
-  <p class="muted" style="margin:-6px 0 12px">填写 SSH 地址和端口后点击「自动获取」，程序会连接宿主机读取它的公钥指纹。</p>
+        <label class="field"><span>SSH 主机指纹</span><div class="ssh-host-key-row">${input('sshHostKeyFingerprint', { value: ssh.hostKeyFingerprint || '', placeholder: 'SHA256:...', required: ssh.enabled })}${btn('自动获取', 'text-btn', 'data-ssh-host-key', 'refresh')}</div></label>
+  <p class="muted ssh-host-key-help">填写 SSH 地址和端口后点击「自动获取」，程序会连接宿主机读取它的公钥指纹。</p>
   <label class="field" data-auth="ssh" data-auth-value="password"><span>SSH 密码</span>${input('sshPassword', { type: 'password', value: mask('sshPassword') })}</label>
   <label class="field" data-auth="ssh" data-auth-value="key"><span>SSH 私钥</span>${area('sshPrivateKey', '', mask('sshPrivateKey'), false)}</label>
   <label class="field" data-auth="ssh" data-auth-value="key"><span>私钥口令</span>${input('sshPassphrase', { type: 'password', value: mask('sshPassphrase') })}</label>
@@ -1526,8 +1573,8 @@ export function nodeModal(existing, modernPreset) {
   <label class="check switch-check"><input type="checkbox" name="ikuaiTlsInsecure" ${k.tlsInsecure ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>跳过爱快证书校验</span></label>
   </details>`)}
       ${fieldGroup('网络配额', `<div class="modal-grid">
-        ${field('单机 NAT 映射上限（0 不限）', input('maxNatRulesPerInstance', { type: 'number', min: 0, max: 1000, value: existing?.maxNatRulesPerInstance ?? '', placeholder: '跟随全局' }))}
-        ${field('单机升降级带宽上限（Mbps）', input('bandwidthMaxMbps', { type: 'number', min: 1, max: 1000000, value: existing?.bandwidth?.maxMbps ?? '', placeholder: '跟随全局' }))}
+        ${explicitLimitField('maxNatRulesPerInstance', '单机 NAT 映射上限', existing?.maxNatRulesPerInstance, { inherit: true, max: 1000, inheritLabel: '未设置' })}
+        ${field('单机升降级带宽上限（Mbps）', input('bandwidthMaxMbps', { type: 'number', min: 1, max: 1000000, value: existing?.bandwidth?.maxMbps ?? '', placeholder: '未设置' }))}
         ${field('IP 回收冷却（分钟，0 立即释放）', input('ipCooldownMinutes', { type: 'number', min: 0, max: 525600, value: existing?.ipCooldownMinutes ?? '', placeholder: '跟随全局' }))}
       </div>`)}
     </section>
@@ -1584,8 +1631,8 @@ export function nodeModal(existing, modernPreset) {
         <p class="form-error" data-storage-test-result role="status"></p>
       </div>
       <div class="modal-grid">
-        ${field('快照上限（0 不限）', input('maxSnapshotsPerInstance', { type: 'number', value: backup.maxSnapshotsPerInstance ?? '', min: 0, max: 1000, placeholder: '跟随全局' }))}
-        ${field('备份上限（0 不限）', input('maxBackupsPerInstance', { type: 'number', value: backup.maxBackupsPerInstance ?? '', min: 0, max: 1000, placeholder: '跟随全局' }))}
+        ${explicitLimitField('maxSnapshotsPerInstance', '快照上限', backup.maxSnapshotsPerInstance, { inherit: true, max: 1000, inheritLabel: '未设置' })}
+        ${explicitLimitField('maxBackupsPerInstance', '备份上限', backup.maxBackupsPerInstance, { inherit: true, max: 1000, inheritLabel: '未设置' })}
         ${field('实例销毁后的备份', select('deleteCloudBackupsOnDestroy', [['','跟随全局'],['true','删除'],['false','保留']], backup.deleteCloudBackupsOnDestroy == null ? '' : String(backup.deleteCloudBackupsOnDestroy)))}
       </div>
     </section>
@@ -1604,6 +1651,11 @@ export function nodeModal(existing, modernPreset) {
       <label class="check switch-check"><input type="checkbox" name="enabled" ${existing?.enabled !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>启用此计算节点</span></label>
     </section>
   `, existing ? '保存节点' : '完成创建', async values => {
+    const throughSsh = values.pveAccessMethod === 'ssh' || values.ikuaiAccessMethod === 'ssh';
+    if (!sshEnabled.checked && (throughSsh || uploadRequiresSsh(values.storageMode, false))) {
+      showConfigError(sshEnabled, t('请先启用节点 SSH'), revealStep);
+      return false;
+    }
     // 输入框里仍然显示固定掩码的凭据视为未修改，不发送，服务器会保留原来保存的值。
   // 用户一旦改动过输入框，内容就不再等于掩码，会作为新凭据提交。
   for (const name of NODE_SECRET_KEYS) {
@@ -1616,7 +1668,7 @@ export function nodeModal(existing, modernPreset) {
       enabled: values.enabled === 'on',
       availabilityProbe: optionalBoolean(values.availabilityProbe),
       bandwidth: { maxMbps: values.bandwidthMaxMbps === '' ? null : Number(values.bandwidthMaxMbps) },
-      maxNatRulesPerInstance: values.maxNatRulesPerInstance === '' ? null : Number(values.maxNatRulesPerInstance),
+      maxNatRulesPerInstance: readExplicitLimit(values, 'maxNatRulesPerInstance'),
       ipCooldownMinutes: values.ipCooldownMinutes === '' ? null : Number(values.ipCooldownMinutes),
       pve: {
         endpoint: values.pveEndpoint,
@@ -1670,7 +1722,13 @@ export function nodeModal(existing, modernPreset) {
       ikuaiUsername: values.ikuaiUsername || undefined,
       ikuaiPassword: values.ikuaiPassword || undefined
     };
-    const savedNode = await api(existing ? '/admin/compute-nodes/' + existing.id : '/admin/compute-nodes', existing ? 'PATCH' : 'POST', body);
+    let savedNode;
+    try {
+      savedNode = await api(existing ? '/admin/compute-nodes/' + existing.id : '/admin/compute-nodes', existing ? 'PATCH' : 'POST', body);
+    } catch (error) {
+      if (showBackupCredentialError(error)) return false;
+      throw error;
+    }
     clearNodeWizardDraft(existing?.id);
     dialog.close();
     flash(existing ? '计算节点已保存' : '计算节点已创建');
@@ -1692,6 +1750,7 @@ export function nodeModal(existing, modernPreset) {
 
   dialog.classList.add('wizard-dialog');
   const form = dialog.querySelector('form');
+  bindExplicitLimitFields(form);
   const footer = form.querySelector('.modal-footer');
   setNodeVmPreferences(form, p.vmPreferences || preset);
   const submitBtn = footer.querySelector('[type="submit"]');
@@ -1712,15 +1771,14 @@ export function nodeModal(existing, modernPreset) {
 
   const validatePane = idx => {
     const pane = panes[idx];
-    if (panes[idx].dataset.wizardPane === '5' && uploadRequiresSsh(storageMode.value, sshEnabled.checked)) {
-      flash('通用协议上传需要启用节点 SSH', true);
-      setStep(steps.findIndex(([key]) => key === 'ssh'), false);
+    if (pane.dataset.wizardPane === '5' && uploadRequiresSsh(storageMode.value, sshEnabled.checked)) {
+      showConfigError(sshEnabled, t('通用协议上传需要启用节点 SSH'), revealStep);
       return false;
     }
     for (const inputEl of pane.querySelectorAll('input, select, textarea')) {
-      if (inputEl.closest('[hidden]') || inputEl.disabled) continue;
-      if (!inputEl.checkValidity()) {
-        inputEl.reportValidity();
+      if (!inputEl.willValidate || inputEl.closest('[hidden]')) continue;
+      if (!inputEl.validity.valid) {
+        showConfigError(inputEl, inputEl.validity.valueMissing ? t('请填写此配置项') : inputEl.validationMessage, revealStep);
         return false;
       }
     }
@@ -1762,6 +1820,7 @@ export function nodeModal(existing, modernPreset) {
     nextBtn.hidden = currentStep === steps.length - 1;
     submitBtn.hidden = !existing && currentStep < steps.length - 1;
     if (save) persistDraft();
+    if (currentStep === 3) queueMicrotask(() => autoLoadWanInterfaces?.());
   };
 
   stepBtns.forEach(btnEl => btnEl.addEventListener('click', () => {
@@ -1771,13 +1830,20 @@ export function nodeModal(existing, modernPreset) {
   }));
   prevBtn.addEventListener('click', () => setStep(currentStep - 1));
   nextBtn.addEventListener('click', () => { if (validatePane(currentStep)) setStep(currentStep + 1); });
-  form.addEventListener('invalid', event => {
-    if (event.target !== form.querySelector('input:invalid, select:invalid, textarea:invalid')) return;
-    const step = panes.indexOf(event.target.closest('[data-wizard-pane]'));
+  const revealStep = control => {
+    const step = panes.indexOf(control.closest('[data-wizard-pane]'));
     if (step >= 0 && step !== currentStep) setStep(step, false);
-    // 折叠区域里的控件无法获得焦点，浏览器只会静默阻止提交；先展开再让它显示校验提示。
-    event.target.closest('details:not([open])')?.setAttribute('open', '');
-  }, true);
+  };
+  const showBackupCredentialError = error => {
+    const field = {
+      SFTP_BACKUP_CREDENTIALS_REQUIRED: 'backupPassword',
+      FTP_BACKUP_CREDENTIALS_REQUIRED: 'backupUsername',
+    }[error.code];
+    if (!field || form.elements[field]?.disabled !== false) return false;
+    showConfigError(form.elements[field], t(error.message), revealStep);
+    return true;
+  };
+  bindConfigErrors(form, revealStep);
 
   const storageMode = dialog.querySelector('[name="storageMode"]');
   const cloudProtocol = dialog.querySelector('[name="cloudProtocol"]');
@@ -1795,7 +1861,7 @@ export function nodeModal(existing, modernPreset) {
       control.disabled = !show;
       if (label.dataset.auth === 'ssh') {
         control.disabled ||= !sshEnabled.checked;
-        control.required = !control.disabled && existing?.hasSshAuth && !saved[control.name] && control.name !== 'sshPassphrase';
+        control.required = !control.disabled && control.name !== 'sshPassphrase' && !saved[control.name];
       }
     }
     // 模拟模式不连接真实爱快，不需要任何凭据。
@@ -1819,10 +1885,13 @@ export function nodeModal(existing, modernPreset) {
       syncNodeBackupFields(form, { storageMode, cloudProtocol, storageHint, storageCloud, cloudFields, storageTest, onSwitches: value => Object.assign(backupSwitches, value), translate: t });
     }
     syncAuthFields();
+    const controls = form.elements;
+    controls.pveEndpoint.required = managesDisks && (controls.enabled.checked || controls.pveAccessMethod.value === 'ssh');
+    controls.ikuaiEndpoint.required = controls.ikuaiAuthMethod.value !== 'mock';
     if (sshEnabled && sshFields) {
       sshFields.hidden = !sshEnabled.checked;
       // 没有可信主机指纹时 SSH 连接会被直接拒绝，所以启用 SSH 后必须填写。
-      form.elements.sshHostKeyFingerprint.required = sshEnabled.checked;
+      for (const name of ['sshHost', 'sshUsername', 'sshHostKeyFingerprint']) form.elements[name].required = sshEnabled.checked;
     }
   };
 
@@ -1881,8 +1950,9 @@ export function nodeModal(existing, modernPreset) {
         backupUsername: credential('backupUsername'), backupPassword: credential('backupPassword'),
         backupPrivateKey: credential('backupPrivateKey'), backupPassphrase: credential('backupPassphrase'),
       } : readNodePveConnection(values)),
-    }).catch(error => ({ ok: false, message: error.message }));
+    }).catch(error => ({ ok: false, code: error.code, message: error.message }));
     if (storageTestRevision !== revision) return;
+    if (!result.ok && showBackupCredentialError(result)) return;
     storageTestResult.className = result.ok ? 'positive' : 'form-error';
     storageTestResult.textContent = t(result.message || (result.ok ? '云端连接成功' : '云端连接失败'));
   }, t('正在测试连接…')));
@@ -1914,6 +1984,7 @@ export function nodeModal(existing, modernPreset) {
   let ikuaiWanInterfaces = [];
   let autoPublicHost = '';
   let explicitWan = Boolean(k.wanInterface || draft?.values?.ikuaiWanInterface);
+  let wanAutoLoadStarted = false;
   const syncWanSelection = () => {
     syncWanManual();
     const picked = ikuaiWanInterfaces.find(item => item.name === ikuaiWanSelect.value);
@@ -1953,6 +2024,23 @@ export function nodeModal(existing, modernPreset) {
     syncWanSelection();
     flash(`已读取 ${interfaces.length} 个 WAN 口，已选择 ${manual ? current : picked.name}`);
   }, '正在读取…'));
+  autoLoadWanInterfaces = () => {
+    if (wanAutoLoadStarted || currentStep !== 3) return;
+    const values = Object.fromEntries(new FormData(form));
+    const method = values.ikuaiAuthMethod;
+    const credentialReady = method === 'token'
+      ? Boolean(existing?.savedCredentials?.ikuaiToken || nodeWizardCredential(values, 'ikuaiToken'))
+      : method === 'password'
+        ? Boolean(existing?.savedCredentials?.ikuaiPassword || nodeWizardCredential(values, 'ikuaiPassword'))
+        : false;
+    if (!form.elements.ikuaiEndpoint.value.trim() || !credentialReady) return;
+    wanAutoLoadStarted = true;
+    form.querySelector('[data-ikuai-wan]')?.click();
+  };
+  form.addEventListener('change', event => {
+    if (['ikuaiEndpoint', 'ikuaiAuthMethod', 'ikuaiToken', 'ikuaiPassword'].includes(event.target?.name)) autoLoadWanInterfaces();
+  });
+  if (draftStep === 3) autoLoadWanInterfaces();
   form.querySelector('[data-ssh-host-key]')?.addEventListener('click', (ev) => runAction(ev.currentTarget, async () => {
     const { fingerprint } = await api('/admin/compute-nodes/ssh/host-key', 'POST', {
       host: form.elements.sshHost.value.trim(), port: Number(form.elements.sshPort.value || 22),
@@ -2175,8 +2263,8 @@ export async function userDetailModal(userId) {
   dialog.querySelector('[data-ud-edit]')?.addEventListener('click', () => userAdminModal(u));
 }
 
-function resourceLimitsButton(nodeId, vmid, name, instanceId) {
-  return btn('资源限制', 'text-btn', `data-resource-limits="${e(nodeId)}:${e(vmid)}" data-resource-limits-name="${e(name)}" data-resource-limits-instance="${e(instanceId)}"`);
+export function resourceLimitsButton(nodeId, vmid, name, instanceId = '', style = 'text-btn', title = '资源限制') {
+  return btn(title, style, `data-resource-limits="${e(nodeId)}:${e(vmid)}" data-resource-limits-name="${e(name)}" data-resource-limits-instance="${e(instanceId)}"`);
 }
 
 export async function adminResourceLimitsModal(nodeId, vmid, name, trigger, instanceId) {
@@ -2186,51 +2274,68 @@ export async function adminResourceLimitsModal(nodeId, vmid, name, trigger, inst
     api(path),
     diskPath ? api(diskPath).then(state => ({ state }), error => ({ error })) : null,
   ]);
-  if (!trigger?.isConnected && trigger !== undefined) return;
-  let savedValues = {
-    cpuUnits: state.cpuUnits,
-    cpuLimit: state.cpuLimit,
-    ...Object.fromEntries(state.nics.map(nic => [`bandwidth_${nic.slot}`, nic.bandwidthMbps])),
-  };
+  if (trigger && !trigger.isConnected) return;
+
+  const sources = { product: '商品', node: '节点', override: '实例覆盖', plan: '套餐', preset: '系统预设', default: 'PVE 默认', unset: '未配置' };
+  const source = key => sources[key] || sources.override;
+  const label = (name, origin) => `${name}（${source(origin)}）`;
   const editPlan = Object.hasOwn(state, 'planBandwidthMbps') && state.nics.length > 0;
-  if (editPlan) savedValues.planBandwidthMbps = state.planBandwidthMbps;
-  const planField = editPlan ? field('套餐带宽（Mbps）', input('planBandwidthMbps', {
-    type: 'number', min: 1, max: 1000000, step: 1, value: state.planBandwidthMbps ?? '',
-    title: t('修改套餐带宽会同步虚拟网卡限速。'),
+  let savedPlan = state.planBandwidthMbps;
+  let savedNics = Object.fromEntries(state.nics.map(nic => [nic.slot, nic.bandwidthMbps]));
+  let savedCpu = { cpuUnits: state.cpuUnits, cpuLimit: state.cpuLimit };
+  const planField = editPlan ? field(label('套餐带宽（Mbps）', state.sources?.planBandwidth), input('planBandwidthMbps', {
+    type: 'number', min: 1, max: NIC_BANDWIDTH_MAX_MBPS, step: 1, value: savedPlan ?? '',
   })) : '';
-  const bandwidthFields = state.nics.length
-    ? fieldGroup('网卡实际限速（Mbps，0 表示不限）', `<div class="modal-grid">${state.nics.map(nic =>
-      field(nic.slot, input(`bandwidth_${nic.slot}`, { type: 'number', min: 0, max: 1000000, step: 0.001, value: nic.bandwidthMbps, required: true }))).join('')}</div>`)
+  const network = state.nics.length
+    ? planField + `<div class="modal-grid">${state.nics.map(nic =>
+      explicitLimitField(`bandwidth_${nic.slot}`, label(`${nic.slot}（Mbps）`, state.sources?.nics?.[nic.slot]),
+        nic.bandwidthMbps, { min: 0.001, max: NIC_BANDWIDTH_MAX_MBPS, step: 0.001 })).join('')}</div>
+      <div class="action-row"><output class="nic-bandwidth-total" data-resource-bandwidth-total></output>
+      ${editPlan && state.nics.length > 1 ? btn('一键均分', 'secondary', 'data-resource-bandwidth-split') : ''}</div>
+      ${editPlan ? '<label class="check"><input type="checkbox" name="exceedPlan">解除套餐上限</label>' : ''}`
     : alertBox('这台虚拟机没有网卡，无法设置带宽上限。');
-  const diskFields = disk
-    ? fieldGroup('磁盘 I/O 限制', disk.state ? instanceDiskIoFields(disk.state, true) : alertBox(e(t(disk.error.message)), 'warning'))
-    : '';
-  modal(t('资源限制 · {name}', { name }), info([['节点 / 虚拟机', `${e(nodeId)} · #${e(vmid)}`]])
-  + planField
-  + bandwidthFields
-  + `<label class="field"><span>${e(t('CPU 权重'))} ${zTipIcon(t('1–10000，数值越大优先级越高'))}</span>${input('cpuUnits', { type: 'number', min: 1, max: 10000, value: state.cpuUnits, required: true })}</label>`
-  + field('CPU 性能上限（核心，0 表示不限）', input('cpuLimit', { type: 'number', min: 0, max: 128, step: 0.01, value: state.cpuLimit, required: true }))
-  + diskFields,
+  const diskFields = disk?.state ? instanceDiskIoFields(disk.state, true)
+    : disk?.error ? alertBox(e(t(disk.error.message)), 'warning') : alertBox('该实例没有可设置磁盘 I/O 的节点');
+  const cpuFields = `<div class="modal-grid">
+    ${field(label('CPU 权重', state.sources?.cpuUnits), input('cpuUnits', { type: 'number', min: 1, max: 10000, value: state.cpuUnits, required: true }))}
+    ${explicitLimitField('cpuLimit', label('CPU 性能上限（核心）', state.sources?.cpuLimit), state.cpuLimit, { min: 0.01, max: 128, step: 0.01 })}
+  </div>`;
+  modal(t('资源限制 · {name}', { name }), fieldGroup('网络', network)
+    + fieldGroup('CPU', cpuFields) + fieldGroup(label('磁盘 I/O', disk?.state?.source || 'unset'), diskFields),
   '保存', async values => {
-    const changed = key => Number(values[key]) !== savedValues[key];
-    const nics = state.nics.filter(nic => changed(`bandwidth_${nic.slot}`))
-      .map(nic => ({ slot: nic.slot, bandwidthMbps: Number(values[`bandwidth_${nic.slot}`]) }));
-    const patch = {
-      ...(nics.length ? { nics } : {}),
-      ...(editPlan && values.planBandwidthMbps !== '' && changed('planBandwidthMbps') ? { planBandwidthMbps: Number(values.planBandwidthMbps) } : {}),
-      ...(changed('cpuUnits') ? { cpuUnits: Number(values.cpuUnits) } : {}),
-      ...(changed('cpuLimit') ? { cpuLimit: Number(values.cpuLimit) } : {}),
-    };
+    const plan = editPlan && values.planBandwidthMbps !== '' ? Number(values.planBandwidthMbps) : savedPlan;
+    const allocation = Object.fromEntries(state.nics.map(({ slot }) => [slot, readExplicitLimit(values, `bandwidth_${slot}`)]));
+    const planChanged = plan !== savedPlan;
+    const nicsChanged = state.nics.some(({ slot }) => allocation[slot] !== savedNics[slot]);
+    const exceedPlan = form.elements.exceedPlan?.checked === true;
+    if (planChanged || nicsChanged) {
+      if (state.planRequired && !(plan > 0)) {
+        showConfigError(form.elements.planBandwidthMbps, t('请先填写套餐带宽'));
+        return false;
+      }
+      const bounded = !exceedPlan && plan > 0;
+      const problem = nicAllocationProblem(allocation, bounded ? plan : Infinity, { requirePositive: bounded });
+      if (problem) {
+        const first = state.nics.find(({ slot }) => allocation[slot] === 0) || state.nics[0];
+        const key = `bandwidth_${first.slot}`;
+        const control = form.elements[`${key}Mode`].value === 'unlimited' ? form.elements[`${key}Mode`] : form.elements[`${key}Value`];
+        showConfigError(control, t(nicAllocationMessages[problem]));
+        return false;
+      }
+    }
+    const cpu = { cpuUnits: Number(values.cpuUnits), cpuLimit: readExplicitLimit(values, 'cpuLimit') };
+    const patch = Object.fromEntries(Object.entries(cpu).filter(([key, value]) => value !== savedCpu[key]));
+    if (planChanged) patch.planBandwidthMbps = plan;
+    if (nicsChanged || planChanged) {
+      patch.nics = Object.entries(allocation).filter(([slot, value]) => planChanged || value !== savedNics[slot])
+        .map(([slot, bandwidthMbps]) => ({ slot, bandwidthMbps }));
+      if (exceedPlan) patch.exceedPlan = true;
+    }
     const result = Object.keys(patch).length ? await api(path, 'PATCH', patch) : null;
     if (result) {
-      const form = dialog.querySelector('form');
-      for (const nic of result.nics) {
-        const key = `bandwidth_${nic.slot}`;
-        savedValues[key] = nic.bandwidthMbps;
-        if (form.elements[key]) form.elements[key].value = nic.bandwidthMbps;
-      }
-      Object.assign(savedValues, { cpuUnits: result.cpuUnits, cpuLimit: result.cpuLimit });
-      if (editPlan) savedValues.planBandwidthMbps = result.planBandwidthMbps;
+      savedPlan = result.planBandwidthMbps;
+      savedNics = Object.fromEntries(result.nics.map(nic => [nic.slot, nic.bandwidthMbps]));
+      savedCpu = { cpuUnits: result.cpuUnits, cpuLimit: result.cpuLimit };
     }
     let diskResult;
     if (disk?.state && ['inherit', 'custom', 'unlimited'].includes(values.diskIoMode)) {
@@ -2243,20 +2348,51 @@ export async function adminResourceLimitsModal(nodeId, vmid, name, trigger, inst
     }
     dialog.close();
     if (diskResult) flashDiskIoResult(diskResult);
-    else if (result) {
-      const nicLimit = nic => `${nic.slot} ${nic.bandwidthMbps ? nic.bandwidthMbps + ' Mbps' : t('不限速')}`;
-      flash(t('带宽上限 {nics}，CPU 权重 {units}，CPU 性能上限 {limit}，已应用', {
-        nics: result.nics.map(nicLimit).join('; '),
-        units: result.cpuUnits,
-        limit: result.cpuLimit ? t('{count} 核', { count: result.cpuLimit }) : t('不限制'),
-      }));
-    }
-    if (result || diskResult) await rerender();
+    else if (result) flash('资源限制已保存');
+    if (result || diskResult) await rerender({ preserveScroll: true });
   }, { draft: false });
-  if (disk?.state) {
-    const form = dialog.querySelector('form');
-    form.elements.diskIoMode.addEventListener('change', () => syncDiskIoFields(form));
-  }
+  const form = dialog.querySelector('form');
+  bindExplicitLimitFields(form);
+  bindConfigErrors(form);
+  if (disk?.state) form.elements.diskIoMode.addEventListener('change', () => syncDiskIoFields(form));
+
+  const bandwidthTotal = form.querySelector('[data-resource-bandwidth-total]');
+  if (!bandwidthTotal) return;
+  const planInput = form.elements.planBandwidthMbps;
+  const fields = state.nics.map(({ slot }) => [slot, form.elements[`bandwidth_${slot}Mode`], form.elements[`bandwidth_${slot}Value`]]);
+  const readAllocation = () => Object.fromEntries(fields.map(([slot, mode, value]) => [slot, mode.value === 'unlimited' ? 0 : Number(value.value)]));
+  const updateTotal = () => {
+    const allocation = readAllocation();
+    const plan = Number(planInput?.value);
+    const total = nicBandwidthTotal(allocation) / 1000;
+    bandwidthTotal.textContent = plan > 0
+      ? t('已分配 {total} / {plan} Mbps', { total, plan })
+      : t('合计 {total} Mbps', { total });
+    bandwidthTotal.classList.toggle('is-over-limit',
+      plan > 0 && !form.elements.exceedPlan?.checked && Boolean(nicAllocationProblem(allocation, plan, { requirePositive: true })));
+  };
+  const splitEvenly = () => {
+    const share = Math.floor(Number(planInput?.value) * 1000 / fields.length) / 1000;
+    if (!planInput?.checkValidity() || share <= 0) {
+      if (planInput) showConfigError(planInput, t('请先填写套餐带宽'));
+      return;
+    }
+    for (const [, mode, value] of fields) {
+      mode.value = 'limited';
+      mode.dispatchEvent(new Event('change'));
+      value.value = share;
+    }
+    updateTotal();
+  };
+  form.querySelector('[data-resource-bandwidth-split]')?.addEventListener('click', splitEvenly);
+  planInput?.addEventListener('change', () => {
+    const plan = Number(planInput.value);
+    const current = readAllocation();
+    if (plan > 0 && (Object.values(current).every(value => value === Math.floor(savedPlan * 1000 / fields.length) / 1000)
+      || (!form.elements.exceedPlan.checked && nicAllocationProblem(current, plan, { requirePositive: true })))) splitEvenly();
+  });
+  form.addEventListener('input', updateTotal);
+  updateTotal();
 }
 
 function instanceDiskIoFields(state, keepCurrent = false) {
@@ -2279,54 +2415,54 @@ function flashDiskIoResult(result) {
   else flash('策略已保存，但节点结果未确认，请重新打开核对', true);
 }
 
-export async function adminDiskIoModal(id, trigger) {
-  const path = `/admin/instances/${id}/disk-io`;
-  const state = await api(path);
-  if (!trigger.isConnected) return;
-  modal(`磁盘 I/O · ${state.name}`, instanceDiskIoFields(state), '保存并应用', async values => {
-    const result = await api(path, 'PATCH', { limits: readDiskIoFields(values) });
-    dialog.close();
-    flashDiskIoResult(result);
-  }, { draft: false });
-  const form = dialog.querySelector('form');
-  form.elements.diskIoMode.addEventListener('change', () => syncDiskIoFields(form));
-}
-
 export function adminInstanceEditModal(instance, path, { userScoped = false } = {}) {
-  const limitField = (name, label) => field(label, input(name, {
-    type: 'number', min: 0, max: 1000, value: instance[name] ?? '', placeholder: '跟随商品、节点或全局',
-  }));
+  const limitField = name => explicitLimitField(name, name === 'maxNatRules' ? '端口映射上限' : name === 'maxSnapshots' ? '快照上限' : '备份上限', instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' });
   const nat = (instance.networkMode || instance.product?.networkMode) !== 'dedicated';
   const canExtend = (instance.kind === 'cloud' || instance.pve?.vmid) && Number.isFinite(Date.parse(instance.expiresAt));
   const fields = [
     ...(userScoped ? [field('名称', input('name', { value: instance.name, required: true, maxlength: 120 })),
       field('备注', input('remark', { value: instance.remark || '', maxlength: 120 }))] : []),
     field('登记 IP（留空清除）', input('ip', { value: instance.ip, maxlength: 45 })),
-    ...(!instance.resourceLimitsTarget ? [field('套餐带宽（Mbps）', input('bandwidth', {
-      type: 'number', min: 1, max: 1000000, value: instance.product?.bandwidth || '',
-      title: t('修改套餐带宽会同步虚拟网卡限速。'),
-    }))] : []),
-    ...(nat ? [limitField('maxNatRules', '端口映射上限（0 不限）')] : []),
-    limitField('maxSnapshots', '快照上限（0 不限）'),
-    limitField('maxBackups', '备份上限（0 不限）'),
+    ...(nat ? [limitField('maxNatRules')] : []),
+    limitField('maxSnapshots'),
+    limitField('maxBackups'),
     ...(canExtend ? [field('延长有效期（天）', input('extendDays', { type: 'number', min: 1, max: 36500, step: 1, placeholder: '留空则不延期' }))] : []),
   ];
   modal(userScoped ? `修改虚拟机 · #${instance.id}` : '实例设置',
     info([['实例', e(instance.name)], ['模式', nat ? 'NAT 映射' : '独立公网'], ['当前有效期', expiryDate(instance.expiresAt)]])
       + `<div class="modal-grid">${fields.join('')}</div>`,
-    '保存', async values => {
+    '保存', async (values, form) => {
       const patch = { ...values };
-      for (const key of ['bandwidth', 'maxNatRules', 'maxSnapshots', 'maxBackups']) {
+      for (const key of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
+        if (Object.hasOwn(values, `${key}Mode`)) patch[key] = readExplicitLimit(values, key);
+        delete patch[`${key}Mode`];
+        delete patch[`${key}Value`];
+      }
+      for (const key of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
         if (Object.hasOwn(values, key)) patch[key] = values[key] === '' ? null : Number(values[key]);
       }
       if (!instance.ip && !patch.ip) delete patch.ip;
       if (values.extendDays) patch.extendDays = Number(values.extendDays);
       else delete patch.extendDays;
-      await api(path, 'PATCH', patch);
+      try {
+        await api(path, 'PATCH', patch);
+      } catch (error) {
+        const field = {
+          NAT_LIMIT_NOT_CONFIGURED: 'maxNatRulesMode',
+          SNAPSHOT_LIMIT_NOT_CONFIGURED: 'maxSnapshotsMode',
+          BACKUP_LIMIT_NOT_CONFIGURED: 'maxBackupsMode',
+        }[error.code];
+        if (!field || !form.elements[field]) throw error;
+        showConfigError(form.elements[field], t(error.message));
+        return false;
+      }
       dialog.close();
       flash('虚拟机设置已保存');
       await rerender({ preserveScroll: true });
     }, { draftKey: path, draftExclude: ['extendDays'] });
+  const form = dialog.querySelector('form');
+  bindExplicitLimitFields(form);
+  bindConfigErrors(form);
 }
 
 export async function adminUserVmTransferModal(path, trigger) {
@@ -2363,8 +2499,8 @@ export function couponModal(existing, onSaved) {
       ${field('折扣值', input('discountValue', { type: 'number', value: c.discountType === 'fixed' ? (c.discountValue || 0) / 100 : (c.discountValue || 10), min: 1, step: 0.01, required: true }))}
       ${field('最低消费（元）', input('minAmount', { type: 'number', value: (c.minAmount || 0) / 100, min: 0, step: 0.01 }))}
       ${field('生效时间', input('validFrom', { type: 'datetime-local', value: (c.validFrom || '').slice(0, 16) }))}
-      ${field('失效时间', input('validUntil', { type: 'datetime-local', value: (c.validUntil || '').slice(0, 16) }))}
-      ${field('最大使用次数', input('maxUses', { type: 'number', value: c.maxUses ?? '', min: 1, placeholder: '留空不限' }))}
+      ${field('失效时间', `<div class="explicit-limit-control" data-explicit-limit="validUntil">${select('validUntilMode', [['unlimited','永久有效'],['limited','设置失效时间']], c.validUntil ? 'limited' : 'unlimited')}<span data-explicit-limit-value>${input('validUntilValue', { type: 'datetime-local', value: (c.validUntil || '').slice(0, 16) })}</span></div>`)}
+      ${field('最大使用次数', `<div class="explicit-limit-control" data-explicit-limit="maxUses">${select('maxUsesMode', [['unlimited','不限次数'],['limited','设置次数']], c.maxUses == null ? 'unlimited' : 'limited')}<span data-explicit-limit-value>${input('maxUsesValue', { type: 'number', value: c.maxUses ?? '', min: 1, placeholder: '最大次数' })}</span></div>`)}
     </div>
     <label class="check switch-check"><input type="checkbox" name="enabled" ${c.enabled !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>启用优惠码</span></label>
   `, existing ? '保存' : '创建', async values => {
@@ -2375,12 +2511,13 @@ export function couponModal(existing, onSaved) {
       discountValue,
       minAmount: Math.round(Number(values.minAmount || 0) * 100),
       validFrom: values.validFrom,
-      validUntil: values.validUntil,
-      maxUses: values.maxUses === '' ? null : Number(values.maxUses),
+      validUntil: values.validUntilMode === 'unlimited' ? '' : values.validUntilValue,
+      maxUses: values.maxUsesMode === 'unlimited' ? null : Number(values.maxUsesValue),
       enabled: values.enabled === 'on'
     });
     dialog.close(); onSaved(saved); flash('优惠码已保存');
   }, { draftKey: existing ? `coupon:${existing.id}` : 'coupon:new' });
+  bindExplicitLimitFields(dialog);
 }
 
 export async function nodeControlModal(nodeId) {
@@ -4455,16 +4592,13 @@ export async function adminAuthSettingsPage(section) {
       ${switchRow('passwordRegistrationEnabled', '密码注册', '允许使用密码方式直接注册新账户', data.passwordRegistrationEnabled)}
     </div>
     <div class="brand-field-cell" style="max-width:460px">
-      ${field('单 IP 注册上限（24小时）', input('ipRegistrationLimit24h', { type: 'number', min: 0, max: 10000, value: data.ipRegistrationLimit24h ?? 0 }))}
-      <small class="muted">单个客户端 IP 在 24 小时内最多允许注册的账号数，设为 0 为不限制</small>
+      ${explicitLimitField('ipRegistrationLimit24h', '单 IP 注册上限（24小时）', data.ipRegistrationLimit24h ?? 0, { max: 10000 })}
     </div>
     <div class="brand-field-cell" style="max-width:460px">
-      ${field('登录失败锁定次数', input('loginMaxFailures', { type: 'number', min: 0, max: 1000, value: data.loginMaxFailures ?? 5 }))}
-      <small class="muted">同一账号在同一来源 IP 的统计窗口内密码错误达到该次数后临时锁定，设为 0 为不锁定</small>
+      ${explicitLimitField('loginMaxFailures', '登录失败锁定次数', data.loginMaxFailures ?? 5, { max: 1000, inheritLabel: '关闭账号锁定' })}
     </div>
     <div class="brand-field-cell" style="max-width:460px">
-      ${field('单 IP 登录失败上限', input('loginIpMaxFailures', { type: 'number', min: 0, max: 10000, value: data.loginIpMaxFailures ?? 20 }))}
-      <small class="muted">同一来源 IP 不论账号在统计窗口内密码错误达到该次数后锁定该来源的密码登录，设为 0 为不限制</small>
+      ${explicitLimitField('loginIpMaxFailures', '单 IP 登录失败上限', data.loginIpMaxFailures ?? 20, { max: 10000 })}
     </div>
     <div class="brand-field-cell" style="max-width:460px">
       ${field('失败次数统计窗口（分钟）', input('loginWindowMinutes', { type: 'number', min: 1, max: 1440, value: data.loginWindowMinutes ?? 15 }))}
@@ -4578,9 +4712,9 @@ export async function adminAuthSettingsPage(section) {
         passwordLoginEnabled: form.elements.passwordLoginEnabled.checked,
         registrationEnabled: form.elements.registrationEnabled.checked,
         passwordRegistrationEnabled: form.elements.passwordRegistrationEnabled.checked,
-        ipRegistrationLimit24h: Number(values.ipRegistrationLimit24h || 0),
-        loginMaxFailures: Number(values.loginMaxFailures || 0),
-        loginIpMaxFailures: Number(values.loginIpMaxFailures || 0),
+        ipRegistrationLimit24h: readExplicitLimit(values, 'ipRegistrationLimit24h'),
+        loginMaxFailures: readExplicitLimit(values, 'loginMaxFailures'),
+        loginIpMaxFailures: readExplicitLimit(values, 'loginIpMaxFailures'),
         loginWindowMinutes: Number(values.loginWindowMinutes || 15),
         loginLockMinutes: Number(values.loginLockMinutes || 10),
         requireEmailVerificationOnRegister: form.elements.requireEmailVerificationOnRegister.checked,
@@ -4591,6 +4725,7 @@ export async function adminAuthSettingsPage(section) {
       flash('基本身份验证设置已保存');
       await rerender();
     });
+    bindExplicitLimitFields(document.querySelector('#auth-basic-form'));
     setupForm('#auth-oauth-form', async (values, form) => {
       const oauth = {
         github: { enabled: form.elements.oauth_github_enabled.checked, clientId: values.oauth_github_clientId, ...(values.oauth_github_clientSecret ? { clientSecret: values.oauth_github_clientSecret } : {}) },
@@ -4791,35 +4926,29 @@ export function productJsonImportModal(updateTable) {
 }
 
 export async function productModal(existing, onSaved, trigger) {
-  const [nodes, config, templateOptions] = await Promise.all([
-    api('/admin/compute-nodes'), api('/admin/config-center').catch(() => null),
+  const [nodes, templateOptions] = await Promise.all([
+    api('/admin/compute-nodes'),
     existing?.nodeId ? api(`/admin/product-template-options?nodeId=${encodeURIComponent(existing.nodeId)}`).catch(() => null) : null,
   ]);
   if (!trigger.isConnected) return;
-  const globalValue = key => Number(config?.fields?.find(item => item.key === key)?.value || 0);
-  const globalDefaultBandwidth = globalValue('GLOBAL_DEFAULT_BANDWIDTH_MBPS') || 100;
-  const resourceCaps = [
-    ['GLOBAL_MAX_CPU_CORES', 'CPU', '核'], ['GLOBAL_MAX_MEMORY_GB', '内存', 'GB'],
-  ].flatMap(([key, label, unit]) => globalValue(key) > 0 ? [`${label} ${globalValue(key)} ${unit}`] : []);
-  const resourceHelp = resourceCaps.length ? `<p class="muted">当前平台安全上限：${e(resourceCaps.join('、'))}。CPU 和内存默认规格仍由商品决定。</p>` : '';
-  const p = existing || { name:'',kind:'cloud',region:'',family:'',description:'',monthlyPrice:'',stock:0,cpu:'',memory:'',disk:'',bandwidth:globalDefaultBandwidth,traffic:0,images:[],active:false };
+  const p = existing || { name:'',kind:'cloud',region:'',family:'',description:'',monthlyPrice:'',stock:0,cpu:'',memory:'',disk:'',bandwidth:'',traffic:0,images:[],active:false };
   const mode = p.billingMode || 'fixed';
   const priceInput = name => input(name, { type: 'number', value: (p.monthlyPrice || 0) / 100, min: 0.01, step: 0.01, required: true });
-  const resourceInput = (key, name = key) => input(name, { type: 'number', value: p[key], min: key === 'traffic' ? 0 : 1, required: true });
+  const resourceInput = key => input(`${key}-default`, { type: 'number', value: key === 'traffic' && p[key] === 0 ? '' : p[key], min: 1, required: true });
   const trafficMode = field('流量配额', select('trafficMode', [['limited', '限额'], ['unlimited', '无限']], p.traffic === 0 ? 'unlimited' : 'limited'));
   const dynamicResources = resourceFields.map(([key, label, unit]) => {
     const minimum = key === 'traffic' ? 0 : 1;
     const initial = Math.max(minimum, Number(p[key]) || 0);
     const rule = p.resources?.[key] ?? { min: initial, max: initial, step: 1, unitPrice: 0, stock: null };
     return `<fieldset class="config-field product-resource"><legend>${e(label)}（${unit}）</legend><div class="modal-grid">
-      ${field(key === 'traffic' ? '下单默认值（0 为无限）' : '下单默认值', resourceInput(key, `${key}-default`))}
+      ${key === 'traffic' ? `<div>${field('下单默认流量', select('trafficDefaultMode', [['limited','有限流量'],['unlimited','无限流量']], Number(p.traffic) === 0 ? 'unlimited' : 'limited'))}<div data-dynamic-traffic-default>${field('默认配额（GB）', resourceInput(key))}</div></div>` : field('下单默认值', resourceInput(key))}
       ${field('单价（元 / 单位 / 月）', input(`${key}-unitPrice`, { type: 'number', value: (rule.unitPrice ?? 0) / 100, min: 0, step: 0.01, required: true }))}
       ${field('最小值', input(`${key}-min`, { type: 'number', value: rule.min, min: minimum, required: true }))}
       ${field('最大值', input(`${key}-max`, { type: 'number', value: rule.max, min: minimum, required: true }))}
       ${field('步长', input(`${key}-step`, { type: 'number', value: rule.step, min: 1, required: true }))}
-      ${field('可用资源库存（空为不限）', input(`${key}-stock`, { type: 'number', value: rule.stock ?? '', min: 0 }))}
+      ${field('可用资源库存', `<div class="explicit-limit-control" data-explicit-limit="${key}-stock">${select(`${key}-stockMode`, [['unlimited','不限库存'],['limited','设置库存']], rule.stock == null ? 'unlimited' : 'limited')}<span data-explicit-limit-value>${input(`${key}-stockValue`, { type: 'number', value: rule.stock ?? '', min: 0, placeholder: '可用数量' })}</span></div>`)}
       <div class="product-editor-wide">${field('离散选项（逗号分隔，可选）', input(`${key}-choices`, { value: (rule.choices || []).join(',') }))}</div>
-      ${key === 'traffic' ? `<div class="product-editor-wide"><label class="check"><input type="checkbox" name="traffic-allowUnlimited" ${rule.allowUnlimited ? 'checked' : ''}>允许在配额范围外选择无限流量</label><small class="muted">最小值为 0 时已包含无限选项。</small></div>` : ''}
+      ${key === 'traffic' ? `<div class="product-editor-wide"><label class="check"><input type="checkbox" name="traffic-allowUnlimited" ${rule.allowUnlimited ? 'checked' : ''}>允许用户选择无限流量</label></div>` : ''}
     </div></fieldset>`;
   }).join('');
   modal(existing ? '编辑商品' : '新增商品', `<div class="product-editor"><div class="modal-grid">
@@ -4835,7 +4964,6 @@ export async function productModal(existing, onSaved, trigger) {
     <div class="product-editor-wide" data-product-template-picker hidden></div>
   </div>
   ${field('计价方式', select('billingMode', [['fixed', '固定规格'], ['dynamic', '自选规格']], mode))}
-  ${resourceHelp}
   <fieldset class="config-field product-pricing" data-product-billing="fixed" ${mode === 'fixed' ? '' : 'hidden disabled'}>
     <legend>固定规格</legend><div class="modal-grid">
       ${field('固定月价（元）', priceInput('monthlyPrice'))}
@@ -4854,9 +4982,9 @@ export async function productModal(existing, onSaved, trigger) {
   <label class="check switch-check"><input type="checkbox" name="active" ${p.active?'checked':''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>已上架</span></label>
   <details><summary>高级选项 <small>网络限制、硬件信息、附加项及升降级价格</small></summary><div class="product-options"><div class="section-label">网络与服务限制</div><div class="modal-grid">
     ${field('允许 NAT 切换独立 IP',select('allowDedicatedSwitch',[[false,'不允许（仅 NAT）'],[true,'允许用户切换为独立公网 IP']],Boolean(p.allowDedicatedSwitch)))}
-    ${field('端口映射上限（0 不限）',input('maxNatRules',{type:'number',value:p.maxNatRules ?? '',min:0,max:1000,placeholder:'跟随节点或全局'}))}
-    ${field('快照上限（留空跟随节点/全局，0 不限）',input('maxSnapshots',{type:'number',value:p.maxSnapshots ?? '',min:0,max:1000,placeholder:'跟随上级'}))}
-    ${field('备份上限（留空跟随节点/全局，0 不限）',input('maxBackups',{type:'number',value:p.maxBackups ?? '',min:0,max:1000,placeholder:'跟随上级'}))}
+    ${explicitLimitField('maxNatRules', '端口映射上限', p.maxNatRules, { inherit: true, max: 1000, inheritLabel: '跟随节点' })}
+    ${explicitLimitField('maxSnapshots', '快照上限', p.maxSnapshots, { inherit: true, max: 1000 })}
+    ${explicitLimitField('maxBackups', '备份上限', p.maxBackups, { inherit: true, max: 1000 })}
     ${field('DDoS 防护等级（仅标注）',select('ddosProtectionLevel',[['','不标注'], ...[10,20,50,100].map(level => [String(level), `${level} Gbps`])],String(p.ddosProtectionLevel ?? '')))}
   </div><div class="section-label">硬件与交付</div><div class="modal-grid">
     ${field('CPU 厂商',select('cpuVendor',[['','未指定'],['AMD','AMD'],['Intel','Intel'],['Other','其他']],p.cpuVendor || ''))}
@@ -4871,35 +4999,69 @@ export async function productModal(existing, onSaved, trigger) {
     ${field('数据盘（每 100GB）',input('addon-dataDisk',{type:'number',value:(p.addonPrices?.dataDisk ?? 0) / 100,min:0,step:0.01,required:true}))}
     ${field('额外 IPv4（每 1 个）',input('addon-ipv4',{type:'number',value:(p.addonPrices?.ipv4 ?? 0) / 100,min:0,step:0.01,required:true}))}
     ${field('额外 IPv6（每 1 个）',input('addon-ipv6',{type:'number',value:(p.addonPrices?.ipv6 ?? 0) / 100,min:0,step:0.01,required:true}))}
-  </div><div class="section-label">升降级单价（元 / 单位 / 月）</div><div class="modal-grid">
-    ${[['cpu','CPU（每核）'],['memory','内存（每 GB）'],['bandwidth','带宽（每 Mbps）'],['traffic','流量（每 GB）'],['unlimitedTraffic','无限流量（月价）']].map(([key,label]) => field(label,input(`upgradePrice-${key}`,{type:'number',value:p.upgradeUnitPrices?.[key] == null ? '' : p.upgradeUnitPrices[key] / 100,min:0,max:1000000,step:0.01,placeholder:'跟随默认'}))).join('')}
-  </div></div></details></div>`, existing ? '保存' : '创建', async values => {
+  </div><fieldset class="config-field" data-upgrade-prices><legend>升降级单价（元 / 单位 / 月）</legend><div class="modal-grid">
+    ${[['cpu','CPU（每核）'],['memory','内存（每 GB）'],['bandwidth','带宽（每 Mbps）'],['traffic','流量（每 GB）'],['unlimitedTraffic','无限流量（月价）']].map(([key,label]) => field(label,input(`upgradePrice-${key}`,{type:'number',value:p.upgradeUnitPrices?.[key] == null ? '' : p.upgradeUnitPrices[key] / 100,min:0,max:1000000,step:0.01}))).join('')}
+  </div></fieldset></div></details></div>`, existing ? '保存' : '创建', async values => {
     const { name, kind, region, family, billingMode, description } = values;
     const dynamic = billingMode === 'dynamic';
+    const selectedNode = nodes.nodes.find(node => node.id === values.nodeId);
+    if (kind === 'cloud' && values.active === 'on') {
+      const checks = [
+        ...(values.networkMode === 'dedicated' ? [] : [['maxNatRules', selectedNode?.maxNatRulesPerInstance]]),
+        ['maxSnapshots', selectedNode?.backup?.maxSnapshotsPerInstance],
+        ['maxBackups', selectedNode?.backup?.maxBackupsPerInstance],
+      ];
+      const missing = checks.find(([key, fallback]) => readExplicitLimit(values, key) === null && fallback == null);
+      if (missing) {
+        showConfigError(form.elements[missing[0] + 'Mode'], t('所选节点未设置此上限，请在商品中配置'));
+        return false;
+      }
+    }
     const monthlyPrice = Math.round(Number(dynamic ? values.dynamicMonthlyPrice : values.monthlyPrice) * 100);
     const selectedImages = values.images.split(',').map(x=>x.trim()).filter(Boolean);
     if (loadingTemplates && kind === 'cloud') throw new Error('节点模板正在加载');
-    if (kind === 'cloud' && !selectedImages.length) throw new Error('请至少选择一个系统模板');
-    const body = { name, kind, region, family, billingMode, description, nodeId:values.nodeId || null, networkMode:values.networkMode || 'nat', allowDedicatedSwitch: values.allowDedicatedSwitch === 'true', maxNatRules: values.maxNatRules === '' ? null : Number(values.maxNatRules), maxSnapshots: values.maxSnapshots === '' ? null : Number(values.maxSnapshots), maxBackups: values.maxBackups === '' ? null : Number(values.maxBackups), monthlyPrice, stock:Number(values.stock), images: selectedImages,active:values.active==='on', cpuVendor:values.cpuVendor, cpuFrequency:values.cpuFrequency, ssd:Number(values.ssd), hdd:Number(values.hdd), deliveryTime:values.deliveryTime, addonPrices:{ dataDisk:Math.round(Number(values['addon-dataDisk']) * 100), ipv4:Math.round(Number(values['addon-ipv4']) * 100), ipv6:Math.round(Number(values['addon-ipv6'] || 0) * 100) } };
-    for (const [key] of resourceFields) body[key] = Number(values[dynamic ? `${key}-default` : key]);
-    if (!dynamic && values.trafficMode === 'unlimited') body.traffic = 0;
+    if (kind === 'cloud' && !selectedImages.length) {
+      const control = form.querySelector('[data-product-template]:enabled') || form.elements.nodeId;
+      showConfigError(control, t('请至少选择一个系统模板'));
+      return false;
+    }
+    const body = { name, kind, region, family, billingMode, description, nodeId:values.nodeId || null, networkMode:values.networkMode || 'nat', allowDedicatedSwitch: values.allowDedicatedSwitch === 'true', maxNatRules: readExplicitLimit(values, 'maxNatRules'), maxSnapshots: readExplicitLimit(values, 'maxSnapshots'), maxBackups: readExplicitLimit(values, 'maxBackups'), monthlyPrice, stock:Number(values.stock), images: selectedImages,active:values.active==='on', cpuVendor:values.cpuVendor, cpuFrequency:values.cpuFrequency, ssd:Number(values.ssd), hdd:Number(values.hdd), deliveryTime:values.deliveryTime, addonPrices:{ dataDisk:Math.round(Number(values['addon-dataDisk']) * 100), ipv4:Math.round(Number(values['addon-ipv4']) * 100), ipv6:Math.round(Number(values['addon-ipv6'] || 0) * 100) } };
+    for (const [key] of resourceFields) body[key] = key === 'traffic' && (dynamic ? values.trafficDefaultMode === 'unlimited' : values.trafficMode === 'unlimited') ? 0 : Number(values[dynamic ? `${key}-default` : key]);
     body.cpuModel = values.cpuModel;
     body.ddosProtectionLevel = values.ddosProtectionLevel === '' ? null : Number(values.ddosProtectionLevel);
     if (kind === 'cloud') body.diskIoLimits = readDiskIoFields(values);
     body.upgradeUnitPrices = Object.fromEntries(['cpu','memory','bandwidth','traffic','unlimitedTraffic'].map(key => {
       const price = values[`upgradePrice-${key}`];
-      return [key, price === '' ? null : Math.round(Number(price) * 100)];
+      return [key, price == null ? p.upgradeUnitPrices?.[key] ?? null : price === '' ? null : Math.round(Number(price) * 100)];
     }));
     if (dynamic) body.resources = Object.fromEntries(resourceFields.map(([key]) => [key, Object.fromEntries(['min','max','step','unitPrice','stock'].map(prop => {
       const value = values[`${key}-${prop}`];
-      return [prop, prop === 'stock' && value === '' ? null : prop === 'unitPrice' ? Math.round(Number(value) * 100) : Number(value)];
+      return [prop, prop === 'stock' ? (values[`${key}-stockMode`] === 'unlimited' ? null : Number(values[`${key}-stockValue`])) : prop === 'unitPrice' ? Math.round(Number(value) * 100) : Number(value)];
     }).concat(values[`${key}-choices`] ? [['choices', values[`${key}-choices`].split(',').map(value => /^\d+$/.test(value.trim()) ? Number(value.trim()) : null)]] : []))]));
-    if (dynamic && values['traffic-allowUnlimited'] === 'on') body.resources.traffic.allowUnlimited = true;
+    if (dynamic && (values.trafficDefaultMode === 'unlimited' || values['traffic-allowUnlimited'] === 'on')) body.resources.traffic.allowUnlimited = true;
     if (existing) body.expectedRevision = p.revision ?? 0;
     const saved = await api(existing ? `/admin/products/${existing.id}` : '/admin/products', existing ? 'PATCH' : 'POST', body);
     dialog.close(); onSaved(saved); flash('商品已保存');
   }, { draftKey: existing ? `product:${existing.id}` : 'product:new' });
   const form = dialog.querySelector('form');
+  bindExplicitLimitFields(form);
+  const productErrorField = fieldName => {
+    const controls = form.elements;
+    if (fieldName === 'images') {
+      return [controls.images, form.querySelector('[data-product-template]:checked'), form.querySelector('[data-product-template]'), controls.nodeId];
+    }
+    if (fieldName === 'monthlyPrice') return [controls.dynamicMonthlyPrice, controls.monthlyPrice];
+    const [scope, key] = fieldName.split('.');
+    if (scope === 'addonPrices') return [controls[`addon-${key}`]];
+    if (scope === 'upgradeUnitPrices') return [controls[`upgradePrice-${key}`]];
+    const resource = scope === 'config' ? key : fieldName;
+    if (resourceFields.some(([name]) => name === resource)) {
+      const candidates = [controls[`${resource}-default`], controls[resource]];
+      if (resource === 'traffic') candidates.push(controls.trafficDefaultMode, controls.trafficMode);
+      return candidates;
+    }
+    return [];
+  };
   const { kind, billingMode: billing } = form.elements;
   const pricingPanels = form.querySelectorAll('[data-product-billing]');
   const draft = loadModalDraft(activeModalDraftKey)?.values;
@@ -4908,6 +5070,13 @@ export async function productModal(existing, onSaved, trigger) {
     for (const [legacyName, name] of [['monthlyPrice', 'dynamicMonthlyPrice'], ...resourceFields.map(([key]) => [key, `${key}-default`])]) {
       if (Object.hasOwn(draft, legacyName)) form.elements[name].value = draft[legacyName];
     }
+  }
+  if (draft?.billingMode === 'dynamic' && !Object.hasOwn(draft, 'trafficDefaultMode')) {
+    const savedTraffic = draft['traffic-default'] ?? draft.traffic;
+    if (savedTraffic === '0') {
+      form.elements.trafficDefaultMode.value = 'unlimited';
+      form.elements['traffic-default'].value = '';
+    } else if (Number(savedTraffic) > 0) form.elements.trafficDefaultMode.value = 'limited';
   }
   const { traffic, trafficMode: fixedTrafficMode } = form.elements;
   if (draft?.billingMode !== 'dynamic' && draft && Object.hasOwn(draft, 'traffic') && !Object.hasOwn(draft, 'trafficMode')) {
@@ -4920,11 +5089,20 @@ export async function productModal(existing, onSaved, trigger) {
   };
   updateTrafficMode();
   fixedTrafficMode.addEventListener('change', updateTrafficMode);
-  // Reveal collapsed fields before the browser tries to focus an invalid input.
-  form.addEventListener('invalid', event => {
-    const section = event.target.closest('details');
-    if (section) section.open = true;
-  }, true);
+  const dynamicTrafficMode = form.elements.trafficDefaultMode;
+  const dynamicTrafficLimit = form.querySelector('[data-dynamic-traffic-default]');
+  const updateDynamicTrafficMode = () => {
+    if (!dynamicTrafficMode || !dynamicTrafficLimit) return;
+    const unlimited = dynamicTrafficMode.value === 'unlimited';
+    dynamicTrafficLimit.hidden = unlimited;
+    form.elements['traffic-default'].disabled = unlimited;
+    const allowUnlimited = form.elements['traffic-allowUnlimited'];
+    if (unlimited) allowUnlimited.checked = true;
+    allowUnlimited.disabled = unlimited;
+  };
+  dynamicTrafficMode?.addEventListener('change', updateDynamicTrafficMode);
+  updateDynamicTrafficMode();
+  bindConfigErrors(form, undefined, productErrorField);
   const templateHolder = form.querySelector('[data-product-template-picker]');
   const legacyHolder = form.querySelector('[data-product-legacy-images]');
   const imageInput = form.elements.images;
@@ -4996,6 +5174,15 @@ export async function productModal(existing, onSaved, trigger) {
     if (!supported) billing.value = 'fixed';
     for (const panel of pricingPanels) panel.hidden = panel.disabled = panel.dataset.productBilling !== billing.value;
     form.querySelector('[data-product-disk-io]').hidden = !supported;
+    const upgradePrices = form.querySelector('[data-upgrade-prices]');
+    upgradePrices.hidden = upgradePrices.disabled = !supported;
+    for (const control of upgradePrices.querySelectorAll('input')) {
+      const key = control.name.slice('upgradePrice-'.length);
+      const hasDynamicPrice = billing.value === 'dynamic' && key !== 'unlimitedTraffic';
+      control.required = supported && !hasDynamicPrice;
+      control.disabled = !supported || (hasDynamicPrice && p.upgradeUnitPrices?.[key] == null);
+      control.closest('.field').hidden = control.disabled;
+    }
     syncDiskIoFields(form, supported);
   };
   update();

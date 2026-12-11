@@ -12,19 +12,36 @@ const section = (startMarker, endMarker) => {
 };
 const unclaimedTopBar = section('<div class="z-hero-actions">', 'data-claim-node=');
 const instanceTopBar = section("item.kind === 'cloud' ? `<div class=\"z-hero-actions\">", 'data-renew');
+const instanceMenu = section('const serialAvailable = cap.serial', 'const heroHeader =');
+const instanceAccess = section('<h2>访问控制</h2>', '    disks:');
 
 test('the top action bars open one Remote control menu that lists VNC and the serial console', () => {
   for (const [name, bar, vncButton, serialButton] of [
     ['unclaimed VM page', unclaimedTopBar, "btn('VNC 控制台', 'text-btn', 'data-vm-op-vnc', 'desktop')", "btn('串口终端', 'text-btn', 'data-vm-op-serial', 'desktop')"],
-    ['instance page', instanceTopBar, "btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop')", "btn('串口终端', 'text-btn', 'data-serial', 'desktop')"],
+    ['instance page', instanceMenu, "btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop')", "btn('串口终端', 'text-btn', 'data-serial', 'desktop')"],
   ]) {
     assert.ok(bar.includes(remoteControlMenu), name + ': has a Remote control menu');
     assert.ok(bar.includes(vncButton), name + ': the menu offers the VNC console');
     assert.ok(bar.includes(serialButton), name + ': the menu offers the serial console');
     assert.ok(!bar.includes("btn('VNC', 'secondary'"), name + ': the separate VNC button is gone');
   }
-  // On the instance page the serial console keeps the condition the old settings row used.
-  assert.ok(instanceTopBar.includes("cap.serial && !/^windows/i.test(item.image || '') ? btn('串口终端'"), 'the serial console is offered only for supported systems');
+  assert.ok(instanceTopBar.includes('${remoteControlMenu}'), 'the instance action bar uses the shared menu');
+});
+
+test('instance access uses the same menu in a single Remote control row', () => {
+  assert.ok(instanceAccess.includes("remoteControlMenu ? zSettingRow('远程控制', remoteControlMenu"));
+  assert.doesNotMatch(instanceAccess, /zSettingRow\('(?:VNC 控制台|串口终端)'/);
+
+  const renderMenu = new Function('cap', 'item', 'btn', 'icon', `${instanceMenu}\nreturn remoteControlMenu;`);
+  const menu = (cap, image) => renderMenu(cap, { image }, (label, type, attr) => `<button ${attr}>${label}</button>`, () => '');
+  assert.match(menu({ console: true, serial: true }, 'Debian'), /data-vnc[\s\S]*data-serial/);
+  const windowsMenu = menu({ console: true, serial: true }, 'Windows Server');
+  assert.match(windowsMenu, /data-vnc/);
+  assert.doesNotMatch(windowsMenu, /data-serial/);
+  const serialOnly = menu({ serial: true }, 'Debian');
+  assert.match(serialOnly, /data-serial/);
+  assert.doesNotMatch(serialOnly, /data-vnc/);
+  assert.equal(menu({}, 'Debian'), '');
 });
 
 test('the menu items keep the attributes their click handlers are bound to', () => {

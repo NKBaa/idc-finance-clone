@@ -3,7 +3,7 @@ import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedL
 import { brand, goTo, rerender } from './context.js';
 import { rechargeModal, renderDonutSvg, renderSparklineSvg, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
-import { pvePowerBadge } from './app-admin.js';
+import { pvePowerBadge, resourceLimitsButton } from './app-admin.js';
 export async function homePage() {
   const data = await api('/dashboard');
   const instances = data.instances;
@@ -233,6 +233,7 @@ export async function unboundVmDetail(nodeId, vmid) {
           ${btn('串口终端', 'text-btn', 'data-vm-op-serial', 'desktop')}
         </div>
       </details>
+      ${detail.resourceLimitsAvailable ? resourceLimitsButton(nodeId, vmid, vmName) : ''}
       ${btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
       <details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
