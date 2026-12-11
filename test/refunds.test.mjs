@@ -199,6 +199,52 @@ test('SQLite refund survives a lost destroy response and posts each original bil
   assert.equal(calculateServiceRefund(state, state.orders.find(row => row.id === order.id), Date.now()).eligible, true);
 });
 
+test('a customer can terminate a multi-instance purchase one server at a time and recover stock once per server', async t => {
+  const store = await createTestStore();
+  const buyer = store.write(db => addUser(db, { email: 'individual@example.test', name: 'Buyer', password: 'buyer-password-123' }));
+  const { order, instances } = store.write(db => {
+    const seeded = seedPeriods(db, Date.now() + 60000, buyer.id);
+    db.products[db.products.indexOf(localProduct)] = { ...localProduct, resources: { cpu: { stock: 0 } } };
+    seeded.order.resourceReservation = { cpu: 4 };
+    return seeded;
+  });
+  const vms = new Map(instances.map(instance => [instance.pve.vmid, { status: 'running', identity: instance.pve.identity }]));
+  const driver = {
+    nodeName: 'test-node',
+    config: async vmid => {
+      const vm = vms.get(vmid);
+      if (vm) return { description: 'idc-instance:' + vm.identity };
+      throw Object.assign(new Error('VM not found'), { status: 404, code: 'VM_NOT_FOUND' });
+    },
+    status: async vmid => ({ status: vms.get(vmid).status }),
+    stop: async vmid => { vms.get(vmid).status = 'stopped'; },
+    destroy: async vmid => { vms.delete(vmid); },
+  };
+  const { request } = await web(t, store, { directPve: driver });
+  const client = {};
+  await request('/login', client, 'POST', { email: buyer.email, password: 'buyer-password-123' });
+  for (const [index, instance] of instances.entries()) {
+    const path = `/instances/${instance.id}/termination`;
+    const quote = await request(path, client);
+    assert.equal(quote.eligible, true);
+    assert.deepEqual(quote.instanceIds, [instance.id]);
+    assert.equal((await request(path, client, 'POST', { quoteKey: quote.key })).refundStatus, 'processing');
+    assert.equal((await request(path, client, 'POST', { quoteKey: quote.key })).refundStatus, 'processing');
+    await processLifecycleActions(store, { driverFor: () => driver });
+    await processLifecycleActions(store, { driverFor: () => driver });
+    assert.equal(vms.size, instances.length - index - 1);
+    assert.equal((await request(path, client, 'POST', { quoteKey: quote.key })).refundStatus, 'completed');
+    const state = store.read();
+    const product = state.products.find(row => row.id === order.productId);
+    assert.equal(product.stock, localProduct.stock + index + 1);
+    assert.equal(product.resources.cpu.stock, 2 * (index + 1));
+  }
+  const state = store.read();
+  assert.equal(state.orders.find(row => row.id === order.id).status, 'refunded');
+  assert.equal(state.transactions.filter(row => row.type === '退款').length, 3);
+  assert.equal(state.users.find(row => row.id === buyer.id).balance, 3500);
+});
+
 test('retired upstream routes and queued jobs cannot execute, and historical charges stay intact', async t => {
   const root = await mkdtemp(join(tmpdir(), 'idc-legacy-finance-'));
   t.after(() => rm(root, { recursive: true, force: true }));

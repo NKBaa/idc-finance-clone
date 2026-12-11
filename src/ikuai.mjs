@@ -4,6 +4,7 @@ import https from 'node:https';
 import { URL } from 'node:url';
 import { isIP } from 'node:net';
 import { connect as connectTls } from 'node:tls';
+import { isPublicIpv4 } from './ipam.mjs';
 function isIPv4(value) {
   const input = String(value || '').trim();
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(input)) return false;
@@ -742,9 +743,12 @@ export class IKuaiClient {
     return rows.map((row) => {
       const name = firstValue(row, ['interface', 'interface_name', 'ifname', 'wan_interface', 'name']);
       const enabled = !isDisabled(row);
-      const address = firstValue(row, ['ip_addr', 'ipaddr', 'ip', 'address', 'inet', 'wan_ip']);
+      const addresses = ['wan_ipv4', 'ipv4_addr', 'pppoe_ip', 'dhcp_ip', 'current_ip', 'wan_ip', 'ip_addr', 'ipaddr', 'ip', 'address', 'inet']
+        .map(key => firstValue(row, [key]).split('/')[0].trim());
+      const publicAddress = addresses.find(isPublicIpv4) || '';
+      const address = publicAddress || addresses.find(ip => isIP(ip) && ip !== '0.0.0.0' && ip !== '::') || '';
       const gateway = firstValue(row, ['gateway', 'gw', 'next_hop']);
-      return { name, enabled, address: isIP(address) ? address : '', gateway: isIPv4(gateway) ? gateway : '' };
+      return { name, enabled, address, ...(publicAddress && { publicAddress }), gateway: isIPv4(gateway) ? gateway : '' };
     }).filter((item) => item.name);
   }
 

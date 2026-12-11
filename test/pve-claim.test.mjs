@@ -123,14 +123,36 @@ test('admins can extend finite claims without billing, while unlimited claims ke
   const store = await createTestStore();
   const owner = store.write(db => {
     addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
-    return addUser(db, { email: 'owner@example.test', name: 'Owner', password: 'owner-password-123' });
+    const owner = addUser(db, { email: 'owner@example.test', name: 'Owner', password: 'owner-password-123' });
+    owner.balance = 1000;
+    return owner;
   });
-  const vmids = ['101', '102'];
+  const vmids = ['101', '102', '103', '104'];
+  const vmConfigs = new Map(vmids.map(vmid => [vmid, { name: 'vm-' + vmid,
+    net0: 'virtio,bridge=vmbr0,rate=6.25', net1: 'virtio,bridge=vmbr0,rate=6.25',
+    ipconfig0: 'ip=203.0.113.5/24,gw=203.0.113.1,ip6=2001:db8::5/64,gw6=2001:db8::1', ipconfig1: 'ip=192.168.1.5/24' }]));
+  vmConfigs.get('102').scsi0 = 'local:vm-102-disk-0,size=32G';
+  vmConfigs.set('103', { net0: 'virtio,bridge=vmbr0', ipconfig0: 'ip6=240e::8/64,gw6=240e::1' });
+  vmConfigs.set('104', { name: 'private-v4-public-v6', net0: 'virtio,bridge=vmbr0', net1: 'virtio,bridge=vmbr1',
+    ipconfig0: 'ip=192.168.9.8/24', ipconfig1: 'ip6=240e::9/64,gw6=240e::1' });
+  let diskWrites = 0;
   const directPve = {
     nodeName: 'pve',
     listVms: async () => vmids.map(vmid => ({ vmid, node: 'pve', name: 'vm-' + vmid, status: 'running' })),
-    configure: async () => assert.fail('Changing the expiry must not send PVE configuration writes'),
-    resizeOrAttachDataDisk: async () => assert.fail('Unlimited terms do not support prorated data disk purchases'),
+    config: async vmid => ({ ...vmConfigs.get(vmid) }),
+    configure: async (vmid, values) => Object.assign(vmConfigs.get(vmid), values),
+    async setResourceLimits(vmid, { bandwidth, cpuUnits }) {
+      const config = vmConfigs.get(vmid);
+      for (const [slot, limit] of Object.entries(bandwidth)) config[slot] = config[slot].replace(/rate=[\d.]+/, `rate=${limit / 8}`);
+      config.cpuunits = cpuUnits;
+    },
+    resizeOrAttachDataDisk: async (vmid, args) => {
+      diskWrites++;
+      assert.equal(vmid, '102');
+      assert.equal(args.targetSizeGB, 100);
+      vmConfigs.get(vmid).scsi1 = 'local:vm-102-disk-1,size=100G';
+      return { sizeGB: 100, disk: 'scsi1', action: 'attached' };
+    },
   };
   const app = createApp({ store, directPve, secureCookie: false, email: { enabled: false, configured: false } });
   const server = createServer(app);
@@ -188,26 +210,87 @@ test('admins can extend finite claims without billing, while unlimited claims ke
   }
   store.write(db => { db.instances.find(row => row.id === id).lifecycleAction = ''; });
 
-  const unlimited = await post('/admin/pve/claim', { ...claim, vmid: '102', productId: product.data.data.id, expiryMode: 'unlimited' });
+  const unlimited = await post('/admin/pve/claim', { ...claim, vmid: '102', expiryMode: 'unlimited', dataDiskUnitPrice: 250 });
   assert.equal(unlimited.response.status, 200, JSON.stringify(unlimited.data));
   const { instance, order } = unlimited.data.data;
   assert.equal(instance.expiresAt, '');
-  assert.equal(instance.productId, product.data.data.id);
-  assert.equal(order.months, 0);
+  assert.equal(instance.productId, 0);
+  assert.equal(order, null);
   const path = `/instances/${instance.id}`;
   const detail = await call(base, path, {}, customer);
   assert.equal(detail.data.data.capabilities.renew, false);
   assert.equal(detail.data.data.capabilities.upgrade, false);
-  assert.equal(detail.data.data.capabilities.dataDisk, false);
-  assert.equal((await patch(path, { autoRenew: true }, customer)).response.status, 409);
-  assert.equal((await patch(`/admin${path}`, { extendDays: 1 })).response.status, 409);
+  assert.equal(detail.data.data.capabilities.dataDisk, true);
+  assert.equal(detail.data.data.capabilities.nicBandwidth, true);
+  assert.deepEqual(detail.data.data.networkNics.map(nic => nic.purpose), ['public', 'private']);
+  assert.equal((await patch(path + '/network-bandwidth', { allocation: { net0: 70, net1: 40 } }, customer)).response.status, 400);
+  assert.equal((await patch(path + '/network-bandwidth', { allocation: { net0: 60, net1: 35 } }, customer)).response.status, 200);
+  assert.match(vmConfigs.get('102').net1, /rate=4\.375/);
+  const limitPath = '/admin/pve/vms/direct/102/resource-limits';
+  const limits = await patch(limitPath, { planBandwidthMbps: 80, cpuUnits: 250 });
+  assert.equal(limits.response.status, 200, JSON.stringify(limits.data));
+  assert.deepEqual(limits.data.data.nics.map(nic => nic.bandwidthMbps), [40, 40]);
+  const ledger = (await call(base, '/admin/instances', {}, admin)).data.data.find(row => row.id === instance.id);
+  const inventory = (await call(base, '/admin/pve/inventory', {}, admin)).data.data.vms.find(row => row.vmid === '102');
+  assert.equal(ledger.resourceLimitsTarget, 'direct');
+  assert.equal(inventory.instanceId, ledger.id);
+  assert.equal(inventory.planBandwidthMbps, ledger.product.bandwidth);
+  assert.equal(inventory.planBandwidthMbps, 80);
+  assert.equal((await call(base, path + '/network-bandwidth', {}, customer)).data.data.totalMbps, 80);
+  const buyDisk = { sizeGB: 100, requestId: 'unlimited-data-disk' };
+  const purchased = await post(path + '/data-disk', buyDisk, customer);
+  assert.equal(purchased.response.status, 200, JSON.stringify(purchased.data));
+  assert.equal(purchased.data.data.chargedCents, 250);
+  assert.equal(purchased.data.data.monthlyDelta, 0);
+  assert.equal((await post(path + '/data-disk', buyDisk, customer)).response.status, 200);
+  assert.equal(diskWrites, 1);
+  assert.equal((await call(base, path, {}, customer)).data.data.options.dataDisk, 100);
+  assert.equal(store.read().users.find(row => row.id === owner.id).balance, 750);
+  assert.equal((await patch(path, { autoRenew: true }, customer)).response.status, 403);
+  const extendUnlimited = await patch(`/admin${path}`, { extendDays: 1 });
+  assert.equal(extendUnlimited.response.status, 409, JSON.stringify(extendUnlimited.data));
   assert.equal((await post(path + '/renew', { months: 1, requestId: 'unlimited-renew-test' }, customer)).response.status, 409);
-  assert.equal((await post(path + '/upgrade/quote', { cpu: 2 }, customer)).response.status, 409);
+  assert.equal((await post(path + '/upgrade/quote', { cpu: 2 }, customer)).response.status, 403);
   const future = Date.now() + 365 * day;
   runLifecycle(store, { currentTime: future });
   assert.equal(store.read().instances.find(row => row.id === instance.id).status, 'active');
   assert.equal(runAutoRenew(store, { currentTime: future }).renewed, 0);
   assert.equal(store.read().instances.find(row => row.id === instance.id).expiresAt, '');
+  const ipv6Only = await post('/admin/pve/claim', { ...claim, vmid: '103', expiryMode: 'unlimited' });
+  assert.equal(ipv6Only.response.status, 200, JSON.stringify(ipv6Only.data));
+  assert.equal(ipv6Only.data.data.instance.networkMode, 'dedicated');
+  assert.equal(ipv6Only.data.data.instance.ipv4, '');
+  assert.equal(ipv6Only.data.data.instance.sshEndpoint, '[240e::8]:22');
+  const rejectedPrivateIpv4 = await post('/admin/pve/claim', { ...claim, vmid: '104', expiryMode: 'unlimited', ip: '192.168.9.8' });
+  assert.equal(rejectedPrivateIpv4.response.status, 400);
+  const privateV4PublicV6 = await post('/admin/pve/claim', { ...claim, vmid: '104', expiryMode: 'unlimited' });
+  assert.equal(privateV4PublicV6.response.status, 200, JSON.stringify(privateV4PublicV6.data));
+  assert.equal(privateV4PublicV6.data.data.instance.networkMode, 'dedicated');
+  assert.equal(privateV4PublicV6.data.data.instance.ipv4, '');
+  assert.equal(privateV4PublicV6.data.data.instance.ip, '240e::9');
+  assert.equal(privateV4PublicV6.data.data.instance.sshEndpoint, '[240e::9]:22');
+});
+
+test('claim detects single-stack, dual-stack, NAT with IPv6 and isolated NICs on a shared bridge', async () => {
+  const { detectedPveNetworkMode, extractPveVmSpecs } = await import('../src/compute/pve-driver.mjs');
+  const { isPublicIpv4 } = await import('../src/ipam.mjs');
+  const cases = [
+    ['ip=203.0.113.8/24,gw=203.0.113.1', null, 'dedicated', true, false],
+    ['ip6=240e::8/64,gw6=240e::1', null, 'dedicated', false, true],
+    ['ip=203.0.113.8/24,gw=203.0.113.1,ip6=240e::8/64,gw6=240e::1', null, 'dedicated', true, true],
+    ['ip=10.0.0.8/24,gw=10.0.0.1', 'ip6=240e::8/64,gw6=240e::1', 'nat', true, true],
+    ['ip=203.0.113.8/24,gw=203.0.113.1,ip6=240e::8/64,gw6=240e::1', 'ip=10.0.0.8/24,ip6=fd00::8/64', 'dedicated', true, true],
+  ];
+  for (const [ipconfig0, ipconfig1, mode, ipv4, ipv6] of cases) {
+    const specs = extractPveVmSpecs({ net0: 'virtio,bridge=shared', ipconfig0, nameserver: '1.1.1.1',
+      ...(ipconfig1 && { net1: 'virtio,bridge=shared', ipconfig1 }) });
+    assert.equal(detectedPveNetworkMode(specs, 'shared'), mode);
+    assert.equal(Boolean(specs.ip), ipv4);
+    assert.equal(specs.publicIpv4, isPublicIpv4(specs.ip) ? specs.ip : '');
+    assert.equal(Boolean(specs.ipv6), ipv6);
+    assert.equal(specs.nics.length, ipconfig1 ? 2 : 1);
+    if (ipconfig1) assert.equal(specs.nics[1].routed, mode === 'nat');
+  }
 });
 
 test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT rules', async () => {

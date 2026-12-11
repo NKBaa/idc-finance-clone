@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+import { isPublicIpv4 } from '../ipam.mjs';
 import { PveClient, PveError } from './pve-client.mjs';
 import { guestFamily, guestUsername } from '../windows-release-templates.mjs';
 import { matchesVmIdentity, vmIdentityDescription } from '../instance-guard.mjs';
@@ -56,43 +58,90 @@ function nicConfig({ bridge, vlanTag, model = 'virtio', mac, queues, firewall = 
   return parts.join(',');
 }
 
+const pveProperties = value => Object.fromEntries(String(value || '').split(',')
+  .map(part => part.split('=')).filter(parts => parts.length === 2));
+
+function pveInterfaceAddresses(value) {
+  const values = pveProperties(value);
+  const [ip, prefix] = (values.ip || '').split('/');
+  const [ipv6, ipv6Prefix] = (values.ip6 || '').split('/');
+  return {
+    ip: isIP(ip) === 4 ? ip : '', prefix: prefix === undefined ? null : Number(prefix),
+    gateway: isIP(values.gw) === 4 ? values.gw : '',
+    ipv6: isIP(ipv6) === 6 ? ipv6 : '', ipv6Prefix: ipv6Prefix === undefined ? null : Number(ipv6Prefix),
+    ipv6Gateway: isIP(values.gw6) === 6 ? values.gw6 : '',
+    ipv6Auto: ['auto', 'dhcp'].includes(ipv6), ipv4Auto: ip === 'dhcp',
+    dns: values.nameserver || values.dns || '',
+  };
+}
+
+function primaryDisk(config = {}) {
+  const order = String(config.boot || '').match(/(?:^|,)order=([^,]+)/)?.[1].split(';') || [];
+  const disks = new Map(pveDataDisks(config));
+  const candidates = [...order, config.bootdisk, 'scsi0', 'virtio0', 'sata0', 'ide0', ...disks.keys()];
+  const key = candidates.find(slot => disks.has(slot));
+  return key ? { key, value: disks.get(key) } : { key: 'scsi0', value: '' };
+}
+
+export function pveNetworkInterfaces(config) {
+  const nics = pveNicSlots(config).map(slot => {
+    const nic = pveProperties(config[slot]);
+    return {
+      slot, bridge: nic.bridge || '', vlanTag: Number(nic.tag) || null,
+      ...pveInterfaceAddresses(config[`ipconfig${slot.slice(3)}`]),
+    };
+  });
+  const hasGateway = nics.some(nic => nic.gateway || nic.ipv6Gateway);
+  return nics.map((nic, index) => {
+    // Cloud-Init nameserver is VM-wide. Use it as a hint for the primary NIC
+    // only when no per-interface gateway identifies the routed NIC.
+    const dns = nic.dns || (index === 0 && !hasGateway ? String(config.nameserver || '') : '');
+    const routed = Boolean(nic.gateway || nic.ipv6Gateway || dns);
+    const publicIpv6 = /^[23]/.test(nic.ipv6) || Boolean(nic.ipv6Auto && (routed || !nic.ip && !nic.ipv4Auto));
+    return { ...nic, dns, routed, publicIpv6 };
+  });
+}
+
+export function detectedPveNetworkMode(specs, natBridge = '') {
+  const primary = specs.nics?.[0];
+  if (!primary) return '';
+  if (isPublicIpv4(primary.ip)) return 'dedicated';
+  if ((primary.ip || primary.ipv4Auto) && (primary.gateway || primary.ipv6Gateway || primary.dns
+      || (natBridge && primary.bridge === natBridge && primary.ipv4Auto))) return 'nat';
+  if (specs.publicIpv4 || specs.nics.some(nic => nic.publicIpv6)) return 'dedicated';
+  return '';
+}
+
 export function extractPveVmSpecs(config = {}, summary = {}) {
   const cpus = Math.max(1, Number(config.cores || summary.cpus || 1)) * Math.max(1, Number(config.sockets || 1));
   const memoryGB = Math.max(1, Math.round((Number(config.memory || 0) * 1024 ** 2 || Number(summary.maxmem || 0)) / 1024 ** 3));
 
-  const diskKeys = Object.keys(config).filter((k) => /^(scsi|virtio|sata|ide)\d+$/.test(k) && !String(config[k]).includes('media=cdrom') && !String(config[k]).includes(':cloudinit'));
+  const systemDisk = primaryDisk(config).key;
+  const dataDisks = pveDataDisks(config).filter(([slot]) => slot !== systemDisk);
   let diskGB = 0;
   let dataDiskGB = 0;
-  diskKeys.sort();
-  diskKeys.forEach((k, idx) => {
-    const m = String(config[k] || '').match(/(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)/i);
-    if (!m) return;
+  for (const [slot, value] of pveDataDisks(config)) {
+    const m = String(value).match(/(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)/i);
+    if (!m) continue;
     const exp = ['', 'K', 'M', 'G', 'T'].indexOf(m[2].toUpperCase()) - 3;
     const gb = Math.max(1, Math.round(Number(m[1]) * 1024 ** exp));
-    if (idx === 0) diskGB = gb;
+    if (slot === systemDisk) diskGB = gb;
     else dataDiskGB += gb;
-  });
+  }
   if (!diskGB && summary.maxdisk) diskGB = Math.max(1, Math.round(Number(summary.maxdisk) / 1024 ** 3));
 
   // Read the primary bridge and sum the bandwidth limits configured on the NICs.
-  const net0Str = String(config.net0 || '');
-  const net1Str = String(config.net1 || '');
-  const bridgeMatch = net0Str.match(/(?:^|,)bridge=([^,]+)/);
-  const tagMatch = net0Str.match(/(?:^|,)tag=(\d+)/);
-  const bridge = bridgeMatch ? bridgeMatch[1] : '';
-  const vlanTag = tagMatch ? Number(tagMatch[1]) : null;
   const totalRate = pveNicSlots(config).reduce((total, slot) => total + readPveNicBandwidth(config[slot]), 0);
   const bandwidthMbps = totalRate > 0 ? Math.max(1, Math.round(totalRate)) : null;
 
-  // Parse ipconfig0 / ipconfig1
-  const ip0 = String(config.ipconfig0 || '');
-  const ip1 = String(config.ipconfig1 || '');
-  const v4Match = ip0.match(/(?:^|,)ip=([0-9.]+)\/(\d+)/);
-  const gw4Match = ip0.match(/(?:^|,)gw=([0-9.]+)/);
-  const v6Match = (ip0 + ',' + ip1).match(/(?:^|,)ip6=([0-9a-fA-F:]+)\/(\d+)/);
-  const gw6Match = (ip0 + ',' + ip1).match(/(?:^|,)gw6=([0-9a-fA-F:]+)/);
-
-  const bridge1Match = net1Str.match(/(?:^|,)bridge=([^,]+)/);
+  // Parse each NIC independently; its gateway/DNS presence is the best signal
+  // for distinguishing routed public/NAT NICs from isolated private links.
+  const nicDetails = pveNetworkInterfaces(config);
+  const primary = nicDetails[0] || pveInterfaceAddresses(config.ipconfig0);
+  const publicIpv4 = nicDetails.find(nic => isPublicIpv4(nic.ip))?.ip
+    || (isPublicIpv4(primary.ip) ? primary.ip : '');
+  const publicV6 = nicDetails.find(nic => nic.publicIpv6 && nic.ipv6)
+    || (nicDetails.length ? {} : [primary, pveInterfaceAddresses(config.ipconfig1)].find(nic => nic.ipv6)) || {};
 
   return {
     name: String(config.name || summary.name || ''),
@@ -100,16 +149,19 @@ export function extractPveVmSpecs(config = {}, summary = {}) {
     memoryGB,
     diskGB: diskGB || 10,
     dataDiskGB,
+    dataDiskSlot: dataDisks.length === 1 ? dataDisks[0][0] : '',
     bandwidthMbps,
-    bridge,
-    bridge1: bridge1Match ? bridge1Match[1] : '',
-    vlanTag,
-    ip: v4Match ? v4Match[1] : '',
-    prefix: v4Match ? Number(v4Match[2]) : 24,
-    gateway: gw4Match ? gw4Match[1] : '',
-    ipv6: v6Match ? v6Match[1] : '',
-    ipv6Prefix: v6Match ? Number(v6Match[2]) : 64,
-    ipv6Gateway: gw6Match ? gw6Match[1] : '',
+    bridge: primary.bridge || '',
+    bridge1: nicDetails[1]?.bridge || '',
+    vlanTag: primary.vlanTag ?? null,
+    ip: primary.ip,
+    publicIpv4,
+    prefix: primary.prefix ?? 24,
+    gateway: primary.gateway,
+    ipv6: publicV6.ipv6 || '',
+    ipv6Prefix: publicV6.ipv6Prefix ?? 64,
+    ipv6Gateway: publicV6.ipv6Gateway || '',
+    nics: nicDetails,
     cloudUser: guestFamily(config) === 'windows' ? 'Administrator' : String(config.ciuser || 'root'),
     ostype: String(config.ostype || ''),
   };
@@ -354,17 +406,6 @@ export class PveDriver {
     return { vmid, name, status: 'stopped', source: 'import', dataDiskSlot };
   }
 
-  #primaryDisk(config = {}) {
-    const order = String(config.boot || '').match(/(?:^|,)order=([^,]+)/)?.[1].split(';') || [];
-    const candidates = [...order, config.bootdisk, 'scsi0', 'virtio0', 'sata0', 'ide0', ...Object.keys(config).filter((k) => /^(scsi|virtio|sata|ide)\d+$/.test(k))].filter(Boolean);
-    for (const key of candidates) {
-      if (!/^(scsi|virtio|sata|ide)\d+$/.test(key)) continue;
-      const val = String(config[key] || '');
-      if (val && !val.includes('media=cdrom') && !val.includes(':cloudinit')) return { key, value: val };
-    }
-    return { key: 'scsi0', value: '' };
-  }
-
   async #configure(vmid, options) {
     let prefs = options.prefs || this.#prefs(options);
     const config = await this.client.vmConfig(this.nodeName, vmid);
@@ -379,7 +420,7 @@ export class PveDriver {
     if (options.vmIdentity && !matchesVmIdentity(config, options.vmIdentity)) {
       throw new PveError('创建后无法核对虚拟机身份', { status: 409, code: 'PVE_VM_IDENTITY_MISMATCH' });
     }
-    const disk = this.#primaryDisk(config);
+    const disk = primaryDisk(config);
     const effectiveScsihw = hardwareOverride(prefs.scsihw) || config.scsihw || (options.importFrom ? 'virtio-scsi-single' : 'lsi');
     let dataDisk = {};
     if (options.dataDiskGB) {
@@ -516,7 +557,7 @@ export class PveDriver {
     return { vmid: String(vmid), ...state, changed };
   }
   // 在单个 PVE 请求中应用所有资源限制，避免带宽成功后 CPU 权重失败造成半应用状态。
-  async setResourceLimits(vmid, { bandwidth, cpuUnits, cpuLimit } = {}, { vmIdentity } = {}) {
+  async setResourceLimits(vmid, { bandwidth, cpuUnits, cpuLimit } = {}, { vmIdentity, includeConfig = false } = {}) {
     const [config, current] = await Promise.all([this.config(vmid), this.currentConfig(vmid)]);
     if (!config || !current || Number(config.template) || Number(current.template)
         || (vmIdentity && (!matchesVmIdentity(config, vmIdentity) || !matchesVmIdentity(current, vmIdentity)))) {
@@ -553,7 +594,7 @@ export class PveDriver {
     }
     const changed = Object.keys(patch).length > 0;
     if (changed) await this.configure(vmid, { ...(config.digest ? { digest: config.digest } : {}), ...patch });
-    return { vmid: String(vmid), changed };
+    return { vmid: String(vmid), changed, ...(includeConfig && { config: { ...config, ...patch } }) };
   }
 
   async ensureNicFirewall(vmid) {
@@ -569,7 +610,7 @@ export class PveDriver {
   async agentSetPassword(vmid, username, password) { return this.client.agentSetPassword(this.nodeName, vmid, username, password); }
   async resizeSystemDisk(vmid, sizeGB) {
     const config = await this.client.vmConfig(this.nodeName, vmid).catch(() => ({}));
-    const disk = this.#primaryDisk(config);
+    const disk = primaryDisk(config);
     const task = await this.client.resizeDisk(this.nodeName, vmid, disk.key, `${sizeGB}G`);
     if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
     return { vmid, sizeGB, disk: disk.key };
@@ -580,11 +621,11 @@ export class PveDriver {
       throw new PveError('数据盘容量无效', { status: 400, code: 'PVE_DATA_DISK_INVALID' });
     }
     const config = await this.config(vmid);
-    const primary = this.#primaryDisk(config);
+    const primary = primaryDisk(config);
     const occupied = key => Boolean(config[key] || config['pending_' + key]);
     if (dataDiskSlot || existingSizeGB > 0) {
       const disk = String(config[dataDiskSlot] || '');
-      if (!/^scsi\d+$/.test(dataDiskSlot) || dataDiskSlot === primary.key || !pveDataDisks({ [dataDiskSlot]: disk }).length) {
+      if (dataDiskSlot === primary.key || !pveDataDisks({ [dataDiskSlot]: disk }).length) {
         throw new PveError('无法确认现有数据盘对应的槽位，请联系管理员核对', { status: 409, code: 'PVE_DATA_DISK_UNVERIFIED' });
       }
       if (diskIoLimits && !matchesPveDiskIo(disk, diskIoLimits)) {
@@ -630,7 +671,7 @@ export class PveDriver {
       return config;
     };
     const config = await readConfig();
-    const primary = this.#primaryDisk(config);
+    const primary = primaryDisk(config);
     if (!primary.value) throw unsafe('无法确认原系统盘，未修改救援引导');
     const uuid = String(config.smbios1 || '').match(/(?:^|,)uuid=([0-9a-f-]{36})(?:,|$)/i)?.[1] || '';
     if (requireIdentity && !uuid) throw unsafe('无法确认虚拟机身份，请在节点检查 SMBIOS UUID');

@@ -31,11 +31,33 @@ export function hasWalletDebit(db, order) {
     && refunds === Number(order.refundedAmount || 0);
 }
 
-export function calculateServiceRefund(db, order, currentTime = Date.now()) {
+export function returnInstanceStock(db, instance) {
+  if (instance.stockReturnedAt || instance.status !== 'deleted') return;
+  const order = db.orders.find(row => row.id === instance.orderId);
+  if (order?.type !== '新订单' || !['fulfilled', 'refunded'].includes(order.status)
+    || order.payment !== '钱包' || isLegacyUpstreamOrder(db, order)) return;
+  const ids = instanceIdsOf(order);
+  const index = ids.indexOf(instance.id);
+  const product = db.products.find(row => row.id === order.productId);
+  if (!product || index < 0 || ids.length !== order.quantity || new Set(ids).size !== ids.length
+    || !Number.isSafeInteger(product.stock) || product.stock < 0) return;
+  if (product.stock < 100000) product.stock += 1;
+  for (const [key, amount] of Object.entries(order.resourceReservation || {})) {
+    const resource = product.resources?.[key];
+    if (!Number.isSafeInteger(resource?.stock) || !Number.isSafeInteger(amount) || amount < 0) continue;
+    const share = Math.floor(amount / ids.length) + (index < amount % ids.length ? 1 : 0);
+    if (Number.isSafeInteger(resource.stock + share)) resource.stock += share;
+  }
+  product.revision = (product.revision ?? 0) + 1;
+  instance.stockReturnedAt = now();
+}
+
+export function calculateServiceRefund(db, order, currentTime = Date.now(), targetId = null) {
   if (order.status !== 'fulfilled' || !['新订单', '续费订单'].includes(order.type) || order.payment !== '钱包'
-    || !Number.isSafeInteger(order.total) || order.total <= 0 || isLegacyUpstreamOrder(db, order)) return no('该订单当前不支持自助退款');
+    || !Number.isSafeInteger(order.total) || order.total < (targetId === null ? 1 : 0)
+    || isLegacyUpstreamOrder(db, order)) return no('该订单当前不支持自助退款');
   const linked = instanceIdsOf(order);
-  const targets = linked.filter(id => !order.refundedInstanceIds?.includes(id));
+  const targets = linked.filter(id => (targetId === null || id === targetId) && !order.refundedInstanceIds?.includes(id));
   if (linked.length !== order.quantity || new Set(linked).size !== linked.length || !targets.length) return no('订单的服务记录不完整，请联系管理员核对');
   const lines = new Map();
   const bindings = [];
@@ -44,7 +66,7 @@ export function calculateServiceRefund(db, order, currentTime = Date.now()) {
     if (!instance || instance.userId !== order.userId) return no('服务归属已变更，请联系管理员核对');
     if (instance.deletionLocked === true) return no('关联虚拟机已开启销毁保护，请联系管理员');
     if (!instance.pve?.vmid || !instance.pve?.identity || isLegacyUpstreamInstance(instance)) return no('此服务需要由管理员确认终止后退款');
-    if (!['active', 'running', 'stopped', 'suspended'].includes(instance.status) || instance.lifecycleAction
+    if (!['active', 'running', 'stopped', 'suspended', ...(targetId === null ? [] : ['expired'])].includes(instance.status) || instance.lifecycleAction
       || instance.pendingBillingChange || instance.pendingNetworkChange) return no('关联服务已停用或有操作待核对，请联系管理员');
     const origin = db.orders.find(row => Number(instance.orderId) === row.id);
     const start = dates(instance.serviceStartedAt || instance.pve.startedAt || instance.createdAt);
@@ -64,9 +86,9 @@ export function calculateServiceRefund(db, order, currentTime = Date.now()) {
       if (periodStart < end || periodEnd - periodStart !== row.months * BILLING_MONTH
         || (row !== origin && row.status === 'refunded' && !row.refundedInstanceIds?.includes(id))) return no('计费周期存在冲突，请联系管理员核对');
       end = periodEnd;
-      if (periodEnd <= currentTime || row.refundedInstanceIds?.includes(id)) continue;
+      if ((periodEnd <= currentTime && (targetId === null || row !== origin)) || row.refundedInstanceIds?.includes(id)) continue;
       if (row.type === '人工订单') continue;
-      if (downgrades.some(change => {
+      if (periodEnd > currentTime && downgrades.some(change => {
         const changedAt = dates(change.createdAt);
         return changedAt === null || changedAt < periodEnd && changedAt + BILLING_MONTH > periodStart;
       })) {
@@ -78,7 +100,7 @@ export function calculateServiceRefund(db, order, currentTime = Date.now()) {
       const ids = instanceIdsOf(row), index = ids.indexOf(id);
       if (ids.length !== row.quantity || index < 0 || new Set(ids).size !== ids.length) return no('账单关联的实例数量有误，请联系管理员核对');
       const share = Math.floor(row.total / ids.length) + (index < row.total % ids.length ? 1 : 0);
-      const remaining = Math.min(periodEnd-periodStart, periodEnd-currentTime);
+      const remaining = Math.max(0, Math.min(periodEnd-periodStart, periodEnd-currentTime));
       const amount = Number(BigInt(share) * BigInt(remaining) / BigInt(periodEnd-periodStart));
       const line = lines.get(row.id) || { orderId: row.id, amount: 0, items: [] };
       line.items.push({ instanceId: id, startAt: new Date(periodStart).toISOString(), endAt: new Date(periodEnd).toISOString(), amount, share });
@@ -92,7 +114,7 @@ export function calculateServiceRefund(db, order, currentTime = Date.now()) {
     bindings.push([id, instance.pve.nodeId || instance.node || instance.pve.node, instance.pve.vmid, instance.pve.identity]);
   }
   const entries = [...lines.values()].sort((a,b)=>a.orderId-b.orderId);
-  if (!(lines.get(order.id)?.amount > 0)) return no('该订单已无可退款的剩余有效期');
+  if (targetId === null && !(lines.get(order.id)?.amount > 0)) return no('该订单已无可退款的剩余有效期');
   const amount = entries.reduce((sum,row)=>sum+row.amount,0), user = db.users.find(row=>row.id===order.userId);
   if (!user || !Number.isSafeInteger(amount) || !Number.isSafeInteger(user.balance + amount)) return no('钱包余额超出支持范围');
   const key = createHash('sha256').update(JSON.stringify([order.id, bindings, entries.map(line => [

@@ -29,7 +29,7 @@ async function startIkuai(mode, rows) {
 }
 
 const rows = [
-  { interface: 'wan1', enabled: 'yes', ip_addr: '203.0.113.1', gateway: '203.0.113.254', username: 'pppoe-user', password: 'pppoe-secret' },
+  { interface: 'wan1', enabled: 'yes', ip_addr: '0.0.0.0', pppoe_ip: '203.0.113.1/24', gateway: '203.0.113.254', username: 'pppoe-user', password: 'pppoe-secret' },
   { interface: 'wan2', enabled: 'no', ip_addr: '198.51.100.1', gateway: '198.51.100.254', username: 'user2', password: 'secret2' },
   { interface: 'wan3', enabled: 'yes', ip_addr: '2001:db8::1', gateway: '' },
 ];
@@ -40,8 +40,8 @@ test('WAN interfaces are read from a legacy iKuai and line credentials are left 
     const client = new IKuaiClient({ mode: 'legacy', baseUrl: remote.base, username: 'admin', password: 'router-password', timeoutMs: 5000 });
     const interfaces = await client.getWanInterfaces();
     assert.deepEqual(interfaces, [
-      { name: 'wan1', enabled: true, address: '203.0.113.1', gateway: '203.0.113.254' },
-      { name: 'wan2', enabled: false, address: '198.51.100.1', gateway: '198.51.100.254' },
+      { name: 'wan1', enabled: true, address: '203.0.113.1', publicAddress: '203.0.113.1', gateway: '203.0.113.254' },
+      { name: 'wan2', enabled: false, address: '198.51.100.1', publicAddress: '198.51.100.1', gateway: '198.51.100.254' },
       { name: 'wan3', enabled: true, address: '2001:db8::1', gateway: '' },
     ]);
     assert.ok(!JSON.stringify(interfaces).includes('pppoe'), 'PPPoE credentials never leave the server side');
@@ -62,13 +62,13 @@ test('WAN interfaces are read from an iKuai 4.0 API', async () => {
 test('an address that is not an IP is not reported as a line address', async () => {
   const remote = await startIkuai('legacy', [
     { interface: 'wan1', enabled: 'yes', ip_addr: '::::' },
-    { interface: 'wan2', enabled: 'yes', ip_addr: '' },
+    { interface: 'wan2', enabled: 'yes', ip_addr: '100.64.0.2/24' },
   ]);
   try {
     const client = new IKuaiClient({ mode: 'legacy', baseUrl: remote.base, username: 'admin', password: 'pw', timeoutMs: 5000 });
     assert.deepEqual(await client.getWanInterfaces(), [
       { name: 'wan1', enabled: true, address: '', gateway: '' },
-      { name: 'wan2', enabled: true, address: '', gateway: '' },
+      { name: 'wan2', enabled: true, address: '100.64.0.2', gateway: '' },
     ]);
   } finally { remote.server.close(); }
 });

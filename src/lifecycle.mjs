@@ -4,7 +4,7 @@ import { deleteRemoteNatRule } from './nat-service.mjs';
 import { requireLiveInstance, sameVmBinding, verifyVmBinding } from './instance-guard.mjs';
 import { cancelPendingInstanceOperations, instanceBusy, withInstanceLock } from './snapshot-backup.mjs';
 import { ensureManagedDiskIo } from './disk-io.mjs';
-import { settleServiceRefund, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
+import { returnInstanceStock, settleServiceRefund, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
 import { priceEnvStrict, upgradeUnitPrice } from './pricing.mjs';
 
 const trafficStatuses = new Set(['active', 'running', 'stopped']);
@@ -412,6 +412,7 @@ export async function processLifecycleActions(store, { driverFor, ikuaiFor = nul
             db.natRules = db.natRules.filter((rule) => rule.instanceId !== instance.id);
             db.instanceSnapshots = (db.instanceSnapshots || []).filter((snapshot) => snapshot.instanceId !== instance.id);
             releaseAddressesForInstance(db, instance.id);
+            returnInstanceStock(db, row);
             if (refunding) {
               delete row.refundNodeFingerprint;
               for (const request of [...db.transfers, ...db.ipChanges]) {

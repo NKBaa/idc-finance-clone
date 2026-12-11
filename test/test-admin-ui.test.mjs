@@ -375,6 +375,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   };
   const claimSource = source.slice(source.indexOf('async function pveClaimModal('), source.indexOf('const nodeWizardDraftKey'));
   await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
+    t: String, zTipIcon: () => '',
     api(path, method, body) {
       if (path === '/admin/pve/claim') {
         requests.push({ method, ...body });
@@ -446,6 +447,7 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   ];
   const claimSource = source.slice(source.indexOf('async function pveClaimModal('), source.indexOf('const nodeWizardDraftKey'));
   await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
+    t: String, zTipIcon: () => '',
     api: async path => path === '/admin/products' ? products : path === '/admin/users' ? [] : {},
     modal() {},
     dialog: { classList: { add() {} }, querySelector: selector => controls.get(selector), querySelectorAll: () => [] },
@@ -490,6 +492,7 @@ test('admin VM settings only submit an explicitly entered extension for a finite
   const patches = [];
   const render = vm.runInNewContext(modalSource + '\nadminInstanceEditModal;', {
     e: String,
+    t: String,
     field: (label, control) => label + control,
     input: name => '<input name="' + name + '">',
     info: fields => fields.map(([label, value]) => label + value).join(''),

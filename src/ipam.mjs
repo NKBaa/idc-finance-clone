@@ -3,6 +3,14 @@ import { isIP } from 'node:net';
 import { now } from './store.mjs';
 
 const validIp4 = (value) => isIP(String(value || '')) === 4;
+export function isPublicIpv4(ip) {
+  if (!validIp4(ip)) return false;
+  const [first, second] = ip.split('.').map(Number);
+  return first > 0 && first < 224 && first !== 10 && first !== 127
+    && !(first === 100 && second >= 64 && second <= 127)
+    && !(first === 169 && second === 254) && !(first === 172 && second >= 16 && second <= 31)
+    && !(first === 192 && second === 168) && !(first === 198 && [18, 19].includes(second));
+}
 const validIp6 = (value) => isIP(String(value || '')) === 6;
 const validAnyIp = (value) => isIP(String(value || '')) > 0;
 const toInt = (ip) => ip.split('.').reduce((acc, part) => acc * 256 + Number(part), 0);

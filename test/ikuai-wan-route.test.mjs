@@ -62,7 +62,7 @@ test('the admin can read WAN interfaces with the details typed into the node wiz
     // The address may be typed without a scheme; the line's account and password never reach the browser.
     const ok = await call('POST', '/admin/compute-nodes/ikuai/wan-interfaces', { endpoint: `127.0.0.1:${remote.port}`, authMethod: 'password', username: 'admin', password: 'router-password' });
     assert.equal(ok.status, 200);
-    assert.deepEqual(ok.data.data, { interfaces: [{ name: 'wan1', enabled: true, address: '203.0.113.1', gateway: '' }] });
+    assert.deepEqual(ok.data.data, { interfaces: [{ name: 'wan1', enabled: true, address: '203.0.113.1', publicAddress: '203.0.113.1', gateway: '' }] });
     assert.ok(!JSON.stringify(ok.data).includes('line-secret'));
 
     // Each version asks for its own login details before contacting the router.
