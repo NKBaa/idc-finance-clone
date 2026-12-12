@@ -31,37 +31,55 @@ test('order UI exposes advanced cloud options, bulk selection and stable paginat
   assert.match(css, /\.z-setting-content>\.z-instance-task-list\{width:100%;min-width:0\}/);
 });
 
-test('dynamic CPU and memory use buttons for discrete choices and sliders for ranges', () => {
-  const start = app.indexOf('const resourceForm =');
+test('dynamic CPU and memory use fixed-value selects for discrete choices and ranges', () => {
+  const start = app.indexOf('const memoryChoicesPerRange =');
   const end = app.indexOf('const optionChoices =', start);
   const resources = {
     cpu: { min: 1, max: 8, step: 1, choices: [1, 2, 4, 8], unitPrice: 1400 },
-    memory: { min: 2, max: 64, step: 1, unitPrice: 300 },
+    memory: { min: 4, max: 64, step: 4, unitPrice: 300 },
     disk: { min: 30, max: 100, step: 1, unitPrice: 300 },
   };
-  const renderResources = runInNewContext(`${app.slice(start, end)}\nresourceForm`, {
-    chosen: { resources }, config: { cpu: 1, memory: 2, disk: 30 },
-    e: String, btn: (label, classes, attrs) => `<button class="${classes}" ${attrs}>${label}</button>`,
-    fieldGroup: (label, content) => `<fieldset><legend>${label}</legend>${content}</fieldset>`,
-    field: (label, control) => `<label>${label}${control}</label>`,
-    input: (name, options) => `<input name="${name}" type="${options.type}" value="${options.value}" min="${options.min}" max="${options.max}" step="${options.step}">`,
-  });
+  const config = { cpu: 4, memory: 16, disk: 30 };
+  const renderResources = runInNewContext([
+    app.slice(app.indexOf('const field ='), app.indexOf('const overrideSelect =')),
+    app.slice(app.indexOf('const select ='), app.indexOf('const area =')),
+    app.slice(start, end),
+    'resourceForm',
+  ].join('\n'), { chosen: { resources }, config, e: String, input: () => '<input type="number">' });
   const fields = [['cpu', 'CPU', '核'], ['memory', '内存', 'GB'], ['disk', '系统盘', 'GB']];
+  const selectOptions = (html, key) => [...(html.match(new RegExp(`<select name="config-${key}"[^>]*>(.*?)</select>`))?.[1] || '')
+    .matchAll(/<option value="(\d+)" (selected)?>([^<]*)<\/option>/g)];
+  const values = options => options.map(([, value]) => Number(value));
   const html = renderResources(fields);
-  assert.deepEqual([...html.matchAll(/data-resource="cpu" data-resource-value="(\d+)"/g)].map(([, value]) => Number(value)), [1, 2, 4, 8]);
-  assert.match(html, /data-resource-value="1" aria-pressed="true"/);
-  assert.doesNotMatch(html, /data-resource-slider="cpu"|name="config-cpu"/);
-  assert.match(html, /type="range"[^>]*data-resource-slider="memory"/);
+  const cpu = selectOptions(html, 'cpu');
+  const memory = selectOptions(html, 'memory');
+  assert.deepEqual(values(cpu), [1, 2, 4, 8]);
+  assert.deepEqual(values(memory), Array.from({ length: 16 }, (_, i) => 4 * (i + 1)));
+  assert.equal(cpu.find(([, , selected]) => selected)?.[3], '4 vCPU');
+  assert.equal(memory.find(([, , selected]) => selected)?.[3], '16 GB');
+  assert.doesNotMatch(html, /data-resource-slider="(?:cpu|memory)"|name="config-(?:cpu|memory)" type="number"/);
   assert.match(html, /type="range"[^>]*data-resource-slider="disk"/);
-  assert.match(html, /name="config-memory" type="number" value="2" min="2" max="64" step="1"/);
-  assert.doesNotMatch(html, /￥|步长|2–64GB/);
 
   delete resources.cpu.choices;
-  resources.memory.choices = [2, 16, 64];
+  resources.memory.choices = [4, 16, 64];
   const switched = renderResources(fields);
-  assert.match(switched, /type="range"[^>]*data-resource-slider="cpu"/);
-  assert.deepEqual([...switched.matchAll(/data-resource="memory" data-resource-value="(\d+)"/g)].map(([, value]) => Number(value)), [2, 16, 64]);
-  assert.doesNotMatch(switched, /data-resource-slider="memory"|name="config-memory"/);
+  assert.deepEqual(values(selectOptions(switched, 'cpu')), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(values(selectOptions(switched, 'memory')), [4, 16, 64]);
+
+  delete resources.memory.choices;
+  resources.memory.max = 8196;
+  config.memory = 8192;
+  const grouped = renderResources(fields);
+  assert.match(grouped, /内存范围/);
+  const ranges = selectOptions(grouped, 'memory-range');
+  const block = selectOptions(grouped, 'memory');
+  assert.deepEqual(values(ranges), [4, 4100, 8196]);
+  assert.equal(ranges[1][2], 'selected');
+  assert.equal(block.length, 1024);
+  assert.equal(block.at(-1)[2], 'selected');
+  assert.equal(block.at(-1)[1], '8192');
+  config.memory = 8196;
+  assert.deepEqual(values(selectOptions(renderResources(fields), 'memory')), [8196]);
 });
 
 

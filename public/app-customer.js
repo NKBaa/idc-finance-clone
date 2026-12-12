@@ -729,25 +729,47 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
     if (rule && (rule.min < rule.max || (rule.allowUnlimited && rule.max > 0))) return '流量可选';
     return product.traffic ? `含 ${product.traffic}GB 流量` : '不限流量';
   };
+  const validResourceAmount = ({ min, max, step, choices }, amount) =>
+    Number.isSafeInteger(amount) && amount >= min && amount <= max &&
+    (choices ? choices.includes(amount) : (amount - min) % step === 0);
   const estimate = () => {
     if (!chosen || !Number.isInteger(quantity) || quantity < 1 || quantity > maxQuantity) return '—';
     let price = chosen.monthlyPrice;
     if (chosen.billingMode === 'dynamic') for (const [key] of resourceFields) {
       const rule = chosen.resources[key], amount = config[key];
       if (key === 'traffic' && amount === 0 && rule.allowUnlimited) continue;
-      if (!Number.isSafeInteger(amount) || amount < rule.min || amount > rule.max) return '—';
-      if (rule.choices ? !rule.choices.includes(amount) : (amount - rule.min) % rule.step) return '—';
+      if (!validResourceAmount(rule, amount)) return '—';
       price += (amount - rule.min) * rule.unitPrice;
     }
     price += optionMonthly();
     if (appliedCoupon?.signature === quoteSignature()) price = appliedCoupon.quote.monthlyPrice;
     return formatMoney(price * (expiryMode === 'permanent' ? 1 : months) * quantity);
   };
+  const memoryChoicesPerRange = 1024;
   const resourceForm = fields => fields.map(([key,label,unit]) => {
     const { min, max, step, choices, allowUnlimited } = chosen.resources[key];
     const count = (max - min) / step + 1;
-    const computeSlider = key === 'cpu' || key === 'memory';
-    const values = choices || (!computeSlider && key !== 'disk' && count <= 8 ? Array.from({length:count}, (_, i) => min + step * i) : null);
+    if (key === 'cpu' || key === 'memory') {
+      const name = `config-${key}`;
+      const current = config[key];
+      // Split unusually large ranges into blocks so every configured value stays selectable.
+      const grouped = key === 'memory' && !choices && count > memoryChoicesPerRange;
+      const blockSize = memoryChoicesPerRange * step;
+      const start = grouped ? min + Math.floor((current - min) / blockSize) * blockSize : min;
+      const size = grouped ? Math.min(memoryChoicesPerRange, (max - start) / step + 1) : count;
+      const values = choices || Array.from({ length: size }, (_, i) => start + step * i);
+      const optionUnit = key === 'cpu' ? 'vCPU' : unit;
+      const control = field(label, select(name, values.map(value => [value, `${value} ${optionUnit}`]), current, '', { id: name }));
+      if (!grouped) return control;
+      const ranges = Array.from({ length: Math.ceil(count / memoryChoicesPerRange) }, (_, i) => {
+        const first = min + blockSize * i;
+        const last = Math.min(max, first + blockSize - step);
+        return [first, first === last ? `${first} ${unit}` : `${first}–${last} ${unit}`];
+      });
+      const rangeName = `${name}-range`;
+      return field('内存范围', select(rangeName, ranges, start, '', { id: rangeName })) + control;
+    }
+    const values = choices || (key !== 'disk' && count <= 8 ? Array.from({length:count}, (_, i) => min + step * i) : null);
     if (values) {
       const trafficValues = key === 'traffic' && allowUnlimited && min > 0 ? [0, ...values] : values;
       const options = trafficValues.map(value => {
@@ -769,12 +791,11 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
         </fieldset></div>`);
     }
     const number = input(`config-${key}`, { type:'number', value:config[key], min, max, step, required:true });
-    if (!(computeSlider || key === 'disk')) return fieldGroup(label, field(`${label}（${unit}）`, number));
+    if (key !== 'disk') return fieldGroup(label, field(`${label}（${unit}）`, number));
 
-    const disk = key === 'disk';
-    const slider = max > min ? `<input type="range" aria-label="${e(disk ? '调整系统盘' : label)}" data-resource-slider="${key}" min="${min}" max="${max}" step="${step}" value="${config[key]}">` : '';
-    const size = `<label class="cvm-resource-size"><span class="sr-only">${e(disk ? '系统盘容量' : label)}</span>${number}<span>${e(unit)}</span></label>`;
-    return fieldGroup(label, `<div class="cvm-compute-resource">${disk ? `<div class="cvm-disk-head"><strong>系统盘存储</strong>${size}</div>` : size}${slider}</div>`);
+    const slider = max > min ? `<input type="range" aria-label="调整系统盘" data-resource-slider="disk" min="${min}" max="${max}" step="${step}" value="${config.disk}">` : '';
+    const size = `<label class="cvm-resource-size"><span class="sr-only">系统盘容量</span>${number}<span>${e(unit)}</span></label>`;
+    return fieldGroup(label, `<div class="cvm-compute-resource"><div class="cvm-disk-head"><strong>系统盘存储</strong>${size}</div>${slider}</div>`);
   }).join('');
   const optionChoices = (key, values, unit = '', labels = {}) => values.map(value => {
     const selected = options[key] === value;
@@ -1043,10 +1064,11 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
     if (restored && initialProduct?.id === restored.productId && initialProduct.stock > 0) {
       setProduct(initialProduct);
       ({ months, quantity, hostname, autoRenew, couponDraft } = restored);
-      config = restored.config;
-      for (const key of ['cpu', 'memory']) {
-        const choices = chosen.resources?.[key]?.choices;
-        if (choices && !choices.includes(config[key])) config[key] = chosen[key];
+      if (dynamic()) {
+        config = restored.config;
+        for (const key of ['cpu', 'memory']) {
+          if (!validResourceAmount(chosen.resources[key], config[key])) config[key] = chosen[key];
+        }
       }
       for (const key of Object.keys(options)) if (Object.hasOwn(restored.options, key)) options[key] = restored.options[key];
       image = initialProduct.images.includes(restored.image) ? restored.image : image;
@@ -1134,6 +1156,10 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
       } else if (name === 'image') {
         changeImage(value);
         root.querySelector('[name="image"]')?.focus({ preventScroll:true });
+      } else if (name === 'config-memory-range') {
+        config.memory = Number(value);
+        display();
+        root.querySelector('[name="config-memory-range"]')?.focus({ preventScroll: true });
       } else {
         if (name === 'months') months = Number(value);
         else if (name === 'quantity') quantity = Number(value);

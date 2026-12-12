@@ -5217,6 +5217,11 @@ export async function productModal(existing, onSaved, trigger) {
   if (!trigger.isConnected) return;
   const p = existing || { name:'',kind:'cloud',region:'',family:'',description:'',monthlyPrice:'',stock:0,cpu:'',memory:'',disk:'',bandwidth:'',traffic:0,images:[],active:false };
   const mode = p.billingMode || 'fixed';
+  const upgradeResources = [['cpu', 'CPU（每核）'], ['memory', '内存（每 GB）'], ['bandwidth', '带宽（每 Mbps）'], ['traffic', '流量（每 GB）']];
+  const upgradePriceField = (key, label) => field(label, input(`upgradePrice-${key}`, {
+    type: 'number', value: p.upgradeUnitPrices?.[key] == null ? '' : p.upgradeUnitPrices[key] / 100,
+    min: 0, max: 1000000, step: 0.01, placeholder: '留空则不开放',
+  }));
   const sections = [['details', '商品资料'], ['pricing', '规格与价格'], ['advanced', '高级设置']];
   const firstSection = existing ? 'pricing' : 'details';
   const pane = key => `id="product-panel-${key}" data-wizard-pane="${key}" role="region" aria-labelledby="product-section-${key}"${key === firstSection ? '' : ' hidden'}`;
@@ -5227,11 +5232,14 @@ export async function productModal(existing, onSaved, trigger) {
     const minimum = key === 'traffic' ? 0 : 1;
     const initial = Math.max(minimum, Number(p[key]) || 0);
     const rule = p.resources?.[key] ?? { min: initial, max: initial, step: 1, unitPrice: 0, stock: null };
-    return `<fieldset class="product-resource"><legend>${e(label)} <small>${unit}</small></legend><div class="product-resource-grid">
+    return `<div class="product-resource" role="group" aria-labelledby="product-resource-${key}">
+      <div class="product-resource-name" id="product-resource-${key}"><strong>${e(label)}</strong> <small>${e(unit)}</small></div>
+      <div class="product-resource-grid">
       ${field('最小值', input(`${key}-min`, { type: 'number', value: rule.min, min: minimum, required: true }))}
       ${field('最大值', input(`${key}-max`, { type: 'number', value: rule.max, min: minimum, required: true }))}
-      ${key === 'traffic' ? `<div>${field('下单默认流量', select('trafficDefaultMode', [['limited','有限流量'],['unlimited','无限流量']], Number(p.traffic) === 0 ? 'unlimited' : 'limited'))}<div data-dynamic-traffic-default>${field('默认配额（GB）', resourceInput(key, `${key}-default`))}</div></div>` : field('下单默认值', resourceInput(key, `${key}-default`))}
-      ${field('超出单价（元 / 单位 / 月）', input(`${key}-unitPrice`, { type: 'number', value: (rule.unitPrice ?? 0) / 100, min: 0, max: 1000000, step: 0.01, required: true }))}
+      ${key === 'traffic' ? field('下单默认流量', select('trafficDefaultMode', [['limited','有限流量'],['unlimited','无限流量']], Number(p.traffic) === 0 ? 'unlimited' : 'limited', '', { id: 'product-traffic-default-mode' })) : field('下单默认值', resourceInput(key, `${key}-default`))}
+      ${field('超出单价（元）', input(`${key}-unitPrice`, { type: 'number', value: (rule.unitPrice ?? 0) / 100, min: 0, max: 1000000, step: 0.01, required: true, 'aria-describedby': 'product-price-note' }))}
+      ${key === 'traffic' ? `<div data-dynamic-traffic-default>${field('默认配额（GB）', resourceInput(key, `${key}-default`))}</div>` : ''}
     </div><details class="product-price-details">
       <summary>${e('步长、选项与库存')}</summary><div class="modal-grid">
       ${field('步长', input(`${key}-step`, { type: 'number', value: rule.step, min: 1, required: true }))}
@@ -5239,7 +5247,7 @@ export async function productModal(existing, onSaved, trigger) {
       <div class="product-editor-wide">${field('离散选项（逗号分隔，可选）', input(`${key}-choices`, { value: (rule.choices || []).join(','), title: '填写离散选项时，必须包含最小值和最大值。留空时，默认值和最大值必须符合步长。' }))}</div>
       </div></details>
       ${key === 'traffic' ? `<label class="check switch-check product-traffic-option"><input type="checkbox" role="switch" name="traffic-allowUnlimited" ${rule.allowUnlimited ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>允许用户选择无限流量</span></label>` : ''}
-    </fieldset>`;
+    </div>`;
   }).join('');
   modal(existing ? '编辑商品' : '新增商品', `<div class="product-editor">
   <div class="product-editor-nav" role="group" aria-label="${e('商品设置分组')}">
@@ -5271,13 +5279,12 @@ export async function productModal(existing, onSaved, trigger) {
         : field(`${label}（${unit}）`, resourceInput(key))).join('')}
     </div>
   </fieldset>
-  <fieldset class="config-field product-pricing" data-product-billing="dynamic" ${mode === 'dynamic' ? '' : 'hidden disabled'}>
-    <legend>自选规格</legend>
+  <fieldset class="config-field product-pricing" data-product-billing="dynamic" aria-label="自选规格" ${mode === 'dynamic' ? '' : 'hidden disabled'}>
     <div class="product-base-price">
       ${field('最低配置月价（元）', priceInput('dynamicMonthlyPrice'))}
       <div class="product-price-preview"><span>默认配置月价</span><output data-product-default-price>—</output></div>
     </div>
-    <p class="product-price-note muted">月价包含各项资源的最小值，超出部分按单价加收。</p>
+    <p class="product-price-note muted" id="product-price-note">最低月价包含各项资源的最小值。超出部分按每单位每月计费。</p>
     <div class="product-resources">${dynamicResources}</div>
   </fieldset>
   <details class="product-price-details product-extra-prices" data-product-extra-prices>
@@ -5287,9 +5294,15 @@ export async function productModal(existing, onSaved, trigger) {
       ${field('数据盘（每 100GB）',input('addon-dataDisk',{type:'number',value:(p.addonPrices?.dataDisk ?? 0) / 100,min:0,step:0.01,required:true}))}
       ${field('额外 IPv4（每 1 个）',input('addon-ipv4',{type:'number',value:(p.addonPrices?.ipv4 ?? 0) / 100,min:0,step:0.01,required:true}))}
       ${field('额外 IPv6（每 1 个）',input('addon-ipv6',{type:'number',value:(p.addonPrices?.ipv6 ?? 0) / 100,min:0,step:0.01,required:true}))}
-    </div><fieldset class="config-field" data-upgrade-prices><legend>升降级单价（元 / 单位 / 月）</legend><div class="modal-grid">
-      ${[['cpu','CPU（每核）'],['memory','内存（每 GB）'],['bandwidth','带宽（每 Mbps）'],['traffic','流量（每 GB）'],['unlimitedTraffic','无限流量（月价）']].map(([key,label]) => field(label,input(`upgradePrice-${key}`,{type:'number',value:p.upgradeUnitPrices?.[key] == null ? '' : p.upgradeUnitPrices[key] / 100,min:0,max:1000000,step:0.01}))).join('')}
-    </div></fieldset>
+    </div><fieldset class="config-field"><legend>升降级单价（元 / 单位 / 月）</legend>
+      <div class="modal-grid">
+        <div data-upgrade-price-mode>${field('升降级计价方式', select('upgradePriceMode', [['inherit', '沿用超出单价'], ['custom', '单独设置升降级单价']], 'inherit', '', { id: 'product-upgrade-price-mode' }))}</div>
+        ${upgradePriceField('unlimitedTraffic', '无限流量（月价）')}
+      </div>
+      <fieldset class="config-field modal-grid" data-upgrade-price-overrides>
+        ${upgradeResources.map(([key, label]) => upgradePriceField(key, label)).join('')}
+      </fieldset>
+    </fieldset>
     </fieldset>
   </details>
   </section>
@@ -5326,9 +5339,10 @@ export async function productModal(existing, onSaved, trigger) {
     if (kind === 'cloud') {
       body.diskIoLimits = readDiskIoFields(values);
       body.addonPrices = Object.fromEntries(['dataDisk', 'ipv4', 'ipv6'].map(key => [key, Math.round(Number(values[`addon-${key}`]) * 100)]));
-      body.upgradeUnitPrices = Object.fromEntries(['cpu', 'memory', 'bandwidth', 'traffic', 'unlimitedTraffic'].map(key => {
-        const price = values[`upgradePrice-${key}`];
-        return [key, price === '' ? null : Math.round(Number(price) * 100)];
+      body.upgradeUnitPrices = Object.fromEntries([...upgradeResources.map(([key]) => key), 'unlimitedTraffic'].map(key => {
+        const price = dynamic && values.upgradePriceMode === 'inherit' && key !== 'unlimitedTraffic'
+          ? null : values[`upgradePrice-${key}`];
+        return [key, price == null || price === '' ? null : Math.round(Number(price) * 100)];
       }));
     }
     if (dynamic) body.resources = Object.fromEntries(resourceFields.map(([key]) => [key, Object.fromEntries(['min','max','step','unitPrice','stock'].map(prop => {
@@ -5373,8 +5387,15 @@ export async function productModal(existing, onSaved, trigger) {
     return [];
   };
   const { kind, billingMode: billing } = form.elements;
+  const { upgradePriceMode } = form.elements;
   const pricingPanels = form.querySelectorAll('[data-product-billing]');
+  const upgradeModeField = form.querySelector('[data-upgrade-price-mode]');
+  const upgradeOverrides = form.querySelector('[data-upgrade-price-overrides]');
   const draft = loadModalDraft(activeModalDraftKey)?.values;
+  const upgradePriceInputs = [...upgradeOverrides.querySelectorAll('input')];
+  if (!Object.hasOwn(draft ?? {}, 'upgradePriceMode') && upgradePriceInputs.some(control => control.value !== '')) {
+    upgradePriceMode.value = 'custom';
+  }
   // Older dynamic drafts stored the base price and defaults under the fixed field names.
   if (draft?.billingMode === 'dynamic' && !Object.hasOwn(draft, 'dynamicMonthlyPrice')) {
     for (const [legacyName, name] of [['monthlyPrice', 'dynamicMonthlyPrice'], ...resourceFields.map(([key]) => [key, `${key}-default`])]) {
@@ -5512,16 +5533,15 @@ export async function productModal(existing, onSaved, trigger) {
     form.querySelector('[data-product-extra-prices]').hidden = !supported;
     form.querySelector('[data-product-extra-price-fields]').disabled = !supported;
     form.querySelector('[data-product-disk-io]').hidden = !supported;
-    for (const control of form.querySelectorAll('[data-upgrade-prices] input')) {
-      const key = control.name.slice('upgradePrice-'.length);
-      const hasDynamicPrice = billing.value === 'dynamic' && key !== 'unlimitedTraffic';
-      control.placeholder = hasDynamicPrice ? '沿用自选规格单价' : '留空则不开放';
-    }
+    const dynamic = billing.value === 'dynamic';
+    upgradeModeField.hidden = upgradePriceMode.disabled = !dynamic;
+    upgradeOverrides.hidden = upgradeOverrides.disabled = dynamic && upgradePriceMode.value === 'inherit';
+    for (const control of upgradePriceInputs) control.placeholder = t(dynamic ? '沿用超出单价' : '留空则不开放');
     syncDiskIoFields(form, supported);
     updatePricePreview();
   };
   update();
-  for (const control of [kind, billing, form.elements.diskIoMode]) control.addEventListener('change', update);
+  for (const control of [kind, billing, upgradePriceMode, form.elements.diskIoMode]) control.addEventListener('change', update);
 }
 export function noticesAdminModal(existing, onSaved) {
   const row = existing ?? {};
