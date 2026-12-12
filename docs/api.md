@@ -76,9 +76,10 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/instances/:id/termination` | 路径 ID | `{ eligible, reason? }`；符合条件时返回 `{ eligible, kind, amount, instanceIds, entries, key }`，用于确认单台实例自助删除的按剩余服务期退款报价 |
 | POST | `/instances/:id/termination` | `{ quoteKey }` | `Order` 含退款状态。确认后异步停机并销毁实例；节点确认销毁后按剩余服务期退款至钱包。仅本地钱包购买、未开启销毁保护且无待处理操作的实例支持 |
 | GET | `/instances?kind=cloud\|dedicated` | 可选筛选 | 当前用户实例 |
-| GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含本人活动及购买订单链接权限）。已从台账移除的实例返回 404。 |
+| GET | `/instances/power-status` | 无 | 当前用户可操作的 PVE 云实例电源状态 `{ id, powerStatus: 'running' \| 'stopped' \| null }[]`，无法核实时返回 `null` |
+| GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含本人活动及购买订单链接权限、自动购流触发比例 `autoTrafficThreshold`）。已从台账移除的实例返回 404。 |
 | GET | `/instances/:id/metrics` | `?timeframe=hour|day|week|month|year` | `{ timeframe, source, live, points }`（PVE RRD 监控曲线与实时资源状态） |
-| PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase?, autoTrafficPackageGB?, autoTrafficCycleLimitCents? }` | 更新后的实例；自动购流需设置购买包大小（GB）和周期消费上限（分），流量达到 80% 后按流量升级单价从钱包一次性扣款并只扩展当前周期配额 |
+| PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase?, autoTrafficPackageGB?, autoTrafficCycleLimitCents? }` | 更新后的实例。自动购流需设置购买包大小（GB）和周期消费上限（分），流量达到触发比例（默认 80%，可配置 `LIFECYCLE_TRAFFIC_WARN_RATIO`）后按流量升级单价从钱包一次性扣款并只扩展当前周期配额。 |
 | POST | `/instances/:id/renew` | `{ months, requestId }` | `{ order, instance }`。已停用的历史供应商实例须人工处理 |
 | POST | `/instances/:id/power` | `{ action: start\|stop\|reboot }` | `Instance` |
 | POST | `/instances/:id/vnc` | `{}` | `{ token, wsUrl, expiresIn }` |
@@ -91,8 +92,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/instances/:id/nat-rules` | 无 | `{ maxRules, rules }`（上限为 `null` 表示未配置，为 `0` 表示不限） |
 | POST | `/instances/:id/nat-rules` | `{ publicPort?, privatePort?, privateIp?, protocol? }` | `NatRule` |
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |
-| POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents }`（仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init） |
-| POST | `/instances/:id/ipv6` | `{ count? }` | `{ instance, added, chargedCents }`（从节点 IPv6 地址库自动分配并配置 PVE 双网卡/Cloud-Init） |
+| POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init。变更后电源状态为 `running`、`stopped` 或 `null`（无法确认）。 |
+| POST | `/instances/:id/ipv6` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。从节点 IPv6 地址库自动分配并配置 PVE 双网卡/Cloud-Init。`powerStatus` 与 IPv4 接口相同。 |
 | DELETE | `/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents }`。先关闭实例。移除托管的 IPv6 配置及专用网卡，地址回到地址池，并将可核对的剩余 IPv6 费用退回实例所有者的钱包。无限期实例不产生按期退款。移除前的快照和备份不可恢复到该实例。 |
 | GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。依据 PVE 中的网关、DNS、DHCP/SLAAC 和公网地址识别参与套餐限速的网卡。纯内网通信网卡不计入。PVE 无网卡地址配置时沿用现有分配规则。当前限速不符合套餐时，预填值改为均分。 |
 | PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交全部参与限速的网卡（单位 Mbps，最小 0.001，最多三位小数）；纯内网网卡不能提交，且重新下发限速时会清除其旧限速。合计不得超过套餐带宽。要求套餐含正数带宽且至少两块外网/NAT 网卡；不限 NAT/独立公网模式。 |

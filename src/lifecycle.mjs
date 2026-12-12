@@ -11,6 +11,11 @@ const trafficStatuses = new Set(['active', 'running', 'stopped']);
 
 const DAY = 86400000;
 
+export function configuredTrafficWarnRatio() {
+  const ratio = Number(process.env.LIFECYCLE_TRAFFIC_WARN_RATIO);
+  return Number.isFinite(ratio) && ratio > 0 && ratio < 1 ? ratio : 0.8;
+}
+
 function dateValue(value) {
   const time = Date.parse(value || '');
   return Number.isFinite(time) ? time : null;
@@ -30,10 +35,9 @@ export function runLifecycle(store, opts = {}) {
   const currentTime = opts.currentTime ?? Date.now();
   const envWarn = Number(process.env.LIFECYCLE_WARNING_DAYS);
   const envGrace = Number(process.env.LIFECYCLE_GRACE_DAYS);
-  const envRatio = Number(process.env.LIFECYCLE_TRAFFIC_WARN_RATIO);
   const warningDays = opts.warningDays ?? (Number.isFinite(envWarn) && envWarn >= 0 ? Math.trunc(envWarn) : 7);
   const graceDays = opts.graceDays ?? (Number.isFinite(envGrace) && envGrace >= 0 ? Math.trunc(envGrace) : 7);
-  const trafficWarnRatio = opts.trafficWarnRatio ?? (Number.isFinite(envRatio) && envRatio > 0 && envRatio < 1 ? envRatio : 0.8);
+  const trafficWarnRatio = opts.trafficWarnRatio ?? configuredTrafficWarnRatio();
   return store.write((db) => {
     let expired = 0;
     let warned = 0;

@@ -1,4 +1,4 @@
-import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, sidebar, status, switchTheme, theme, ticketPriorityLabel, transitionView, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, sidebar, status, switchTheme, theme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, goTo, isAdmin, registerRouter, rerender, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
 import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmsPage, bindingModal, helpPage, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
@@ -6,10 +6,12 @@ import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList
 import { adminSections } from './admin-nav.js';
 import { alertBox, area, btn, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
 import { language, setLanguage, t } from './i18n.js';
-export async function render({ preserveScroll = false } = {}) {
+export async function render({ preserveScroll = false, navigation = false } = {}) {
   const scrollX = preserveScroll && typeof window !== 'undefined' ? (window.scrollX || 0) : 0;
   const scrollY = preserveScroll && typeof window !== 'undefined' ? (window.scrollY || 0) : 0;
   const version = ++routeVersion.value;
+  const loading = document.querySelector('#route-loading');
+  if (navigation && loading && !loading.textContent) loading.textContent = t('正在加载页面…');
   let page;
   try {
     const path = location.pathname, params = new URLSearchParams(location.search);
@@ -90,20 +92,23 @@ export async function render({ preserveScroll = false } = {}) {
     }
     if (version !== routeVersion.value) return;
     shell(page.body, page.title, page.mode || (session.user ? 'console' : 'auth'));
+    if (loading?.textContent) loading.textContent = '';
     if (page.mount) await page.mount();
     if (preserveScroll && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-      requestAnimationFrame(() => window.scrollTo(scrollX, scrollY));
+      requestAnimationFrame(() => { if (version === routeVersion.value) window.scrollTo(scrollX, scrollY); });
     }
   } catch (error) {
     if (version !== routeVersion.value) return;
     if (error.status === 401 && location.pathname !== '/login') { clearSession(); return navigate('/login'); }
     shell(pageHead('加载失败') + alertBox(e(error.message),'error') + link('/','返回首页','btn primary','home'), '加载失败', session.user ? 'console' : 'auth');
+  } finally {
+    if (version === routeVersion.value && loading?.textContent) loading.textContent = '';
   }
 }
 export async function navigate(url) {
   if (document.querySelector('#sidebar.open')) setDrawer(false);
   history.pushState({}, '', url);
-  await render();
+  await render({ navigation: true });
 }
 let drawerCloseTimer;
 function setDrawer(open) {
@@ -586,7 +591,7 @@ document.addEventListener('click', async event => {
     });
   } catch (error) { flash(error.status === 404 && error.endpoint ? `${error.message} (${error.endpoint})` : error.message, true); }
 });
-window.addEventListener('popstate', () => transitionView(render));
+window.addEventListener('popstate', () => render({ navigation: true }));
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || dialog.open || event.defaultPrevented) return;
   const openMenu = document.querySelector('.z-more-menu[open]');

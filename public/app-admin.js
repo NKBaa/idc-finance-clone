@@ -1,4 +1,4 @@
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, sidebar, status, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, sidebar, status, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, canManageUserVms, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, categories, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, optionalBoolean, overrideSelect, pageHead, pillToggle, requestId, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods } from './admin-nav.js';
@@ -262,9 +262,9 @@ export async function adminPage(section = 'overview') {
             '移除前的快照和备份不能恢复到此实例。',
           ], 'warning')}`, '确认移除并退款', async () => {
             const result = await api(`/admin/instances/${row.id}/ipv6`, 'DELETE');
-            dialog.close();
-            flash(t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) }));
-            if (root.isConnected) await rerender({ preserveScroll: true });
+            const message = t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) });
+            const canPower = ['active', 'running', 'stopped'].includes(result.instance.status) && !result.instance.lifecycleAction;
+            await finishInstanceIpChange(row.id, message, canPower ? 'start' : null);
           }, { draft: false });
           dialog.querySelector('button[type="submit"]')?.classList.add('danger');
           return;
@@ -1164,74 +1164,78 @@ export async function pveClaimModal(nodeId, vmid, name) {
     nat: { ip: d.ip || '', gateway: d.gateway || '' },
     dedicated: { ip: d.publicIpv4 || '', gateway: publicNic?.gateway || '' },
   };
-  const defaultNetworkMode = d.networkMode || 'nat';
+  const defaultNetworkMode = d.networkMode === 'dedicated' ? 'dedicated' : 'nat';
   const defaultNetwork = claimNetworkDefaults[defaultNetworkMode];
   const detectedSummary = [
-    ['节点', e(nodeId)], ['VMID', `#${vmid}`], ['名称', e(d.name || name || '—')],
-    ['PVE 识别配置', d.cpus ? `${d.cpus}核 / ${d.memoryGB}GB / ${d.diskGB}GB${d.dataDiskGB ? ` (数据盘 ${d.dataDiskGB}GB)` : ''}` : '未读取到（请手动核对下方规格）'],
-    ['虚拟网卡识别', d.bridge ? `${e(d.bridge)}${d.bandwidthMbps ? ` · 限速 ${d.bandwidthMbps}Mbps` : ' · 未限速'}${d.bridge1 ? ` · net1: ${e(d.bridge1)}` : ''}` : '未识别到 net0'],
-    ['爱快状态', e(ikuaiOpts.ikuaiMode && ikuaiOpts.ikuaiMode !== 'none' ? `${ikuaiOpts.ikuaiMode}（在线终端 ${(ikuaiOpts.addresses || []).length} / DNAT ${(ikuaiOpts.dnatRules || []).length}）` : '未绑定节点')]
+    ['识别规格', d.cpus ? `${d.cpus} vCPU · ${d.memoryGB} GB · ${d.diskGB} GB${d.dataDiskGB ? ` (+${d.dataDiskGB} GB)` : ''}` : '未识别'],
+    ['网桥', [d.bridge && `net0: ${d.bridge}`, d.bridge1 && `net1: ${d.bridge1}`].filter(Boolean).join(' · ') || '未识别'],
+    ['网卡限速', d.bandwidthMbps ? `${d.bandwidthMbps} Mbps` : d.bridge ? '未限速' : '未识别'],
+    ['爱快状态', ikuaiOpts.ikuaiMode && ikuaiOpts.ikuaiMode !== 'none'
+      ? t('{mode} · 在线 {online} / DNAT {rules}', { mode: ikuaiOpts.ikuaiMode, online: ipChoices.length - 1, rules: ruleChoices.length - 1 }) : '未绑定节点'],
   ];
   const guessInfraRole = /ikuai|爱快/i.test(d.name || name || '') ? 'ikuai' : /ros|router|openwrt|vyos|opnsense|pfsense/i.test(d.name || name || '') ? 'router' : 'gateway';
+  const choice = (label, key, options, value, placeholder = '') => field(label, select(key, options, value, placeholder, { id: `claim-${key}` }));
+  const grid = content => `<div class="claim-grid">${content}</div>`;
+  const section = (title, content) => `<fieldset class="claim-section"><legend>${e(title)}</legend>${content}</fieldset>`;
+  const disclosure = (title, content, attrs = '') => `<details class="claim-disclosure" ${attrs}><summary>${e(title)}</summary>${content}</details>`;
+  const toggle = (key, label, checked = false) => `<label class="check switch-check"><input type="checkbox" name="${key}"${checked ? ' checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>${e(label)}</span></label>`;
+  const infraRoleChoices = [['ikuai', '爱快软路由'], ['router', '路由器 / 旁路由'], ['gateway', '网关 / 防火墙'], ['dns', 'DNS / 内网服务'], ['storage', '存储 / 备份节点'], ['monitor', '监控 / 探针节点'], ['control', '控制台 / 管控节点'], ['other', '其他基础设施']];
 
-  const instancePane = '<div class="modal-grid">'
-      + field('归属账户（含管理员）', select('userId', eligibleUsers.map(user => [String(user.id), `${user.name} #${user.id} [${roleTag(user.role)}]`]), String(eligibleUsers[0]?.id || '')))
-      + field('关联商品', select('productId', [['0', '不关联商品'], ...cloudProducts.map(product => [String(product.id), product.name])], '0'))
-      + field('有效期', select('expiryMode', [['fixed', '固定期限'], ['unlimited', '无限期']], 'unlimited'))
-      + `<div data-claim-term hidden>${field('服务周期', select('months', periods, '1'))}</div>`
-      + field('当前虚拟机密码（选填）', input('currentPassword', { type: 'password', maxlength: 1024, autocomplete: 'new-password', placeholder: '填写后将加密保存，供用户查看登录凭据' }))
-      + field('网络模式', select('networkMode', [['nat', 'NAT 内网映射（爱快）'], ['dedicated', '独立公网直连']], defaultNetworkMode))
-      + `<div data-claim-ikuai-ip-wrap>${field('从爱快选择在线 IP', select('ikuaiIpPick', ipChoices, ''))}</div>`
-      + field('实例 IP（优先识别 Cloud-Init）', input('ip', { value: defaultNetwork.ip, placeholder: '192.168.x.x 或公网 IP' }))
-      + field('网关（选填）', input('gateway', { value: defaultNetwork.gateway, placeholder: '例如 192.168.9.1' }))
-      + field('IPv6 地址（识别或手填）', input('ipv6', { value: d.ipv6 || '', placeholder: '例如 240e::10' }))
-      + '</div>'
-      + fieldGroup('实例配置', `<div class="modal-grid">
+  const instancePane = section('归属与有效期', grid(`
+        ${choice('归属账户（含管理员）', 'userId', eligibleUsers.map(user => [String(user.id), `${user.name} #${user.id} [${roleTag(user.role)}]`]), String(eligibleUsers[0]?.id || ''), eligibleUsers.length ? '' : '没有可用的归属账户')}
+        ${choice('关联商品', 'productId', [['0', '不关联商品'], ...cloudProducts.map(product => [String(product.id), product.name])], '0')}
+        ${choice('有效期', 'expiryMode', [['fixed', '固定期限'], ['unlimited', '无限期']], 'unlimited')}
+        <fieldset class="claim-fields" data-claim-term hidden disabled>${choice('服务周期', 'months', periods, '1')}</fieldset>
+        <fieldset class="claim-fields" data-claim-billing hidden disabled>${field('续费月价（元）', input('monthlyPrice', { type: 'number', min: 0, step: 0.01, value: '0.00' }))}</fieldset>`))
+      + section('网络地址', grid(`
+        ${choice('网络模式', 'networkMode', [['nat', 'NAT 内网映射（爱快）'], ['dedicated', '独立公网直连']], defaultNetworkMode)}
+        ${field('实例 IP', input('ip', { value: defaultNetwork.ip, placeholder: '192.168.x.x 或公网 IP' }))}
+        ${field('网关（选填）', input('gateway', { value: defaultNetwork.gateway, placeholder: '例如 192.168.9.1' }))}
+        ${field('IPv6 地址（选填）', input('ipv6', { value: d.ipv6 || '', placeholder: '例如 240e::10' }))}
+        <fieldset class="claim-fields claim-wide" data-claim-ikuai-ip-wrap hidden disabled>${choice('从爱快选择在线 IP', 'ikuaiIpPick', ipChoices, '')}</fieldset>`))
+      + disclosure('爱快 NAT 联动', grid(`
+        ${choice('联动方式', 'ikuaiAction', [['none', '暂不操作爱快'], ...(ruleChoices.length > 1 ? [['bind_existing', '绑定爱快已有 DNAT 规则']] : []), ['create_nat', '在爱快新建 SSH 端口映射']], 'none')}
+        <fieldset class="claim-fields" data-claim-bind-wrap hidden disabled>${choice('爱快已有规则', 'ikuaiRuleId', ruleChoices, '')}</fieldset>
+        <fieldset class="claim-fields claim-wide" data-claim-create-wrap hidden disabled>${grid(field('公网端口（留空自动分配）', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '自动' })) + field('内网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22 })))}</fieldset>`), 'data-claim-nat-link hidden')
+      + disclosure('规格与配额', grid(`
         ${field('CPU（核）', input('cpu', { type: 'number', min: 1, max: 1024, value: d.cpus || 1 }))}
         ${field('内存（GB）', input('memory', { type: 'number', min: 1, max: 1048576, value: d.memoryGB || 1 }))}
         ${field('系统盘（GB）', input('disk', { type: 'number', min: 1, max: 1048576, value: d.diskGB || 10 }))}
         ${field('带宽上限（Mbps，选填）', input('bandwidth', { type: 'number', min: 1, max: 1000000, value: d.bandwidthMbps || '', placeholder: '留空沿用识别值或所选商品的带宽' }))}
         ${explicitLimitField('traffic', '流量配额（GB）', 0, { max: 100000000 })}
-        <div data-claim-billing hidden>${field('续费月价（元）', input('monthlyPrice', { type: 'number', min: 0, step: 0.01, value: '0.00' }))}</div>
         ${field('数据盘单价（元 / 100 GB）', input('dataDiskUnitPrice', { type: 'number', min: 0, max: 1000000, step: 0.01, placeholder: '沿用商品价格' }))}
-        ${field('操作系统名称（选填）', input('image', { placeholder: '例如 Debian-13 / Ubuntu-22.04' }))}
         <fieldset class="claim-fields" data-claim-nat-limit>${explicitLimitField('maxNatRules', '端口映射上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}</fieldset>
         ${explicitLimitField('maxSnapshots', '快照上限', null, { inherit: true, max: 1000 })}
         ${explicitLimitField('maxBackups', '备份上限', null, { inherit: true, max: 1000 })}
-      </div><label class="check switch-check" style="margin-top:8px"><input type="checkbox" name="applyPveBandwidth"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>将生效的带宽上限同步到虚拟网卡限速（rate）</span></label>`)
-      + '<label class="check switch-check"><input type="checkbox" name="deletionLocked"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>开启销毁保护</span></label>'
-      + fieldGroup('爱快 NAT 联动', `<div class="modal-grid">
-        ${field('联动方式', select('ikuaiAction', [['none', '暂不操作爱快'], ['bind_existing', '绑定爱快已有 DNAT 规则'], ['create_nat', '在爱快新建 SSH 端口映射']], 'none'))}
-        <div data-claim-bind-wrap hidden>${field('爱快已有规则', select('ikuaiRuleId', ruleChoices, ''))}</div>
-        <div data-claim-create-wrap hidden>${field('公网端口（留空自动分配）', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '自动' }))}${field('内网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22 }))}</div>
-      </div>`);
+        <div class="claim-wide">${toggle('applyPveBandwidth', '同步带宽上限到 PVE 网卡')}</div>`), d.cpus ? '' : 'open')
+      + disclosure('系统与登录凭据', grid(`
+        ${field('操作系统名称（选填）', input('image', { placeholder: '例如 Debian-13 / Ubuntu-22.04' }))}
+        ${field('当前虚拟机密码（选填）', input('currentPassword', { type: 'password', maxlength: 1024, autocomplete: 'new-password', title: '填写后将加密保存，供用户查看登录凭据' }))}`))
+      + `<div class="claim-protection">${toggle('deletionLocked', '开启销毁保护')}</div>`;
 
-  const infraPane = `
-    <div class="z-modal-notice is-info">
-      <div class="z-modal-notice-title">基础设施虚拟机认领说明</div>
-      <ol class="z-modal-notice-list">
-        <li>适用于部署在 PVE 内的<strong>爱快软路由、核心网关、DNS、监控或控制面板</strong>等基础设施虚拟机。</li>
-        <li>认领后不计入客户业务实例配额与到期计费，且默认开启<strong>防误删保护</strong>；选择「爱快软路由」时可一键同步管理地址到对应计算节点。</li>
-      </ol>
-    </div>
-    <div class="modal-grid">
-      ${field('基础设施角色', select('infraRole', [['ikuai', '爱快软路由 (iKuai)'], ['router', '路由器 / 旁路由'], ['gateway', '网关 / 防火墙'], ['dns', 'DNS / 内网服务'], ['storage', '存储 / 备份节点'], ['monitor', '监控 / 探针节点'], ['control', '控制台 / 管控节点'], ['other', '其他基础设施']], guessInfraRole))}
+  const infraPane = section('基础设施资料', grid(`
+      ${choice('基础设施角色', 'infraRole', infraRoleChoices, guessInfraRole)}
       ${field('基础设施名称', input('infraName', { value: d.name || name || `infra-${vmid}`, maxlength: 120, placeholder: '例如 主路由爱快' }))}
-      ${field('关联服务节点', select('boundNodeId', [['', '不绑定特定节点'], ...allNodes.map(n => [n.id, `${n.name} (${n.id})`])], nodeId !== 'direct' ? nodeId : (allNodes[0]?.id || '')))}
-      <label class="field"><span>管理内网 / 入口 IP ${zTipIcon(t('支持 IPv4 和 IPv6，用空格、逗号或换行分隔，最多 20 个。同步到爱快时使用第一个地址。'))}</span>${area('infraIp', '每行一个，例如\n192.168.9.1\n2001:db8::1', [d.ip, d.ipv6].filter(Boolean).join('\n'), false)}</label>
+      <div class="claim-wide">${choice('关联服务节点', 'boundNodeId', [['', '不绑定特定节点'], ...allNodes.map(n => [n.id, `${n.name} (${n.id})`])], nodeId !== 'direct' ? nodeId : (allNodes[0]?.id || ''))}</div>`))
+    + section('管理入口', grid(`
+      <label class="field claim-wide"><span>管理内网 / 入口 IP ${zTipIcon('支持 IPv4 和 IPv6，用空格、逗号或换行分隔，最多 20 个。同步到爱快时使用第一个地址。')}</span><textarea name="infraIp" rows="2" maxlength="500" placeholder="192.168.9.1&#10;2001:db8::1">${e([d.ip, d.ipv6].filter(Boolean).join('\n'))}</textarea></label>
       ${field('管理后台地址（选填）', input('managementUrl', { maxlength: 300, placeholder: '例如 https://192.168.9.1' }))}
-      ${field('备注说明（选填）', input('infraNotes', { maxlength: 500, placeholder: '例如 负责本节点 NAT 端口映射与网关路由' }))}
-    </div>
-    <div class="wizard-checks">
-      <label class="check switch-check"><input type="checkbox" name="infraProtected" checked><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>开启销毁保护（防止在虚拟机列表误删）</span></label>
-      <label class="check switch-check"><input type="checkbox" name="syncToNode" ${guessInfraRole === 'ikuai' ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>若为爱快且填写了管理地址，同步更新所选节点的爱快接入地址</span></label>
-    </div>`;
+      ${field('备注说明（选填）', input('infraNotes', { maxlength: 500 }))}
+      <fieldset class="claim-fields claim-wide" data-claim-sync hidden disabled>${toggle('syncToNode', '同步爱快接入地址到所选节点', guessInfraRole === 'ikuai')}</fieldset>`))
+    + `<div class="claim-protection">${toggle('infraProtected', '开启销毁保护', true)}</div>`;
 
   const defaultClaimType = guessInfraRole === 'ikuai' ? 'infra' : 'instance';
-  modal(`认领 PVE 虚拟机 #${vmid}`, info(detectedSummary)
-    + field('认领类型', select('claimType', [['instance', '业务实例（分配给客户或管理员账户）'], ['infra', '基础设施（爱快软路由 / 网关 / 管控节点等）']], defaultClaimType))
-    + `<fieldset class="claim-fields" data-claim-pane="instance">${instancePane}</fieldset>`
-    + `<fieldset class="claim-fields" data-claim-pane="infra">${infraPane}</fieldset>`,
+  const claimTypes = [['instance', '业务实例'], ['infra', '基础设施']];
+  modal('认领 PVE 虚拟机', `<div class="claim-editor">
+    <div class="claim-overview">
+      <div class="claim-identity"><strong>${e(d.name || name || '—')}</strong><span>${e(nodeId || '—')} · #${e(vmid)}</span></div>
+      <dl class="claim-facts">${detectedSummary.map(([label, value]) => `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`).join('')}</dl>
+    </div>
+    <fieldset class="claim-type claim-fields"><legend>认领类型</legend><div class="claim-type-options">${claimTypes.map(([type, label]) =>
+      `<label><input type="radio" name="claimType" value="${type}"${type === defaultClaimType ? ' checked' : ''}><span>${e(label)}</span></label>`).join('')}</div></fieldset>
+    <fieldset class="claim-pane claim-fields" aria-label="业务实例" data-claim-pane="instance"${defaultClaimType === 'instance' ? '' : ' hidden disabled'}>${instancePane}</fieldset>
+    <fieldset class="claim-pane claim-fields" aria-label="基础设施" data-claim-pane="infra"${defaultClaimType === 'infra' ? '' : ' hidden disabled'}>${infraPane}</fieldset>
+  </div>`,
   '确认认领', async values => {
     if (values.claimType === 'infra') {
       const result = await api('/admin/pve/claim', 'POST', {
@@ -1282,7 +1286,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       ...(values.maxSnapshotsMode !== 'inherit' ? { maxSnapshots: readExplicitLimit(values, 'maxSnapshots') } : {}),
       ...(values.maxBackupsMode !== 'inherit' ? { maxBackups: readExplicitLimit(values, 'maxBackups') } : {}),
       applyPveBandwidth: values.applyPveBandwidth === 'on',
-      ikuaiAction: values.ikuaiAction,
+      ikuaiAction: values.ikuaiAction || 'none',
       ...(values.ikuaiAction === 'bind_existing' && values.ikuaiRuleId ? { ikuaiRuleId: Number(values.ikuaiRuleId) } : {}),
       ...(values.ikuaiAction === 'create_nat' ? { ...(values.publicPort ? { publicPort: Number(values.publicPort) } : {}), privatePort: Number(values.privatePort || 22) } : {}),
     });
@@ -1295,16 +1299,28 @@ export async function pveClaimModal(nodeId, vmid, name) {
   bindExplicitLimitFields(dialog);
   dialog.classList.add('wizard-dialog');
 
-  const typeSel = dialog.querySelector('[name="claimType"]');
   const paneInst = dialog.querySelector('[data-claim-pane="instance"]');
   const paneInfra = dialog.querySelector('[data-claim-pane="infra"]');
-  const syncClaimType = () => {
-    const isInfra = typeSel?.value === 'infra';
+  const syncClaimType = ({ target }) => {
+    const isInfra = target.value === 'infra';
     if (paneInst) paneInst.disabled = paneInst.hidden = isInfra;
     if (paneInfra) paneInfra.disabled = paneInfra.hidden = !isInfra;
   };
-  typeSel?.addEventListener('change', syncClaimType);
-  syncClaimType();
+  for (const control of dialog.querySelectorAll('[name="claimType"]')) control.addEventListener('change', syncClaimType);
+  const form = dialog.querySelector('form');
+  if (form) bindConfigErrors(form, null, key => ({
+    managementIp: ['infraIp'], name: ['infraName'], role: ['infraRole'],
+  }[key] || []).map(name => form.elements.namedItem(name)));
+
+  const infraRole = dialog.querySelector('[name="infraRole"]');
+  const boundNode = dialog.querySelector('[name="boundNodeId"]');
+  const syncWrap = dialog.querySelector('[data-claim-sync]');
+  const syncInfraOptions = () => {
+    if (syncWrap) syncWrap.hidden = syncWrap.disabled = infraRole.value !== 'ikuai' || !boundNode.value;
+  };
+  infraRole?.addEventListener('change', syncInfraOptions);
+  boundNode?.addEventListener('change', syncInfraOptions);
+  syncInfraOptions();
 
   const productSelect = dialog.querySelector('[name="productId"]');
   const expiryModeSelect = dialog.querySelector('[name="expiryMode"]');
@@ -1313,8 +1329,8 @@ export async function pveClaimModal(nodeId, vmid, name) {
   let expiryModeChosen = false;
   const syncClaimTerm = () => {
     const fixed = expiryModeSelect.value === 'fixed';
-    termWrap.hidden = !fixed;
-    billingWrap.hidden = !fixed || productSelect.value === '0';
+    termWrap.hidden = termWrap.disabled = !fixed;
+    billingWrap.hidden = billingWrap.disabled = !fixed || productSelect.value === '0';
   };
   expiryModeSelect.addEventListener('change', () => {
     expiryModeChosen = true;
@@ -1328,6 +1344,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const ipInput = dialog.querySelector('[name="ip"]');
   const gatewayInput = dialog.querySelector('[name="gateway"]');
   const actionSelect = dialog.querySelector('[name="ikuaiAction"]');
+  const natLink = dialog.querySelector('[data-claim-nat-link]');
   const bindWrap = dialog.querySelector('[data-claim-bind-wrap]');
   const createWrap = dialog.querySelector('[data-claim-create-wrap]');
   const ruleSelect = dialog.querySelector('[name="ikuaiRuleId"]');
@@ -1335,15 +1352,22 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const syncNetworkMode = () => {
     const mode = networkModeSelect?.value || defaultNetworkMode;
     const isNat = mode === 'nat';
-    const nextNetwork = claimNetworkDefaults[mode];
+    const nextNetwork = claimNetworkDefaults[mode] || defaultNetwork;
     if (ipInput?.value === lastNetwork.ip) ipInput.value = nextNetwork.ip;
     if (gatewayInput?.value === lastNetwork.gateway) gatewayInput.value = nextNetwork.gateway;
     lastNetwork = nextNetwork;
-    if (ikuaiIpWrap) ikuaiIpWrap.hidden = !isNat;
+    if (ikuaiIpWrap) ikuaiIpWrap.disabled = ikuaiIpWrap.hidden = !isNat || ipChoices.length < 2;
     if (natLimitWrap) natLimitWrap.disabled = natLimitWrap.hidden = !isNat;
+    if (natLink) {
+      natLink.hidden = !isNat || !(ikuaiOpts.ikuaiConfigured || ruleChoices.length > 1);
+      actionSelect.disabled = natLink.hidden;
+      if (natLink.hidden) {
+        natLink.open = false;
+        actionSelect.value = 'none';
+      }
+      syncIkuaiAction();
+    }
   };
-  networkModeSelect?.addEventListener('change', syncNetworkMode);
-  syncNetworkMode();
   productSelect?.addEventListener('change', () => {
     const selProd = cloudProducts.find(p => String(p.id) === productSelect.value);
     if (!expiryModeChosen) expiryModeSelect.value = selProd ? 'fixed' : 'unlimited';
@@ -1369,10 +1393,12 @@ export async function pveClaimModal(nodeId, vmid, name) {
     if (matched?.lanAddr && !ipInput.value) ipInput.value = matched.lanAddr;
   });
   const syncIkuaiAction = () => {
-    const act = actionSelect?.value || 'none';
-    if (bindWrap) bindWrap.hidden = act !== 'bind_existing';
-    if (createWrap) createWrap.hidden = act !== 'create_nat';
+    const act = natLink?.hidden ? 'none' : actionSelect?.value;
+    if (bindWrap) bindWrap.hidden = bindWrap.disabled = act !== 'bind_existing';
+    if (createWrap) createWrap.hidden = createWrap.disabled = act !== 'create_nat';
   };
+  networkModeSelect?.addEventListener('change', syncNetworkMode);
+  syncNetworkMode();
   actionSelect?.addEventListener('change', syncIkuaiAction);
   syncIkuaiAction();
 }

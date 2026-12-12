@@ -370,6 +370,7 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     assert.equal(added.response.status, 200, JSON.stringify(added.data));
     assert.equal(added.data.data.instance.dualNic, true);
     assert.equal(added.data.data.chargedCents, 100);
+    assert.equal(added.data.data.powerStatus, 'stopped');
     const vmConfig = await driver.config(vmid);
     assert.match(vmConfig.net0, /(?:^|,)rate=6\.25(?:,|$)/, 'the existing interface is lowered to half: ' + vmConfig.net0);
     assert.match(vmConfig.net1, /bridge=vmbr1/);

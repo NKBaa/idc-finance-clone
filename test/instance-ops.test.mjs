@@ -21,6 +21,59 @@ async function call(base, path, options = {}, state = {}) {
   return { response, data };
 }
 
+test('customer cloud power status reflects PVE without changing the stored instance status', async () => {
+  const store = await createTestStore();
+  const statuses = new Map([['201', 'running'], ['202', 'stopped']]);
+  const statusCalls = [];
+  const directPve = {
+    config: async vmid => ({ description: vmid === '204' ? 'idc-instance:other' : `idc-instance:vm-${vmid}` }),
+    status: async vmid => {
+      statusCalls.push(vmid);
+      if (!statuses.has(vmid)) throw new Error('PVE unavailable');
+      return { status: statuses.get(vmid) };
+    },
+  };
+  const ids = store.write(db => {
+    const owner = addUser(db, { email: 'power@example.test', name: 'Owner', password: 'power-owner-password-123' });
+    const other = addUser(db, { email: 'other@example.test', name: 'Other', password: 'power-other-password-123' });
+    const add = (vmid, status, fields = {}) => addRow(db, 'instances', {
+      userId: owner.id, kind: 'cloud', status, expiresAt: '', name: `cloud-${vmid}`,
+      pve: { nodeId: 'direct', vmid, identity: `vm-${vmid}` }, ...fields,
+    }).id;
+    const tracked = [add('201', 'stopped'), add('202', 'running'), add('203', 'active'), add('204', 'active')];
+    add('205', 'active', { userId: other.id });
+    add('206', 'suspended');
+    add('207', 'stopped', { lifecycleAction: 'refund_destroy' });
+    add('208', 'deleted');
+    return tracked;
+  });
+  const server = createServer(createApp({ store, directPve, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const customer = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'power@example.test', password: 'power-owner-password-123' } }, customer);
+    const read = async () => {
+      const { response, data } = await call(base, '/instances/power-status', {}, customer);
+      assert.equal(response.status, 200);
+      return data.data.sort((a, b) => a.id - b.id);
+    };
+    assert.deepEqual(await read(), [
+      { id: ids[0], powerStatus: 'running' },
+      { id: ids[1], powerStatus: 'stopped' },
+      { id: ids[2], powerStatus: null },
+      { id: ids[3], powerStatus: null },
+    ]);
+    assert.deepEqual(statusCalls.sort(), ['201', '202', '203']);
+    statuses.set('201', 'stopped');
+    assert.equal((await read())[0].powerStatus, 'stopped');
+    assert.deepEqual(ids.map(id => store.read().instances.find(row => row.id === id).status), ['stopped', 'running', 'active', 'active']);
+  } finally {
+    server.close();
+  }
+});
+
 test('customers can power, reset password, resize and rescue their cloud instance', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-instance-ops-'));
   const store = await createTestStore();
@@ -216,6 +269,16 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
     const patched = (await pRes.json()).data;
     assert.equal(patched.remark, '主力节点');
     assert.equal(patched.autoTrafficPurchase, true);
+
+    store.write(db => { db.instances.find(row => row.id === inst.id).trafficPurchaseError = '钱包余额不足'; });
+    const disabled = await call(base.replace(/\/api\/v1$/, ''), `/instances/${inst.id}`, {
+      method: 'PATCH', body: { autoTrafficPurchase: false },
+    }, cust);
+    assert.equal(disabled.response.status, 200);
+    assert.equal(disabled.data.data.autoTrafficPurchase, false);
+    assert.equal(disabled.data.data.autoTrafficPackageGB, 10);
+    assert.equal(disabled.data.data.autoTrafficCycleLimitCents, 500);
+    assert.equal(disabled.data.data.trafficPurchaseError, undefined);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

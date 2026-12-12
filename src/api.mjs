@@ -27,7 +27,7 @@ import { generateTotpSecret, verifyTotp, totpUri } from './totp.mjs';
 import { realnameView, registerIdentityRoutes } from './identity-routes.mjs';
 import { normalizeNetworkBinding, resolveNodeNetwork } from './network-bindings.mjs';
 import { createNatMapping, NAT_SYNC_JOB, queueInstanceNat, removeNatMapping, resolveNatRuleLimit, syncInstanceNat } from './nat-service.mjs';
-import { reconcileTrafficSuspension } from './lifecycle.mjs';
+import { configuredTrafficWarnRatio, reconcileTrafficSuspension } from './lifecycle.mjs';
 import { nodeCapacity, canFitNode } from './capacity.mjs';
 import { addRow, addUser, asUser, DEFAULT_BRANDING, hashPassword, INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME, log, normalizeBranding, normalizeUsername, now, secret, verifyPassword } from './store.mjs';
 import { adminAuthSettingsView, buildOAuthAuthorizeUrl, DEFAULT_AUTH_SETTINGS, exchangeOAuthUser, findOrCreateOAuthUser, normalizeAuthSettings, OAUTH_PROVIDERS, publicAuthOptions, validateRegistrationPolicy, verifyTurnstileToken } from './auth-settings.mjs';
@@ -357,6 +357,7 @@ const visibleInstance = async (c, instance) => {
     productless,
     ...(productless && { reinstallImages }),
     autoTrafficPurchase: Boolean(instance.autoTrafficPurchase && autoTrafficConfigured),
+    autoTrafficThreshold: configuredTrafficWarnRatio(),
     autoTrafficUnitPriceCents: trafficUnitCents,
     autoTrafficPackagePriceCents: trafficUnitCents !== null && Number.isSafeInteger(trafficUnitCents * Number(instance.autoTrafficPackageGB || 0))
       ? trafficUnitCents * Number(instance.autoTrafficPackageGB || 0) : null,
@@ -1141,6 +1142,15 @@ function instanceDriverFor(c, instance) {
   return c.directPve && instance?.pve?.vmid ? c.directPve : null;
 }
 
+async function observedPowerStatus(driver, vmid) {
+  try {
+    const status = (await driver?.status?.(vmid))?.status;
+    return status === 'running' || status === 'stopped' ? status : null;
+  } catch {
+    return null;
+  }
+}
+
 const canReinstall = driver => typeof driver?.reinstall === 'function' && driver.constructor?.capabilities?.reinstall !== false;
 const safeReinstallUnavailable = () => fail(409, 'PVE_SAFE_REINSTALL_UNAVAILABLE', '此节点暂不支持安全重装');
 
@@ -1561,6 +1571,25 @@ addRoute('GET', '/instances', 'customer', '?kind=cloud|dedicated&includeDelivery
   const instances = ownerRows(c.db, 'instances', c.user).filter(item => !item.recordRemovedAt && (!kind || item.kind === kind)).map(customerInstance);
   return c.url.searchParams.get('includeDelivery') === '1' ? { instances, pendingOrders: customerDeliveryOrders(c, kind) } : instances;
 });
+addRoute('GET', '/instances/power-status', 'customer', '无 → { id, powerStatus }[]', async c => {
+  const instances = ownerRows(c.db, 'instances', c.user).filter(instance => instance.kind === 'cloud'
+    && instance.pve?.vmid && !instance.recordRemovedAt && !isLegacyUpstreamInstance(instance)
+    && !instance.lifecycleAction && ['active', 'running', 'stopped'].includes(instance.status));
+  const statuses = [];
+  for (let offset = 0; offset < instances.length; offset += 6) {
+    const batch = await Promise.all(instances.slice(offset, offset + 6).map(async instance => {
+      try {
+        const driver = instanceDriverFor(c, instance);
+        if (!driver) return { id: instance.id, powerStatus: null };
+        await verifyVmBinding(c.db, instance, driver);
+        return { id: instance.id, powerStatus: await observedPowerStatus(driver, instance.pve.vmid) };
+      } catch { /* The node could not confirm the status of this VM. */ }
+      return { id: instance.id, powerStatus: null };
+    }));
+    statuses.push(...batch);
+  }
+  return statuses;
+});
 addRoute('GET', '/instances/:id', 'customer', '路径 id → Instance 含活动与操作能力', c => visibleInstance(c, instanceForActor(c.db, c.params.id, c.user)));
 addRoute('PATCH', '/instances/:id', 'customer', '{ name?, autoRenew?, autoTrafficPurchase?, autoTrafficPackageGB?, autoTrafficCycleLimitCents? } → Instance', c => c.write(db => {
   const instance = instanceForActor(db, c.params.id, c.user);
@@ -1578,6 +1607,9 @@ addRoute('PATCH', '/instances/:id', 'customer', '{ name?, autoRenew?, autoTraffi
   if (c.body.autoTrafficPurchase === true && upgradeUnitPrice(
     db.products.find(product => product.id === instance.productId) || instance.product, 'traffic',
   ) === null) conflict('商品未配置流量单价，请联系管理员');
+  if (c.body.autoTrafficPurchase !== undefined || c.body.autoTrafficPackageGB !== undefined || c.body.autoTrafficCycleLimitCents !== undefined) {
+    delete instance.trafficPurchaseError;
+  }
   log(db, c.user, `更新实例 #${instance.id} 设置`, { instanceId: instance.id }); return customerInstance(instance);
 }));
 addRoute('POST', '/instances/:id/power', 'customer', '{ action: start|stop|reboot } → Instance', async c => {
@@ -2098,11 +2130,12 @@ async function assignInstanceAddress(c, family) {
     log(db, c.user, '实例 #' + row.id + ' 分配独立 IPv' + family + ' ' + entry.ip, { instanceId: row.id });
     return customerInstance(row);
   });
-  return { instance: updated, added: [entry.ip], chargedCents: entry.chargeCents };
+  const powerStatus = await observedPowerStatus(driver, instance.pve.vmid);
+  return { instance: updated, added: [entry.ip], chargedCents: entry.chargeCents, powerStatus };
 }
 
-addRoute('POST', '/instances/:id/ipv4', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 4));
-addRoute('POST', '/instances/:id/ipv6', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 6));
+addRoute('POST', '/instances/:id/ipv4', 'customer', '{ count?: number } → { instance, added, chargedCents, powerStatus }', c => assignInstanceAddress(c, 4));
+addRoute('POST', '/instances/:id/ipv6', 'customer', '{ count?: number } → { instance, added, chargedCents, powerStatus }', c => assignInstanceAddress(c, 6));
 
 function ipv6RemovalTargets(instance, live, addresses) {
   const slots = pveNicSlots(live);

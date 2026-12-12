@@ -559,6 +559,7 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
     modal(_title, fields, _label, handler) { markup = fields; submit = handler; },
     dialog: {
       classList: { add() {} }, close() {},
+      querySelectorAll: () => [],
       querySelector: selector => ({
         '[name="expiryMode"]': { value: 'unlimited', addEventListener() {} },
         '[data-claim-term]': {},
@@ -572,6 +573,9 @@ test('claim form omits blank bandwidth, submits explicit values and only syncs l
   assert.match(markup, /<input type="checkbox" name="applyPveBandwidth">/);
   assert.match(markup, /name="currentPassword" type="password"/);
   assert.match(markup, /<select value="0">不关联商品<\/select>/);
+  assert.match(markup, /name="claimType" value="instance" checked/);
+  assert.match(markup, /data-claim-pane="infra" hidden disabled/);
+  assert.match(markup, /name="infraProtected" checked/);
   const values = { claimType: 'instance', userId: '1', productId: '0', expiryMode: 'unlimited', months: '1', cpu: '1', memory: '1', disk: '10', networkMode: 'nat',
     maxNatRulesMode: 'inherit', maxNatRulesValue: '', maxSnapshotsMode: 'inherit', maxSnapshotsValue: '', maxBackupsMode: 'inherit', maxBackupsValue: '', ikuaiAction: 'none' };
   await submit({ ...values, bandwidth: '' });
@@ -608,6 +612,10 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   const term = {}, billing = {};
   const picker = {};
   const natLimit = { disabled: false };
+  const natLink = { open: false };
+  const action = control('none');
+  const bind = {};
+  const create = {};
   const controls = new Map([
     ['[name="productId"]', product],
     ['[name="expiryMode"]', expiry],
@@ -616,6 +624,10 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
     ['[name="networkMode"]', networkMode],
     ['[data-claim-ikuai-ip-wrap]', picker],
     ['[data-claim-nat-limit]', natLimit],
+    ['[data-claim-nat-link]', natLink],
+    ['[name="ikuaiAction"]', action],
+    ['[data-claim-bind-wrap]', bind],
+    ['[data-claim-create-wrap]', create],
   ]);
   const products = [
     { id: 2, name: 'Public VM', kind: 'cloud', networkMode: 'dedicated' },
@@ -625,7 +637,8 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
     ...explicitLimitTestHelpers,
     t: String, zTipIcon: () => '',
-    api: async path => path === '/admin/products' ? products : path === '/admin/users' ? [] : {},
+    api: async path => path === '/admin/products' ? products : path === '/admin/users' ? []
+      : path.startsWith('/admin/pve/claim-options') ? { ikuaiConfigured: true, addresses: [{ ip: '192.168.9.2' }] } : {},
     modal() {},
     dialog: { classList: { add() {} }, querySelector: selector => controls.get(selector), querySelectorAll: () => [] },
     e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
@@ -634,15 +647,25 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   assert.equal(picker.hidden, true);
   assert.equal(natLimit.hidden, true);
   assert.equal(natLimit.disabled, true);
+  assert.equal(natLink.hidden, true);
+  assert.equal(action.disabled, true);
   assert.equal(term.hidden, true);
   networkMode.value = 'nat';
   networkMode.change();
   assert.equal(picker.hidden, false);
   assert.equal(natLimit.hidden, false);
   assert.equal(natLimit.disabled, false);
+  assert.equal(natLink.hidden, false);
+  assert.equal(action.disabled, false);
+  action.value = 'create_nat';
+  action.change();
+  assert.equal(create.disabled, false);
+  assert.equal(bind.disabled, true);
   networkMode.value = 'dedicated';
   networkMode.change();
   assert.equal(picker.hidden, true);
+  assert.equal(create.disabled, true);
+  assert.equal(action.value, 'none');
   product.value = '3';
   product.change();
   assert.equal(picker.hidden, false);

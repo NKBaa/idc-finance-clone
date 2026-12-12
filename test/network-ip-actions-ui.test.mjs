@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { appSource } from './app-source.mjs';
+
+const section = (start, end) => {
+  const from = appSource.indexOf(start);
+  const to = appSource.indexOf(end, from);
+  assert.ok(from >= 0 && to > from, start);
+  return appSource.slice(from, to);
+};
+const bind = new Function('env', `with (env) {
+  ${section('function finishInstanceIpChange(', 'function vmDeletionModal(')}
+  ${section('    const openAddIpModal = ', "    document.querySelector('[data-terminate-instance]')")}
+  return finishInstanceIpChange;
+}`);
+
+function mount({ powerStatus = 'running', ownerId, power = true, failedMethod } = {}) {
+  const requests = [];
+  const refreshes = [];
+  const flashes = [];
+  const triggers = {};
+  let confirm;
+  let onClose;
+  const later = { focus() { this.focused = true; } };
+  const dialog = {
+    classList: { add() {} },
+    close() {
+      const listener = onClose;
+      onClose = null;
+      listener?.();
+    },
+    addEventListener(type, cb, options) {
+      assert.equal(type, 'close');
+      assert.equal(options.once, true);
+      onClose = cb;
+    },
+    querySelector(selector) { return selector === '.modal-footer [data-close-dialog]' ? later : null; },
+  };
+  const finish = bind({
+    id: 42, item: {}, liveStatus: 'running', ownerId, cap: { power }, dialog, routeVersion: { value: 0 },
+    document: { querySelector: selector => ({ addEventListener: (_type, handler) => { triggers[selector] = handler; } }) },
+    runAction: (_trigger, action) => action(),
+    zNoticeCard: () => '',
+    formatMoney: amount => `¥${(amount / 100).toFixed(2)}`,
+    e: String,
+    t: (message, params = {}) => message.replace(/\{(\w+)\}/g, (_, key) => params[key]),
+    modal(title, markup, button, submit) { confirm = { title, markup, button, submit }; },
+    flash: message => flashes.push(message),
+    rerender: options => refreshes.push(options),
+    async api(path, method, body) {
+      requests.push([path, method, body]);
+      if (method === failedMethod || (failedMethod === 'power' && path.endsWith('/power'))) throw new Error('PVE failed');
+      return { added: [path.endsWith('/ipv4') ? '192.0.2.10' : '2001:db8::10'], refundCents: 320, powerStatus };
+    },
+  });
+  const change = async selector => {
+    await triggers[selector]({ currentTarget: {} });
+    await confirm.submit();
+  };
+  return { requests, refreshes, flashes, dialog, later, change, finish, get confirm() { return confirm; } };
+}
+
+for (const kind of ['ipv4', 'ipv6']) {
+  test(`adding ${kind} waits for confirmation before restarting the VM`, async () => {
+    const ui = mount();
+    await ui.change(`[data-add-${kind}]`);
+    assert.equal(ui.confirm.button, '立即重启');
+    assert.equal(ui.later.textContent, '稍后');
+    assert.equal(ui.later.focused, true);
+    assert.match(ui.confirm.markup, kind === 'ipv4' ? /192\.0\.2\.10/ : /2001:db8::10/);
+    assert.deepEqual(ui.requests, [[`/instances/42/${kind}`, 'POST', { count: 1 }]]);
+    await ui.confirm.submit();
+    assert.deepEqual(ui.requests[1], ['/instances/42/power', 'POST', { action: 'reboot' }]);
+    assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
+  });
+}
+
+test('deferring a power action still refreshes the IP list', async () => {
+  const ui = mount({ powerStatus: 'stopped' });
+  await ui.change('[data-add-ipv6]');
+  assert.equal(ui.confirm.button, '立即开机');
+  ui.dialog.close();
+  assert.equal(ui.requests.length, 1);
+  assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
+});
+
+test('an unverified power state still reports a successful IP assignment without offering a power action', async () => {
+  const ui = mount({ powerStatus: null });
+  await ui.change('[data-add-ipv6]');
+  assert.equal(ui.confirm.button, '确认');
+  assert.deepEqual(ui.flashes, ['已自动分配 IPv6：2001:db8::10']);
+  assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
+  assert.equal(ui.requests.length, 1);
+});
+
+for (const ownerId of [undefined, 7]) {
+  test(`IPv6 removal (${ownerId ? 'admin' : 'owner'}) shows the refund and offers to start the VM`, async () => {
+    const ui = mount({ ownerId });
+    await ui.change('[data-remove-ipv6]');
+    assert.equal(ui.confirm.button, '立即开机');
+    assert.match(ui.confirm.markup, /已退回 ¥3\.20/);
+    assert.deepEqual(ui.requests, [[`${ownerId ? '/admin' : ''}/instances/42/ipv6`, 'DELETE', undefined]]);
+    await ui.confirm.submit();
+    assert.deepEqual(ui.requests[1], ['/instances/42/power', 'POST', { action: 'start' }]);
+  });
+}
+
+test('failed IP changes do not prompt for power and power failures do not retry the IP change', async () => {
+  const failedChange = mount({ failedMethod: 'DELETE' });
+  await assert.rejects(failedChange.change('[data-remove-ipv6]'), /PVE failed/);
+  assert.equal(failedChange.confirm.button, '确认移除并退款');
+
+  const failedPower = mount({ failedMethod: 'power' });
+  await failedPower.change('[data-remove-ipv6]');
+  await assert.rejects(failedPower.confirm.submit(), /PVE failed/);
+  assert.deepEqual(failedPower.refreshes, []);
+  assert.equal(failedPower.confirm.button, '立即开机');
+  await assert.rejects(failedPower.confirm.submit(), /PVE failed/);
+  assert.deepEqual(failedPower.requests.map(([path]) => path), [
+    '/instances/42/ipv6', '/instances/42/power', '/instances/42/power',
+  ]);
+});
+
+test('when power management is unavailable the IP change still completes and refreshes', async () => {
+  const ui = mount({ power: false });
+  await ui.change('[data-remove-ipv6]');
+  assert.equal(ui.confirm.button, '确认移除并退款');
+  assert.deepEqual(ui.flashes, ['IPv6 已移除，已退回 ¥3.20']);
+  assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
+  assert.equal(ui.requests.length, 1);
+});
+
+test('the admin instance ledger uses the shared post-removal start prompt', async () => {
+  const source = section('        const removeIpv6 = event.target.closest', '        const button = event.target.closest(\'[data-remove-instance-record]\')');
+  let submit;
+  const calls = [];
+  const click = new Function('env', `with (env) { return event => { ${source} }; }`)({
+    rows: [{ id: 42, name: 'my-vm' }],
+    modal(_title, _markup, _label, callback) { submit = callback; },
+    api: async (path, method) => {
+      assert.deepEqual([path, method], ['/admin/instances/42/ipv6', 'DELETE']);
+      return { instance: { status: 'stopped' }, refundCents: 320 };
+    },
+    dialog: { querySelector: () => null },
+    zNoticeCard: () => '',
+    e: String,
+    t: String,
+    formatMoney: String,
+    finishInstanceIpChange: (...args) => calls.push(args),
+  });
+  click({ target: { closest: () => ({ dataset: { adminRemoveIpv6: '42' } }) } });
+  await submit();
+  assert.deepEqual(calls, [[42, 'IPv6 已移除，已退回 {amount}', 'start']]);
+});

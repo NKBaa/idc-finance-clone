@@ -72,6 +72,10 @@ export async function serviceList(kind) {
   const readInstances = () => api(`/instances?kind=${kind}`);
   const readOrders = () => api(`/orders?deliveryKind=${kind}`);
   let { pendingOrders, instances } = await api(`/instances?kind=${kind}&includeDelivery=1`);
+  let powerStatuses = new Map();
+  const showsVmPower = (item, state = serviceState(item)) => kind === 'cloud' && item.deliveryMode === 'pve'
+    && item.provisionMode !== 'upstream' && !item.lifecycleAction && ['active', 'running', 'stopped'].includes(state);
+  const powerLabels = { running: '运行中', stopped: '已停止', unknown: '电源状态未知' };
   const title = kind === 'cloud' ? '云服务器' : '物理服务器';
   const action = link(`/products/${kind === 'cloud' ? 'cloud-server' : 'dedicated-server'}`, `订购${title}`, 'btn primary', 'plus');
   const productCodeOf = (itemOrOrder, fallbackId) => {
@@ -82,12 +86,16 @@ export async function serviceList(kind) {
   };
   const instanceRow = item => {
     const state = serviceState(item);
+    const showPower = showsVmPower(item, state);
+    const displayStatus = showPower ? powerStatuses.get(item.id) || 'unknown' : state;
+    const dotState = displayStatus === 'running' ? 'active' : displayStatus;
+    const statusLabel = (showPower && powerLabels[displayStatus]) || labels[state] || state;
     const ipText = item.sshEndpoint || item.ipv4 || item.ip || '待分配';
     const prodCode = productCodeOf(item, item.productId);
     const displayName = item.product?.name || item.name;
     const { totalGB: totalTrafficGB, usedGB: usedTrafficGB } = instanceTraffic(item);
     return record(item, [
-      `<span class="status-dot ${e(state)}" title="${e(labels[state] || state)}"></span>`,
+      `<span class="status-dot ${e(dotState)}" title="${e(statusLabel)}"></span>`,
       aId(instancesLink(item), item.id),
       e(ipText),
       e(prodCode),
@@ -95,12 +103,13 @@ export async function serviceList(kind) {
       listTrafficHtml(usedTrafficGB, totalTrafficGB),
       expiryDate(item.expiresAt),
       osLogoHtml(item.provisionMode === 'upstream' ? upstreamSystemLabel : item.image),
-      item.lifecycleAction === 'refund_destroy' ? statusBadge('warning', '退款处理中') : statusBadge(state),
+      item.lifecycleAction === 'refund_destroy' ? statusBadge('warning', '退款处理中') : statusBadge(dotState, statusLabel),
     ], {
-      status: state,
+      status: showPower ? 'active' : state,
+      displayStatus,
       choice: state,
       trafficGB: totalTrafficGB,
-      tags: Date.parse(item.expiresAt) - Date.now() <= 604800000 && state === 'active' ? ['soon'] : [],
+      tags: Date.parse(item.expiresAt) - Date.now() <= 604800000 && (showPower || state === 'active') ? ['soon'] : [],
       search: `${item.name} ${displayName} ${ipText} ${prodCode} ${item.id}`,
     });
   };
@@ -146,7 +155,7 @@ export async function serviceList(kind) {
       filters('status','全部状态',[['active','使用中'],['provisioning','等待开通 / 开通中'],['unpaid','未支付'],['soon','即将到期'],['expired','已逾期'],['deleted','已删除'],['suspended','已暂停']], ''),
       filters('region','选择区域',[...new Set([...instances.map(row=>row.region), ...pendingOrders.map(o=>o.product?.region)].filter(Boolean))])
     ],
-    orderBy:{1:row=>row.id,2:row=>row.ip || '',3:row=>row.productId,4:row=>row.name,5:row=>row.trafficGB,6:row=>Date.parse(row.expiresAt) || 0,8:row=>serviceState(row)},
+    orderBy:{1:row=>row.id,2:row=>row.ip || '',3:row=>row.productId,4:row=>row.name,5:row=>row.trafficGB,6:row=>Date.parse(row.expiresAt) || 0,8:row=>row.displayStatus || row.status},
     bulkActions:[{value:'copy',label:'复制选中 ID'},{value:'export',label:'导出选中 CSV'}],
     onBulk:async (action,picked) => {
       if (!picked.length) { flash('请先选择服务器', true); return; }
@@ -161,6 +170,21 @@ export async function serviceList(kind) {
     },
     emptyMarkup:empty(kind==='dedicated'?'暂无物理服务器':'暂无服务器','','','server'),
     afterMount: (root, replaceRows) => {
+      const refreshPower = createPollingRefresh(root, async () => {
+        if (!instances.some(item => showsVmPower(item))) {
+          replaceRows(buildRows());
+          return false;
+        }
+        const statuses = await api('/instances/power-status');
+        if (!root.isConnected) return false;
+        powerStatuses = new Map(statuses.map(row => [row.id, row.powerStatus]));
+        replaceRows(buildRows());
+        return true;
+      }, 30000, true);
+      const refreshVmPower = () => {
+        if (instances.some(item => showsVmPower(item))) void refreshPower().catch(() => {});
+      };
+      refreshVmPower();
       const active = () => pendingOrders.some(deliveryIsActive);
       const shouldPoll = () => active() || pendingOrders.some(deliveryAwaitsScheduling);
       if (!shouldPoll()) return;
@@ -173,6 +197,7 @@ export async function serviceList(kind) {
           const updatedInstances = await readInstances();
           if (!root.isConnected) return false;
           instances = updatedInstances;
+          refreshVmPower();
         }
         pendingOrders = latest;
         replaceRows(buildRows());
@@ -322,7 +347,7 @@ export async function adminVmDetail(nodeId, vmid) {
       <section class="z-section-block">
         <div class="z-section-head"><h2>访问信息</h2></div>
         <div class="z-setting-panel">
-          ${zSettingRow('节点 / VMID', `<span class="z-ip-pill">${e(detail.nodeName)} (#${e(vmid)})</span>`)}
+          ${zSettingRow('节点 / VMID', `<span class="z-value-text">${e(detail.nodeName)} (#${e(vmid)})</span>`)}
           ${zSettingRow('远程控制', remoteControlMenu)}
           ${zSettingRow('默认系统用户', `<code>${e(cfg.ciuser || detail.cloudUser || 'root')}</code>`)}
           ${zSettingRow('密码管理', btn('重置系统密码', 'primary', 'data-vm-op-password', 'key'))}
@@ -359,7 +384,7 @@ export async function adminVmDetail(nodeId, vmid) {
     network: `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>网络与安全</h2></div><div class="z-setting-panel">
       ${nicRows ? zSettingRow('网卡', `<div class="table-wrap"><table><thead><tr><th scope="col">网卡 / 网桥</th><th scope="col">用途</th><th scope="col">IPv4 地址</th><th scope="col">IPv6 地址</th><th scope="col">网关</th></tr></thead><tbody>${nicRows}</tbody></table></div>`)
         : zSettingRow('网卡', `<span class="muted">${detail.config ? '未配置网卡' : '无法读取 PVE 配置'}</span>`)}
-      ${dns.length ? zSettingRow('DNS', dns.map(ip => `<span class="z-ip-pill">${e(ip)}</span>`).join('')) : ''}
+      ${dns.length ? zSettingRow('DNS', dns.map(ip => `<span class="z-value-text">${e(ip)}</span>`).join('')) : ''}
     </div>
     ${rawNetworkRows.length ? `<details class="z-vm-config"><summary>查看 Cloud-Init 与 PVE 原始配置</summary><div class="z-setting-panel">${rawNetworkRows.join('')}</div></details>` : ''}
     </section></div>`,

@@ -8,7 +8,7 @@ html, body { margin: 0; height: 100%; background: #0b1020; color: #e6edf7; overf
 .console-status { color: #93a4c3; font-size: 12px; white-space: nowrap; }
 .console-status.is-ok { color: #4ade80; }
 .console-status.is-err { color: #f87171; }
-.console-meta { font-size: 11px; color: #7e91b4; padding: 2px 7px; border: 1px solid #25304b; border-radius: 999px; font-variant-numeric: tabular-nums; }
+.console-meta { font-size: 11px; color: #7e91b4; font-variant-numeric: tabular-nums; }
 .console-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tool-group { display: flex; align-items: center; gap: 6px; }
 .tool-btn { height: 30px; padding: 0 10px; border-radius: 6px; border: 1px solid #2c3a5b; background: #18223d; color: #dbe5f6; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }

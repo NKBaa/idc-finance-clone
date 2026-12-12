@@ -594,6 +594,29 @@ export async function notifications() {
   await load();
 }
 export function localAction(title, description, fn) { modal(title, `<p>${e(description)}</p>`, '确认', fn); }
+export function finishInstanceIpChange(instanceId, message, action) {
+  const version = routeVersion.value;
+  const refresh = () => {
+    if (version === routeVersion.value) return rerender({ preserveScroll: true });
+  };
+  if (!action) {
+    dialog.close();
+    flash(message);
+    return refresh();
+  }
+  const starting = action === 'start';
+  const hint = starting ? '请开机以应用新的网络配置。' : '请重启服务器以应用新的网络配置。';
+  // Replace the completed form so a power error can only retry the power action.
+  modal('应用 IP 配置', `<p>${e(message)}</p><p>${e(hint)}</p>`, starting ? '立即开机' : '立即重启', async () => {
+    await api(`/instances/${instanceId}/power`, 'POST', { action });
+    dialog.close();
+    flash(starting ? '已开机' : '已发送重启指令');
+  }, { draft: false });
+  const later = dialog.querySelector('.modal-footer [data-close-dialog]');
+  later.textContent = t('稍后');
+  later.focus();
+  dialog.addEventListener('close', refresh, { once: true });
+}
 export function vmDeletionModal({ nodeId, vmid, name, instanceId, template = false, onCancel, onDeleted }) {
   const label = template ? '模板' : '虚拟机';
   const target = `「${name || ('#' + vmid)}」 (#${vmid})`;
