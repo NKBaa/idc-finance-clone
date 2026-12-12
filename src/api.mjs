@@ -26,7 +26,7 @@ import { approvedCloudTemplates, cacheKeyFor, canDownloadTemplate, clearTemplate
 import { generateTotpSecret, verifyTotp, totpUri } from './totp.mjs';
 import { realnameView, registerIdentityRoutes } from './identity-routes.mjs';
 import { normalizeNetworkBinding, resolveNodeNetwork } from './network-bindings.mjs';
-import { createNatMapping, NAT_SYNC_JOB, queueInstanceNat, removeNatMapping, resolveNatRuleLimit, syncInstanceNat } from './nat-service.mjs';
+import { createNatMapping, NAT_SYNC_JOB, natPortInUse, natRulesOverlap, normalizeImportedDnat, queueInstanceNat, removeNatMapping, resolveNatRuleLimit, sameNatRouter, syncInstanceNat } from './nat-service.mjs';
 import { configuredTrafficWarnRatio, reconcileTrafficSuspension } from './lifecycle.mjs';
 import { nodeCapacity, canFitNode } from './capacity.mjs';
 import { addRow, addUser, asUser, DEFAULT_BRANDING, hashPassword, INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME, log, normalizeBranding, normalizeUsername, now, secret, verifyPassword } from './store.mjs';
@@ -1970,7 +1970,11 @@ addRoute('GET', '/instances/:id/nat-rules', 'customer', '无 → { maxRules, rul
   const instance = instanceForActor(c.db, c.params.id, c.user);
   const node = instanceNodeFor(c.db, instance);
   const instanceId = Number(c.params.id);
-  return { maxRules: resolveNatRuleLimit(instance, node, c.db), rules: (c.db.natRules || []).filter((row) => Number(row.instanceId) === instanceId && (canManageInstanceAsOperator(instance, c.user) || row.userId === c.user.id)) };
+  const canManage = canManageInstanceAsOperator(instance, c.user);
+  const rules = (c.db.natRules || [])
+    .filter(row => Number(row.instanceId) === instanceId && (canManage || row.userId === c.user.id))
+    .map(({ importedDnat, ...rule }) => rule);
+  return { maxRules: resolveNatRuleLimit(instance, node, c.db), rules };
 });
 addRoute('POST', '/instances/:id/nat-rules', 'customer', '{ publicPort?, privatePort?, privateIp?, protocol? } → NatRule', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -3495,8 +3499,9 @@ addRoute('POST', '/admin/nat-rules', 'admin', 'NatRuleInput → NatRule', async 
   }
   rule.routerComment = 'NATP-' + rule.id.slice(0, 8);
   c.write(db => {
-    if (db.natRules.some(row => row.nodeId === rule.nodeId && row.wanInterface === rule.wanInterface
-      && row.publicPort === rule.publicPort && row.protocol === rule.protocol)) conflict('该节点公网端口已存在');
+    const routerNodes = new Set(db.computeNodes.filter(target => sameNatRouter(node, target)).map(target => target.id));
+    if (db.natRules.some(row => routerNodes.has(row.nodeId) && row.wanInterface === rule.wanInterface
+      && natPortInUse(row, rule.publicPort, rule.protocol))) conflict('该节点公网端口已存在');
     db.natRules.push(rule);
   });
   pendingNatSubmissions.add(rule.id);
@@ -4559,7 +4564,7 @@ function claimAddressEntries(db, nodeId, addressesByPool) {
   if (occupied) conflict(`IP 地址 ${occupied.ip} 已关联其他订单或实例`);
   return entries.filter(row => ['available', 'reserved', 'cooldown'].includes(row.status));
 }
-addRoute('POST', '/admin/pve/claim', 'admin', '{ claimType?: instance|infra, nodeId?, vmid, userId?, productId?, currentPassword?, expiryMode?: fixed|unlimited, months?, deletionLocked?, role?, managementIp?, managementUrl?, boundNodeId?, syncToNode?, ... } → { instance?, order?, natRule?, natJobId?, infra? }', async c => {
+addRoute('POST', '/admin/pve/claim', 'admin', '{ claimType?: instance|infra, nodeId?, vmid, userId?, productId?, currentPassword?, expiryMode?: fixed|unlimited, months?, deletionLocked?, ikuaiRuleIds?, role?, managementIp?, managementUrl?, boundNodeId?, syncToNode?, ... } → { instance?, order?, natRule?, natRules?, natJobId?, infra? }', async c => {
   const vmid = String(c.body.vmid || '');
   if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
   return withRawVmLock(c.store, String(c.body.nodeId || 'direct'), vmid, () => claimAdminVm(c, vmid));
@@ -4683,18 +4688,50 @@ async function claimAdminVm(c, vmid) {
 
   const ikuaiAction = choose(c.body.ikuaiAction || 'none', 'ikuaiAction', ['none', 'bind_existing', 'create_nat']);
   const deliveredAt = now();
-  let matchedRule = null;
-  if (ikuaiAction === 'bind_existing' && node) {
-    const reqRuleId = Number(c.body.ikuaiRuleId);
-    if (!Number.isInteger(reqRuleId) || reqRuleId <= 0) invalid('ikuaiRuleId');
-    const client = createIkuaiClient(node, c.vault);
-    const rules = await client.getDnatRules();
-    matchedRule = rules.find((r) => Number(r.id) === reqRuleId);
-    if (!matchedRule) throw fail(404, 'IKUAI_RULE_NOT_FOUND', '未在爱快中找到指定 NAT 规则');
-  }
-  const resolvedIp = networkMode === 'nat'
-    ? ((isIP(ip) === 4 ? ip : '') || matchedRule?.lanAddr || detected.ip || '')
+  let resolvedIp = networkMode === 'nat'
+    ? ((isIP(ip) === 4 ? ip : '') || detected.ip || '')
     : ((isIP(ip) === 4 ? ip : '') || detected.publicIpv4);
+  let importedRules = [];
+  if (ikuaiAction === 'bind_existing') {
+    if (!node || networkMode !== 'nat') invalid('ikuaiAction');
+    const { ikuaiRuleIds, ikuaiRuleId } = c.body;
+    const ids = ikuaiRuleIds === undefined && ['number', 'string'].includes(typeof ikuaiRuleId)
+      ? [Number(ikuaiRuleId)] : ikuaiRuleIds;
+    if (!Array.isArray(ids) || !ids.length) invalid('ikuaiRuleIds');
+    const selectedIds = [...new Set(ids.map(id => integer(id, 'ikuaiRuleIds', 1, Number.MAX_SAFE_INTEGER)))];
+    const client = createIkuaiClient(node, c.vault);
+    const byId = new Map((await client.getDnatRules()).map(rule => [rule.id, rule]));
+    const selected = selectedIds.map(id => byId.get(id));
+    if (selected.some(rule => !rule)) throw fail(404, 'IKUAI_RULE_NOT_FOUND', '未在爱快中找到指定 NAT 规则');
+    resolvedIp ||= selected[0].lanAddr;
+    if (isIP(resolvedIp) !== 4 || selected.some(rule => rule.lanAddr !== resolvedIp)) {
+      invalid('ikuaiRuleIds', '所选 DNAT 规则必须指向同一个实例 IPv4');
+    }
+    const configuredInterface = node.ikuai?.wanInterface || 'wan1';
+    const configuredIp = node.ikuai?.publicHost;
+    const configuredIpFor = rule => rule.interfaceName === configuredInterface && isIP(configuredIp) === 4 ? configuredIp : '';
+    const wanInterfaces = selected.some(rule => !configuredIpFor(rule)) ? await client.getWanInterfaces().catch(() => []) : [];
+    importedRules = selected.map(rule => {
+      const publicIp = configuredIpFor(rule) || wanInterfaces.find(wan => wan.name === rule.interfaceName)?.publicAddress;
+      if (!publicIp) throw fail(409, 'PUBLIC_IP_UNAVAILABLE', '无法获取所选 DNAT 规则的 WAN 公网 IPv4');
+      return normalizeImportedDnat(rule, node, publicIp);
+    });
+  }
+  const checkExistingNatBindings = db => {
+    if (!importedRules.length) return;
+    const selected = new Set(importedRules.map(rule => rule.ikuaiRuleId));
+    const routerNodes = new Set(db.computeNodes.filter(target => sameNatRouter(node, target)).map(target => target.id));
+    if (db.natRules.some(rule => routerNodes.has(rule.nodeId) && selected.has(Number(rule.ikuaiRuleId)))) {
+      conflict('所选 DNAT 规则已在平台登记', 'ikuaiRuleIds');
+    }
+    const existing = db.natRules.filter(rule => routerNodes.has(rule.nodeId));
+    for (const rule of importedRules) {
+      if (existing.some(row => row.wanInterface === rule.wanInterface && natRulesOverlap(row, rule))) {
+        conflict('该节点公网端口已存在', 'ikuaiRuleIds');
+      }
+      existing.push(rule);
+    }
+  };
   let natInput = null;
   if (ikuaiAction === 'create_nat') {
     if (!node || networkMode !== 'nat' || isIP(resolvedIp) !== 4) {
@@ -4729,7 +4766,11 @@ async function claimAdminVm(c, vmid) {
   const addressesByPool = new Map([
     [networkMode === 'nat' ? 'nat' : 'public', resolvedIp], ['ipv6', canonicalIpAddress(ipv6)],
   ]);
-  if (node) claimAddressEntries(c.store.read(), nodeId, addressesByPool);
+  if (node) {
+    const state = c.store.read();
+    checkExistingNatBindings(state);
+    claimAddressEntries(state, nodeId, addressesByPool);
+  }
   if (instanceIdentity) {
     vmPatch.description = appendVmIdentity(vmConfig, vmIdentityDescription(instanceIdentity));
     await driver.configure(vmid, { ...vmPatch, digest: vmConfig.digest || undefined });
@@ -4737,17 +4778,17 @@ async function claimAdminVm(c, vmid) {
   const recordClaim = db => {
     if (db.instances.some(row => row.status !== 'deleted' && row.pve?.nodeId === nodeId && String(row.pve?.vmid) === vmid)
         || db.infraVms.some(row => row.nodeId === nodeId && String(row.vmid) === vmid)) conflict('该虚拟机已关联其他记录');
+    checkExistingNatBindings(db);
     const poolEntries = node ? claimAddressEntries(db, nodeId, addressesByPool) : [];
     const order = productId ? addRow(db, 'orders', {
       userId: user.id, type: '人工订单', status: 'fulfilled', productId: product.id, product: structuredClone(claimedProduct),
       months, quantity: 1, total: 0, payment: '人工', image: actualImage, instanceIds: [], hostname: vm.name || '', nodeId: nodeId === 'direct' ? null : nodeId,
       deliveryMode: 'pve', createdAt: deliveredAt,
     }) : null;
+    const sshRule = importedRules.find(rule => rule.automaticSsh);
     const sshEndpoint = networkMode === 'dedicated'
       ? (resolvedIp ? `${resolvedIp}:22` : ipv6 ? `[${ipv6}]:22` : '')
-      : matchedRule && (node?.ikuai?.publicHost || matchedRule.srcAddr)
-        ? `${node?.ikuai?.publicHost || matchedRule.srcAddr}:${matchedRule.wanPort}`
-        : '';
+      : sshRule ? `${sshRule.publicIp}:${sshRule.publicPort}` : '';
     const instance = addRow(db, 'instances', {
       userId: user.id, orderId: order?.id ?? null, productId, product: structuredClone(claimedProduct), node: nodeId,
       driverType: 'pve', provisionMode: 'pve', externalId: vmid, name: instanceName,
@@ -4783,26 +4824,13 @@ async function claimAdminVm(c, vmid) {
     for (const entry of poolEntries) {
       Object.assign(entry, { status: 'allocated', instanceId: instance.id, orderId: order?.id ?? null, cooldownUntil: '', updatedAt: deliveredAt });
     }
-    let natRecord = null;
-    if (matchedRule && node) {
-      const publicIp = text(node.ikuai?.publicHost || matchedRule.srcAddr || resolvedIp);
-      if (/^\d+\.\d+\.\d+\.\d+$/.test(publicIp) && /^\d+\.\d+\.\d+\.\d+$/.test(matchedRule.lanAddr)) {
-        natRecord = normalizeNatRule({
-          nodeId: node.id, instanceId: instance.id, userId: user.id,
-          wanInterface: matchedRule.interfaceName || node.ikuai?.wanInterface || 'wan1',
-          publicIp, publicPort: Number(matchedRule.wanPort),
-          privateIp: matchedRule.lanAddr, privatePort: Number(matchedRule.lanPort || 22),
-          protocol: matchedRule.protocol === 'udp' ? 'udp' : 'tcp',
-          ikuaiRuleId: matchedRule.id, automaticSsh: Number(matchedRule.lanPort) === 22, status: 'active',
-        });
-        db.natRules.push(natRecord);
-      }
-    }
+    const natRules = importedRules.map(rule => ({ ...rule, instanceId: instance.id, userId: user.id }));
+    db.natRules.push(...natRules);
     const claimLog = { instanceId: instance.id, ...(order && { orderId: order.id }) };
     log(db, c.user, `认领 PVE 虚拟机 ${nodeId}/${vmid} → 实例 #${instance.id}（归属 ${user.name} #${user.id}）`, claimLog);
     if (user.id !== c.user.id) log(db, user, `平台已认领 PVE 虚拟机 ${vmid} 并交付实例 #${instance.id}`, { ...claimLog, customerCopy: true });
     const natJob = natInput && queueInstanceNat(db, instance, node, natInput, natInput.protocol === 'tcp' && natInput.privatePort === 22);
-    return { instance, order, natRule: natRecord, natJob };
+    return { instance, order, natRules, natJob };
   };
   let createdResult;
   try {
@@ -4824,16 +4852,17 @@ async function claimAdminVm(c, vmid) {
     }
     throw error;
   }
-  const { instance, order, natRule, natJob } = createdResult;
+  const { instance, order, natRules, natJob } = createdResult;
   const claimInstance = ({ initialPasswordEnc, ...record }) => record;
-  if (!natJob) return { instance: claimInstance(instance), order, natRule };
+  if (!natJob) return { instance: claimInstance(instance), order, natRule: natRules[0] ?? null, natRules };
   await runJobs(c.store, {
     [NAT_SYNC_JOB]: job => syncInstanceNat(c.store, target => createIkuaiClient(target, c.vault), job,
       target => createNodeDriver(target, c.vault)),
   }, { matches: job => job.id === natJob.id, limit: 1 });
   const latest = c.store.read();
+  const natRule = latest.natRules.find(row => row.natJobId === natJob.id) ?? null;
   return { instance: claimInstance(latest.instances.find(row => row.id === instance.id) || instance), order,
-    natRule: latest.natRules.find(row => row.natJobId === natJob.id) ?? null,
+    natRule, natRules: natRule ? [natRule] : [],
     natJobId: natJob.id };
 }
 function validatePveOrder(order) {

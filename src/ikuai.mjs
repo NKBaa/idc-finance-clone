@@ -82,8 +82,10 @@ function normalizeAddress(value) {
   if (typeof value === 'string' || typeof value === 'number') return String(value);
   if (Array.isArray(value)) return value.map(normalizeAddress).filter(Boolean).join(',');
   if (typeof value === 'object') {
-    if (Array.isArray(value.custom)) return value.custom.map(normalizeAddress).filter(Boolean).join(',');
-    if (Array.isArray(value.object)) return value.object.map(normalizeAddress).filter(Boolean).join(',');
+    if (Array.isArray(value.custom) || Array.isArray(value.object)) {
+      return [...(Array.isArray(value.custom) ? value.custom : []), ...(Array.isArray(value.object) ? value.object : [])]
+        .map(normalizeAddress).filter(Boolean).join(',');
+    }
     return value.address || value.name || value.ip || '';
   }
   return '';

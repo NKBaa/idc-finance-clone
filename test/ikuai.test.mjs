@@ -60,9 +60,24 @@ test('iKuai 4.0 adapter uses Bearer token and native DNAT endpoints', async (t) 
   const rules = await client.getDnatRules();
   assert.equal(rules.length, 1);
   assert.equal(rules[0].id, 7);
+  assert.equal(rules[0].srcAddr, '');
   assert.equal(requests[0].auth, 'Bearer test-token');
   const created = await client.addDnat({ interfaceName: 'wan1', srcAddr: '', lanAddr: '192.168.1.23', lanPort: 8080, wanPort: 30001, protocol: 'tcp', comment: 'test' });
   assert.equal(created.id, 42);
   await client.deleteDnat(42);
   assert.ok(requests.some((item) => item.method === 'DELETE' && item.url.endsWith('/42')));
+});
+
+test('iKuai keeps both custom and object source restrictions when reading DNAT rules', async t => {
+  const server = http.createServer((_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ code: 0, results: { total: 2, data: [
+      { id: 1, src_addr: { custom: ['192.0.2.1'], object: ['trusted-clients'] } },
+      { id: 2, src_addr: { custom: [], object: ['office'] } },
+    ] } }));
+  });
+  const port = await listen(server);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const client = new IKuaiClient({ mode: 'v4', baseUrl: `http://127.0.0.1:${port}`, apiToken: 'test-token', timeoutMs: 3000 });
+  assert.deepEqual((await client.getDnatRules()).map(rule => rule.srcAddr), ['192.0.2.1,trusted-clients', 'office']);
 });

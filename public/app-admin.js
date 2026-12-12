@@ -1,6 +1,6 @@
 import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, sidebar, status, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
-import { adminIpPoolPage, adminTab, canManageUserVms, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, userVmsPath, vmAccountLabel } from './app-customer.js';
-import { alertBox, area, backupProgressHtml, btn, categories, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, optionalBoolean, overrideSelect, pageHead, pillToggle, requestId, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
+import { adminIpPoolPage, adminTab, canManageUserVms, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, userVmsPath, vmAccountLabel } from './app-customer.js';
+import { alertBox, area, backupProgressHtml, btn, categories, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, requestId, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods } from './admin-nav.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
@@ -203,7 +203,7 @@ export async function adminPage(section = 'overview') {
   if (section === 'ipv6-pool') return adminIpPoolPage(section);
   if (section === 'nat') {
     const data = await api('/admin/nat-rules');
-    const natRow = row => record(row, [e(row.nodeId), e(row.wanInterface), e(row.publicIp + ':' + row.publicPort), e(row.privateIp + ':' + row.privatePort), e(row.protocol.toUpperCase()), row.instanceId ? '实例 #' + row.instanceId : '—', statusBadge(row.status === 'active' ? 'active' : 'pending', ({ active: '已生效', failed: '失败 · 待核对' })[row.status] || '待同步'), btn('删除', 'text-btn danger', `data-delete-nat="${e(row.id)}"`)]);
+    const natRow = row => record(row, [e(row.nodeId), e(row.wanInterface), e(natEndpoint(row.publicIp, row.publicPort, row.publicPortEnd)), e(natEndpoint(row.privateIp, row.privatePort, row.privatePortEnd)), e(row.protocol.toUpperCase()), row.instanceId ? '实例 #' + row.instanceId : '—', statusBadge(row.status, ({ active: '已生效', disabled: '已停用', failed: '失败 · 待核对' })[row.status] || '待同步'), btn('删除', 'text-btn danger', `data-delete-nat="${e(row.id)}"`)]);
     let rows = (data.rules || []).map(natRow);
     return adminTab(section, {
       title: 'NAT 规则', action: btn('添加规则', 'primary', 'data-new-nat', 'plus'), columns: ['节点', 'WAN', '公网入口', '私网目标', '协议', '实例', '状态', '操作'],
@@ -244,7 +244,7 @@ export async function adminPage(section = 'overview') {
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
-      return record(row, [`#${row.id}`, e(row.name), `${e(row.ownerName)} #${row.userId}`, e(row.region), e(row.ip || '待登记'), e(bwLabel), expiryDate(row.expiresAt), statusBadge(serviceState(row)), assetCell, actions]);
+      return record(row, [`#${row.id}`, e(row.name), `${e(row.ownerName)} #${row.userId}`, e(row.region), e(row.ip || '待登记'), e(bwLabel), expiryDate(row.expiresAt), instanceBillingBadge(row), assetCell, actions]);
     });
     return adminTab(section, {
       title:'实例台账', columns:['ID','名称','客户','区域','地址','套餐带宽 / 配额','到期时间','计费状态','PVE 资产','操作'],
@@ -1158,7 +1158,9 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const d = ikuaiOpts.detectedSpecs || {};
   const roleTag = role => role === 'super_admin' ? '超管' : role === 'admin' ? '管理员' : '客户';
   const ipChoices = [['', '手动输入或留空'], ...(ikuaiOpts.addresses || []).map(a => [a.ip, `${a.ip}（${a.label}${a.mac ? ' · ' + a.mac : ''}）`])];
-  const ruleChoices = [['', '请选择爱快现有 DNAT 规则'], ...(ikuaiOpts.dnatRules || []).map(r => [String(r.id), `#${r.id} ${r.interfaceName || 'wan'}:${r.wanPort} → ${r.lanAddr}:${r.lanPort} (${(r.protocol || 'tcp').toUpperCase()})`])];
+  const dnatRules = (ikuaiOpts.dnatRules || []).filter(rule => Number.isSafeInteger(rule.id) && rule.id > 0 && rule.lanAddr);
+  const ruleChoices = dnatRules.map(rule => `<label><input type="checkbox" name="ikuaiRuleIds" value="${e(rule.id)}" data-lan-addr="${e(rule.lanAddr)}">
+    <span>${e(`#${rule.id} ${rule.interfaceName}:${rule.wanPort} → ${rule.lanAddr}:${rule.lanPort} (${String(rule.protocol).toUpperCase()})`)}${rule.enabled === 'no' ? ` · ${e('已停用')}` : ''}</span></label>`).join('');
   const publicNic = d.nics?.find(nic => nic.ip && nic.ip === d.publicIpv4);
   const claimNetworkDefaults = {
     nat: { ip: d.ip || '', gateway: d.gateway || '' },
@@ -1171,7 +1173,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
     ['网桥', [d.bridge && `net0: ${d.bridge}`, d.bridge1 && `net1: ${d.bridge1}`].filter(Boolean).join(' · ') || '未识别'],
     ['网卡限速', d.bandwidthMbps ? `${d.bandwidthMbps} Mbps` : d.bridge ? '未限速' : '未识别'],
     ['爱快状态', ikuaiOpts.ikuaiMode && ikuaiOpts.ikuaiMode !== 'none'
-      ? t('{mode} · 在线 {online} / DNAT {rules}', { mode: ikuaiOpts.ikuaiMode, online: ipChoices.length - 1, rules: ruleChoices.length - 1 }) : '未绑定节点'],
+      ? t('{mode} · 在线 {online} / DNAT {rules}', { mode: ikuaiOpts.ikuaiMode, online: ipChoices.length - 1, rules: dnatRules.length }) : '未绑定节点'],
   ];
   const guessInfraRole = /ikuai|爱快/i.test(d.name || name || '') ? 'ikuai' : /ros|router|openwrt|vyos|opnsense|pfsense/i.test(d.name || name || '') ? 'router' : 'gateway';
   const choice = (label, key, options, value, placeholder = '') => field(label, select(key, options, value, placeholder, { id: `claim-${key}` }));
@@ -1194,8 +1196,12 @@ export async function pveClaimModal(nodeId, vmid, name) {
         ${field('IPv6 地址（选填）', input('ipv6', { value: d.ipv6 || '', placeholder: '例如 240e::10' }))}
         <fieldset class="claim-fields claim-wide" data-claim-ikuai-ip-wrap hidden disabled>${choice('从爱快选择在线 IP', 'ikuaiIpPick', ipChoices, '')}</fieldset>`))
       + disclosure('爱快 NAT 联动', grid(`
-        ${choice('联动方式', 'ikuaiAction', [['none', '暂不操作爱快'], ...(ruleChoices.length > 1 ? [['bind_existing', '绑定爱快已有 DNAT 规则']] : []), ['create_nat', '在爱快新建 SSH 端口映射']], 'none')}
-        <fieldset class="claim-fields" data-claim-bind-wrap hidden disabled>${choice('爱快已有规则', 'ikuaiRuleId', ruleChoices, '')}</fieldset>
+        ${choice('联动方式', 'ikuaiAction', [['none', '暂不操作爱快'], ...(dnatRules.length ? [['bind_existing', '绑定爱快已有 DNAT 规则']] : []), ['create_nat', '在爱快新建 SSH 端口映射']], 'none')}
+        <fieldset class="claim-fields claim-wide" data-claim-bind-wrap hidden disabled>
+          <legend>${e('爱快已有 DNAT 规则（可多选）')}</legend>
+          <div class="claim-dnat-rules">${ruleChoices}</div>
+          <p class="muted" data-claim-no-dnat role="status" hidden>${e('没有匹配实例 IPv4 的 DNAT 规则')}</p>
+        </fieldset>
         <fieldset class="claim-fields claim-wide" data-claim-create-wrap hidden disabled>${grid(field('公网端口（留空自动分配）', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '自动' })) + field('内网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22 })))}</fieldset>`), 'data-claim-nat-link hidden')
       + disclosure('规格与配额', grid(`
         ${field('CPU（核）', input('cpu', { type: 'number', min: 1, max: 1024, value: d.cpus || 1 }))}
@@ -1257,6 +1263,9 @@ export async function pveClaimModal(nodeId, vmid, name) {
       return;
     }
     if (!eligibleUsers.length) throw new Error('没有可用的归属账户');
+    const selectedRules = values.ikuaiAction === 'bind_existing'
+      ? [...dialog.querySelectorAll('[name="ikuaiRuleIds"]:checked:not(:disabled)')].map(rule => Number(rule.value)) : [];
+    if (values.ikuaiAction === 'bind_existing' && !selectedRules.length) throw new Error(t('请至少勾选一条爱快 DNAT 规则'));
     const productId = Number(values.productId || 0);
     const result = await api('/admin/pve/claim', 'POST', {
       claimType: 'instance',
@@ -1287,7 +1296,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       ...(values.maxBackupsMode !== 'inherit' ? { maxBackups: readExplicitLimit(values, 'maxBackups') } : {}),
       applyPveBandwidth: values.applyPveBandwidth === 'on',
       ikuaiAction: values.ikuaiAction || 'none',
-      ...(values.ikuaiAction === 'bind_existing' && values.ikuaiRuleId ? { ikuaiRuleId: Number(values.ikuaiRuleId) } : {}),
+      ...(selectedRules.length ? { ikuaiRuleIds: selectedRules } : {}),
       ...(values.ikuaiAction === 'create_nat' ? { ...(values.publicPort ? { publicPort: Number(values.publicPort) } : {}), privatePort: Number(values.privatePort || 22) } : {}),
     });
     dialog.close();
@@ -1347,7 +1356,8 @@ export async function pveClaimModal(nodeId, vmid, name) {
   const natLink = dialog.querySelector('[data-claim-nat-link]');
   const bindWrap = dialog.querySelector('[data-claim-bind-wrap]');
   const createWrap = dialog.querySelector('[data-claim-create-wrap]');
-  const ruleSelect = dialog.querySelector('[name="ikuaiRuleId"]');
+  const ruleInputs = [...dialog.querySelectorAll('[name="ikuaiRuleIds"]')];
+  const noDnat = dialog.querySelector('[data-claim-no-dnat]');
   let lastNetwork = defaultNetwork;
   const syncNetworkMode = () => {
     const mode = networkModeSelect?.value || defaultNetworkMode;
@@ -1359,7 +1369,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
     if (ikuaiIpWrap) ikuaiIpWrap.disabled = ikuaiIpWrap.hidden = !isNat || ipChoices.length < 2;
     if (natLimitWrap) natLimitWrap.disabled = natLimitWrap.hidden = !isNat;
     if (natLink) {
-      natLink.hidden = !isNat || !(ikuaiOpts.ikuaiConfigured || ruleChoices.length > 1);
+      natLink.hidden = !isNat || !(ikuaiOpts.ikuaiConfigured || dnatRules.length);
       actionSelect.disabled = natLink.hidden;
       if (natLink.hidden) {
         natLink.open = false;
@@ -1387,15 +1397,33 @@ export async function pveClaimModal(nodeId, vmid, name) {
     const imgEl = dialog.querySelector('[name="image"]');
     if (imgEl && !imgEl.value) imgEl.value = selProd.images?.[0] || '';
   });
-  ipSelect?.addEventListener('change', () => { if (ipSelect.value) ipInput.value = ipSelect.value; });
-  ruleSelect?.addEventListener('change', () => {
-    const matched = (ikuaiOpts.dnatRules || []).find(r => String(r.id) === ruleSelect.value);
-    if (matched?.lanAddr && !ipInput.value) ipInput.value = matched.lanAddr;
+  const syncRuleChoices = () => {
+    const ip = ipInput?.value.trim() || '';
+    const target = ip.includes(':') ? ruleInputs.find(rule => rule.checked)?.dataset.lanAddr : ip;
+    let hasMatch = false;
+    for (const rule of ruleInputs) {
+      const matches = !target || rule.dataset.lanAddr === target;
+      rule.parentElement.hidden = rule.disabled = !matches;
+      if (!matches) rule.checked = false;
+      hasMatch ||= matches;
+    }
+    if (noDnat) noDnat.hidden = hasMatch;
+  };
+  ipInput?.addEventListener('input', syncRuleChoices);
+  ipSelect?.addEventListener('change', () => {
+    if (ipSelect.value) ipInput.value = ipSelect.value;
+    syncRuleChoices();
+  });
+  for (const rule of ruleInputs) rule.addEventListener('change', () => {
+    if (rule.checked && !ipInput.value.trim()) ipInput.value = rule.dataset.lanAddr;
+    syncRuleChoices();
   });
   const syncIkuaiAction = () => {
     const act = natLink?.hidden ? 'none' : actionSelect?.value;
     if (bindWrap) bindWrap.hidden = bindWrap.disabled = act !== 'bind_existing';
     if (createWrap) createWrap.hidden = createWrap.disabled = act !== 'create_nat';
+    if (act !== 'bind_existing') for (const rule of ruleInputs) rule.checked = false;
+    syncRuleChoices();
   };
   networkModeSelect?.addEventListener('change', syncNetworkMode);
   syncNetworkMode();

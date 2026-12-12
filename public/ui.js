@@ -9,8 +9,9 @@ export const ddosGradeRow = (level, historical = false) => Number.isInteger(leve
 export const date = value => value ? new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Hong_Kong', dateStyle: 'short', timeStyle: 'medium' }).format(new Date(value)) : '—';
 export const expiryDate = value => value === '' ? e(t('无限期')) : Number.isFinite(Date.parse(value)) ? date(value) : '—';
 export const formatBytes = value => { const size=Number(value||0); if (!size) return '0 B'; const units=['B','KiB','MiB','GiB','TiB']; const index=Math.min(units.length-1,Math.floor(Math.log(size)/Math.log(1024))); return `${(size/1024**index).toFixed(index ? 1 : 0)} ${units[index]}`; };
-export const labels = { pending: '待处理', unpaid: '待支付', provisioning: '开通中', cancelled: '已取消', fulfilled: '已开通', refunded: '已退款', active: '已开通', expired: '已逾期', open: '待回复', closed: '已关闭', accepted: '已接收', rejected: '已拒绝', paid: '已登记付款', awaiting_payment: '待支付', credited: '已到账', queued: '排队中', running: '执行中', uploading: '上传中', restoring: '恢复中', deleting: '删除中', deleted: '已删除', completed: '已完成', failed: '失败', creating: '创建中' };
+export const labels = { pending: '待处理', unpaid: '待支付', provisioning: '开通中', cancelled: '已取消', fulfilled: '已开通', refunded: '已退款', active: '已开通', expired: '已逾期', open: '待回复', closed: '已关闭', accepted: '已接收', rejected: '已拒绝', paid: '已登记付款', awaiting_payment: '待支付', credited: '已到账', queued: '排队中', running: '执行中', stopped: '已停止', uploading: '上传中', restoring: '恢复中', deleting: '删除中', deleted: '已删除', completed: '已完成', failed: '失败', creating: '创建中' };
 export const statusBadge = (value, custom) => `<span class="badge ${['active','fulfilled','paid','accepted','credited'].includes(value) ? 'success' : ['pending','open','awaiting_payment'].includes(value) ? 'warning' : ''}">${e(custom || labels[value] || value)}</span>`;
+export const natEndpoint = (ip, port, end) => `${ip}:${port}${end ? `-${end}` : ''}`;
 export function progressBar({ bytes = 0, total = 0, percent = null, stage = '', tone = '', indeterminate = false, note = '', showTransfer = true } = {}) {
   const safeBytes = Math.max(0, Number(bytes || 0));
   const safeTotal = Math.max(0, Number(total || 0));

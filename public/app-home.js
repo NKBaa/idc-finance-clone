@@ -1,7 +1,7 @@
 import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, status, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, info, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
-import { rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
+import { instanceBillingBadge, rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
 import { infraRoleLabel, pvePowerBadge } from './app-admin.js';
 export async function homePage() {
@@ -21,7 +21,7 @@ export async function homePage() {
       title: instance.product.name,
       sub: `#${instance.id} / ${instance.ip || '待分配'}`,
       dateText: expiryDate(instance.expiresAt),
-      badge: statusBadge(instance.status),
+      badge: instanceBillingBadge(instance),
     })),
   ].slice(0, 5);
   const serviceRows = homeServers.length ? `<div class="mini-table"><div class="mini-row mini-head"><span>名称</span><span>到期时间</span><span>计费状态</span></div>${homeServers.map(item => `<a class="mini-row" href="${e(item.href)}"><span><strong>${e(item.title)}</strong><small>${e(item.sub)}</small></span><span>${item.dateText}</span><span>${item.badge}</span></a>`).join('')}</div><div class="card-footer">${link('/cloud-servers', '查看全部', 'text-btn')}</div>` : empty('暂无服务器', '', link('/products/cloud-server', '订购云服务器', 'btn primary', 'plus'), 'server');

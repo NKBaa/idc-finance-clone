@@ -459,6 +459,128 @@ test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT ru
 });
 
 
+test('claim binds multiple existing iKuai rules with their WAN, ranges and protocols', async t => {
+  const store = await createTestStore();
+  const adminUser = store.write(db => addUser(db, {
+    email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin',
+  }));
+  const remoteRules = [
+    { id: 3, interface: 'wan1', lan_addr: '192.168.9.200', wan_port: '20000', lan_port: '22', protocol: 'tcp+udp' },
+    { id: 4, interface: 'wan2', lan_addr: '192.168.9.200', wan_port: '20001-20200', lan_port: '20001-20200', protocol: 'TCP+UDP',
+      src_addr: { custom: [], object: ['office'] } },
+    { id: 5, interface: 'wan1', lan_addr: '192.168.9.201', wan_port: '21000', lan_port: '22', protocol: 'udp' },
+  ];
+  const deleted = [];
+  const descriptions = new Map();
+  const remote = createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json');
+    const path = new URL(req.url, 'http://localhost').pathname;
+    if (path === '/api2/json/nodes/pve/qemu') {
+      return res.end(JSON.stringify({ data: [200, 201, 202].map(vmid => ({ vmid, status: 'stopped', name: `vm-${vmid}` })) }));
+    }
+    const config = path.match(/\/qemu\/(\d+)\/config$/);
+    if (config) {
+      const [, vmid] = config;
+      if (req.method === 'POST') {
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        descriptions.set(vmid, new URLSearchParams(raw).get('description'));
+        return res.end('{"data":null}');
+      }
+      return res.end(JSON.stringify({ data: { description: descriptions.get(vmid), net0: 'virtio,bridge=vmbr0' } }));
+    }
+    if (req.method === 'GET' && path === '/api/v4.0/network/dnat/rules') {
+      const data = remoteRules.filter(rule => !deleted.includes(rule.id));
+      return res.end(JSON.stringify({ code: 0, results: { total: data.length, data } }));
+    }
+    if (req.method === 'GET' && path === '/api/v4.0/network/wan') {
+      return res.end(JSON.stringify({ code: 0, results: { total: 1, data: [{ interface: 'wan2', ipv4_addr: '203.0.113.20' }] } }));
+    }
+    if (req.method === 'DELETE' && path === '/api/v4.0/network/dnat/rules/4') {
+      deleted.push(4);
+      return res.end('{"code":0}');
+    }
+    res.statusCode = 404;
+    return res.end('{"code":404}');
+  });
+  remote.listen(0, '127.0.0.1');
+  await once(remote, 'listening');
+  t.after(() => remote.close());
+  const endpoint = `http://127.0.0.1:${remote.address().port}`;
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const { normalizeComputeNode } = await import('../src/node-management.mjs');
+  store.write(db => db.computeNodes.push(normalizeComputeNode({
+    id: 'nat-claim', name: 'NAT claim', driverType: 'pve',
+    pve: { endpoint, nodeName: 'pve' }, pveToken: 'root@pam!auto=secret',
+    ikuai: { mode: 'v4', endpoint, wanInterface: 'wan1', publicHost: '203.0.113.10' }, ikuaiToken: 'test-token',
+  }, null, { vault })));
+  const app = createApp({ store, vault, pve: {}, epay: { options: { enabled: false } },
+    email: { enabled: false, configured: false, operatorAddresses: [] } });
+  const server = createServer(app);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const admin = {};
+  await call(base, '/login', { method: 'POST', body: { email: adminUser.email, password: 'admin-password-123' } }, admin);
+  const claim = body => call(base, '/admin/pve/claim', { method: 'POST', body: {
+    nodeId: 'nat-claim', vmid: '200', userId: adminUser.id, networkMode: 'nat', ikuaiAction: 'bind_existing', ...body,
+  } }, admin);
+
+  assert.equal((await claim({ ikuaiRuleIds: [] })).response.status, 400);
+  assert.equal((await claim({ ikuaiRuleIds: [3, 5] })).response.status, 400);
+  assert.equal((await claim({ ip: '192.168.9.201', ikuaiRuleIds: [3] })).response.status, 400);
+  assert.equal((await claim({ ikuaiRuleIds: [3, 99] })).response.status, 404);
+  assert.equal(descriptions.size, 0);
+  store.write(db => {
+    db.computeNodes.push({ ...structuredClone(db.computeNodes.find(node => node.id === 'nat-claim')), id: 'shared-router' });
+    db.natRules.push({ id: 'overlap', nodeId: 'shared-router', wanInterface: 'wan2',
+      publicIp: '203.0.113.20', publicPort: 20100, protocol: 'tcp' });
+  });
+  assert.equal((await claim({ ikuaiRuleIds: [4, 3] })).response.status, 409);
+  assert.equal(descriptions.size, 0);
+  store.write(db => { db.natRules = db.natRules.filter(rule => rule.id !== 'overlap'); });
+  const result = await claim({ ikuaiRuleIds: [4, 3] });
+  assert.equal(result.response.status, 200, JSON.stringify(result.data));
+  const { natRule, natRules, instance } = result.data.data;
+  assert.equal(instance.ip, '192.168.9.200');
+  assert.equal(instance.sshEndpoint, '203.0.113.10:20000');
+  assert.deepEqual(natRules.map(rule => rule.protocol), ['tcp+udp', 'tcp+udp']);
+  assert.equal(natRule.ikuaiRuleId, 4);
+  assert.deepEqual(
+    [natRule.publicIp, natRule.publicPort, natRule.publicPortEnd, natRule.privatePort, natRule.privatePortEnd, natRule.automaticSsh],
+    ['203.0.113.20', 20001, 20200, 20001, 20200, false],
+  );
+  const listing = await call(base, `/instances/${instance.id}/nat-rules`, {}, admin);
+  assert.equal(listing.response.status, 200);
+  assert.deepEqual(listing.data.data.rules.map(rule => [rule.ikuaiRuleId, rule.publicPortEnd]), [[4, 20200], [3, undefined]]);
+  assert.equal(Object.hasOwn(listing.data.data.rules[0], 'importedDnat'), false);
+  assert.equal((await claim({ vmid: '202', ikuaiRuleIds: [3] })).response.status, 409);
+  assert.equal(descriptions.has('202'), false);
+  const legacy = await claim({ vmid: '201', ikuaiRuleId: '5' });
+  assert.equal(legacy.response.status, 200, JSON.stringify(legacy.data));
+  assert.equal(legacy.data.data.natRule.ikuaiRuleId, 5);
+  assert.equal(legacy.data.data.instance.sshEndpoint, undefined);
+  for (const [nodeId, protocol] of [['nat-claim', 'tcp'], ['nat-claim', 'udp'], ['shared-router', 'tcp']]) {
+    const overlap = await call(base, '/admin/nat-rules', { method: 'POST', body: {
+      nodeId, wanInterface: 'wan2', publicIp: '203.0.113.20', publicPort: 20100,
+      privateIp: '192.168.9.201', privatePort: 80, protocol,
+    } }, admin);
+    assert.equal(overlap.response.status, 409);
+  }
+  remoteRules[1].wan_port = '20001-20199';
+  assert.equal((await call(base, `/admin/nat-rules/${natRule.id}`, { method: 'DELETE' }, admin)).response.status, 502);
+  assert.deepEqual(deleted, []);
+  remoteRules[1].wan_port = '20001-20200';
+  remoteRules[1].src_addr.object = ['other-office'];
+  assert.equal((await call(base, `/admin/nat-rules/${natRule.id}`, { method: 'DELETE' }, admin)).response.status, 502);
+  assert.deepEqual(deleted, []);
+  remoteRules[1].src_addr.object = ['office'];
+  assert.equal((await call(base, `/admin/nat-rules/${natRule.id}`, { method: 'DELETE' }, admin)).response.status, 200);
+  assert.deepEqual(deleted, [4]);
+  assert.deepEqual(store.read().natRules.map(rule => rule.ikuaiRuleId), [3, 5]);
+});
+
 test('PVE claim detects real VM specs & NIC rate (MB/s -> Mbps) and writes missing bandwidth back to PVE net0', async () => {
   const { extractPveVmSpecs } = await import('../src/compute/pve-driver.mjs');
   const parsed = extractPveVmSpecs({

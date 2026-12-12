@@ -1294,6 +1294,12 @@ dialog .form-error:not(:empty){margin:10px 0 0}
 .claim-grid :is(input:not([type=checkbox]),select,textarea){width:100%;min-width:0}
 .claim-grid textarea{resize:vertical}
 .claim-grid .claim-wide{grid-column:1/-1}
+.claim-dnat-rules:not(:has(label:not([hidden]))){display:none}
+.claim-dnat-rules{display:grid;max-height:14rem;overflow:auto;border:1px solid var(--line);border-radius:7px}
+.claim-dnat-rules label{display:flex;align-items:center;gap:8px;padding:8px 10px;overflow-wrap:anywhere;cursor:pointer}
+.claim-dnat-rules label:not([hidden])~label{border-top:1px solid var(--line)}
+.claim-dnat-rules input{flex:none;margin:0;accent-color:var(--blue)}
+.claim-dnat-rules label:has(input:checked){background:var(--panel)}
 .claim-disclosure,.claim-protection{border-top:1px solid var(--line);min-width:0}
 .claim-disclosure summary{cursor:pointer;padding:10px 0 0;font-weight:600}
 .claim-disclosure[open] summary{margin-bottom:10px}

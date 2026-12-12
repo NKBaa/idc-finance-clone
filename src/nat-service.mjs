@@ -21,7 +21,59 @@ function routerScope(node) {
     proxyViaSsh === true, ssh?.host, ssh?.port, ssh?.hostKeyFingerprint, srcAddr || ''])).digest('hex');
 }
 
+export function sameNatRouter(a, b) {
+  if (a.id === b.id) return true;
+  const left = a.ikuai;
+  const right = b.ikuai;
+  if (!left?.endpoint || left.endpoint !== right?.endpoint || left.mode === 'mock' || right.mode === 'mock'
+    || Boolean(left.proxyViaSsh) !== Boolean(right.proxyViaSsh)) return false;
+  return !left.proxyViaSsh || (a.ssh?.host === b.ssh?.host && a.ssh?.port === b.ssh?.port);
+}
+
 const sourceAddresses = value => String(value || '').split(',').map(item => item.trim()).filter(Boolean).sort().join(',');
+
+function portSpan(value) {
+  const match = /^(\d{1,5})(?:\s*-\s*(\d{1,5}))?$/.exec(String(value ?? '').trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2] ?? start);
+  return start >= 1 && end >= start && end <= 65535 ? [start, end] : null;
+}
+
+function dnatProtocol(value) {
+  const protocol = String(value || '').toLowerCase().replace(/\s+/g, '');
+  if (protocol === 'tcp' || protocol === 'udp') return protocol;
+  if (/^(tcp[+/,]udp|udp[+/,]tcp)$/.test(protocol)) return 'tcp+udp';
+  return '';
+}
+
+export function natPortInUse(rule, port, protocol) {
+  return natRulesOverlap(rule, { publicPort: port, protocol });
+}
+
+export function natRulesOverlap(left, right) {
+  return left.publicPort <= (right.publicPortEnd ?? right.publicPort)
+    && right.publicPort <= (left.publicPortEnd ?? left.publicPort)
+    && (left.protocol === right.protocol || left.protocol === 'tcp+udp' || right.protocol === 'tcp+udp');
+}
+
+export function normalizeImportedDnat(remote, node, publicIp) {
+  const wan = portSpan(remote.wanPort);
+  const lan = portSpan(remote.lanPort);
+  const protocol = dnatProtocol(remote.protocol);
+  if (!wan || !lan || !protocol || !remote.interfaceName) {
+    throw Object.assign(new Error('爱快规则的网口、端口或协议无法绑定'), { status: 400, code: 'NAT_RULE_INVALID' });
+  }
+  return {
+    ...normalizeNatRule({ nodeId: node.id, wanInterface: remote.interfaceName, publicIp, publicPort: wan[0],
+      privateIp: remote.lanAddr, privatePort: lan[0], ikuaiRuleId: remote.id, status: remote.enabled === 'no' ? 'disabled' : 'active' }),
+    ...(wan[1] > wan[0] ? { publicPortEnd: wan[1] } : {}),
+    ...(lan[1] > lan[0] ? { privatePortEnd: lan[1] } : {}),
+    protocol,
+    automaticSsh: lan[0] === 22 && lan[1] === 22 && wan[0] === wan[1] && protocol !== 'udp' && remote.enabled !== 'no',
+    importedDnat: { comment: remote.comment || '', srcAddr: sourceAddresses(remote.srcAddr) },
+  };
+}
 
 export async function syncInstanceNat(store, ikuaiFactory, job, driverFor) {
   const instanceId = Number(job.targetId);
@@ -64,9 +116,11 @@ function portRanges(value) {
 
 function nextPort(state, node, protocol, requested) {
   const ranges = portRanges(node.ikuai?.portRanges);
-  const isUsed = port => state.natRules.some(row => row.nodeId === node.id
+  const routerNodes = new Set(state.computeNodes.filter(target => sameNatRouter(node, target)).map(target => target.id));
+  routerNodes.add(node.id);
+  const isUsed = port => state.natRules.some(row => routerNodes.has(row.nodeId)
     && (row.wanInterface || 'wan1') === (node.ikuai?.wanInterface || 'wan1')
-    && Number(row.publicPort) === port && row.protocol === protocol);
+    && natPortInUse(row, port, protocol));
   if (requested != null) {
     if (!Number.isInteger(requested) || !ranges.some(([from, to = from]) => requested >= from && requested <= to)) {
       throw Object.assign(new Error('公网端口必须在节点设置的范围内'), { status: 400, code: 'NAT_PORT_OUT_OF_RANGE' });
@@ -144,12 +198,16 @@ export async function createNatMapping(store, ikuaiFactory, node, instance, inpu
     if (existing) {
       const expected = client.ruleComment?.(rule.routerComment) ?? rule.routerComment;
       const matchesComment = remote => String(remote.comment).toLowerCase() === expected.toLowerCase();
-      const matchesPort = remote => remote.interfaceName === rule.wanInterface && Number(remote.wanPort) === rule.publicPort
-        && String(remote.protocol).toLowerCase() === rule.protocol;
-      const candidates = (await client.getDnatRules()).filter(remote => matchesComment(remote) || matchesPort(remote));
+      const usesPort = remote => {
+        const wan = portSpan(remote.wanPort);
+        return remote.interfaceName === rule.wanInterface && wan
+          && natPortInUse({ publicPort: wan[0], publicPortEnd: wan[1], protocol: dnatProtocol(remote.protocol) }, rule.publicPort, rule.protocol);
+      };
+      const candidates = (await client.getDnatRules()).filter(remote => matchesComment(remote) || usesPort(remote));
       if (candidates.length) {
         const [remote] = candidates;
-        if (candidates.length !== 1 || !remote.id || !matchesComment(remote) || !matchesPort(remote)
+        if (candidates.length !== 1 || !remote.id || !matchesComment(remote) || remote.interfaceName !== rule.wanInterface
+          || Number(remote.wanPort) !== rule.publicPort || dnatProtocol(remote.protocol) !== rule.protocol
           || remote.lanAddr !== rule.privateIp || Number(remote.lanPort) !== rule.privatePort
           || sourceAddresses(remote.srcAddr) !== sourceAddresses(node.ikuai?.srcAddr)
           || remote.enabled === 'no') throw new Error('无法确认路由映射的归属，请核对路由配置');
@@ -172,15 +230,22 @@ export async function createNatMapping(store, ikuaiFactory, node, instance, inpu
 export async function deleteRemoteNatRule(client, rule) {
   if (!client || typeof client.getDnatRules !== 'function') throw new Error('无法核对节点路由映射');
   const rules = await client.getDnatRules();
+  const matchesPort = (value, start, end = start) => {
+    const span = portSpan(value);
+    return span && span[0] === Number(start) && span[1] === Number(end);
+  };
   const matchesRule = item => item.interfaceName === rule.wanInterface && item.lanAddr === rule.privateIp
-    && Number(item.lanPort) === Number(rule.privatePort) && Number(item.wanPort) === Number(rule.publicPort)
-    && String(item.protocol).toLowerCase() === String(rule.protocol).toLowerCase();
+    && matchesPort(item.lanPort, rule.privatePort, rule.privatePortEnd)
+    && matchesPort(item.wanPort, rule.publicPort, rule.publicPortEnd)
+    && dnatProtocol(item.protocol) === rule.protocol;
   const ruleComment = rule.routerComment || rule.comment;
   const expectedComment = client.ruleComment?.(ruleComment) ?? ruleComment;
   const matchesComment = item => String(item.comment).toLowerCase() === String(expectedComment).toLowerCase();
   const matches = rules.filter(matchesRule);
   let remote = rule.ikuaiRuleId ? rules.find(item => String(item.id) === String(rule.ikuaiRuleId)) : null;
-  if (remote && (!matchesRule(remote) || (ruleComment && !matchesComment(remote)))) {
+  if (remote && (!matchesRule(remote) || (ruleComment && !matchesComment(remote))
+    || (rule.importedDnat && ((remote.comment || '') !== rule.importedDnat.comment
+      || sourceAddresses(remote.srcAddr) !== rule.importedDnat.srcAddr)))) {
     throw new Error('路由规则 ID 与平台记录不匹配，请核对后再删');
   }
   if (!remote) {
@@ -212,7 +277,11 @@ export async function removeNatMapping(store, ikuaiFactory, rule) {
       delete instance.natSyncStatus;
       delete instance.natSyncError;
     }
-    if (instance && rule.automaticSsh && instance.sshEndpoint === rule.publicIp + ':' + rule.publicPort) delete instance.sshEndpoint;
+    if (instance && rule.automaticSsh && instance.sshEndpoint === rule.publicIp + ':' + rule.publicPort) {
+      const alternate = db.natRules.find(row => row.instanceId === instance.id && row.automaticSsh && row.status === 'active');
+      if (alternate) instance.sshEndpoint = alternate.publicIp + ':' + alternate.publicPort;
+      else delete instance.sshEndpoint;
+    }
   });
   await store.persist?.();
   return { id: rule.id };

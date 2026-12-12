@@ -243,7 +243,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/pve/claim-options` | `?nodeId=&vmid=` | `{ ikuaiConfigured, addresses, dnatRules, detectedSpecs }`（读取爱快在线 IP、NAT 规则，以及 PVE 识别的规格、网卡和网络模式） |
 | GET | `/admin/infra-vms` | 无 | `InfraVm[]`（已认领的基础设施虚拟机列表，如爱快软路由/网关等） |
 | DELETE | `/admin/infra-vms/:id` | 路径 id | `{ id, deleted: true }`（解除基础设施认领与销毁保护，清理节点上的虚拟机关联） |
-| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, managementUrl?, ... }` | `{ instance?, order?, natRule?, natJobId?, infra? }`。认领业务实例会占用地址池内匹配的 IPv4 和 IPv6。基础设施的管理入口省略协议时使用 `http://`，带端口的 IPv6 需加方括号。 |
+| POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, ikuaiRuleIds?, managementUrl?, ... }` | `{ instance?, order?, natRule?, natRules?, natJobId?, infra? }`。认领业务实例会占用地址池内匹配的 IPv4 和 IPv6。基础设施的管理入口省略协议时使用 `http://`，带端口的 IPv6 需加方括号。 |
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | `Instance` |
@@ -540,6 +540,7 @@ SSH 凭据只通过 SSH stdin 注入节点，不写入命令行参数、日志�
 ## 已有 VM 认领与手工登记
 
 - `POST /admin/pve/claim` 将指定节点的存量 VM 认领给账户。关联商品时生成独立的人工订单。业务实例可选传入 `currentPassword`，服务端使用 Vault 加密保存，用户可在实例详情查看登录凭据。业务实例的 `expiryMode` 可选 `fixed`（`months` 为 1～36，每月 30 天）或 `unlimited`（`expiresAt` 为空字符串）。省略时，有商品默认固定期限，无商品默认无限期。无限期实例跳过到期停机、回收与续费。`dataDiskUnitPrice` 为每 100 GB 的价格（分），可覆盖关联商品的价格。管理员需核对 VMID、登录信息、网络和实际规格，模板不能认领为普通实例。
+- NAT 实例认领时可传入 `ikuaiAction: "bind_existing"` 和 `ikuaiRuleIds: [3, 4]`，同时登记指向同一实例 IPv4 的多条爱快 DNAT 规则。仍兼容单条 `ikuaiRuleId`。返回的 `natRules` 包含全部映射，`natRule` 返回第一条。端口范围分别以 `publicPortEnd` 和 `privatePortEnd` 记录结束端口（含），双协议映射的 `protocol` 为 `tcp+udp`。
 - 商品订单中的实例销毁确认后，返还该实例占用的可售台数与下单时扣减的资源库存。已达 100000 台的商品维持台数上限，资源库存仍按原扣减量回补。人工认领未占用商品库存。
 - 认领时请求新建 NAT 映射会返回 `natJobId`。映射任务失败时仍返回已认领的实例，后台可按任务编号查看重试状态。
 - 管理员可用实例编辑接口的 `extendDays` 字段给有限期虚拟机免费延期。值为 1～36500 的整数，从当前到期时间与操作时间中较晚的一项起算。已到期且处于宽限期的实例可恢复服务状态，已停机的实例需手动开机。正在退款或回收的实例不可延期。

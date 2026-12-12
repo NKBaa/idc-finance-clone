@@ -31,7 +31,7 @@ test('the instance ledger removes an archived record only after confirmation', a
     adminTab: (_section, spec) => spec,
     btn: (_label, _style, attrs) => attrs,
     record: (row, cells) => ({ ...row, cells }),
-    e: String, expiryDate: String, empty: String, statusBadge: String, serviceState: row => row.status,
+    e: String, expiryDate: String, empty: String, instanceBillingBadge: row => row.status,
     t: (message, { name, id }) => message.replace('{name}', name).replace('{id}', id),
     dialog: { close() {} }, flash() {},
     modal(_title, html, _button, confirm) { assert.match(html, /历史实例.*#2/); submit = confirm; },
@@ -614,14 +614,20 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   const natLimit = { disabled: false };
   const natLink = { open: false };
   const action = control('none');
+  const ip = control('');
   const bind = {};
   const create = {};
+  const rules = ['192.168.9.200', '192.168.9.200', '192.168.9.201'].map((lanAddr, index) => ({
+    ...control(String(index + 3)), dataset: { lanAddr }, parentElement: {}, checked: false,
+  }));
+  let submit, markup, request;
   const controls = new Map([
     ['[name="productId"]', product],
     ['[name="expiryMode"]', expiry],
     ['[data-claim-term]', term],
     ['[data-claim-billing]', billing],
     ['[name="networkMode"]', networkMode],
+    ['[name="ip"]', ip],
     ['[data-claim-ikuai-ip-wrap]', picker],
     ['[data-claim-nat-limit]', natLimit],
     ['[data-claim-nat-link]', natLink],
@@ -637,12 +643,27 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   await vm.runInNewContext(claimSource + '\npveClaimModal("direct", "108", "Test VM");', {
     ...explicitLimitTestHelpers,
     t: String, zTipIcon: () => '',
-    api: async path => path === '/admin/products' ? products : path === '/admin/users' ? []
-      : path.startsWith('/admin/pve/claim-options') ? { ikuaiConfigured: true, addresses: [{ ip: '192.168.9.2' }] } : {},
-    modal() {},
-    dialog: { classList: { add() {} }, querySelector: selector => controls.get(selector), querySelectorAll: () => [] },
+    api: async (path, _method, body) => {
+      if (path === '/admin/pve/claim') {
+        request = body;
+        return { instance: { id: 1 } };
+      }
+      if (path === '/admin/products') return products;
+      if (path === '/admin/users') return [{ id: 1, name: 'Admin', role: 'admin' }];
+      if (!path.startsWith('/admin/pve/claim-options')) return {};
+      return { ikuaiConfigured: true, addresses: [{ ip: '192.168.9.2' }], dnatRules: rules.map((rule, index) => ({
+        id: Number(rule.value), lanAddr: rule.dataset.lanAddr, interfaceName: 'wan1', protocol: 'tcp+udp',
+        wanPort: index === 1 ? '20001-20200' : '20000', lanPort: index === 1 ? '20001-20200' : '22',
+      })) };
+    },
+    modal(_title, fields, _label, handler) { markup = fields; submit = handler; },
+    dialog: {
+      classList: { add() {} }, close() {}, querySelector: selector => controls.get(selector),
+      querySelectorAll: selector => selector === '[name="ikuaiRuleIds"]' ? rules
+        : selector === '[name="ikuaiRuleIds"]:checked:not(:disabled)' ? rules.filter(rule => rule.checked && !rule.disabled && !bind.disabled) : [],
+    },
     e: String, field: (_label, html) => html, fieldGroup: (_label, html) => html,
-    select: () => '', input: () => '', area: () => '', info: () => '', periods: [],
+    select: () => '', input: () => '', area: () => '', info: () => '', flash() {}, rerender() {}, periods: [],
   });
   assert.equal(picker.hidden, true);
   assert.equal(natLimit.hidden, true);
@@ -657,10 +678,31 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   assert.equal(natLimit.disabled, false);
   assert.equal(natLink.hidden, false);
   assert.equal(action.disabled, false);
+  assert.match(markup, /name="ikuaiRuleIds" value="4".*\n\s*<span>#4 wan1:20001-20200 → 192\.168\.9\.200:20001-20200 \(TCP\+UDP\)/);
+  action.value = 'bind_existing';
+  action.change();
+  assert.equal(bind.disabled, false);
+  const values = { claimType: 'instance', userId: '1', networkMode: 'nat', ikuaiAction: 'bind_existing' };
+  await assert.rejects(submit(values), /请至少勾选一条/);
+  rules[0].checked = true;
+  rules[0].change();
+  assert.equal(ip.value, '192.168.9.200');
+  assert.equal(rules[2].disabled, true);
+  rules[1].checked = true;
+  rules[1].change();
+  await submit({ ...values, ip: ip.value });
+  assert.deepEqual([...request.ikuaiRuleIds], [3, 4]);
+  ip.value = '192.168.9.201';
+  ip.change();
+  assert.equal(rules[2].disabled, false);
+  assert.equal(rules[0].checked, false);
+  assert.equal(rules[1].checked, false);
+  rules[2].checked = true;
   action.value = 'create_nat';
   action.change();
   assert.equal(create.disabled, false);
   assert.equal(bind.disabled, true);
+  assert.equal(rules[2].checked, false);
   networkMode.value = 'dedicated';
   networkMode.change();
   assert.equal(picker.hidden, true);
