@@ -1,6 +1,8 @@
 // 用户端界面的英文文案。键是界面上的中文原文（整段文字或带插值的片段），值是英文。
 // 自动翻译的补充词条在 i18n-auto.js；这份文件是人工维护与校对过的文案。
 export const en = {
+  '公网入口': 'Public endpoint',
+  '内网目标': 'Private destination',
   '管理': 'Manage',
   '正在加载页面…': 'Loading page…',
   '请先启用节点 SSH': 'Enable SSH on the node first.',

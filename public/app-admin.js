@@ -2479,14 +2479,25 @@ export async function natRuleModal(trigger, onSaved, refresh) {
   const nodes = data.nodes || [];
   if (!nodes.length) throw new Error('请先添加计算节点');
   modal('添加 NAT 规则', `
-    <div class="modal-grid">
-      ${field('节点', select('nodeId', nodes.map(node => [node.id, node.id + ' · ' + node.name]), nodes[0].id))}
-      ${field('WAN 接口', input('wanInterface', { value: 'wan1', required: true }))}
-      ${field('公网 IP', input('publicIp', { required: true, placeholder: '203.0.113.1' }))}
-      ${field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, required: true }))}
-      ${field('私网 IP', input('privateIp', { required: true, placeholder: '192.168.9.200' }))}
-      ${field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true }))}
-      ${field('协议', select('protocol', [['tcp','TCP'],['udp','UDP']], 'tcp'))}
+    <div class="nat-rule-editor">
+      <div class="nat-rule-connection">
+        ${field('节点', select('nodeId', nodes.map(node => [node.id, node.id + ' · ' + node.name]), nodes[0].id))}
+        ${field('WAN 接口', input('wanInterface', { value: 'wan1', required: true }))}
+        ${field('协议', select('protocol', [['tcp','TCP'],['udp','UDP']], 'tcp'))}
+      </div>
+      <div class="nat-rule-mapping">
+        <fieldset class="nat-rule-endpoint">
+          <legend>公网入口</legend>
+          ${field('公网 IP', input('publicIp', { required: true, placeholder: '203.0.113.1' }))}
+          ${field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, required: true, placeholder: '10022' }))}
+        </fieldset>
+        <span class="nat-rule-direction" aria-hidden="true">→</span>
+        <fieldset class="nat-rule-endpoint">
+          <legend>内网目标</legend>
+          ${field('私网 IP', input('privateIp', { required: true, placeholder: '192.168.9.200' }))}
+          ${field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true }))}
+        </fieldset>
+      </div>
     </div>
   `, '创建', async values => {
     let created;
