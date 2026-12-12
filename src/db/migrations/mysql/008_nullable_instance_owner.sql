@@ -1,0 +1,1 @@
+ALTER TABLE instances MODIFY COLUMN user_id BIGINT NULL;

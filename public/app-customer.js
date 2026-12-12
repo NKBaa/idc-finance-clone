@@ -1452,6 +1452,8 @@ export async function serviceDetail(id) {
       ${serialAvailable ? btn('串口终端', 'text-btn', 'data-serial', 'desktop') : ''}
     </div>
   </details>` : '';
+  const claimEdit = item.canEditClaim && !isOwner
+    ? btn('编辑认领资料', 'text-btn', `data-user-vm-edit="${e(`${userVmsPath(item.userId)}/${item.id}`)}"`, 'pencil') : '';
   const heroHeader = `<div class="z-detail-topbar">${ownerId ? link(userVmsPath(ownerId), '返回用户虚拟机', 'secondary', 'back') : fromVms ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link(back, '返回服务器列表', 'secondary', 'back')}</div>
   <header class="z-detail-hero">
     <div class="z-hero-left">
@@ -1467,7 +1469,7 @@ export async function serviceDetail(id) {
         </div>
       </div>
     </div>
-    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${remoteControlMenu}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${canEditConfig ? btn('编辑实例设置', 'text-btn', 'data-instance-edit') : ''}${cap.terminate ? btn('删除实例', 'text-btn danger', 'data-terminate-instance') : ''}</div></details></div>` : ''}
+    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${remoteControlMenu}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${claimEdit}${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${canEditConfig && !claimEdit ? btn('编辑实例设置', 'text-btn', 'data-instance-edit') : ''}${cap.terminate ? btn('删除实例', 'text-btn danger', 'data-terminate-instance') : ''}</div></details></div>` : ''}
   </header>`;
   const navTabs = `<div class="z-server-tabs">${tabs(sections.map(([value, label]) => [value, label, instancesLink(item) + (value === 'overview' ? '' : `&tab=${value}`) + detailContext]), active)}</div>`;
   const rescueBanner = item.rescueMode
@@ -2220,7 +2222,7 @@ export async function serviceDetail(id) {
           await renderNatTable();
         });
       });
-      document.querySelector('[data-nat-add]')?.addEventListener('click', () => modal('新增端口映射', field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '留空自动分配' })) + field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true })) + field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP']], 'tcp')), '保存', async values => {
+      document.querySelector('[data-nat-add]')?.addEventListener('click', () => modal('新增端口映射', field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '留空自动分配' })) + field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true })) + field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP+UDP']], 'tcp')), '保存', async values => {
         await api(`/instances/${id}/nat-rules`, 'POST', { publicPort: values.publicPort ? Number(values.publicPort) : null, privatePort: Number(values.privatePort), protocol: values.protocol });
         dialog.close();
         flash('端口映射已创建');

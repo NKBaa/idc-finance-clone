@@ -52,10 +52,13 @@ test('IPAM imports node-scoped addresses and NAT rules enforce uniqueness', asyn
     assert.equal(imported.data.data.length, 3);
     const list = await call(base, '/admin/ip-addresses', {}, admin);
     assert.equal(list.data.data.addresses.length, 3);
-    const rule = await call(base, '/admin/nat-rules', { method: 'POST', body: { nodeId: 'hk-1', wanInterface: 'wan1', publicIp: '203.0.113.1', publicPort: 30001, privateIp: '192.168.9.200', privatePort: 22, protocol: 'tcp' } }, admin);
+    const rule = await call(base, '/admin/nat-rules', { method: 'POST', body: { nodeId: 'hk-1', wanInterface: 'wan1', publicIp: '203.0.113.1', publicPort: 30001, privateIp: '192.168.9.200', privatePort: 22, protocol: 'tcp+udp' } }, admin);
     assert.equal(rule.response.status, 200);
-    const duplicate = await call(base, '/admin/nat-rules', { method: 'POST', body: { nodeId: 'hk-1', wanInterface: 'wan1', publicIp: '203.0.113.1', publicPort: 30001, privateIp: '192.168.9.201', privatePort: 22, protocol: 'tcp' } }, admin);
-    assert.equal(duplicate.response.status, 409);
+    assert.equal(rule.data.data.protocol, 'tcp+udp');
+    for (const protocol of ['tcp', 'udp']) {
+      const duplicate = await call(base, '/admin/nat-rules', { method: 'POST', body: { nodeId: 'hk-1', wanInterface: 'wan1', publicIp: '203.0.113.1', publicPort: 30001, privateIp: '192.168.9.201', privatePort: 22, protocol } }, admin);
+      assert.equal(duplicate.response.status, 409);
+    }
     const rules = await call(base, '/admin/nat-rules', {}, admin);
     assert.equal(rules.data.data.rules.length, 1);
     const deleted = await call(base, '/admin/nat-rules/' + rule.data.data.id, { method: 'DELETE' }, admin);
@@ -274,8 +277,9 @@ test('per-instance maxNatRules overrides product and global limit and blocks exc
     const instId = (await call(base, '/instances', {}, customer)).data.data[0].id;
 
     // 1 rule already auto-created for SSH, limit is 2 -> 2nd succeeds, 3rd blocked with 409 NAT_LIMIT_REACHED
-    const r2 = await call(base, `/instances/${instId}/nat-rules`, { method: 'POST', body: { privatePort: 80, protocol: 'tcp' } }, customer);
+    const r2 = await call(base, `/instances/${instId}/nat-rules`, { method: 'POST', body: { privatePort: 80, protocol: 'tcp+udp' } }, customer);
     assert.equal(r2.response.status, 200);
+    assert.equal(r2.data.data.protocol, 'tcp+udp');
     const r3 = await call(base, `/instances/${instId}/nat-rules`, { method: 'POST', body: { privatePort: 443, protocol: 'tcp' } }, customer);
     assert.equal(r3.response.status, 409);
     assert.equal(r3.data.error.code, 'NAT_LIMIT_REACHED');

@@ -129,6 +129,115 @@ test('admin can scan and claim an existing PVE VM once', async () => {
   }
 });
 
+test('admins can edit claim settings while preserving hardware, paid periods and masked credentials', async t => {
+  const store = await createTestStore();
+  const owner = store.write(db => {
+    addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    return addUser(db, { email: 'owner@example.test', name: 'Owner', password: 'owner-password-123' });
+  });
+  const config = { cores: 4, memory: 4096, scsi0: 'local:vm-103-disk-0,size=32G' };
+  const directPve = {
+    nodeName: 'pve',
+    listVms: async () => [{ node: 'pve', vmid: '103', name: 'claimed-vm', status: 'stopped' }],
+    config: async () => ({ ...config }),
+    configure: async (_vmid, patch) => Object.assign(config, patch),
+  };
+  const vault = new SecretVault('pve-claim-edit-vault-key-32bytes-long');
+  const app = createApp({ store, directPve, vault, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false } });
+  const server = createServer(app);
+  t.after(() => server.close());
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const admin = {}, customer = {};
+  await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
+  await call(base, '/login', { method: 'POST', body: { email: owner.email, password: 'owner-password-123' } }, customer);
+  const productFields = { kind: 'cloud', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 2, cpu: 8,
+    memory: 8, disk: 64, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true };
+  const makeProduct = async name => {
+    const result = await call(base, '/admin/products', { method: 'POST', body: { ...productFields, name } }, admin);
+    assert.equal(result.response.status, 200, JSON.stringify(result.data));
+    return result.data.data.id;
+  };
+  const productId = await makeProduct('Claim product');
+  const replacement = await makeProduct('New claim product');
+  const claimed = await call(base, '/admin/pve/claim', { method: 'POST',
+    body: { nodeId: 'direct', vmid: '103', userId: owner.id, productId, dataDiskUnitPrice: 300, currentPassword: 'original secret' } }, admin);
+  assert.equal(claimed.response.status, 200, JSON.stringify(claimed.data));
+  const { instance, order } = claimed.data.data;
+  const path = `/admin/instances/${instance.id}`;
+  const scoped = `/admin/users/${owner.id}/instances/${instance.id}`;
+  const stored = () => store.read().instances.find(row => row.id === instance.id);
+  const originalOrder = stored().orderId;
+  const originalCipher = stored().initialPasswordEnc;
+  const gib = 1024 ** 3;
+  store.write(db => {
+    const row = db.instances.find(item => item.id === instance.id);
+    Object.assign(row, { autoTrafficAddedBytes: 100 * gib, autoTrafficBaseLimitBytes: 1000 * gib, trafficLimitBytes: 1100 * gib });
+  });
+  const patch = (body, session = admin, target = path) => call(base, target, { method: 'PATCH', body }, session);
+  assert.equal((await patch({ claim: { image: 'Denied' } }, customer)).response.status, 403);
+  for (const addr of [path, scoped, '/admin/instances']) {
+    const result = await call(base, addr, {}, admin);
+    assert.equal(result.response.status, 200, JSON.stringify(result.data));
+    const record = Array.isArray(result.data.data) ? result.data.data.find(row => row.id === instance.id) : result.data.data;
+    assert.equal(record.canEditClaim, true);
+    assert.equal(record.hasInitialPassword, true);
+    assert.equal('initialPasswordEnc' in record, false);
+  }
+  const updated = await patch({ name: 'New label', maxSnapshots: 5, deletionLocked: true, claim: {
+    productId: replacement, expiryMode: 'unlimited', monthlyPrice: 1500, traffic: 250, image: 'Debian 13',
+    currentPassword: '••••••••••••••••',
+  } }, admin, scoped);
+  assert.equal(updated.response.status, 200, JSON.stringify(updated.data));
+  assert.equal('initialPasswordEnc' in updated.data.data, false);
+  assert.equal(stored().productId, replacement);
+  assert.equal(stored().orderId, originalOrder);
+  assert.deepEqual(store.read().orders, [order]);
+  assert.deepEqual(store.read().products.filter(row => [productId, replacement].includes(row.id)).map(row => row.stock), [2, 2]);
+  assert.equal(stored().product.cpu, 4);
+  assert.equal(stored().product.memory, 4);
+  assert.equal(stored().product.disk, 32);
+  assert.equal(stored().product.addonPrices.dataDisk, 300);
+  assert.equal(stored().expiresAt, '');
+  assert.equal(stored().monthlyPrice, 1500);
+  assert.equal(stored().trafficLimitBytes, 350 * gib);
+  assert.equal(stored().autoTrafficBaseLimitBytes, 250 * gib);
+  assert.equal(stored().maxSnapshots, 5);
+  assert.equal(stored().deletionLocked, true);
+  assert.equal(stored().initialPasswordEnc, originalCipher);
+  assert.equal((await patch({ claim: { currentPassword: '' } })).response.status, 200);
+  assert.equal(stored().initialPasswordEnc, originalCipher);
+  const expiresAt = new Date(Date.now() + 90 * 86400000).toISOString();
+  assert.equal((await patch({ claim: { expiryMode: 'fixed', expiresAt, currentPassword: ' new secret ' } })).response.status, 200);
+  assert.equal(stored().expiresAt, expiresAt);
+  assert.equal(vault.decrypt(stored().initialPasswordEnc), ' new secret ');
+  for (const claim of [{ traffic: 100000000 }, { monthlyPrice: -1 }, { currentPassword: 42 }, { cpu: 8 },
+    { expiryMode: 'fixed', expiresAt: 'invalid date' }]) {
+    const before = structuredClone(stored());
+    assert.equal((await patch({ claim })).response.status, 400, JSON.stringify(claim));
+    assert.deepEqual(stored(), before);
+  }
+  store.write(db => db.orders.push({ id: 999, type: '续费订单', status: 'fulfilled', total: 1500, instanceIds: [instance.id], servicePeriod: { endAt: expiresAt } }));
+  assert.equal((await patch({ claim: { expiryMode: 'unlimited' } })).response.status, 409);
+  store.write(db => { db.instances.find(row => row.id === instance.id).pendingNetworkChange = { operation: 'test' }; });
+  assert.equal((await patch({ claim: { image: 'Blocked' } })).response.status, 409);
+  assert.equal(stored().image, 'Debian 13');
+  store.write(db => {
+    const row = db.instances.find(item => item.id === instance.id);
+    delete row.pendingNetworkChange;
+    row.status = 'expired';
+    row.statusBeforeExpiry = 'stopped';
+    row.lifecycleAction = 'stop';
+    row.lifecycleAttempts = 0;
+  });
+  const extendedExpiry = new Date(Date.parse(expiresAt) + 30 * 86400000).toISOString();
+  assert.equal((await patch({ claim: { expiryMode: 'fixed', expiresAt: extendedExpiry } })).response.status, 200);
+  assert.equal(stored().status, 'stopped');
+  assert.equal(stored().lifecycleAction, '');
+  assert.equal(stored().expiresAt, extendedExpiry);
+});
+
 test('admins can extend finite claims without billing, while unlimited claims keep their product and do not expire', async t => {
   const store = await createTestStore();
   const owner = store.write(db => {
@@ -765,6 +874,43 @@ test('admin can claim a PVE VM (such as iKuai router) as protected infrastructur
     const infraVm = inventory.data.data.vms.find(row => row.vmid === '101' && row.nodeId === 'direct');
     assert.equal(infraVm.infraProtected, true);
     assert.equal(infraVm.infraId, claimRes.data.data.infra.id);
+
+    const infraPath = `/admin/infra-vms/${claimRes.data.data.infra.id}`;
+    assert.equal((await call(base, infraPath, {}, admin)).data.data.syncToNode, true);
+    store.write(db => {
+      const node = db.computeNodes.find(row => row.id === 'pve-node-a');
+      node.ikuai.endpoint = 'http://custom-router.test';
+      node.ikuai.passwordEnc = 'saved-credential';
+      db.computeNodes.push({ ...structuredClone(node), id: 'pve-node-b', ikuai: { endpoint: '', passwordEnc: 'target-credential' } });
+      db.computeNodes.push({ ...structuredClone(node), id: 'pve-node-c', ikuai: { endpoint: 'http://other-router.test', infraVmId: 999 } });
+    });
+    const patchInfra = body => call(base, infraPath, { method: 'PATCH', body }, admin);
+    const notesEdit = await patchInfra({ notes: 'Revised notes' });
+    assert.equal(notesEdit.response.status, 200, JSON.stringify(notesEdit.data));
+    assert.equal(router().endpoint, 'http://custom-router.test');
+    assert.equal(router().passwordEnc, 'saved-credential');
+    const move = await patchInfra({ name: 'Revised router', boundNodeId: 'pve-node-b', managementUrl: '', managementIp: '2001:db8::9 192.168.9.9' });
+    assert.equal(move.response.status, 200, JSON.stringify(move.data));
+    assert.equal(move.data.data.syncToNode, true);
+    assert.equal(router().infraVmId, undefined);
+    assert.equal(router().vmid, undefined);
+    assert.equal(router().passwordEnc, 'saved-credential');
+    const targetRouter = () => store.read().computeNodes.find(row => row.id === 'pve-node-b').ikuai;
+    assert.equal(targetRouter().infraVmId, claimRes.data.data.infra.id);
+    assert.equal(targetRouter().endpoint, 'http://[2001:db8::9]');
+    assert.equal(targetRouter().passwordEnc, 'target-credential');
+    const beforeCollision = structuredClone(store.read().infraVms);
+    assert.equal((await patchInfra({ boundNodeId: 'pve-node-c' })).response.status, 409);
+    assert.deepEqual(store.read().infraVms, beforeCollision);
+    assert.equal(targetRouter().infraVmId, claimRes.data.data.infra.id);
+    assert.equal((await patchInfra({ managementIp: 'invalid address' })).response.status, 400);
+    assert.equal((await patchInfra({ managementUrl: 'ftp://router.test' })).response.status, 400);
+    assert.equal((await patchInfra({ protected: 'false' })).response.status, 400);
+    assert.equal((await patchInfra({ syncToNode: false })).response.status, 200);
+    assert.equal(targetRouter().infraVmId, undefined);
+    assert.equal(targetRouter().passwordEnc, 'target-credential');
+    const restore = await patchInfra({ boundNodeId: 'pve-node-a', syncToNode: true, managementIp: '192.168.9.1', managementUrl: '192.168.9.1:8080' });
+    assert.equal(restore.response.status, 200, JSON.stringify(restore.data));
 
     // Protected infra VM cannot be accidentally destroyed
     const blockedDel = await call(base, '/admin/pve/vms/direct/101', { method: 'DELETE' }, admin);

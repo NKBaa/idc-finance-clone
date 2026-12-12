@@ -3,7 +3,8 @@ const num = (value, fallback = 0) => Number.isFinite(Number(value)) ? Number(val
 export function nodeCapacity(state, nodeId, { excludeOrderId = null } = {}) {
   const node = (state.computeNodes || []).find((row) => row.id === nodeId);
   if (!node) return null;
-  const instances = (state.instances || []).filter((row) => row.status !== 'deleted' && (row.pve?.nodeId ? row.pve.nodeId === nodeId : (row.node === nodeId || row.pve?.node === node?.pve?.nodeName)));
+  const instances = (state.instances || []).filter((row) => row.status !== 'deleted' && (row.status !== 'unclaimed' || row.pve?.vmid)
+    && (row.pve?.nodeId ? row.pve.nodeId === nodeId : (row.node === nodeId || row.pve?.node === node?.pve?.nodeName)));
   const reservedOrders = (state.orders || []).filter((row) => (row.provisionNodeId || row.nodeId) === nodeId && row.id !== excludeOrderId
     && (['pending', 'provisioning'].includes(row.status) || (row.status === 'unpaid' && Date.parse(row.lockedUntil) > Date.now())));
   const used = { cpu: 0, memoryMB: 0, diskGB: 0 };

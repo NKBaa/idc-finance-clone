@@ -296,7 +296,7 @@ export async function adminVmDetail(nodeId, vmid) {
           ${canResize ? btn('扩容系统盘', 'text-btn', 'data-vm-op-resize') : ''}
           ${btn(detail.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-vm-op-rescue')}
           ${detail.capabilities?.reinstall ? btn('重装系统', 'text-btn danger', 'data-vm-op-reinstall') : ''}
-          ${infra ? btn('解除基础设施认领', 'text-btn', `data-unclaim-infra="${e(infra.id)}" data-infra-name="${e(displayName)}"`) : ''}
+          ${infra ? btn('编辑认领资料', 'text-btn', `data-edit-infra="${e(infra.id)}"`) + btn('解除基础设施认领', 'text-btn', `data-unclaim-infra="${e(infra.id)}" data-infra-name="${e(displayName)}"`) : ''}
         </div>
       </details>
     </div>

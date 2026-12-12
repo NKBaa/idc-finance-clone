@@ -111,6 +111,7 @@ const ownerRows = (db, table, user) => db[table].filter(row => row.userId === us
 function get(db, table, id, userId) {
   const row = db[table].find(item => item.id === id && (userId === undefined || item.userId === userId));
   if (!row) notFound();
+  if (table === 'instances' && row.status === 'unclaimed' && userId !== undefined) notFound();
   return row;
 }
 function remove(db, table, id, userId) {
@@ -286,10 +287,16 @@ const serviceActivity = (db, instance, user) => (canManageInstanceAsOperator(ins
 const isOperator = user => ['admin', 'super_admin'].includes(user?.role);
 const canManageInstanceAsOperator = (instance, actor) => isOperator(actor) && instance.userId !== actor.id;
 const canManageUserVmOwner = (actor, owner) => owner.role !== 'super_admin' || actor.role === 'super_admin';
-const instanceForActor = (db, id, user) => get(db, 'instances', id, isOperator(user) ? undefined : user.id);
+const instanceForActor = (db, id, user) => {
+  const instance = get(db, 'instances', id, isOperator(user) ? undefined : user.id);
+  if (instance.status === 'unclaimed') notFound();
+  return instance;
+};
 const isProductlessVm = instance => instance.productId === 0 && Boolean(instance.pve?.vmid);
 const isClaimedVm = (db, instance) => instance.provisionMode === 'pve'
   && (!instance.orderId || db.orders.some(order => order.id === instance.orderId && order.type === '人工订单'));
+const canEditVmClaim = (db, instance, actor, owner) => Boolean(isOperator(actor) && owner && canManageUserVmOwner(actor, owner)
+  && instance.pve?.vmid && instance.status !== 'deleted' && instance.status !== 'unclaimed' && !instance.recordRemovedAt && isClaimedVm(db, instance));
 const hasUnlimitedTerm = instance => instance.expiresAt === '';
 const ipv6RemovalOperation = 'ipv6-remove';
 const unlimitedTermBilling = () => conflict('无限期实例无需续费，按剩余有效期计费的配置变更请联系管理员');
@@ -304,7 +311,7 @@ const canAdjustSuspendedTraffic = instance => instance.suspendReason === 'traffi
 const instanceConfigRoute = /^\/instances\/:id(?:$|\/(?:resize-disk|data-disk|nat-rules|ipv4|ipv6|network-bandwidth|network-mode|upgrade|security-group|firewall)(?:\/|$))/;
 const backupAndSnapshotRoute = /^\/instances\/:id\/(?:snapshots|backups|tasks)(?:\/|$)/;
 const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|reinstall|security-group|firewall)(?:\/|$)/;
-const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, natSyncError, ipv6Addon, ipv6RefundOffsets, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
+const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, natSyncError, ipv6Addon, ipv6RefundOffsets, stockOriginInstanceId, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
 const customerTicket = ticket => ({ ...ticket, messages: (ticket.messages || []).filter(message => !message.internal) });
 const usesManagedSlaac = instance => instance.networkProfile?.ipv6Mode === 'slaac'
   || (!instance.ipv6RemovedAt && Number(instance.options?.ipv6) > 0 && !instance.ipv6);
@@ -362,6 +369,9 @@ const visibleInstance = async (c, instance) => {
     && Number.isSafeInteger(instance.autoTrafficCycleLimitCents) && instance.autoTrafficCycleLimitCents > 0;
   return {
     ...customerInstance(instance),
+    ...(canManageInstanceAsOperator(instance, user) && {
+      canEditClaim: canEditVmClaim(db, instance, user, db.users.find(row => row.id === instance.userId)),
+    }),
     ...(limitsTarget && { resourceLimitsTarget: limitsTarget, resourceLimitsVmid: instance.pve.vmid, diskIoAvailable: diskIoAvailable(c, instance) }),
     ...((hasLiveConfig || nics.length) && { networkNics: nicsWithPurpose, dualNic: nics.length > 1 }),
     ...(detectedDisks && { options: { ...instance.options, dataDisk: detectedDisks.dataDiskGB } }),
@@ -3740,7 +3750,8 @@ addRoute('PATCH', '/admin/compute-nodes/:id', 'admin', 'Partial<ComputeNodeInput
 addRoute('DELETE', '/admin/compute-nodes/:id', 'admin', '路径 id → { id }', c => c.write(db => {
   const index = db.computeNodes.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
-  if (db.instances.some((row) => (row.node === c.params.id || row.pve?.nodeId === c.params.id) && row.status !== 'deleted')) conflict('节点仍有关联实例，不能删除');
+  if (db.instances.some((row) => (row.node === c.params.id || row.pve?.nodeId === c.params.id) && row.status !== 'deleted'
+    && (row.status !== 'unclaimed' || row.pve?.vmid))) conflict('节点仍有关联实例，不能删除');
   const id = c.params.id;
   const hasRefs = (rows, predicate) => (rows || []).some(predicate);
   if (hasRefs(db.products, row => row.nodeId === id)
@@ -4222,9 +4233,12 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
   }
   if (c.directPve) await collect(null, c.directPve);
   const computeNodesById = new Map((c.db.computeNodes || []).map((row) => [row.id, row]));
-  const bindings = (c.db.instances || []).filter(row => row.status !== 'deleted' && row.pve?.vmid);
+  const bindings = (c.db.instances || []).filter(row => row.status !== 'deleted' && row.status !== 'unclaimed' && row.pve?.vmid);
   const bound = new Map(bindings.map(row => [`${row.pve.nodeId || row.node || 'direct'}:${row.pve.vmid}`, row]));
   const legacyBound = new Map(bindings.filter(row => !row.pve.nodeId && row.pve.node).map(row => [`${row.pve.node}:${row.pve.vmid}`, row]));
+  const detachedRows = c.db.instances.filter(row => row.status === 'unclaimed' && row.pve?.vmid);
+  const detached = new Map(detachedRows.map(row => [`${row.pve.nodeId || row.node || 'direct'}:${row.pve.vmid}`, row]));
+  const legacyDetached = new Map(detachedRows.filter(row => !row.pve.nodeId && row.pve.node).map(row => [`${row.pve.node}:${row.pve.vmid}`, row]));
   const infraBound = new Map((c.db.infraVms || []).map((row) => [`${row.nodeId || 'direct'}:${row.vmid}`, row]));
   const usersById = new Map((c.db.users || []).map((u) => [u.id, u]));
   const nodeTemplateMap = new Map();
@@ -4246,6 +4260,8 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
     vms: rows.map((vm) => {
       const key = `${vm.nodeId}:${vm.vmid}`;
       const instance = bound.get(key) || legacyBound.get(`${vm.nodeName}:${vm.vmid}`);
+      const detachedInstance = detached.get(key) || legacyDetached.get(`${vm.nodeName}:${vm.vmid}`);
+      const registered = instance || detachedInstance;
       const infra = infraBound.get(key);
       const owner = instance ? usersById.get(instance.userId) : null;
       const templateAliases = nodeTemplateMap.get(vm.nodeId)?.get(String(vm.vmid)) || [];
@@ -4260,19 +4276,23 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
           && !templateAliases.length && diskIoAvailable(c, instance)),
         userId: instance?.userId || null,
         ownerName: owner?.name || '',
+        canEditClaim: Boolean(instance && !infra && !vm.template && !templateAliases.length && canEditVmClaim(c.db, instance, c.user, owner)),
         canReassignUser: Boolean(instance && owner && isUserVm(instance) && !infra && !vm.template
           && !templateAliases.length && canManageUserVmOwner(c.user, owner)),
-        ip: instance?.ip || infra?.managementIp || '',
-        ipv6: instance?.ipv6 || '',
-        sshEndpoint: instance?.sshEndpoint || '',
-        networkMode: instance?.networkMode || '',
-        bridge: instance?.bridge || '',
+        canRevokeOwnership: Boolean(instance && owner && isUserVm(instance) && !infra && !vm.template
+          && !templateAliases.length && canManageUserVmOwner(c.user, owner)),
+        ip: registered?.ip || infra?.managementIp || '',
+        ipv6: registered?.ipv6 || '',
+        sshEndpoint: registered?.sshEndpoint || '',
+        networkMode: registered?.networkMode || '',
+        bridge: registered?.bridge || '',
         infraId: infra?.id || null,
         infraRole: infra?.role || '',
         infraName: infra?.name || '',
         infraProtected: Boolean(infra && infra.protected !== false),
-        deletionLocked: instance?.deletionLocked === true,
-        canSetDeletionLock: Boolean(instance && owner && canManageUserVmOwner(c.user, owner)),
+        deletionLocked: registered?.deletionLocked === true,
+        canSetDeletionLock: Boolean(instance && owner && canManageUserVmOwner(c.user, owner) || detachedInstance),
+        deletionLockTargetId: registered?.id ?? null,
         infraNodeId: infra?.boundNodeId || '',
         templateAliases,
       };
@@ -4294,14 +4314,15 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
   ]);
   const summary = vmList.find((row) => String(row.vmid) === vmid) || null;
   if (!summary && !vmStatus && !vmConfig) notFound();
-  const instance = (c.db.instances || []).find((row) => row.status !== 'deleted' && String(row.pve?.vmid) === vmid && (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (summary?.node || driver.nodeName))));
+  const instance = (c.db.instances || []).find((row) => row.status !== 'deleted' && row.status !== 'unclaimed' && String(row.pve?.vmid) === vmid && (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (summary?.node || driver.nodeName))));
+  const detached = !instance && detachedInstanceForVm(c.db, nodeId, vmid, summary?.node || driver.nodeName);
   const infra = (c.db.infraVms || []).find((row) => String(row.vmid) === vmid && (row.nodeId || 'direct') === nodeId) || null;
   let managementUrl = '';
   if (infra?.managementUrl) {
     try { managementUrl = normalizeIkuaiEndpoint(infra.managementUrl); } catch { /* Ignore invalid legacy entries. */ }
   }
   const owner = instance ? (c.db.users || []).find((u) => u.id === instance.userId) : null;
-  const natRules = instance ? (c.db.natRules || []).filter((r) => r.instanceId === instance.id) : [];
+  const natRules = (instance || detached) ? c.db.natRules.filter(r => r.instanceId === (instance || detached).id) : [];
   const requestedTimeframe = c.url.searchParams.get('timeframe');
   const timeframe = requestedTimeframe && choose(requestedTimeframe, 'timeframe', vmMetricTimeframes);
   const rrd = timeframe && !instance ? await driver.metrics?.(vmid, timeframe).catch(() => []) : [];
@@ -4465,7 +4486,7 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/power', 'admin', '{ action: start
   const status = await driver.status?.(vmid).catch(() => ({ status: action === 'stop' || action === 'shutdown' ? 'stopped' : 'running' }));
   c.write(db => {
     const inst = (db.instances || []).find((row) => row.status !== 'deleted' && String(row.pve?.vmid) === vmid && (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (node?.pve?.nodeName || driver.nodeName))));
-    if (inst) {
+    if (inst && inst.status !== 'unclaimed') {
       inst.status = status?.status === 'running' ? 'active' : 'stopped';
       inst.updatedAt = now();
     }
@@ -4475,12 +4496,17 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/power', 'admin', '{ action: start
 });
 function removeInfraVm(db, infra) {
   db.infraVms = db.infraVms.filter(row => row.id !== infra.id);
+  unlinkInfraVm(db, infra);
+}
+
+function infraVmLink(node, infra) {
+  return node.ikuai && (String(node.ikuai.infraVmId) === String(infra.id)
+    || (!node.ikuai.infraVmId && node.id === infra.boundNodeId && String(node.ikuai.vmid || '') === String(infra.vmid)));
+}
+
+function unlinkInfraVm(db, infra, keepNodeId) {
   for (const node of db.computeNodes || []) {
-    if (!node.ikuai) continue;
-    const exactReference = String(node.ikuai.infraVmId) === String(infra.id);
-    const legacyReference = !node.ikuai.infraVmId && node.id === infra.boundNodeId
-      && String(node.ikuai.vmid || '') === String(infra.vmid);
-    if (!exactReference && !legacyReference) continue;
+    if (node.id === keepNodeId || !infraVmLink(node, infra)) continue;
     delete node.ikuai.infraVmId;
     if (String(node.ikuai.vmid || '') === String(infra.vmid)) delete node.ikuai.vmid;
     node.updatedAt = now();
@@ -4642,7 +4668,21 @@ addRoute('POST', '/admin/pve/vms/batch-delete', 'admin', '{ targets: [{ nodeId, 
 });
 
 
-addRoute('GET', '/admin/infra-vms', 'admin', '无 → InfraVm[]', c => c.db.infraVms || []);
+const infraVmView = (db, row) => ({ ...row, syncToNode: db.computeNodes.some(node => infraVmLink(node, row)) });
+addRoute('GET', '/admin/infra-vms', 'admin', '无 → InfraVm[]', c => c.db.infraVms.map(row => infraVmView(c.db, row)));
+addRoute('GET', '/admin/infra-vms/:id', 'admin', '路径 id → InfraVm', c => infraVmView(c.db, get(c.db, 'infraVms', c.params.id)));
+addRoute('PATCH', '/admin/infra-vms/:id', 'admin', '{ name?, role?, managementIp?, managementUrl?, boundNodeId?, notes?, protected?, syncToNode? } → InfraVm', c => {
+  const row = get(c.db, 'infraVms', c.params.id);
+  return withRawVmLock(c.store, row.nodeId || 'direct', String(row.vmid), () => c.write(db => {
+    const infra = get(db, 'infraVms', c.params.id);
+    const next = infraClaimFields(c.body, infra);
+    syncInfraClaim(db, { ...infra, ...next }, infra);
+    const { syncToNode, ...fields } = next;
+    Object.assign(infra, fields, { updatedAt: now() });
+    log(db, c.user, `编辑基础设施认领资料 #${infra.id}`);
+    return infraVmView(db, infra);
+  }));
+});
 addRoute('DELETE', '/admin/infra-vms/:id', 'admin', '路径 id → { deleted: true }', c => {
   const row = (c.db.infraVms || []).find(item => item.id === Number(c.params.id));
   if (!row) notFound();
@@ -4673,7 +4713,18 @@ addRoute('GET', '/admin/pve/claim-options', 'admin', '?nodeId=&vmid= → { ikuai
       }
     } catch { /* ignore */ }
   }
-  if (!node) return { ikuaiConfigured: false, ikuaiMode: 'none', addresses: [], dnatRules: [], detectedSpecs };
+  const detached = detachedInstanceForVm(c.db, nodeId || 'direct', vmid, driver?.nodeName);
+  const reclaiming = Boolean(detached);
+  if (detached && detectedSpecs) {
+    const ipv4 = detached.ipv4 || (isIP(detached.ip) === 4 ? detached.ip : '');
+    if (ipv4) {
+      if (detached.networkMode === 'dedicated') detectedSpecs.publicIpv4 = ipv4;
+      else detectedSpecs.ip = ipv4;
+    }
+    if (detached.ipv6) detectedSpecs.ipv6 = detached.ipv6;
+    detectedSpecs.networkMode = detached.networkMode || detectedSpecs.networkMode;
+  }
+  if (!node) return { ikuaiConfigured: false, ikuaiMode: 'none', addresses: [], dnatRules: [], detectedSpecs, reclaiming };
   const client = createIkuaiClient(node, c.vault);
   let addresses = [];
   let dnatRules = [];
@@ -4684,7 +4735,9 @@ addRoute('GET', '/admin/pve/claim-options', 'admin', '?nodeId=&vmid= → { ikuai
       client.getDnatRules().catch(() => []),
     ]);
     addresses = usage.addresses || [];
-    dnatRules = rules || [];
+    const registered = new Set(c.db.natRules.filter(rule => c.db.computeNodes.some(target => target.id === rule.nodeId && sameNatRouter(node, target)))
+      .map(rule => Number(rule.ikuaiRuleId)));
+    dnatRules = (rules || []).filter(rule => !registered.has(Number(rule.id)));
   } catch (err) {
     error = err.message;
   }
@@ -4697,6 +4750,7 @@ addRoute('GET', '/admin/pve/claim-options', 'admin', '?nodeId=&vmid= → { ikuai
     addresses,
     dnatRules,
     detectedSpecs,
+    reclaiming,
     error,
   };
 });
@@ -4710,15 +4764,67 @@ function parseManagementIps(value) {
   return list.join(' ');
 }
 
-function claimAddressEntries(db, nodeId, addressesByPool) {
+function infraClaimFields(body, defaults = {}) {
+  const role = choose(body.role ?? defaults.role ?? 'ikuai', 'role', ['ikuai', 'router', 'gateway', 'dns', 'storage', 'monitor', 'control', 'other']);
+  const boundNodeId = text(body.boundNodeId ?? defaults.boundNodeId ?? '', 'boundNodeId', 0, 64);
+  const rawUrl = text(body.managementUrl ?? defaults.managementUrl ?? '', 'managementUrl', 0, 300);
+  let managementUrl;
+  try { managementUrl = normalizeIkuaiEndpoint(rawUrl); }
+  catch { invalid('managementUrl', '管理入口须为有效的 HTTP(S) 地址'); }
+  for (const key of ['protected', 'syncToNode']) {
+    if (Object.hasOwn(body, key) && typeof body[key] !== 'boolean') invalid(key);
+  }
+  return {
+    role, boundNodeId, managementUrl,
+    name: text(body.name ?? defaults.name, 'name', 1, 120),
+    managementIp: parseManagementIps(body.managementIp ?? body.ip ?? defaults.managementIp),
+    notes: text(body.notes ?? defaults.notes ?? '', 'notes', 0, 500),
+    protected: body.protected ?? defaults.protected ?? true,
+    syncToNode: body.syncToNode,
+  };
+}
+
+function syncInfraClaim(db, next, previous) {
+  const node = next.boundNodeId && db.computeNodes.find(row => row.id === next.boundNodeId);
+  if (next.boundNodeId && !node && next.boundNodeId !== previous?.boundNodeId) invalid('boundNodeId');
+  const wasLinked = previous && db.computeNodes.some(row => infraVmLink(row, previous));
+  const sync = next.syncToNode ?? wasLinked;
+  const target = sync && next.role === 'ikuai' && node;
+  if (next.syncToNode === true && !target) invalid('syncToNode');
+  if (target) {
+    const existingLink = target.ikuai?.infraVmId;
+    if ((existingLink && String(existingLink) !== String(next.id))
+      || db.infraVms.some(row => row.id !== next.id && infraVmLink(target, row))) {
+      conflict('所选节点已关联其他爱快基础设施', 'boundNodeId');
+    }
+    const fallbackIp = next.managementIp.split(' ')[0];
+    const previousIp = previous?.managementIp?.split(' ')[0];
+    let previousUrl = '';
+    try { previousUrl = normalizeIkuaiEndpoint(previous?.managementUrl); } catch { /* Retain legacy node endpoints unless explicitly changed. */ }
+    const oldEndpoint = previousUrl || (previousIp && normalizeIkuaiEndpoint(previousIp));
+    target.ikuai ||= {};
+    const canReplaceFallback = !target.ikuai.endpoint || (infraVmLink(target, previous || next) && target.ikuai.endpoint === oldEndpoint);
+    if (next.managementUrl) {
+      if (!previous || previous.boundNodeId !== next.boundNodeId || !wasLinked
+        || next.managementUrl !== previousUrl || !target.ikuai.endpoint) target.ikuai.endpoint = next.managementUrl;
+    } else if (canReplaceFallback && fallbackIp) target.ikuai.endpoint = normalizeIkuaiEndpoint(fallbackIp);
+    Object.assign(target.ikuai, { infraVmId: next.id, vmid: next.vmid });
+    target.updatedAt = now();
+  }
+  if (previous) unlinkInfraVm(db, previous, target?.id);
+}
+
+function claimAddressEntries(db, nodeId, addressesByPool, reusableInstanceId) {
   const entries = (db.ipAddresses || []).filter(row => row.nodeId === nodeId && row.ip
     && addressesByPool.get(row.poolType) === canonicalIpAddress(row.ip));
   if (entries.some(entry => isAdminVmAddressReserved(db, entry.id))) {
     conflict('地址已被虚拟机创建任务预留');
   }
-  const occupied = entries.find(row => row.instanceId != null || row.orderId != null || row.status === 'allocated');
+  const reusable = row => reusableInstanceId != null && row.instanceId === reusableInstanceId;
+  const occupied = entries.find(row => !reusable(row)
+    && (row.instanceId != null || row.orderId != null || row.status === 'allocated'));
   if (occupied) conflict(`IP 地址 ${occupied.ip} 已关联其他订单或实例`);
-  return entries.filter(row => ['available', 'reserved', 'cooldown'].includes(row.status));
+  return entries.filter(row => reusable(row) || ['available', 'reserved', 'cooldown'].includes(row.status));
 }
 addRoute('POST', '/admin/pve/claim', 'admin', '{ claimType?: instance|infra, nodeId?, vmid, userId?, productId?, currentPassword?, expiryMode?: fixed|unlimited, months?, deletionLocked?, ikuaiRuleIds?, role?, managementIp?, managementUrl?, boundNodeId?, syncToNode?, ... } → { instance?, order?, natRule?, natRules?, natJobId?, infra? }', async c => {
   const vmid = String(c.body.vmid || '');
@@ -4736,12 +4842,20 @@ async function claimAdminVm(c, vmid) {
   const vmConfig = typeof driver.config === 'function' ? await driver.config(vmid).catch(() => null) : null;
   const detected = extractPveVmSpecs(vmConfig || {}, vm);
   const nodeId = node?.id || 'direct';
+  const detached = detachedInstanceForVm(c.db, nodeId, vmid, vm.node || driver.nodeName);
   if (c.db.unmanagedVmRescue?.[`${nodeId}:${vmid}`]) conflict('此虚拟机有救援恢复记录，请先退出救援模式再认领');
-  if (vmConfig && /^idc-(?:instance|infrastructure):/m.test(String(vmConfig.description || ''))) {
+  const identityLine = detached?.pve?.identity ? vmIdentityDescription(detached.pve.identity) : '';
+  const descriptionLines = String(vmConfig?.description || '').split(/\r?\n/);
+  const detachedIdentityMatches = Boolean(identityLine && descriptionLines.includes(identityLine)
+    && !descriptionLines.some(line => /^idc-(?:instance|infrastructure):/.test(line) && line !== identityLine));
+  if (detached && !detachedIdentityMatches) {
+    throw fail(409, 'VM_IDENTITY_MISMATCH', '无法核对已撤销归属的虚拟机身份，请检查 PVE 后再重新认领');
+  }
+  if (!detachedIdentityMatches && (identityLine || descriptionLines.some(line => /^idc-(?:instance|infrastructure):/.test(line)))) {
     throw fail(409, 'PVE_VM_ALREADY_IDENTIFIED', '此虚拟机已有平台身份标记，不能重复认领');
   }
 
-  if ((c.db.instances || []).some((row) => row.status !== 'deleted' && String(row.pve?.vmid) === vmid && (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (vm.node || driver.nodeName))))) {
+  if ((c.db.instances || []).some((row) => row.status !== 'deleted' && row.status !== 'unclaimed' && String(row.pve?.vmid) === vmid && (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (vm.node || driver.nodeName))))) {
     conflict('该虚拟机已绑定平台实例');
   }
   if ((c.db.infraVms || []).some((row) => String(row.vmid) === vmid && (row.nodeId || 'direct') === nodeId)) {
@@ -4749,49 +4863,27 @@ async function claimAdminVm(c, vmid) {
   }
 
   if (claimType === 'infra') {
-    const role = choose(c.body.role || 'ikuai', 'role', ['ikuai', 'router', 'gateway', 'dns', 'storage', 'monitor', 'control', 'other']);
-    const infraName = text(c.body.name || vm.name || `${role}-${vmid}`, 'name', 1, 120);
-    const managementIp = parseManagementIps(c.body.managementIp ?? c.body.ip ?? [detected.ip, detected.ipv6].filter(Boolean).join(' '));
-    const rawManagementUrl = text(c.body.managementUrl ?? '', 'managementUrl', 0, 300);
-    let managementUrl;
-    try { managementUrl = normalizeIkuaiEndpoint(rawManagementUrl); }
-    catch { invalid('managementUrl', '管理入口须为有效的 HTTP(S) 地址'); }
-    const boundNodeId = text(c.body.boundNodeId ?? (node?.id || ''), 'boundNodeId', 0, 64);
-    const protectedFlag = c.body.protected !== false;
-    const notes = text(c.body.notes ?? '', 'notes', 0, 500);
-    const syncToNode = c.body.syncToNode === true && role === 'ikuai' && boundNodeId;
+    if (detached) conflict('该虚拟机曾撤销用户归属，请先按业务实例重新认领');
+    const { syncToNode, ...fields } = infraClaimFields(c.body, {
+      name: vm.name || `${c.body.role || 'ikuai'}-${vmid}`, boundNodeId: node?.id,
+      managementIp: [detected.ip, detected.ipv6].filter(Boolean).join(' '),
+    });
     const infraRow = c.write((db) => {
       db.infraVms ||= [];
       const row = addRow(db, 'infraVms', {
         nodeId,
         pveNode: vm.node || driver.nodeName || 'pve',
         vmid,
-        name: infraName,
-        role,
-        managementIp,
-        managementUrl,
-        boundNodeId,
-        protected: protectedFlag,
-        notes,
+        ...fields,
         cpus: detected.cpus || Number(vm.cpus || 1),
         memoryGB: detected.memoryGB || 1,
         diskGB: detected.diskGB || 10,
         bridge: detected.bridge || '',
         claimedBy: c.user.id,
       });
-      if (syncToNode) {
-        const targetNode = (db.computeNodes || []).find((n) => n.id === boundNodeId);
-        if (targetNode) {
-          targetNode.ikuai ||= {};
-          if (managementUrl) targetNode.ikuai.endpoint = managementUrl;
-          else if (managementIp && !targetNode.ikuai.endpoint) targetNode.ikuai.endpoint = normalizeIkuaiEndpoint(managementIp.split(' ')[0]);
-          targetNode.ikuai.infraVmId = row.id;
-          targetNode.ikuai.vmid = vmid;
-          targetNode.updatedAt = now();
-        }
-      }
-      log(db, c.user, `认领 PVE 虚拟机 ${nodeId}/${vmid} 为基础设施：${infraName} (${role})`);
-      return row;
+      syncInfraClaim(db, { ...row, syncToNode });
+      log(db, c.user, `认领 PVE 虚拟机 ${nodeId}/${vmid} 为基础设施：${row.name} (${row.role})`);
+      return infraVmView(db, row);
     });
     return { claimType: 'infra', infra: infraRow };
   }
@@ -4811,12 +4903,17 @@ async function claimAdminVm(c, vmid) {
   const expiryMode = choose(c.body.expiryMode ?? (productId ? 'fixed' : 'unlimited'), 'expiryMode', ['fixed', 'unlimited']);
   const months = expiryMode === 'fixed' ? integer(c.body.months ?? 1, 'months', 1, 36) : 0;
   const detectedMode = detectedPveNetworkMode(detected, node && resolveNodeNetwork(c.db, node.id, 'nat').bridge);
-  const networkMode = choose(c.body.networkMode || detectedMode || product.networkMode || 'nat', 'networkMode', ['nat', 'dedicated']);
-  const ip = text(c.body.ip ?? '', 'ip', 0, 45);
+  const networkMode = choose(c.body.networkMode || detached?.networkMode || detectedMode || product.networkMode || 'nat', 'networkMode', ['nat', 'dedicated']);
+  const ip = text(c.body.ip || detached?.ipv4 || detached?.ip || '', 'ip', 0, 45);
   if (ip && !isIP(ip)) invalid('ip');
   if (networkMode === 'dedicated' && isIP(ip) === 4 && !isPublicIpv4(ip)) invalid('ip');
-  const ipv6 = text(c.body.ipv6 || (isIP(ip) === 6 ? ip : detected.ipv6) || '', 'ipv6', 0, 80);
+  const ipv6 = text(c.body.ipv6 || detached?.ipv6 || (isIP(ip) === 6 ? ip : detected.ipv6) || '', 'ipv6', 0, 80);
   if (ipv6 && isIP(ipv6) !== 6) invalid('ipv6');
+  if (detached && (detached.networkMode && networkMode !== detached.networkMode
+    || (detached.ipv4 || isIP(detached.ip) === 4) && canonicalIpAddress(ip) !== canonicalIpAddress(detached.ipv4 || detached.ip)
+    || detached.ipv6 && canonicalIpAddress(ipv6) !== canonicalIpAddress(detached.ipv6))) {
+    conflict('重新认领须保留原网络模式与地址，请在认领后修改网络配置');
+  }
   const ipv4Nic = networkMode === 'dedicated'
     ? detected.nics.find(nic => nic.ip && nic.ip === detected.publicIpv4) : detected;
   const gateway = text(c.body.gateway ?? ipv4Nic?.gateway ?? '', 'gateway', 0, 45);
@@ -4828,11 +4925,11 @@ async function claimAdminVm(c, vmid) {
   const actualDisk = c.body.disk != null && c.body.disk !== '' ? integer(Number(c.body.disk), 'disk', 1, 1048576) : (detected.diskGB || product.disk);
   const actualBandwidth = c.body.bandwidth != null && c.body.bandwidth !== ''
     ? integer(Number(c.body.bandwidth), 'bandwidth', 1, 1000000)
-    : (detected.bandwidthMbps || product.bandwidth);
+    : (detached?.spec?.bandwidth ?? detected.bandwidthMbps ?? product.bandwidth);
   const actualTraffic = c.body.traffic != null && c.body.traffic !== '' ? integer(Number(c.body.traffic), 'traffic', 0, 100000000) : Number(product.traffic || 0);
   const actualMonthlyPrice = !productId ? 0 : c.body.monthlyPrice != null && c.body.monthlyPrice !== ''
     ? integer(Number(c.body.monthlyPrice), 'monthlyPrice', 0) : product.monthlyPrice;
-  const actualImage = text(c.body.image ?? '', 'image', 0, 80) || product.images?.[0] || '';
+  const actualImage = text(c.body.image ?? '', 'image', 0, 80) || detached?.image || product.images?.[0] || '';
   const claimMaxNat = optionalLimit(c.body.maxNatRules, 'maxNatRules');
   const claimMaxSnaps = optionalLimit(c.body.maxSnapshots, 'maxSnapshots');
   const claimMaxBackups = optionalLimit(c.body.maxBackups, 'maxBackups');
@@ -4888,6 +4985,7 @@ async function claimAdminVm(c, vmid) {
       existing.push(rule);
     }
   };
+  const retainedNatRules = detached ? c.db.natRules.filter(rule => rule.instanceId === detached.id) : [];
   let natInput = null;
   if (ikuaiAction === 'create_nat') {
     if (!node || networkMode !== 'nat' || isIP(resolvedIp) !== 4) {
@@ -4897,7 +4995,7 @@ async function claimAdminVm(c, vmid) {
       privateIp: resolvedIp,
       privatePort: integer(c.body.privatePort ?? 22, 'privatePort', 1, 65535),
       ...(c.body.publicPort != null && c.body.publicPort !== '' ? { publicPort: integer(c.body.publicPort, 'publicPort', 1, 65535) } : {}),
-      protocol: c.body.protocol === 'udp' ? 'udp' : 'tcp',
+      protocol: choose(c.body.protocol ?? 'tcp', 'protocol', ['tcp', 'udp', 'tcp+udp']),
     };
   }
   const network = node ? resolveNodeNetwork(c.db, node.id, networkMode) : { bridge: detected.bridge || 'vmbr0', vlanTag: detected.vlanTag, type: 'linux-bridge' };
@@ -4917,7 +5015,7 @@ async function claimAdminVm(c, vmid) {
   };
   const instanceName = text(c.body.name || vm.name || product.name, 'name', 1, 120);
   if (vm.template || Number(vmConfig?.template)) throw fail(409, 'PVE_TEMPLATE_IN_USE', '模板不能认领为普通实例');
-  const instanceIdentity = vmConfig && typeof driver.configure === 'function' ? secret(16) : '';
+  const instanceIdentity = vmConfig && typeof driver.configure === 'function' ? (detached?.pve?.identity || secret(16)) : '';
   if (typeof driver.config === 'function' && !instanceIdentity) throw fail(409, 'PVE_VM_IDENTITY_UNVERIFIABLE', '无法核对或写入虚拟机身份');
   const addressesByPool = new Map([
     [networkMode === 'nat' ? 'nat' : 'public', resolvedIp], ['ipv6', canonicalIpAddress(ipv6)],
@@ -4925,23 +5023,24 @@ async function claimAdminVm(c, vmid) {
   if (node) {
     const state = c.store.read();
     checkExistingNatBindings(state);
-    claimAddressEntries(state, nodeId, addressesByPool);
+    claimAddressEntries(state, nodeId, addressesByPool, detached?.id);
   }
-  if (instanceIdentity) {
+  const writeVmConfig = instanceIdentity && (!detachedIdentityMatches || Object.keys(vmPatch).length);
+  if (writeVmConfig) {
     vmPatch.description = appendVmIdentity(vmConfig, vmIdentityDescription(instanceIdentity));
     await driver.configure(vmid, { ...vmPatch, digest: vmConfig.digest || undefined });
   }
   const recordClaim = db => {
-    if (db.instances.some(row => row.status !== 'deleted' && row.pve?.nodeId === nodeId && String(row.pve?.vmid) === vmid)
+    if (db.instances.some(row => row.status !== 'deleted' && row.status !== 'unclaimed' && row.pve?.nodeId === nodeId && String(row.pve?.vmid) === vmid)
         || db.infraVms.some(row => row.nodeId === nodeId && String(row.vmid) === vmid)) conflict('该虚拟机已关联其他记录');
     checkExistingNatBindings(db);
-    const poolEntries = node ? claimAddressEntries(db, nodeId, addressesByPool) : [];
+    const poolEntries = node ? claimAddressEntries(db, nodeId, addressesByPool, detached?.id) : [];
     const order = productId ? addRow(db, 'orders', {
       userId: user.id, type: '人工订单', status: 'fulfilled', productId: product.id, product: structuredClone(claimedProduct),
       months, quantity: 1, total: 0, payment: '人工', image: actualImage, instanceIds: [], hostname: vm.name || '', nodeId: nodeId === 'direct' ? null : nodeId,
       deliveryMode: 'pve', createdAt: deliveredAt,
     }) : null;
-    const sshRule = importedRules.find(rule => rule.automaticSsh);
+    const sshRule = [...retainedNatRules, ...importedRules].find(rule => rule.automaticSsh);
     const sshEndpoint = networkMode === 'dedicated'
       ? (resolvedIp ? `${resolvedIp}:22` : ipv6 ? `[${ipv6}]:22` : '')
       : sshRule ? `${sshRule.publicIp}:${sshRule.publicPort}` : '';
@@ -4950,10 +5049,10 @@ async function claimAdminVm(c, vmid) {
       driverType: 'pve', provisionMode: 'pve', externalId: vmid, name: instanceName,
       kind: 'cloud', region: product.region, image: actualImage, monthlyPrice: actualMonthlyPrice, autoRenew: false,
       expiresAt: months ? new Date(Date.parse(deliveredAt) + months * MONTH).toISOString() : '',
-      deletionLocked: c.body.deletionLocked === true,
+      deletionLocked: c.body.deletionLocked === true || detached?.deletionLocked === true,
       status: vm.status === 'running' ? 'active' : 'stopped', ip: resolvedIp || ipv6, ipv4: resolvedIp,
-      ...(resolvedIp ? { ipv4Addresses: [resolvedIp] } : {}),
-      ...(ipv6 ? { ipv6, ipv6Addresses: [ipv6] } : {}),
+      ...(resolvedIp ? { ipv4Addresses: [...new Set([resolvedIp, ...(detached?.ipv4Addresses || [])])] } : {}),
+      ...(ipv6 ? { ipv6, ipv6Addresses: [...new Set([ipv6, ...(detached?.ipv6Addresses || [])])] } : {}),
       ...(detected.nics.length ? { networkNics: detected.nics, dualNic: detected.nics.length > 1, bridge1: detected.bridge1 } : {}),
       initialUser: detected.cloudUser || 'root',
       ...(encryptedPassword ? { initialPasswordEnc: encryptedPassword } : {}),
@@ -4962,7 +5061,8 @@ async function claimAdminVm(c, vmid) {
       ...(claimMaxBackups !== null ? { maxBackups: claimMaxBackups } : {}),
       networkMode, bridge: effectiveBridge,
       ...(sshEndpoint ? { sshEndpoint } : {}),
-      ...(detected.dataDiskGB > 0 ? { options: { dataDisk: detected.dataDiskGB, ipv4: resolvedIp ? 1 : 0, ipv6: ipv6 ? 1 : 0, securityGroup: false, discountCode: '' } } : {}),
+      ...(detected.dataDiskGB > 0 || detached?.options?.dataDisk > 0 ? { options: { dataDisk: detected.dataDiskGB || detached.options.dataDisk, ipv4: resolvedIp ? 1 : 0, ipv6: ipv6 ? 1 : 0, securityGroup: false, discountCode: '' } } : {}),
+      ...(detached?.ipv6RemovedAt ? { ipv6RemovedAt: detached.ipv6RemovedAt } : {}),
       networkProfile: {
         bridge: effectiveBridge, vlanTag: detected.vlanTag ?? network.vlanTag, type: network.type, mode: networkMode,
         prefix, gateway,
@@ -4973,26 +5073,46 @@ async function claimAdminVm(c, vmid) {
       serviceStartedAt: deliveredAt, trafficLimitBytes: actualTraffic * 1024 ** 3,
       trafficResetAt: new Date(Date.parse(deliveredAt) + MONTH).toISOString(),
       pve: { node: vm.node || driver.nodeName || 'pve', nodeId, vmid, ...(instanceIdentity ? { identity: instanceIdentity } : {}),
-        ...(detected.dataDiskSlot && { dataDiskSlot: detected.dataDiskSlot }), name: vm.name || `VM ${vmid}`, cpus: actualCpu,
+        ...((detected.dataDiskSlot || detached?.pve?.dataDiskSlot) && { dataDiskSlot: detected.dataDiskSlot || detached.pve.dataDiskSlot }), name: vm.name || `VM ${vmid}`, cpus: actualCpu,
         maxmem: actualMemory * 1024 ** 3, maxdisk: actualDisk * 1024 ** 3, checkedAt: deliveredAt },
     });
     if (order) order.instanceIds = [instance.id];
     for (const entry of poolEntries) {
       Object.assign(entry, { status: 'allocated', instanceId: instance.id, orderId: order?.id ?? null, cooldownUntil: '', updatedAt: deliveredAt });
     }
-    const natRules = importedRules.map(rule => ({ ...rule, instanceId: instance.id, userId: user.id }));
-    db.natRules.push(...natRules);
+    if (detached) {
+      const previous = get(db, 'instances', detached.id);
+      const group = db.groups.find(row => row.id === previous.securityGroupId);
+      if (group) {
+        const copy = addRow(db, 'groups', { userId: user.id, name: group.name, description: group.description || '', rules: structuredClone(group.rules || []) });
+        instance.securityGroupId = copy.id;
+        instance.options = { ...(instance.options || {}), securityGroup: true, securityGroupId: copy.id };
+      }
+      delete previous.pve;
+      delete previous.externalId;
+      delete previous.initialPasswordEnc;
+      delete previous.securityGroupId;
+      instance.stockOriginInstanceId = previous.stockOriginInstanceId || previous.id;
+      for (const entry of db.ipAddresses) {
+        if (entry.instanceId === previous.id) Object.assign(entry, { instanceId: instance.id, orderId: order?.id ?? null, updatedAt: deliveredAt });
+      }
+      for (const rows of [db.natRules, db.instanceSnapshots, db.instanceBackups]) {
+        for (const row of rows || []) if (row.instanceId === detached.id) Object.assign(row, { instanceId: instance.id, userId: user.id });
+      }
+    }
+    db.natRules.push(...importedRules.map(rule => ({ ...rule, instanceId: instance.id, userId: user.id })));
+    const natRules = db.natRules.filter(rule => rule.instanceId === instance.id);
     const claimLog = { instanceId: instance.id, ...(order && { orderId: order.id }) };
     log(db, c.user, `认领 PVE 虚拟机 ${nodeId}/${vmid} → 实例 #${instance.id}（归属 ${user.name} #${user.id}）`, claimLog);
     if (user.id !== c.user.id) log(db, user, `平台已认领 PVE 虚拟机 ${vmid} 并交付实例 #${instance.id}`, { ...claimLog, customerCopy: true });
-    const natJob = natInput && queueInstanceNat(db, instance, node, natInput, natInput.protocol === 'tcp' && natInput.privatePort === 22);
+    const natJob = natInput && queueInstanceNat(db, instance, node, natInput, natInput.protocol !== 'udp' && natInput.privatePort === 22);
     return { instance, order, natRules, natJob };
   };
   let createdResult;
   try {
     createdResult = c.write(recordClaim);
   } catch (error) {
-    if (!instanceIdentity) throw error;
+    if (!writeVmConfig) throw error;
     // An order can reserve an IP while the PVE config update is in flight.
     try {
       const live = await driver.config(vmid);
@@ -5009,7 +5129,7 @@ async function claimAdminVm(c, vmid) {
     throw error;
   }
   const { instance, order, natRules, natJob } = createdResult;
-  const claimInstance = ({ initialPasswordEnc, ...record }) => record;
+  const claimInstance = ({ initialPasswordEnc, stockOriginInstanceId, ...record }) => record;
   if (!natJob) return { instance: claimInstance(instance), order, natRule: natRules[0] ?? null, natRules };
   await runJobs(c.store, {
     [NAT_SYNC_JOB]: job => syncInstanceNat(c.store, target => createIkuaiClient(target, c.vault), job,
@@ -5018,7 +5138,7 @@ async function claimAdminVm(c, vmid) {
   const latest = c.store.read();
   const natRule = latest.natRules.find(row => row.natJobId === natJob.id) ?? null;
   return { instance: claimInstance(latest.instances.find(row => row.id === instance.id) || instance), order,
-    natRule, natRules: natRule ? [natRule] : [],
+    natRule, natRules: latest.natRules.filter(row => row.instanceId === instance.id),
     natJobId: natJob.id };
 }
 function validatePveOrder(order) {
@@ -5254,12 +5374,14 @@ function resourceLimitsInstanceActive(instance) {
 
 addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => {
   const allocatedInstanceIds = new Set(c.db.ipAddresses.filter(isAllocatedIpv6).map(row => row.instanceId));
-  return c.db.instances.filter(instance => !instance.recordRemovedAt).map(instance => {
+  return c.db.instances.filter(instance => !instance.recordRemovedAt && instance.status !== 'unclaimed').map(instance => {
     const node = instanceNodeFor(c.db, instance);
     const owner = c.db.users.find(user => user.id === instance.userId);
     const canManage = Boolean(owner && canManageUserVmOwner(c.user, owner));
+    const { initialPasswordEnc, ...record } = instance;
     return {
-      ...instance,
+      ...record, hasInitialPassword: Boolean(initialPasswordEnc),
+      canEditClaim: canEditVmClaim(c.db, instance, c.user, owner),
       resourceLimitsTarget: instanceResourceLimitsTarget(c, instance, node),
       diskIoAvailable: canManage && diskIoAvailable(c, instance, node),
       canRemoveIpv6: canRemoveInstanceIpv6(c.db, instance, c.user, allocatedInstanceIds),
@@ -5273,7 +5395,14 @@ addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => {
     };
   });
 });
-const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? } → Instance';
+const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim?: { productId?, expiryMode?, expiresAt?, monthlyPrice?, traffic?, dataDiskUnitPrice?, image?, initialUser?, currentPassword? } } → Instance';
+addRoute('GET', '/admin/instances/:id', 'admin', '路径 id → AdminInstance', c => {
+  const instance = get(c.db, 'instances', c.params.id);
+  if (instance.recordRemovedAt) notFound();
+  const owner = get(c.db, 'users', instance.userId);
+  assertUserVmRole(c.user, owner);
+  return adminInstanceEditView(c, c.db, instance);
+});
 addRoute('PATCH', '/admin/instances/:id', 'admin', adminInstanceFields, updateAdminInstance);
 addRoute('DELETE', '/admin/instances/:id', 'admin', '路径 id → { id }（移除已删除实例的列表记录）', c => c.write(db => {
   const instance = get(db, 'instances', c.params.id);
@@ -5362,12 +5491,12 @@ async function adminVmResourceTarget(c) {
   const bindings = (c.db.instances || []).filter(row => row.status !== 'deleted' && String(row.pve?.vmid) === vmid);
   const instance = bindings.find(row => (row.pve.nodeId || row.node || 'direct') === nodeId)
     || bindings.find(row => !row.pve.nodeId && row.pve.node && row.pve.node === driver?.nodeName);
-  if (instance) assertUserVmRole(c.user, get(c.db, 'users', instance.userId));
+  if (instance?.userId != null) assertUserVmRole(c.user, get(c.db, 'users', instance.userId));
   if (!driver?.config || !driver?.setResourceLimits) throw fail(409, 'RESOURCE_LIMITS_UNSUPPORTED', '该节点不支持设置资源限制');
   const config = c.liveVmConfig || (instance ? await verifyVmBinding(c.db, instance, driver) : await driver.config(vmid));
   if (!config) notFound();
   if (Number(config.template) || isNodeTemplateVm(node, vmid)) throw fail(409, 'RESOURCE_LIMITS_TEMPLATE', '模板不能设置资源限制');
-  return { nodeId, vmid, driver, config, instance, node };
+  return { nodeId, vmid, driver, config, instance: instance?.status === 'unclaimed' ? null : instance, node };
 }
 
 // 读取每块网卡各自的限速。创建时按 Mbps / 8 写入 rate，这里换算回 Mbps；未设限速的网卡为 0。
@@ -5504,7 +5633,20 @@ async function updateAdminInstance(c) {
     ? get(db, 'instances', c.params.id)
     : adminUserVm(db, c.params.userId, c.params.id, c.user);
   const current = lookup(c.db);
+  if (current.status === 'unclaimed') {
+    if (!current.pve?.vmid || c.params.userId !== undefined) notFound();
+    if (Object.keys(c.body).length !== 1 || typeof c.body.deletionLocked !== 'boolean') invalid('deletionLocked');
+    return c.write(db => {
+      const instance = lookup(db);
+      instance.deletionLocked = c.body.deletionLocked;
+      instance.updatedAt = now();
+      log(db, c.user, `未认领虚拟机 #${instance.pve.vmid} ${instance.deletionLocked ? '开启销毁保护' : '解除销毁保护'}`, { instanceId: instance.id });
+      return { id: instance.id, deletionLocked: instance.deletionLocked };
+    });
+  }
   assertUserVmRole(c.user, get(c.db, 'users', current.userId));
+  const claim = Object.hasOwn(c.body, 'claim') ? parseVmClaimEdit(c, current) : null;
+  if (claim && Object.hasOwn(c.body, 'extendDays')) invalid('extendDays');
   const extendDays = Object.hasOwn(c.body, 'extendDays') ? integer(c.body.extendDays, 'extendDays', 1, 36500) : null;
   if (extendDays !== null) {
     checkAdminExtension(current);
@@ -5528,10 +5670,17 @@ async function updateAdminInstance(c) {
   if (Object.hasOwn(c.body, 'bandwidth')) invalid('bandwidth');
   return c.write(db => {
     const instance = lookup(db);
-    if (quotaFields.some(([, , value]) => value === null)) {
+    const checkedQuotas = new Map(quotaFields.map(([field, , value]) => [field, value]));
+    if (claim && claim.productId !== instance.productId) {
+      for (const field of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
+        if (!checkedQuotas.has(field) && instance[field] == null) checkedQuotas.set(field, null);
+      }
+    }
+    if ([...checkedQuotas.values()].includes(null)) {
       const node = instanceNodeFor(db, instance);
-      const inherited = { ...instance, ...Object.fromEntries(quotaFields.map(([field, , value]) => [field, value])) };
-      for (const [field, , value] of quotaFields) {
+      const inherited = { ...instance, ...(claim && { productId: claim.productId, product: claim.product }),
+        ...Object.fromEntries(checkedQuotas) };
+      for (const [field, value] of checkedQuotas) {
         if (value !== null) continue;
         if (field === 'maxNatRules' && (instance.networkMode || instance.product?.networkMode) !== 'dedicated'
           && resolveNatRuleLimit(inherited, node, db) === null) {
@@ -5546,25 +5695,31 @@ async function updateAdminInstance(c) {
       }
     }
     const changed = [];
+    if (claim) {
+      const { currentPassword, trafficChanged, ...fields } = claim;
+      Object.assign(instance, fields);
+      if (currentPassword) instance.initialPasswordEnc = c.vault.encrypt(currentPassword);
+      if (trafficChanged) {
+        const baseLimit = Number(instance.product.traffic) * 1024 ** 3;
+        const addedBytes = Number(instance.autoTrafficAddedBytes || 0);
+        instance.trafficLimitBytes = baseLimit > 0 ? baseLimit + addedBytes : 0;
+        if (addedBytes > 0) instance.autoTrafficBaseLimitBytes = baseLimit;
+        else delete instance.autoTrafficBaseLimitBytes;
+        reconcileTrafficSuspension(instance);
+      }
+      if (!instance.productId || instance.expiresAt === '') instance.autoRenew = false;
+      if (!instance.productId) instance.autoTrafficPurchase = false;
+      if (instance.expiresAt !== current.expiresAt) {
+        applyAdminExpiry(instance, instance.expiresAt);
+      }
+      changed.push('认领资料');
+    }
     if (extendDays !== null) {
       const oldExpiry = checkAdminExtension(instance);
       const end = Math.max(oldExpiry, Date.now()) + extendDays * DAY;
       if (!Number.isFinite(new Date(end).getTime())) invalid('extendDays');
       const previousExpiry = instance.expiresAt;
-      instance.expiresAt = new Date(end).toISOString();
-      instance.adminExtendedUntil = instance.expiresAt;
-      instance.expiryWarningAt = '';
-      instance.autoRenewError = '';
-      instance.autoRenewErrorAt = '';
-      if (instance.status === 'expired') {
-        const trafficSuspended = instance.statusBeforeExpiry === 'suspended' && instance.suspendReason === 'traffic_limit';
-        const stoppedForExpiry = instance.stoppedAt && (!instance.statusBeforeExpiry || Date.parse(instance.stoppedAt) >= Date.parse(instance.expiredAt));
-        if (trafficSuspended) instance.status = 'suspended';
-        else if (stoppedForExpiry || instance.statusBeforeExpiry === 'stopped') instance.status = 'stopped';
-        else instance.status = 'active';
-        Object.assign(instance, { expiredAt: '', graceUntil: '', lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0 });
-        delete instance.statusBeforeExpiry;
-      }
+      applyAdminExpiry(instance, new Date(end).toISOString());
       const description = `实例 #${instance.id} 手动延长 ${extendDays} 天，有效期从 ${previousExpiry} 延长至 ${instance.expiresAt}`;
       log(db, c.user, description, { instanceId: instance.id });
       if (instance.userId !== c.user.id) log(db, get(db, 'users', instance.userId), description, { instanceId: instance.id, customerCopy: true });
@@ -5584,13 +5739,100 @@ async function updateAdminInstance(c) {
         changed.push(`${label}(${nextMax === null ? '继承' : nextMax === 0 ? '不限' : nextMax})`);
       }
     }
-    if (!changed.length) return c.params.userId === undefined ? instance : customerInstance(instance);
+    if (!changed.length) return adminInstanceEditView(c, db, instance);
     instance.updatedAt = now();
     const description = `更新实例 #${instance.id} 配置：${changed.join('、')}`;
     log(db, c.user, description, { instanceId: instance.id });
     if (instance.userId !== c.user.id) log(db, get(db, 'users', instance.userId), description, { instanceId: instance.id, customerCopy: true });
-    return c.params.userId === undefined ? instance : customerInstance(instance);
+    return adminInstanceEditView(c, db, instance);
   });
+}
+
+function applyAdminExpiry(instance, expiresAt) {
+  Object.assign(instance, { expiresAt, adminExtendedUntil: expiresAt, expiryWarningAt: '', autoRenewError: '', autoRenewErrorAt: '' });
+  if (instance.status !== 'expired') return;
+  const trafficSuspended = instance.statusBeforeExpiry === 'suspended' && instance.suspendReason === 'traffic_limit';
+  const stoppedForExpiry = instance.stoppedAt && (!instance.statusBeforeExpiry || Date.parse(instance.stoppedAt) >= Date.parse(instance.expiredAt));
+  instance.status = trafficSuspended ? 'suspended' : stoppedForExpiry || instance.statusBeforeExpiry === 'stopped' ? 'stopped' : 'active';
+  Object.assign(instance, { expiredAt: '', graceUntil: '', lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0 });
+  delete instance.statusBeforeExpiry;
+  reconcileTrafficSuspension(instance);
+}
+
+function adminInstanceEditView(c, db, instance) {
+  const canEditClaim = canEditVmClaim(db, instance, c.user, db.users.find(row => row.id === instance.userId));
+  if (c.params.userId !== undefined) return { ...customerInstance(instance), canEditClaim };
+  const { initialPasswordEnc, ...record } = instance;
+  return { ...record, hasInitialPassword: Boolean(initialPasswordEnc), canEditClaim,
+    resourceLimitsTarget: instanceResourceLimitsTarget(c, instance), diskIoAvailable: diskIoAvailable(c, instance) };
+}
+
+function parseVmClaimEdit(c, instance) {
+  const body = c.body.claim;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) invalid('claim');
+  if (!canEditVmClaim(c.db, instance, c.user, get(c.db, 'users', instance.userId))) {
+    conflict('仅认领或管理员直接创建的虚拟机可编辑认领资料');
+  }
+  const expiryChange = Object.hasOwn(body, 'expiryMode') || Object.hasOwn(body, 'expiresAt');
+  const queuedExpiryStop = expiryChange && instance.status === 'expired' && instance.lifecycleAction === 'stop' && !instance.lifecycleAttempts;
+  if (!['active', 'running', 'stopped', 'suspended', 'expired'].includes(instance.status) || (instance.lifecycleAction && !queuedExpiryStop)
+    || instance.pendingBillingChange || instance.pendingNetworkChange || instance.rescuePlan
+    || c.db.transfers.some(row => row.instanceId === instance.id && row.status === 'pending')
+    || c.db.orders.some(order => order.instanceIds?.includes(instance.id)
+      && (['unpaid', 'pending', 'provisioning'].includes(order.status) || order.refundStatus === 'processing'))) {
+    conflict('实例有操作待处理，暂不能编辑认领资料');
+  }
+  const allowed = new Set(['productId', 'expiryMode', 'expiresAt', 'monthlyPrice', 'traffic', 'dataDiskUnitPrice', 'image', 'initialUser', 'currentPassword']);
+  for (const key of Object.keys(body)) if (!allowed.has(key)) invalid(key);
+  const productId = body.productId === undefined ? instance.productId : integer(body.productId, 'productId', 0);
+  const selected = productId ? get(c.db, 'products', productId) : null;
+  if (selected && (selected.kind !== 'cloud' || isLegacyUpstreamProduct(selected))) invalid('productId');
+  const mode = choose(body.expiryMode ?? (instance.expiresAt === '' ? 'unlimited' : 'fixed'), 'expiryMode', ['fixed', 'unlimited']);
+  let expiresAt = '';
+  if (mode === 'fixed') {
+    const raw = text(body.expiresAt ?? instance.expiresAt, 'expiresAt', 1, 40);
+    const end = Date.parse(raw);
+    if (!Number.isFinite(end) || (raw !== instance.expiresAt && end <= Date.now())) invalid('expiresAt');
+    expiresAt = raw === instance.expiresAt ? raw : new Date(end).toISOString();
+  }
+  if (queuedExpiryStop && expiresAt === instance.expiresAt) conflict('实例有操作待处理，暂不能编辑认领资料');
+  if (expiresAt !== instance.expiresAt) {
+    const paidRenewals = c.db.orders.filter(order => order.type === '续费订单' && order.status === 'fulfilled' && order.total > 0
+      && order.instanceIds?.includes(instance.id) && !order.refundedInstanceIds?.includes(instance.id));
+    const paidUntil = Math.max(0, ...paidRenewals.map(order => Date.parse(order.servicePeriod?.endAt || instance.expiresAt)));
+    if (paidRenewals.length && (!Number.isFinite(paidUntil)
+      || (expiresAt ? Date.parse(expiresAt) < paidUntil : paidUntil > Date.now()))) {
+      conflict('有效期变更必须保留已支付的续费周期');
+    }
+  }
+  const monthlyPrice = body.monthlyPrice === undefined ? Number(instance.monthlyPrice || 0)
+    : integer(body.monthlyPrice, 'monthlyPrice', 0, 100000000);
+  if (!productId && monthlyPrice !== 0) invalid('monthlyPrice', '未关联商品的虚拟机不参与在线计费');
+  const trafficChanged = Object.hasOwn(body, 'traffic');
+  const traffic = trafficChanged ? integer(body.traffic, 'traffic', 0, 100000000) : Number(instance.product?.traffic || 0);
+  const baseLimit = traffic * 1024 ** 3;
+  if (trafficChanged && !Number.isSafeInteger(baseLimit + Number(instance.autoTrafficAddedBytes || 0))) invalid('traffic');
+  const password = body.currentPassword ?? '';
+  if (typeof password !== 'string' || password.length > 1024) invalid('currentPassword');
+  const currentPassword = /^(?:•+|\*+)$/.test(password) ? '' : password;
+  if (currentPassword && !c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '暂时无法安全保存登录密码');
+  const product = productId === instance.productId ? structuredClone(instance.product || {}) : {
+    ...structuredClone(selected || { id: 0, name: '独立管理虚拟机', kind: 'cloud', family: 'KVM', images: [] }),
+    ...Object.fromEntries(['cpu', 'memory', 'disk', 'bandwidth'].map(key => [key, instance.product?.[key] ?? instance.spec?.[key] ?? 0])),
+    networkMode: instance.networkMode, addonPrices: { ...(selected?.addonPrices || {}) },
+  };
+  if (Object.hasOwn(body, 'dataDiskUnitPrice')) {
+    product.addonPrices = { ...product.addonPrices, dataDisk: integer(body.dataDiskUnitPrice, 'dataDiskUnitPrice', 0, 100000000) };
+  } else if (productId !== instance.productId) {
+    product.addonPrices.dataDisk = Number(instance.product?.addonPrices?.dataDisk || 0);
+  }
+  Object.assign(product, { id: productId, traffic, monthlyPrice });
+  return {
+    productId, product, monthlyPrice, expiresAt,
+    image: text(body.image ?? instance.image ?? '', 'image', 0, 80),
+    initialUser: body.initialUser === undefined ? instance.initialUser : text(body.initialUser, 'initialUser', 1, 64),
+    currentPassword, trafficChanged,
+  };
 }
 addRoute('POST', '/admin/instances/:id/firewall/sync', 'admin', '{} → Instance', async c => {
   const instance = firewallInstanceForActor(c.db, c.params.id, c.user);
@@ -5615,7 +5857,7 @@ addRoute('PATCH', '/admin/realnames/:id', 'admin', '{ action: approve|reject, re
   log(db, c.user, `实名认证 #${user.id} ${action === 'approve' ? '通过' : '拒绝'}`, { userId: user.id });
   return { id: user.id, userId: user.id, name: user.name, email: user.email || '', ...realnameView(user, c.vault) };
 }));
-const isUserVm = row => row.status !== 'deleted' && (row.kind === 'cloud' || Boolean(row.pve?.vmid));
+const isUserVm = row => row.status !== 'deleted' && row.status !== 'unclaimed' && (row.kind === 'cloud' || Boolean(row.pve?.vmid));
 const assertUserVmRole = (actor, owner) => {
   if (!canManageUserVmOwner(actor, owner)) forbidden();
 };
@@ -5632,6 +5874,13 @@ const adminUserVm = (db, userId, instanceId, actor) => {
   if (instance.userId !== owner.id) conflict('实例归属已变更，请刷新列表');
   return instance;
 };
+
+function detachedInstanceForVm(db, nodeId, vmid, nodeName = '') {
+  return (db.instances || []).find(row => row.status === 'unclaimed' && row.userId == null
+    && String(row.pve?.vmid) === String(vmid)
+    && (row.pve.nodeId === nodeId || (!row.pve.nodeId && (row.node === nodeId || row.pve.node === nodeName))));
+}
+
 addRoute('GET', '/admin/users/:userId/instances', 'admin', '路径 userId → { owner, instances }', c => {
   const owner = get(c.db, 'users', c.params.userId);
   assertUserVmRole(c.user, owner);
@@ -5642,6 +5891,9 @@ addRoute('GET', '/admin/users/:userId/instances', 'admin', '路径 userId → { 
     cpu: row.product?.cpu || 0, memory: row.product?.memory || 0, disk: row.product?.disk || 0,
     nodeName: nodes.get(row.pve?.nodeId || row.node) || row.pve?.node || '', vmid: row.pve?.vmid || '',
     resourceLimitsTarget: instanceResourceLimitsTarget(c, row),
+    canEditClaim: canEditVmClaim(c.db, row, c.user, owner),
+    canRevokeOwnership: Boolean(row.pve?.vmid && !isNodeTemplateVm(instanceNodeFor(c.db, row), row.pve.vmid)
+      && !c.db.infraVms.some(infra => (infra.nodeId || 'direct') === (row.pve.nodeId || row.node || 'direct') && String(infra.vmid) === String(row.pve.vmid))),
     diskIoAvailable: diskIoAvailable(c, row),
   }));
   return { owner: { id: owner.id, name: owner.name, username: owner.username || '' }, instances };
@@ -5649,6 +5901,41 @@ addRoute('GET', '/admin/users/:userId/instances', 'admin', '路径 userId → { 
 addRoute('GET', '/admin/users/:userId/instances/:id', 'admin', '路径 userId, id → Instance 含活动', c =>
   visibleInstance(c, adminUserVm(c.db, c.params.userId, c.params.id, c.user)));
 addRoute('PATCH', '/admin/users/:userId/instances/:id', 'admin', adminInstanceFields, updateAdminInstance);
+addRoute('POST', '/admin/users/:userId/instances/:id/unclaim', 'admin', '{} → { instanceId, previousOwnerId }；不改变虚拟机和订单，仅撤销账户绑定', async c => {
+  const original = adminUserVm(c.db, c.params.userId, c.params.id, c.user);
+  const key = original.pve?.nodeId || instanceNodeFor(c.db, original)?.id || original.node || 'direct';
+  const revoke = () => c.write(db => {
+    const instance = adminUserVm(db, c.params.userId, c.params.id, c.user);
+    const node = instanceNodeFor(db, instance);
+    const vmid = instance.pve?.vmid;
+    const nodeId = instance.pve?.nodeId || node?.id || instance.node || 'direct';
+    if (!vmid || isNodeTemplateVm(node, vmid) || db.infraVms.some(row => (row.nodeId || 'direct') === nodeId && String(row.vmid) === String(vmid))) {
+      conflict('仅已归属用户的 PVE 业务虚拟机可以撤销归属');
+    }
+    if (!['active', 'running', 'stopped', 'suspended', 'expired'].includes(instance.status)
+      || instance.lifecycleAction || instance.pendingBillingChange || instance.pendingNetworkChange || instance.rescueMode || instance.rescuePlan
+      || db.orders.some(order => (order.instanceIds?.includes(instance.id) && ['unpaid', 'pending', 'provisioning'].includes(order.status))
+        || order.refundStatus === 'processing' && (order.instanceIds?.includes(instance.id) || order.refundPlan?.instanceIds?.includes(instance.id)))
+      || db.asyncJobs.some(job => job.type === NAT_SYNC_JOB && Number(job.targetId) === instance.id && ['pending', 'running'].includes(job.status))) {
+      conflict('实例还有操作正在处理，请等待完成后再撤销归属');
+    }
+    const previousOwnerId = instance.userId;
+    const timestamp = now();
+    for (const rows of [db.ipChanges, db.transfers]) {
+      for (const row of rows) {
+        if (row.instanceId === instance.id && row.status === 'pending') Object.assign(row, { status: 'cancelled', processedAt: timestamp });
+      }
+    }
+    for (const row of db.natRules) if (row.instanceId === instance.id) row.userId = null;
+    Object.assign(instance, { userId: null, status: 'unclaimed', autoRenew: false, autoTrafficPurchase: false,
+      unclaimedAt: timestamp, previousOwnerId, updatedAt: timestamp });
+    log(db, c.user, `撤销实例 #${instance.id} 的账户归属，虚拟机保留为未认领`, { instanceId: instance.id, previousOwnerId });
+    return { instanceId: instance.id, previousOwnerId };
+  });
+  const released = await withRawVmLock(c.store, key, String(original.pve?.vmid), () => withInstanceLock(c.store, original.id, revoke));
+  c.vncBroker?.revokeInstance?.(released.instanceId, released.previousOwnerId);
+  return released;
+});
 addRoute('POST', '/admin/users/:userId/instances/:id/transfer', 'admin', '{ recipientId } → Transfer', c => {
   const transfer = c.write(db => {
     const instance = adminUserVm(db, c.params.userId, c.params.id, c.user);
@@ -6103,7 +6390,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         }
       };
       const instanceWrite = writing && /^\/(?:admin\/users\/:userId\/|admin\/)?instances\/:id(?:\/|$)/.test(item.path)
-        && !['/instances/:id/termination', '/admin/users/:userId/instances/:id/transfer'].includes(item.path)
+        && !['/instances/:id/termination', '/admin/users/:userId/instances/:id/transfer', '/admin/users/:userId/instances/:id/unclaim'].includes(item.path)
         && !backupAndSnapshotRoute.test(item.path);
       const adminVmOperation = writing && /^\/admin\/pve\/vms\/:nodeId\/:vmid\//.test(item.path);
       const removingIpv6 = item.method === 'DELETE' && item.path === '/instances/:id/ipv6';
@@ -6123,13 +6410,15 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
           }
         }
         if (adminBinding) {
-          const linked = instanceForActor(ctx.db, adminBinding.id, user);
-          if (item.path === adminVmResourceLimitsRoute) assertUserVmRole(user, get(ctx.db, 'users', linked.userId));
-          requireLiveInstance(linked);
+          const linked = get(ctx.db, 'instances', adminBinding.id);
           if (!adminDriver) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '节点驱动不可用');
-          if (linked.pendingNetworkChange || linked.pendingBillingChange) throw fail(409, 'INSTANCE_BUSY', '实例有配置操作待核对');
+          if (linked.status !== 'unclaimed') {
+            if (item.path === adminVmResourceLimitsRoute) assertUserVmRole(user, get(ctx.db, 'users', linked.userId));
+            requireLiveInstance(linked);
+            if (linked.pendingNetworkChange || linked.pendingBillingChange) throw fail(409, 'INSTANCE_BUSY', '实例有配置操作待核对');
+            ctx.linkedInstanceId = linked.id;
+          }
           ctx.liveVmConfig = await verifyVmBinding(ctx.db, linked, adminDriver);
-          ctx.linkedInstanceId = linked.id;
         }
         if (vmOperation) {
           const firewallOperation = item.path.endsWith('/security-group') || item.path.endsWith('/firewall/sync');

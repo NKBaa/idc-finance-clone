@@ -222,7 +222,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/nat-rules` | `NatRuleInput` | NAT 规则 |
 | DELETE | `/admin/nat-rules/:id` | 路径 ID | `{ id }` |
 | GET | `/admin/pve/direct-status` | 无 | `PveDirectStatus`，含节点与 VM 清单 |
-| GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。可划归的行带 `canReassignUser: true`，以 `userId`、`instanceId` 调用用户下的实例转移接口；模板、基础设施与未认领项不支持此操作。 |
+| GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。`canReassignUser` 表示可转移，`canRevokeOwnership` 表示可撤销归属，以 `userId`、`instanceId` 调用对应接口。撤销后显示为未认领，保留 IP 和销毁保护；`deletionLockTargetId` 用于调整其销毁保护。模板、基础设施与未认领项不支持转移或撤销归属。 |
 | GET | `/admin/pve/create-options` | `?nodeId=` | 节点的 VMID 建议值、存储、网桥、ISO、本地 `templates` 和云端 `cloudTemplates`（`key, name, alias, tag, cached, available`）。已登记节点还返回可选 `ipAddresses`（`id, ip, prefix, poolType`）。 |
 | GET | `/admin/pve/checkout-options` | 可选 `?userId=` | 可开通的商品、归属用户及当前管理员的安全组。指定用户时只返回该用户的安全组。 |
 | POST | `/admin/pve/checkout` | `{ userId, expiryMode, productId, months, quantity, image, config?, options?, quoteKey, hostname?, initialPassword?, requestId }` | 以购买配置创建免扣款订单并立即排队，最多 10 台。有效期可选 `fixed`（1～36 月）或 `permanent`（报价按 1 月，交付为无限期）。 |
@@ -242,11 +242,14 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/pve/vms/batch-delete` | `{ targets: [{ nodeId, vmid }] }` | `{ count, results }`（批量销毁虚拟机） |
 | GET | `/admin/pve/claim-options` | `?nodeId=&vmid=` | `{ ikuaiConfigured, addresses, dnatRules, detectedSpecs }`（读取爱快在线 IP、NAT 规则，以及 PVE 识别的规格、网卡和网络模式） |
 | GET | `/admin/infra-vms` | 无 | `InfraVm[]`（已认领的基础设施虚拟机列表，如爱快软路由/网关等） |
+| GET | `/admin/infra-vms/:id` | 路径 id | `InfraVm`，含当前 `syncToNode` 状态 |
+| PATCH | `/admin/infra-vms/:id` | `{ name?, role?, managementIp?, managementUrl?, boundNodeId?, notes?, protected?, syncToNode? }` | 更新后的 `InfraVm`。同步爱快地址时使用管理后台地址，未配置时可使用第一个管理 IP；改绑会清理旧节点的虚拟机关联。 |
 | DELETE | `/admin/infra-vms/:id` | 路径 id | `{ id, deleted: true }`（解除基础设施认领与销毁保护，清理节点上的虚拟机关联） |
 | POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, ikuaiRuleIds?, managementUrl?, ... }` | `{ instance?, order?, natRule?, natRules?, natJobId?, infra? }`。认领业务实例会占用地址池内匹配的 IPv4 和 IPv6。基础设施的管理入口省略协议时使用 `http://`，带端口的 IPv6 需加方括号。 |
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
-| PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | `Instance` |
+| GET | `/admin/instances/:id` | 路径 id | `AdminInstance`，含 `canEditClaim` 和 `hasInitialPassword` |
+| PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim? }` | `Instance` |
 | DELETE | `/admin/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`（有权限的管理员可替用户移除 IPv6；重试、电源和退款语义同用户端接口） |
 | DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks, source }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
@@ -291,8 +294,9 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/users/:id` | 路径 id | 管理员查看用户详情、第三方绑定与近期流水 |
 | GET | `/admin/users/:userId/instances` | 路径 userId | `{ owner, instances }`，当前归属该账户的未删除云虚拟机 |
 | GET | `/admin/users/:userId/instances/:id` | 路径 userId、id | 实例及活动记录 |
-| PATCH | `/admin/users/:userId/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | 更新后的实例 |
+| PATCH | `/admin/users/:userId/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim? }` | 更新后的实例 |
 | POST | `/admin/users/:userId/instances/:id/transfer` | `{ recipientId }` | 已完成的 `Transfer`，记录操作管理员 `actorId` |
+| POST | `/admin/users/:userId/instances/:id/unclaim` | `{}` | `{ instanceId, previousOwnerId }`。手工认领和正常购买的 PVE 业务实例均可撤销归属。仅解除账户绑定、回到未认领列表，关闭自动续费/购流、取消待处理的 IP 变更/转移、断开原账户远程控制。虚拟机电源、磁盘、网络、带宽、IP 分配及 NAT 映射保持不变；不退款、不改变历史订单或库存。退款由管理员另行处理。存在未完成操作、关联未完成订单或退款时拒绝；旧系统密码/SSH 密钥需管理员另行更换。 |
 | POST | `/admin/users/:id/adjust-balance` | `{ mode: add\|subtract\|set, amount, note? }` | `{ user, transaction }`，支持增加/减少/覆盖调整额度 |
 | POST | `/admin/users` | `{ name, email?, username?, password, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`（管理员创建账户） |
 | PATCH | `/admin/users/:id` | `{ name?, email?, username?, password?, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`（管理员编辑账户/角色/余额/状态） |
@@ -541,10 +545,12 @@ SSH 凭据只通过 SSH stdin 注入节点，不写入命令行参数、日志�
 
 ## 已有 VM 认领与手工登记
 
+- 管理员可通过实例的 PATCH 接口提交 `claim` 重新编辑认领资料。支持 `productId`、`expiryMode`、`expiresAt`、`monthlyPrice`、`traffic`、`dataDiskUnitPrice`、`image`、`initialUser` 和 `currentPassword`。金额以分计，流量以 GB 计，固定期限使用带时区的到期时间。空密码或掩码会保留当前凭据。更改关联商品会保留实例规格、订单和库存记录。
 - `POST /admin/pve/claim` 将指定节点的存量 VM 认领给账户。关联商品时生成独立的人工订单。业务实例可选传入 `currentPassword`，服务端使用 Vault 加密保存，用户可在实例详情查看登录凭据。业务实例的 `expiryMode` 可选 `fixed`（`months` 为 1～36，每月 30 天）或 `unlimited`（`expiresAt` 为空字符串）。省略时，有商品默认固定期限，无商品默认无限期。无限期实例跳过到期停机、回收与续费。`dataDiskUnitPrice` 为每 100 GB 的价格（分），可覆盖关联商品的价格。管理员需核对 VMID、登录信息、网络和实际规格，模板不能认领为普通实例。
 - NAT 实例认领时可传入 `ikuaiAction: "bind_existing"` 和 `ikuaiRuleIds: [3, 4]`，同时登记指向同一实例 IPv4 的多条爱快 DNAT 规则。仍兼容单条 `ikuaiRuleId`。返回的 `natRules` 包含全部映射，`natRule` 返回第一条。端口范围分别以 `publicPortEnd` 和 `privatePortEnd` 记录结束端口（含），双协议映射的 `protocol` 为 `tcp+udp`。
 - 商品订单中的实例销毁确认后，返还该实例占用的可售台数与下单时扣减的资源库存。已达 100000 台的商品维持台数上限，资源库存仍按原扣减量回补。人工认领未占用商品库存。
-- 认领时请求新建 NAT 映射会返回 `natJobId`。映射任务失败时仍返回已认领的实例，后台可按任务编号查看重试状态。
+- 认领时传入 `ikuaiAction: "create_nat"` 可新建 NAT 映射，并返回 `natJobId`。映射任务失败时仍返回已认领的实例，后台可按任务编号查看重试状态。
+- 在认领、实例和管理后台新建 NAT 映射时，`protocol` 支持 `tcp`、`udp` 和 `tcp+udp`，省略时默认为 `tcp`。`tcp+udp` 使用相同的端口转发两种协议，只占一条映射配额；自动分配与冲突检查同时覆盖 TCP 和 UDP。
 - 管理员可用实例编辑接口的 `extendDays` 字段给有限期虚拟机免费延期。值为 1～36500 的整数，从当前到期时间与操作时间中较晚的一项起算。已到期且处于宽限期的实例可恢复服务状态，已停机的实例需手动开机。正在退款或回收的实例不可延期。
 - `POST /admin/orders/:id/decision` 的 `fulfill` 仅登记管理员已在外部交付的服务，不创建或绑定节点虚拟机。不适用于有上游、预留资源、自定义初始密码或附加数据盘的订单。
 

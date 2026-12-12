@@ -62,8 +62,9 @@ test('iKuai 4.0 adapter uses Bearer token and native DNAT endpoints', async (t) 
   assert.equal(rules[0].id, 7);
   assert.equal(rules[0].srcAddr, '');
   assert.equal(requests[0].auth, 'Bearer test-token');
-  const created = await client.addDnat({ interfaceName: 'wan1', srcAddr: '', lanAddr: '192.168.1.23', lanPort: 8080, wanPort: 30001, protocol: 'tcp', comment: 'test' });
+  const created = await client.addDnat({ interfaceName: 'wan1', srcAddr: '', lanAddr: '192.168.1.23', lanPort: 8080, wanPort: 30001, protocol: 'tcp+udp', comment: 'test' });
   assert.equal(created.id, 42);
+  assert.equal(JSON.parse(requests.find(item => item.method === 'POST').body).protocol, 'tcp+udp');
   await client.deleteDnat(42);
   assert.ok(requests.some((item) => item.method === 'DELETE' && item.url.endsWith('/42')));
 });

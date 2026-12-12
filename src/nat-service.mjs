@@ -1,5 +1,5 @@
 import { now } from './store.mjs';
-import { normalizeNatRule } from './ipam.mjs';
+import { normalizeDnatProtocol, normalizeNatRule } from './ipam.mjs';
 import { isIPv4 } from 'node:net';
 import { createHash } from 'node:crypto';
 import { addPendingJob } from './jobs.mjs';
@@ -40,13 +40,6 @@ function portSpan(value) {
   return start >= 1 && end >= start && end <= 65535 ? [start, end] : null;
 }
 
-function dnatProtocol(value) {
-  const protocol = String(value || '').toLowerCase().replace(/\s+/g, '');
-  if (protocol === 'tcp' || protocol === 'udp') return protocol;
-  if (/^(tcp[+/,]udp|udp[+/,]tcp)$/.test(protocol)) return 'tcp+udp';
-  return '';
-}
-
 export function natPortInUse(rule, port, protocol) {
   return natRulesOverlap(rule, { publicPort: port, protocol });
 }
@@ -60,16 +53,15 @@ export function natRulesOverlap(left, right) {
 export function normalizeImportedDnat(remote, node, publicIp) {
   const wan = portSpan(remote.wanPort);
   const lan = portSpan(remote.lanPort);
-  const protocol = dnatProtocol(remote.protocol);
+  const protocol = normalizeDnatProtocol(remote.protocol);
   if (!wan || !lan || !protocol || !remote.interfaceName) {
     throw Object.assign(new Error('爱快规则的网口、端口或协议无法绑定'), { status: 400, code: 'NAT_RULE_INVALID' });
   }
   return {
     ...normalizeNatRule({ nodeId: node.id, wanInterface: remote.interfaceName, publicIp, publicPort: wan[0],
-      privateIp: remote.lanAddr, privatePort: lan[0], ikuaiRuleId: remote.id, status: remote.enabled === 'no' ? 'disabled' : 'active' }),
+      privateIp: remote.lanAddr, privatePort: lan[0], protocol, ikuaiRuleId: remote.id, status: remote.enabled === 'no' ? 'disabled' : 'active' }),
     ...(wan[1] > wan[0] ? { publicPortEnd: wan[1] } : {}),
     ...(lan[1] > lan[0] ? { privatePortEnd: lan[1] } : {}),
-    protocol,
     automaticSsh: lan[0] === 22 && lan[1] === 22 && wan[0] === wan[1] && protocol !== 'udp' && remote.enabled !== 'no',
     importedDnat: { comment: remote.comment || '', srcAddr: sourceAddresses(remote.srcAddr) },
   };
@@ -81,7 +73,7 @@ export async function syncInstanceNat(store, ikuaiFactory, job, driverFor) {
     const db = store.read();
     const instance = db.instances.find(row => row.id === instanceId);
     const node = db.computeNodes.find(row => row.id === job.payload.nodeId);
-    if (!instance?.pve?.vmid || instance.status === 'deleted' || instance.networkMode === 'dedicated'
+    if (!instance?.pve?.vmid || instance.status === 'deleted' || instance.status === 'unclaimed' || instance.networkMode === 'dedicated'
       || instance.lifecycleAction === 'refund_destroy' || instance.lifecycleAction === 'destroy'
       || (instance.pve?.nodeId || instance.node) !== job.payload.nodeId) return { skipped: true };
     if (job.payload.ruleId && !db.natRules.some(row => row.id === job.payload.ruleId)) return { skipped: true };
@@ -152,7 +144,8 @@ export function resolveNatRuleLimit(instance = null, node = null, db = null) {
 }
 
 export async function createNatMapping(store, ikuaiFactory, node, instance, input = {}, { automaticSsh = false, jobId = null } = {}) {
-  const protocol = input.protocol === 'udp' ? 'udp' : 'tcp';
+  const protocol = normalizeDnatProtocol(input.protocol ?? 'tcp');
+  if (!protocol) throw Object.assign(new Error('协议无效'), { status: 400, code: 'NAT_RULE_INVALID' });
   const privatePort = Number(input.privatePort ?? 22);
   if (!Number.isInteger(privatePort) || privatePort < 1 || privatePort > 65535) {
     throw Object.assign(new Error('内部端口必须在 1 至 65535 之间'), { status: 400, code: 'NAT_PRIVATE_PORT_INVALID' });
@@ -201,13 +194,13 @@ export async function createNatMapping(store, ikuaiFactory, node, instance, inpu
       const usesPort = remote => {
         const wan = portSpan(remote.wanPort);
         return remote.interfaceName === rule.wanInterface && wan
-          && natPortInUse({ publicPort: wan[0], publicPortEnd: wan[1], protocol: dnatProtocol(remote.protocol) }, rule.publicPort, rule.protocol);
+          && natPortInUse({ publicPort: wan[0], publicPortEnd: wan[1], protocol: normalizeDnatProtocol(remote.protocol) }, rule.publicPort, rule.protocol);
       };
       const candidates = (await client.getDnatRules()).filter(remote => matchesComment(remote) || usesPort(remote));
       if (candidates.length) {
         const [remote] = candidates;
         if (candidates.length !== 1 || !remote.id || !matchesComment(remote) || remote.interfaceName !== rule.wanInterface
-          || Number(remote.wanPort) !== rule.publicPort || dnatProtocol(remote.protocol) !== rule.protocol
+          || Number(remote.wanPort) !== rule.publicPort || normalizeDnatProtocol(remote.protocol) !== rule.protocol
           || remote.lanAddr !== rule.privateIp || Number(remote.lanPort) !== rule.privatePort
           || sourceAddresses(remote.srcAddr) !== sourceAddresses(node.ikuai?.srcAddr)
           || remote.enabled === 'no') throw new Error('无法确认路由映射的归属，请核对路由配置');
@@ -237,7 +230,7 @@ export async function deleteRemoteNatRule(client, rule) {
   const matchesRule = item => item.interfaceName === rule.wanInterface && item.lanAddr === rule.privateIp
     && matchesPort(item.lanPort, rule.privatePort, rule.privatePortEnd)
     && matchesPort(item.wanPort, rule.publicPort, rule.publicPortEnd)
-    && dnatProtocol(item.protocol) === rule.protocol;
+    && normalizeDnatProtocol(item.protocol) === rule.protocol;
   const ruleComment = rule.routerComment || rule.comment;
   const expectedComment = client.ruleComment?.(ruleComment) ?? ruleComment;
   const matchesComment = item => String(item.comment).toLowerCase() === String(expectedComment).toLowerCase();

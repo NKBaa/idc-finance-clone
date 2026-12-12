@@ -4,7 +4,7 @@ import https from 'node:https';
 import { URL } from 'node:url';
 import { isIP } from 'node:net';
 import { connect as connectTls } from 'node:tls';
-import { isPublicIpv4 } from './ipam.mjs';
+import { isPublicIpv4, normalizeDnatProtocol } from './ipam.mjs';
 function isIPv4(value) {
   const input = String(value || '').trim();
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(input)) return false;
@@ -604,7 +604,7 @@ export class IKuaiClient {
       && rule.lanAddr === fields.lanAddr
       && rule.lanPort === String(fields.lanPort)
       && rule.wanPort === String(fields.wanPort)
-      && rule.protocol === fields.protocol
+      && normalizeDnatProtocol(rule.protocol) === fields.protocol
     ));
     matches.sort((left, right) => Number(right.id) - Number(left.id));
     return matches[0] || null;

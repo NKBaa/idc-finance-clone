@@ -195,17 +195,25 @@ export function releaseAddressesForInstance(state, instanceId) {
   return released;
 }
 
+export function normalizeDnatProtocol(value) {
+  if (typeof value !== 'string') return '';
+  const protocol = value.toLowerCase().replace(/\s+/g, '');
+  if (protocol === 'tcp' || protocol === 'udp') return protocol;
+  if (/^(tcp[+/,]udp|udp[+/,]tcp)$/.test(protocol)) return 'tcp+udp';
+  return '';
+}
+
 export function normalizeNatRule(input = {}, existing = null) {
   const nodeId = text(input.nodeId ?? existing?.nodeId);
   const publicPort = Number(input.publicPort ?? existing?.publicPort);
   const privatePort = Number(input.privatePort ?? existing?.privatePort);
-  const protocol = text(input.protocol ?? existing?.protocol, 'tcp');
+  const protocol = normalizeDnatProtocol(input.protocol ?? existing?.protocol ?? 'tcp');
   if (!nodeId) throw new Error('NAT 规则必须绑定节点');
   if (!validIp4(text(input.publicIp ?? existing?.publicIp))) throw new Error('公网 IP 格式不正确');
   if (!validIp4(text(input.privateIp ?? existing?.privateIp))) throw new Error('私网 IP 格式不正确');
   if (!Number.isInteger(publicPort) || publicPort < 1 || publicPort > 65535) throw new Error('公网端口无效');
   if (!Number.isInteger(privatePort) || privatePort < 1 || privatePort > 65535) throw new Error('私网端口无效');
-  if (!['tcp', 'udp'].includes(protocol)) throw new Error('协议无效');
+  if (!protocol) throw new Error('协议无效');
   return {
     id: existing?.id || crypto.randomUUID(),
     nodeId,

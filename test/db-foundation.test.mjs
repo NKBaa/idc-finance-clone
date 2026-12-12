@@ -178,7 +178,7 @@ test('relational mirror drops intermediate snapshots while the previous mirror i
 
 test('relational mirror preserves IP and NAT UUIDs, including IPv6 addresses', async () => withDb(async (db) => {
   const address = { id: 'd6fb5c63-b373-48eb-9570-7265471eebae', nodeId: 'pve', poolType: 'ipv6', ip: '2001:db8::100', prefix: 64 };
-  const rule = { id: 'cbe522d1-9ac4-46da-a7b5-b3025745ca1d', nodeId: 'pve', publicIp: '192.0.2.10', publicPort: 22000, privateIp: '192.168.0.10', privatePort: 22 };
+  const rule = { id: 'cbe522d1-9ac4-46da-a7b5-b3025745ca1d', nodeId: 'pve', publicIp: '192.0.2.10', publicPort: 22000, privateIp: '192.168.0.10', privatePort: 22, protocol: 'tcp+udp' };
   const store = await createDatabaseStateStore({ db, mirror: true });
   store.write(state => Object.assign(state, {
       computeNodes: [{ id: 'pve', name: 'Test node' }], ipAddresses: [address], natRules: [rule],
@@ -187,7 +187,7 @@ test('relational mirror preserves IP and NAT UUIDs, including IPv6 addresses', a
   assert.deepEqual(await db.get('SELECT id, pool_type, ip_cidr FROM ip_addresses'), {
     id: address.id, pool_type: 'ipv6', ip_cidr: address.ip,
   });
-  assert.deepEqual(await db.get('SELECT id, public_port FROM nat_rules'), { id: rule.id, public_port: rule.publicPort });
+  assert.deepEqual(await db.get('SELECT id, public_port, protocol FROM nat_rules'), { id: rule.id, public_port: rule.publicPort, protocol: 'tcp+udp' });
 }));
 
 test('SQLite upgrade from 004 preserves existing instance, network and backup relations', async t => {
@@ -215,7 +215,7 @@ test('SQLite upgrade from 004 preserves existing instance, network and backup re
   await migrate(db, { directory: migrationDir });
   assert.deepEqual(await db.get('SELECT id, product_id FROM instances'), { id: 3, product_id: 2 });
   assert.deepEqual(await db.get('SELECT id, instance_id FROM ip_addresses'), { id: '4', instance_id: 3 });
-  assert.deepEqual(await db.get('SELECT id, instance_id FROM nat_rules'), { id: '5', instance_id: 3 });
+  assert.deepEqual(await db.get('SELECT id, instance_id, protocol FROM nat_rules'), { id: '5', instance_id: 3, protocol: 'tcp' });
   assert.deepEqual(await db.get('SELECT id, instance_id FROM instance_backups'), { id: 6, instance_id: 3 });
   assert.deepEqual(await db.all('PRAGMA foreign_key_check'), []);
   assert.equal((await db.get('PRAGMA foreign_keys')).foreign_keys, 1);

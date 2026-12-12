@@ -1,7 +1,7 @@
 import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, sidebar, status, switchTheme, theme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, goTo, isAdmin, registerRouter, rerender, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
-import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmsPage, bindingModal, helpPage, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
+import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
 import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage } from './app-home.js';
 import { adminSections } from './admin-nav.js';
 import { alertBox, area, btn, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
@@ -316,6 +316,10 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-control-node]')) await runAction(el, () => nodeControlModal(el.dataset.controlNode), '加载中...');
     if (el.matches('[data-components-node]')) await runAction(el, () => nodeComponentsModal(el.dataset.componentsNode), '加载中...');
     if (el.matches('[data-claim-node]')) await pveClaimModal(el.dataset.claimNode, el.dataset.claimVmid, el.dataset.claimName);
+    if (el.matches('[data-edit-infra]')) {
+      await runAction(el, () => infraVmEditModal(el));
+      return;
+    }
     if (el.matches('[data-unclaim-infra]')) localAction('解除基础设施认领', `确定解除基础设施「${el.dataset.infraName || ''}」的认领吗？解除后将移除其销毁保护标记。`, async () => {
       await api(`/admin/infra-vms/${el.dataset.unclaimInfra}`, 'DELETE');
       dialog.close();
@@ -514,13 +518,18 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-user-vm-edit]')) {
       await runAction(el, async () => {
         const path = el.dataset.userVmEdit;
-        const instance = await api(path);
-        if (el.isConnected) adminInstanceEditModal(instance, path, { userScoped: true });
+        const instance = await api(path.replace(/^\/admin\/users\/\d+\/instances\//, '/admin/instances/'));
+        const products = instance.canEditClaim ? await api('/admin/products') : [];
+        if (el.isConnected) adminInstanceEditModal(instance, path, { userScoped: true, products });
       });
       return;
     }
     if (el.matches('[data-user-vm-transfer]')) {
       await runAction(el, () => adminUserVmTransferModal(el.dataset.userVmTransfer, el));
+      return;
+    }
+    if (el.matches('[data-user-vm-unclaim]')) {
+      await runAction(el, () => adminUserVmUnclaimModal(el.dataset.userVmUnclaim, el));
       return;
     }
     if (el.matches('[data-user-detail]')) {
@@ -567,10 +576,13 @@ document.addEventListener('click', async event => {
       }
     }
     if (el.matches('[data-register-ip]')) {
-      const instance = (await api('/admin/instances')).find(row => row.id === Number(el.dataset.registerIp));
-      if (!el.isConnected) return;
-      if (!instance) throw new Error('该实例已不存在');
-      adminInstanceEditModal(instance, `/admin/instances/${instance.id}`);
+      await runAction(el, async () => {
+        const path = `/admin/instances/${encodeURIComponent(el.dataset.registerIp)}`;
+        const instance = await api(path);
+        const products = instance.canEditClaim ? await api('/admin/products') : [];
+        if (el.isConnected) adminInstanceEditModal(instance, path, { products });
+      });
+      return;
     }
     if (el.matches('[data-new-operation]')) {
       const users = await api('/admin/users');

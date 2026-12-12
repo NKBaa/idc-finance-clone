@@ -43,11 +43,13 @@ export function returnUnpaidOrderStock(product, order) {
 
 export function returnInstanceStock(db, instance) {
   if (instance.stockReturnedAt || instance.status !== 'deleted') return;
-  const order = db.orders.find(row => row.id === instance.orderId);
+  const origin = instance.stockOriginInstanceId ? db.instances.find(row => row.id === instance.stockOriginInstanceId) : instance;
+  if (!origin || origin.stockReturnedAt) return;
+  const order = db.orders.find(row => row.id === origin.orderId);
   if (order?.type !== '新订单' || !['fulfilled', 'refunded'].includes(order.status)
     || (order.payment !== '钱包' && !order.createdByAdmin) || isLegacyUpstreamOrder(db, order)) return;
   const ids = instanceIdsOf(order);
-  const index = ids.indexOf(instance.id);
+  const index = ids.indexOf(origin.id);
   const product = db.products.find(row => row.id === order.productId);
   if (!product || index < 0 || ids.length !== order.quantity || new Set(ids).size !== ids.length
     || !Number.isSafeInteger(product.stock) || product.stock < 0) return;
@@ -59,7 +61,7 @@ export function returnInstanceStock(db, instance) {
     if (Number.isSafeInteger(resource.stock + share)) resource.stock += share;
   }
   product.revision = (product.revision ?? 0) + 1;
-  instance.stockReturnedAt = now();
+  instance.stockReturnedAt = origin.stockReturnedAt = now();
 }
 
 export function calculateServiceRefund(db, order, currentTime = Date.now(), targetId = null) {

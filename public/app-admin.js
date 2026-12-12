@@ -63,9 +63,10 @@ export async function adminUserVmsPage(userId) {
         statusBadge(serviceState(row)),
         expiryDate(row.expiresAt),
         link(detail, '查看详情', 'text-btn')
-          + btn('修改', 'text-btn', `data-user-vm-edit="${e(path)}"`)
+          + btn(row.canEditClaim ? '编辑认领资料' : '修改', 'text-btn', `data-user-vm-edit="${e(path)}"`)
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
-          + btn('转移', 'text-btn', `data-user-vm-transfer="${e(path)}"`),
+          + btn('转移虚拟机', 'text-btn', `data-user-vm-transfer="${e(path)}"`)
+          + (row.canRevokeOwnership ? btn('撤销归属', 'text-btn danger', `data-user-vm-unclaim="${e(path)}"`) : ''),
       ]);
     }),
     emptyMarkup: empty('该用户名下暂无虚拟机', '', '', 'server'),
@@ -147,14 +148,17 @@ export async function adminPage(section = 'overview') {
             : '未认领';
         const actions = [
           btn('查看详情', 'text-btn', `data-vm-detail="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-instance="${e(vm.instanceId || '')}"`),
+          vm.canEditClaim ? btn('编辑认领资料', 'text-btn', `data-register-ip="${e(vm.instanceId)}"`) : '',
+          vm.infraId ? btn('编辑认领资料', 'text-btn', `data-edit-infra="${e(vm.infraId)}"`) : '',
           vm.resourceLimitsAvailable ? resourceLimitsButton(vm.nodeId, vm.vmid, vm.name, vm.diskIoAvailable ? vm.instanceId : '') : '',
-          vm.canReassignUser ? btn('重新划归用户', 'text-btn', `data-user-vm-transfer="${e(`${userVmsPath(vm.userId)}/${vm.instanceId}`)}" data-vm-reassign`) : '',
+          vm.canReassignUser ? btn('转移虚拟机', 'text-btn', `data-user-vm-transfer="${e(`${userVmsPath(vm.userId)}/${vm.instanceId}`)}"`) : '',
+          vm.canRevokeOwnership ? btn('撤销归属', 'text-btn danger', `data-user-vm-unclaim="${e(`${userVmsPath(vm.userId)}/${vm.instanceId}`)}"`) : '',
           vm.status === 'running'
             ? btn('关机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:stop"`) + btn('重启', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:reboot"`)
             : btn('开机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:start"`),
           claimed ? '' : btn('认领', 'text-btn', `data-claim-node="${e(vm.nodeId)}" data-claim-vmid="${e(vm.vmid)}" data-claim-name="${e(vm.name)}"`),
           vm.infraId ? btn('解除设施', 'text-btn', `data-unclaim-infra="${e(vm.infraId)}" data-infra-name="${e(vm.infraName || vm.name)}"`) : '',
-          vm.canSetDeletionLock ? btn(vm.deletionLocked ? '解除销毁保护' : '开启销毁保护', 'text-btn', `data-vm-deletion-lock="${e(vm.instanceId)}" data-locked="${vm.deletionLocked}"`) : '',
+          vm.canSetDeletionLock ? btn(vm.deletionLocked ? '解除销毁保护' : '开启销毁保护', 'text-btn', `data-vm-deletion-lock="${e(vm.deletionLockTargetId ?? vm.instanceId)}" data-locked="${vm.deletionLocked}"`) : '',
           vm.infraId || vm.deletionLocked ? '' : btn('删除', 'text-btn danger', `data-vm-delete="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-name="${e(vm.name)}" data-vm-inst="${e(vm.instanceId || '')}"`),
         ].filter(Boolean).join('');
         return record({ ...vm, id: `${vm.nodeId}:${vm.vmid}` }, [
@@ -239,7 +243,7 @@ export async function adminPage(section = 'overview') {
         ? (row.canRemoveRecord ? btn('删除记录', 'text-btn danger', `data-remove-instance-record="${row.id}"`) : '—')
         : `<button type="button" class="btn text-btn instance-manage-trigger" data-instance-manage popovertarget="instance-manage-${row.id}" aria-expanded="false">${e(t('管理'))}${icon('next')}</button>
           <div id="instance-manage-${row.id}" class="z-more-dropdown instance-manage-dropdown" popover="auto">
-            ${btn('实例设置', 'text-btn', `data-register-ip="${row.id}"`)}
+            ${btn(row.canEditClaim ? '编辑认领资料' : '实例设置', 'text-btn', `data-register-ip="${row.id}"`)}
             ${row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '') : ''}
             ${row.canRemoveIpv6 ? btn('移除 IPv6 并退款', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''}
           </div>`;
@@ -1231,13 +1235,16 @@ export async function pveClaimModal(nodeId, vmid, name) {
         ${field('IPv6 地址（选填）', input('ipv6', { value: d.ipv6 || '', placeholder: '例如 240e::10' }))}
         <fieldset class="claim-fields claim-wide" data-claim-ikuai-ip-wrap hidden disabled>${choice('从爱快选择在线 IP', 'ikuaiIpPick', ipChoices, '')}</fieldset>`))
       + disclosure('爱快 NAT 联动', grid(`
-        ${choice('联动方式', 'ikuaiAction', [['none', '暂不操作爱快'], ...(dnatRules.length ? [['bind_existing', '绑定爱快已有 DNAT 规则']] : []), ['create_nat', '在爱快新建 SSH 端口映射']], 'none')}
+        ${choice('联动方式', 'ikuaiAction', [['none', '暂不操作爱快'], ...(dnatRules.length ? [['bind_existing', '绑定爱快已有 DNAT 规则']] : []), ['create_nat', '在爱快新建端口映射']], 'none')}
         <fieldset class="claim-fields claim-wide" data-claim-bind-wrap hidden disabled>
           <legend>${e('爱快已有 DNAT 规则（可多选）')}</legend>
           <div class="claim-dnat-rules">${ruleChoices}</div>
           <p class="muted" data-claim-no-dnat role="status" hidden>${e('没有匹配实例 IPv4 的 DNAT 规则')}</p>
         </fieldset>
-        <fieldset class="claim-fields claim-wide" data-claim-create-wrap hidden disabled>${grid(field('公网端口（留空自动分配）', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '自动' })) + field('内网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22 })))}</fieldset>`), 'data-claim-nat-link hidden')
+        <fieldset class="claim-fields claim-wide" data-claim-create-wrap hidden disabled>${grid(`
+          ${field('公网端口（留空自动分配）', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '自动' }))}
+          ${field('内网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22 }))}
+          ${field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP+UDP']], 'tcp'))}`)}</fieldset>`), 'data-claim-nat-link hidden')
       + disclosure('规格与配额', grid(`
         ${field('CPU（核）', input('cpu', { type: 'number', min: 1, max: 1024, value: d.cpus || 1 }))}
         ${field('内存（GB）', input('memory', { type: 'number', min: 1, max: 1048576, value: d.memoryGB || 1 }))}
@@ -1265,13 +1272,14 @@ export async function pveClaimModal(nodeId, vmid, name) {
       <fieldset class="claim-fields claim-wide" data-claim-sync hidden disabled>${toggle('syncToNode', '同步爱快接入地址到所选节点', guessInfraRole === 'ikuai')}</fieldset>`))
     + `<div class="claim-protection">${toggle('infraProtected', '开启销毁保护', true)}</div>`;
 
-  const defaultClaimType = guessInfraRole === 'ikuai' ? 'infra' : 'instance';
-  const claimTypes = [['instance', '业务实例'], ['infra', '基础设施']];
+  const defaultClaimType = !ikuaiOpts.reclaiming && guessInfraRole === 'ikuai' ? 'infra' : 'instance';
+  const claimTypes = ikuaiOpts.reclaiming ? [['instance', '业务实例']] : [['instance', '业务实例'], ['infra', '基础设施']];
   modal('认领 PVE 虚拟机', `<div class="claim-editor">
     <div class="claim-overview">
       <div class="claim-identity"><strong>${e(d.name || name || '—')}</strong><span>${e(nodeId || '—')} · #${e(vmid)}</span></div>
       <dl class="claim-facts">${detectedSummary.map(([label, value]) => `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`).join('')}</dl>
     </div>
+    ${ikuaiOpts.reclaiming ? alertBox('重新认领会保留原 IP、NAT 映射、快照与备份，不承接原账户的订单或退款。') : ''}
     <fieldset class="claim-type claim-fields"><legend>认领类型</legend><div class="claim-type-options">${claimTypes.map(([type, label]) =>
       `<label><input type="radio" name="claimType" value="${type}"${type === defaultClaimType ? ' checked' : ''}><span>${e(label)}</span></label>`).join('')}</div></fieldset>
     <fieldset class="claim-pane claim-fields" aria-label="业务实例" data-claim-pane="instance"${defaultClaimType === 'instance' ? '' : ' hidden disabled'}>${instancePane}</fieldset>
@@ -1332,7 +1340,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       applyPveBandwidth: values.applyPveBandwidth === 'on',
       ikuaiAction: values.ikuaiAction || 'none',
       ...(selectedRules.length ? { ikuaiRuleIds: selectedRules } : {}),
-      ...(values.ikuaiAction === 'create_nat' ? { ...(values.publicPort ? { publicPort: Number(values.publicPort) } : {}), privatePort: Number(values.privatePort || 22) } : {}),
+      ...(values.ikuaiAction === 'create_nat' ? { ...(values.publicPort ? { publicPort: Number(values.publicPort) } : {}), privatePort: Number(values.privatePort || 22), protocol: values.protocol } : {}),
     });
     dialog.close();
     flash(result.natJobId && result.natRule?.status !== 'active'
@@ -2483,7 +2491,7 @@ export async function natRuleModal(trigger, onSaved, refresh) {
       <div class="nat-rule-connection">
         ${field('节点', select('nodeId', nodes.map(node => [node.id, node.id + ' · ' + node.name]), nodes[0].id))}
         ${field('WAN 接口', input('wanInterface', { value: 'wan1', required: true }))}
-        ${field('协议', select('protocol', [['tcp','TCP'],['udp','UDP']], 'tcp'))}
+        ${field('协议', select('protocol', [['tcp','TCP'],['udp','UDP'],['tcp+udp','TCP+UDP']], 'tcp'))}
       </div>
       <div class="nat-rule-mapping">
         <fieldset class="nat-rule-endpoint">
@@ -2800,7 +2808,8 @@ function flashDiskIoResult(result) {
   else flash('策略已保存，但节点结果未确认，请重新打开核对', true);
 }
 
-export function adminInstanceEditModal(instance, path, { userScoped = false } = {}) {
+export function adminInstanceEditModal(instance, path, { userScoped = false, products = [] } = {}) {
+  if (instance.canEditClaim) return claimedInstanceEditModal(instance, path, products);
   const limitField = name => explicitLimitField(name, name === 'maxNatRules' ? '端口映射上限' : name === 'maxSnapshots' ? '快照上限' : '备份上限', instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' });
   const nat = (instance.networkMode || instance.product?.networkMode) !== 'dedicated';
   const canExtend = (instance.kind === 'cloud' || instance.pve?.vmid) && Number.isFinite(Date.parse(instance.expiresAt));
@@ -2850,8 +2859,172 @@ export function adminInstanceEditModal(instance, path, { userScoped = false } = 
   bindConfigErrors(form);
 }
 
+function claimEditSection(title, fields) {
+  return `<fieldset class="claim-section"><legend>${e(title)}</legend><div class="claim-grid">${fields}</div></fieldset>`;
+}
+
+function claimEditToggle(name, label, checked) {
+  return `<label class="check switch-check"><input type="checkbox" name="${name}"${checked ? ' checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>${e(label)}</span></label>`;
+}
+
+function claimedInstanceEditModal(instance, path, products) {
+  const product = instance.product || {};
+  const productChoices = products.filter(row => row.kind === 'cloud' && !legacyUpstreamProduct(row));
+  if (instance.productId && !productChoices.some(row => row.id === instance.productId)) {
+    productChoices.push({ id: instance.productId, name: product.name || '#' + instance.productId });
+  }
+  const dateValue = new Date(instance.expiresAt);
+  const localExpiry = Number.isFinite(dateValue.getTime())
+    ? new Date(+dateValue - dateValue.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
+  const moneyInput = (name, cents) => input(name, { type: 'number', min: 0, max: 1000000, step: 0.01, value: ((cents || 0) / 100).toFixed(2), required: true });
+  const quotaFields = [
+    ...((instance.networkMode || product.networkMode) !== 'dedicated' ? [['maxNatRules', '端口映射上限']] : []),
+    ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限'],
+  ];
+  const password = instance.hasInitialPassword ? '••••••••••••••••' : '';
+  const trafficMax = Math.floor((Number.MAX_SAFE_INTEGER - (Number(instance.autoTrafficAddedBytes) || 0)) / 1024 ** 3);
+  const detailPath = `${instancesLink(instance)}&owner=${instance.userId}`;
+  modal('编辑认领资料', `<div class="claim-editor">
+    ${info([['实例', e(`#${instance.id} · ${instance.name}`)], ['IPv4 / IPv6', e([instance.ipv4 || instance.ip, instance.ipv6].filter(Boolean).join(' / ') || '—')]])}
+    ${claimEditSection('实例资料', field('名称', input('name', { value: instance.name, required: true, maxlength: 120 }))
+      + field('备注', input('remark', { value: instance.remark, maxlength: 120 }))
+      + claimEditToggle('deletionLocked', '开启销毁保护', instance.deletionLocked))}
+    ${claimEditSection('商品与有效期', field('关联商品', select('productId', [['0', '不关联商品'], ...productChoices.map(row => [row.id, row.name])], instance.productId || 0))
+      + field('续费月价（元）', moneyInput('monthlyPrice', instance.monthlyPrice))
+      + field('有效期', select('expiryMode', [['fixed', '固定期限'], ['unlimited', '无限期']], localExpiry ? 'fixed' : 'unlimited'))
+      + field('到期时间', input('expiresAt', { type: 'datetime-local', value: localExpiry })))}
+    ${claimEditSection('配额与价格', explicitLimitField('traffic', '流量配额（GB）', product.traffic, { max: Math.max(trafficMax, Number(product.traffic) || 0) })
+      + field('数据盘单价（元 / 100 GB）', moneyInput('dataDiskUnitPrice', product.addonPrices?.dataDisk))
+      + quotaFields.map(([name, label]) => explicitLimitField(name, label, instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })).join(''))}
+    ${claimEditSection('系统与登录凭据', field('操作系统名称（选填）', input('image', { value: instance.image, maxlength: 80 }))
+      + field('登录用户名', input('initialUser', { value: instance.initialUser || 'root', maxlength: 64, required: true }))
+      + field('当前虚拟机密码（选填）', input('currentPassword', { type: 'password', value: password, maxlength: 1024, autocomplete: 'new-password',
+        title: '更新平台保存的登录凭据' })))}
+    <div class="action-row">
+      ${instance.resourceLimitsTarget ? btn('编辑资源限制', 'secondary', 'data-claim-edit-resources', 'cog') : ''}
+      ${link(detailPath + '&tab=network', '网络与安全', 'secondary', 'transfer')}
+      ${link(detailPath + '&tab=disks', '硬盘', 'secondary', 'server')}
+    </div>
+  </div>`, '保存', async (values, form) => {
+    const claim = {};
+    const patch = {};
+    const productId = Number(values.productId);
+    const monthlyPrice = productId ? Math.round(Number(values.monthlyPrice) * 100) : 0;
+    const traffic = readExplicitLimit(values, 'traffic');
+    const dataDiskUnitPrice = Math.round(Number(values.dataDiskUnitPrice) * 100);
+    if (productId !== Number(instance.productId || 0)) claim.productId = productId;
+    if (monthlyPrice !== Number(instance.monthlyPrice || 0)) claim.monthlyPrice = monthlyPrice;
+    if (traffic !== Number(product.traffic || 0)) claim.traffic = traffic;
+    if (dataDiskUnitPrice !== Number(product.addonPrices?.dataDisk || 0)) claim.dataDiskUnitPrice = dataDiskUnitPrice;
+    if (values.expiryMode === 'unlimited' && localExpiry) claim.expiryMode = 'unlimited';
+    if (values.expiryMode === 'fixed' && values.expiresAt !== localExpiry) {
+      claim.expiryMode = 'fixed';
+      claim.expiresAt = new Date(values.expiresAt).toISOString();
+    }
+    if (values.image.trim() !== (instance.image || '')) claim.image = values.image;
+    if (values.initialUser.trim() !== (instance.initialUser || 'root')) claim.initialUser = values.initialUser;
+    if (values.currentPassword && values.currentPassword !== password) claim.currentPassword = values.currentPassword;
+    if (Object.keys(claim).length) patch.claim = claim;
+    if (values.name.trim() !== instance.name) patch.name = values.name;
+    if (values.remark.trim() !== (instance.remark || '')) patch.remark = values.remark;
+    const deletionLocked = values.deletionLocked === 'on';
+    if (deletionLocked !== Boolean(instance.deletionLocked)) patch.deletionLocked = deletionLocked;
+    for (const [name] of quotaFields) {
+      const limit = readExplicitLimit(values, name);
+      if (limit !== (instance[name] ?? null)) patch[name] = limit;
+    }
+    if (Object.keys(patch).length) {
+      try { await api(path, 'PATCH', patch); }
+      catch (error) {
+        const quota = { NAT_LIMIT_NOT_CONFIGURED: 'maxNatRulesMode', SNAPSHOT_LIMIT_NOT_CONFIGURED: 'maxSnapshotsMode',
+          BACKUP_LIMIT_NOT_CONFIGURED: 'maxBackupsMode' }[error.code];
+        if (!quota || !form.elements[quota]) throw error;
+        showConfigError(form.elements[quota], t(error.message));
+        return false;
+      }
+      flash('虚拟机设置已保存');
+    }
+    dialog.close();
+    if (Object.keys(patch).length) await rerender({ preserveScroll: true });
+  }, { draft: false });
+  dialog.classList.add('wizard-dialog');
+  const form = dialog.querySelector('form');
+  const { expiryMode, expiresAt, monthlyPrice, productId } = form.elements;
+  form.elements.currentPassword.addEventListener('focus', event => {
+    if (password && event.currentTarget.value === password) event.currentTarget.select();
+  });
+  const updateTerm = () => {
+    const fixed = expiryMode.value === 'fixed';
+    expiresAt.closest('.field').hidden = !fixed;
+    expiresAt.disabled = !fixed;
+    expiresAt.required = fixed;
+  };
+  const updateBilling = () => {
+    const billable = productId.value !== '0';
+    monthlyPrice.closest('.field').hidden = !billable;
+    monthlyPrice.disabled = !billable;
+  };
+  expiryMode.addEventListener('change', updateTerm);
+  productId.addEventListener('change', updateBilling);
+  updateTerm();
+  updateBilling();
+  bindExplicitLimitFields(form);
+  bindConfigErrors(form);
+  form.querySelector('[data-claim-edit-resources]')?.addEventListener('click', event => {
+    dialog.close();
+    void runAction(event.currentTarget, () => adminResourceLimitsModal(instance.resourceLimitsTarget, instance.pve?.vmid || instance.resourceLimitsVmid,
+      instance.name, null, instance.diskIoAvailable ? instance.id : ''));
+  });
+  for (const anchor of form.querySelectorAll('a[href]')) anchor.addEventListener('click', () => dialog.close());
+}
+
+export async function infraVmEditModal(trigger) {
+  const path = `/admin/infra-vms/${encodeURIComponent(trigger.dataset.editInfra)}`;
+  const [infra, { nodes }] = await Promise.all([api(path), api('/admin/compute-nodes')]);
+  if (!trigger.isConnected) return;
+  const nodeChoices = nodes.map(node => [node.id, node.name]);
+  if (infra.boundNodeId && !nodes.some(node => node.id === infra.boundNodeId)) nodeChoices.push([infra.boundNodeId, infra.boundNodeId]);
+  modal('编辑基础设施认领资料', `<div class="claim-editor">
+    ${info([['虚拟机', e(`#${infra.vmid} · ${infra.name}`)], ['节点', e(infra.nodeId)]])}
+    ${claimEditSection('基础设施资料', field('基础设施名称', input('name', { value: infra.name, maxlength: 120, required: true }))
+      + field('基础设施角色', select('role', [...infrastructureRoles], infra.role))
+      + field('关联服务节点', select('boundNodeId', [['', '不绑定特定节点'], ...nodeChoices], infra.boundNodeId))
+      + field('备注说明（选填）', input('notes', { value: infra.notes, maxlength: 500 })))}
+    ${claimEditSection('管理入口', field('管理内网 / 入口 IP', `<textarea name="managementIp" rows="2" maxlength="500">${e((infra.managementIp || '').split(/\s+/).join('\n'))}</textarea>`)
+      + field('管理后台地址（选填）', input('managementUrl', { value: infra.managementUrl, maxlength: 300 }))
+      + claimEditToggle('syncToNode', '同步爱快接入地址到所选节点', infra.syncToNode)
+      + claimEditToggle('protected', '开启销毁保护', infra.protected !== false))}
+  </div>`, '保存', async values => {
+    const patch = {};
+    for (const key of ['name', 'role', 'boundNodeId', 'notes', 'managementUrl']) {
+      if (values[key].trim() !== (infra[key] || '')) patch[key] = values[key];
+    }
+    const managementIp = values.managementIp.trim().split(/[\s,]+/).join(' ');
+    if (managementIp !== (infra.managementIp || '')) patch.managementIp = managementIp;
+    const syncToNode = values.syncToNode === 'on';
+    if (syncToNode !== infra.syncToNode) patch.syncToNode = syncToNode;
+    const protectedFlag = values.protected === 'on';
+    if (protectedFlag !== (infra.protected !== false)) patch.protected = protectedFlag;
+    if (Object.keys(patch).length) await api(path, 'PATCH', patch);
+    dialog.close();
+    if (Object.keys(patch).length) {
+      flash('基础设施认领资料已保存');
+      await rerender({ preserveScroll: true });
+    }
+  }, { draft: false });
+  dialog.classList.add('wizard-dialog');
+  const { role, boundNodeId, syncToNode } = dialog.querySelector('form').elements;
+  const updateSync = () => {
+    const available = role.value === 'ikuai' && nodes.some(node => node.id === boundNodeId.value);
+    syncToNode.disabled = !available;
+    syncToNode.closest('label').hidden = !available;
+  };
+  role.addEventListener('change', updateSync);
+  boundNodeId.addEventListener('change', updateSync);
+  updateSync();
+}
+
 export async function adminUserVmTransferModal(path, trigger) {
-  const reassign = trigger.hasAttribute('data-vm-reassign');
   const [instance, users] = await Promise.all([api(path), api('/admin/users')]);
   if (!trigger.isConnected) return;
   const owner = users.find(user => user.id === instance.userId);
@@ -2859,19 +3032,37 @@ export async function adminUserVmTransferModal(path, trigger) {
     .sort((a, b) => vmAccountLabel(a).localeCompare(vmAccountLabel(b), 'zh-CN'));
   if (!recipients.length) throw new Error('暂无可接收虚拟机的其他账户');
   const summary = [['虚拟机', e(`#${instance.id} · ${instance.name}`)], ['当前账户', e(owner ? vmAccountLabel(owner) : `#${instance.userId}`)]];
-  modal(reassign ? '重新划归用户' : '转移虚拟机', info(summary)
+  modal('转移虚拟机', info(summary)
     + field('目标账户', select('recipientId', recipients.map(user => [user.id, vmAccountLabel(user)]), '', '请选择目标账户')),
   '下一步', async values => {
     const recipient = recipients.find(user => user.id === Number(values.recipientId));
     if (!recipient) throw new Error('请选择目标账户');
-    modal(reassign ? '确认重新划归用户' : '确认转移虚拟机', info([...summary, ['接收账户', e(vmAccountLabel(recipient))]])
-      + alertBox(`${reassign ? '仅变更平台账户归属，不迁移虚拟机。' : ''}确认后接收方立即获得控制权限，自动续费与自动购流关闭。原账户已知的系统密码和 SSH 密钥需在系统内更换。`, 'warning'),
-    reassign ? '确认重新划归' : '确认转移', async () => {
+    modal('确认转移虚拟机', info([...summary, ['接收账户', e(vmAccountLabel(recipient))]])
+      + alertBox('仅变更平台账户归属，不迁移虚拟机。接收方立即获得控制权限，原账户失去平台控制权限，自动续费与自动购流关闭。订单和钱包余额不变，退款由管理员另行处理。原账户已知的系统密码和 SSH 密钥需在系统内更换。', 'warning'),
+    '确认转移', async () => {
       await api(`${path}/transfer`, 'POST', { recipientId: recipient.id });
       dialog.close();
-      flash(`虚拟机已${reassign ? '划归至' : '转移至'} ${vmAccountLabel(recipient)}`);
+      flash(`虚拟机已转移至 ${vmAccountLabel(recipient)}`);
       await rerender({ preserveScroll: true });
     }, { draft: false });
+  }, { draft: false });
+}
+
+export async function adminUserVmUnclaimModal(path, trigger) {
+  const [instance, users] = await Promise.all([api(path), api('/admin/users')]);
+  if (!trigger.isConnected) return;
+  const owner = users.find(user => user.id === instance.userId);
+  modal('确认撤销归属', info([
+    ['虚拟机', e(`#${instance.id} · ${instance.name}`)],
+    ['当前账户', e(owner ? vmAccountLabel(owner) : `#${instance.userId}`)],
+    ['操作结果', e('解除账户绑定，回到未认领列表')],
+  ]) + alertBox('原账户将失去平台控制权限，现有远程控制连接会断开。虚拟机保持当前电源状态，磁盘、网络和带宽配置不变。自动续费与自动购流关闭；不会退款或修改历史订单，退款由管理员另行处理。', 'warning')
+    + alertBox('原账户已知的系统密码和 SSH 密钥仍然有效，请管理员自行更换。'),
+  '确认撤销归属', async () => {
+    await api(`${path}/unclaim`, 'POST', {});
+    dialog.close();
+    flash('归属已撤销，虚拟机已回到未认领列表');
+    await rerender({ preserveScroll: true });
   }, { draft: false });
 }
 

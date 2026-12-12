@@ -50,6 +50,45 @@ test('the instance ledger removes an archived record only after confirmation', a
   assert.deepEqual(Array.from(displayed, row => row.id), [1, 3]);
 });
 
+test('administrator VM ownership actions are separate and explain their non-destructive, non-refund behavior', async () => {
+  const path = '/admin/users/7/instances/3';
+  const users = [{ id: 7, name: 'Owner' }, { id: 8, name: 'Recipient' }];
+  const calls = [];
+  let displayed;
+  const dialogs = vm.runInNewContext(source.slice(source.indexOf('async function adminUserVmTransferModal'), source.indexOf('function couponModal'))
+    + '\n({ transfer: adminUserVmTransferModal, unclaim: adminUserVmUnclaimModal });', {
+    api: async (url, method, body) => {
+      if (method) { calls.push({ url, method, body: JSON.parse(JSON.stringify(body)) }); return {}; }
+      return url === '/admin/users' ? users : { id: 3, userId: 7, name: 'VM' };
+    },
+    e: String, info: JSON.stringify, alertBox: String, field: (_label, body) => body, select: () => '',
+    vmAccountLabel: user => user.name, canManageUserVms: () => true,
+    modal(title, html, button, submit) { displayed = { title, html, button, submit }; },
+    dialog: { close() {} }, flash() {}, rerender() {},
+  });
+  await dialogs.unclaim(path, { isConnected: true });
+  assert.equal(displayed.title, '确认撤销归属');
+  assert.match(displayed.html, /解除账户绑定，回到未认领列表/);
+  assert.match(displayed.html, /虚拟机保持当前电源状态，磁盘、网络和带宽配置不变/);
+  assert.match(displayed.html, /不会退款或修改历史订单，退款由管理员另行处理/);
+  assert.deepEqual(calls, []);
+  await displayed.submit();
+  assert.deepEqual(calls, [{ url: path + '/unclaim', method: 'POST', body: {} }]);
+
+  calls.length = 0;
+  await dialogs.transfer(path, { isConnected: true });
+  assert.equal(displayed.title, '转移虚拟机');
+  await assert.rejects(displayed.submit({ recipientId: '' }), /请选择目标账户/);
+  await displayed.submit({ recipientId: '8' });
+  assert.equal(displayed.title, '确认转移虚拟机');
+  assert.match(displayed.html, /Recipient/);
+  assert.match(displayed.html, /仅变更平台账户归属，不迁移虚拟机/);
+  assert.match(displayed.html, /订单和钱包余额不变，退款由管理员另行处理/);
+  assert.deepEqual(calls, []);
+  await displayed.submit();
+  assert.deepEqual(calls, [{ url: path + '/transfer', method: 'POST', body: { recipientId: 8 } }]);
+});
+
 test('PVE template bindings suggest a canonical OS and release name', () => {
   const start = source.indexOf('const OS_FAMILIES = [');
   const end = source.indexOf('\nconst osIconImage =', start);
@@ -706,6 +745,8 @@ test('claim form shows the iKuai IP picker and port mapping quota only for NAT a
   assert.equal(create.disabled, false);
   assert.equal(bind.disabled, true);
   assert.equal(rules[2].checked, false);
+  await submit({ ...values, ikuaiAction: 'create_nat', protocol: 'tcp+udp' });
+  assert.equal(request.protocol, 'tcp+udp');
   networkMode.value = 'dedicated';
   networkMode.change();
   assert.equal(picker.hidden, true);
@@ -807,6 +848,48 @@ test('admin VM settings only submit an explicitly entered extension for a finite
   render({ ...instance, expiresAt: '' }, path);
   assert.match(markup, /当前有效期无限期/);
   assert.doesNotMatch(markup, /name="extendDays"/);
+});
+
+test('claim edit prepopulates settings and saves changed fields without resubmitting the password mask', async () => {
+  const helpers = source.slice(source.indexOf('function claimEditSection('), source.indexOf('async function infraVmEditModal('));
+  let markup, submit, options;
+  const patches = [];
+  const makeControl = value => ({
+    value, label: {}, closest() { return this.label; },
+    addEventListener(type, callback) { this[type] = callback; },
+  });
+  const form = { elements: {
+    expiryMode: makeControl('fixed'), expiresAt: makeControl(''), productId: makeControl('20'),
+    monthlyPrice: makeControl('15.75'), currentPassword: makeControl(''),
+  }, querySelector: () => null, querySelectorAll: () => [] };
+  const render = vm.runInNewContext(helpers + '\nclaimedInstanceEditModal;', {
+    ...explicitLimitTestHelpers, e: value => String(value ?? ''), info: () => '',
+    field: (label, body) => label + body,
+    input: (name, { value = '' }) => `<input name="${name}" value="${value}">`,
+    select: (name, choices, value) => `<select name="${name}" data-selected="${value}">${choices.map(row => row.join(' ')).join(' ')}</select>`,
+    instancesLink: () => '/cloud-servers/server?id=3', legacyUpstreamProduct: () => false,
+    link: () => '', btn: () => '', bindConfigErrors() {}, flash() {}, rerender() {},
+    modal(_title, html, _save, handler, config) { markup = html; submit = handler; options = config; },
+    dialog: { classList: { add() {} }, close() {}, querySelector: () => form },
+    api: (path, method, body) => patches.push({ path, method, body: JSON.parse(JSON.stringify(body)) }),
+  });
+  const path = '/admin/instances/3';
+  render({ id: 3, userId: 7, name: 'VM', hasInitialPassword: true, expiresAt: '2027-01-10T00:00:20.000Z',
+    productId: 20, monthlyPrice: 1575, product: { traffic: 50, addonPrices: { dataDisk: 300 } }, image: 'Debian 13' },
+  path, [{ id: 20, kind: 'cloud', name: 'Cloud product' }]);
+  const mask = '••••••••••••••••';
+  assert.match(markup, new RegExp(mask));
+  assert.equal(options.draft, false);
+  const values = { name: 'VM', remark: '', productId: '20', monthlyPrice: '15.75', expiresAt: /name="expiresAt" value="([^"]+)"/.exec(markup)[1],
+    expiryMode: 'fixed', trafficMode: 'limited', trafficValue: '50', dataDiskUnitPrice: '3.00',
+    maxNatRulesMode: 'inherit', maxSnapshotsMode: 'inherit', maxBackupsMode: 'inherit', initialUser: 'root', image: 'Debian 13', currentPassword: mask };
+  await submit(values, form);
+  assert.deepEqual(patches, []);
+  form.elements.expiryMode.value = 'unlimited';
+  form.elements.expiryMode.change();
+  assert.equal(form.elements.expiresAt.disabled, true);
+  await submit({ ...values, expiryMode: 'unlimited', image: 'Debian 14', trafficMode: 'unlimited' }, form);
+  assert.deepEqual(patches, [{ path, method: 'PATCH', body: { claim: { traffic: 0, expiryMode: 'unlimited', image: 'Debian 14' } } }]);
 });
 
 test('image download progress and inventory update without rebuilding the focused form', async () => {
