@@ -2596,9 +2596,13 @@ export async function adminResourceLimitsModal(nodeId, vmid, name, trigger, inst
     ? planField + `<div class="modal-grid">${state.nics.map(nic =>
       explicitLimitField(`bandwidth_${nic.slot}`, label(`${nic.slot}（Mbps）`, state.sources?.nics?.[nic.slot]),
         nic.bandwidthMbps, { min: 0.001, max: NIC_BANDWIDTH_MAX_MBPS, step: 0.001 })).join('')}</div>
-      <div class="action-row"><output class="nic-bandwidth-total" data-resource-bandwidth-total></output>
-      ${editPlan && state.nics.length > 1 ? btn('一键均分', 'secondary', 'data-resource-bandwidth-split') : ''}</div>
-      ${editPlan ? '<label class="check switch-check"><input type="checkbox" role="switch" name="exceedPlan"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>解除套餐上限</span></label>' : ''}`
+      <div class="resource-bandwidth-summary">
+        <output class="nic-bandwidth-total" data-resource-bandwidth-total></output>
+        ${editPlan ? `<div class="resource-bandwidth-actions">
+          ${state.nics.length > 1 ? btn('一键均分', 'secondary', 'data-resource-bandwidth-split') : ''}
+          <label class="switch-check"><span>解除套餐上限</span><input type="checkbox" role="switch" name="exceedPlan"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label>
+        </div>` : ''}
+      </div>`
     : alertBox('虚拟机没有可设置带宽的网卡');
   const diskFields = disk?.state ? instanceDiskIoFields(disk.state, true)
     : disk?.error ? alertBox(e(t(disk.error.message)), 'warning') : alertBox('该实例没有可设置磁盘 I/O 的节点');

@@ -273,7 +273,7 @@ export async function adminVmDetail(nodeId, vmid) {
   const heroHeader = `<div class="z-detail-topbar">${link('/admin/vms', '返回虚拟机列表', 'secondary', 'back')}</div>
   <header class="z-detail-hero">
     <div class="z-hero-left">
-      <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
+      <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 56) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
       <div class="z-hero-main">
         <div class="z-hero-title-row"><h1 data-i18n-skip>${e(displayName)}</h1><span class="z-hero-id">#${e(vmid)}</span>${infra && infra.protected !== false ? statusBadge('', '已开启销毁保护') : ''}</div>
         <div class="z-hero-facts">
