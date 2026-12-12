@@ -339,7 +339,10 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
   const vmid = '240';
   const identity = 'split-identity';
   await driver.create({ vmid, vmIdentity: identity });
-  await driver.configure(vmid, { net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0', ipconfig0: 'ip=192.168.9.50/24,gw=192.168.9.1' });
+  await driver.configure(vmid, {
+    net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0', ipconfig0: 'ip=192.168.9.50/24,gw=192.168.9.1',
+    net2: 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0,rate=6.25', ipconfig2: 'ip=10.0.0.50/24',
+  });
   const app = createApp({ store, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
   const server = createServer(app);
   server.listen(0, '127.0.0.1');
@@ -349,13 +352,15 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     const customer = {}, admin = {};
     store.write(db => {
       const owner = addUser(db, { email: 'user@split.test', name: 'User', password: 'customer-password-123' });
+      owner.balance = 1000;
       addUser(db, { email: 'admin@split.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
       db.computeNodes.push(node);
       db.nodeNetworkBindings.push(normalizeNetworkBinding({ nodeId: node.id, ipv6Mode: 'pool', ipv6Bridge: 'vmbr1' }));
       db.ipAddresses.push(normalizeIpEntry({ nodeId: node.id, poolType: 'ipv6', ip: '2001:db8::10', gateway: '2001:db8::1', prefix: 64 }));
       addRow(db, 'instances', {
-        userId: owner.id, kind: 'cloud', status: 'active', name: 'NAT 100M', expiresAt: '2099-01-01T00:00:00.000Z',
-        productId: 1, product: { name: 'NAT 100M', cpu: 1, memory: 1, disk: 10, bandwidth: 100, networkMode: 'nat' },
+        userId: owner.id, kind: 'cloud', status: 'active', name: 'NAT 100M', expiresAt: new Date(Date.now() + 15 * 86400000).toISOString(),
+        productId: 1, product: { name: 'NAT 100M', cpu: 1, memory: 1, disk: 10, bandwidth: 100, networkMode: 'nat', addonPrices: { ipv6: 200 } },
+        monthlyPrice: 200,
         ip: '192.168.9.50', networkMode: 'nat', bridge: 'vmbr0', node: node.id, pve: { nodeId: node.id, vmid, identity },
       });
     });
@@ -364,19 +369,24 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     const added = await call(base, `/instances/${instance.id}/ipv6`, { method: 'POST', body: { count: 1 } }, customer);
     assert.equal(added.response.status, 200, JSON.stringify(added.data));
     assert.equal(added.data.data.instance.dualNic, true);
+    assert.equal(added.data.data.chargedCents, 100);
     const vmConfig = await driver.config(vmid);
     assert.match(vmConfig.net0, /(?:^|,)rate=6\.25(?:,|$)/, 'the existing interface is lowered to half: ' + vmConfig.net0);
     assert.match(vmConfig.net1, /bridge=vmbr1/);
     assert.match(vmConfig.net1, /(?:^|,)rate=6\.25(?:,|$)/, 'the new interface gets half: ' + vmConfig.net1);
+    assert.equal(vmConfig.net2, 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0');
     const path = `/instances/${instance.id}/network-bandwidth`;
     const before = await call(base, path, {}, customer);
     assert.deepEqual(before.data.data.nics.map(nic => nic.bandwidthMbps), [50, 50]);
     const excess = await call(base, path, { method: 'PATCH', body: { allocation: { net0: 60, net1: 45 } } }, customer);
     assert.equal(excess.response.status, 400);
     assert.deepEqual(await driver.config(vmid), vmConfig);
+    const privateAllocation = await call(base, path, { method: 'PATCH', body: { allocation: { net0: 40, net1: 40, net2: 20 } } }, customer);
+    assert.equal(privateAllocation.response.status, 400);
     const invalid = await call(base, path, { method: 'PATCH', body: { allocation: { net0: 100, net1: 0 } } }, customer);
     assert.equal(invalid.response.status, 400);
     assert.deepEqual(await driver.config(vmid), vmConfig);
+    await driver.configure(vmid, { net2: vmConfig.net2 + ',rate=6.25' });
     const allocation = { net0: 60.125, net1: 30.5 };
     const changed = await call(base, path, { method: 'PATCH', body: { allocation } }, customer);
     assert.equal(changed.response.status, 200, JSON.stringify(changed.data));
@@ -384,11 +394,51 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     const updated = await driver.config(vmid);
     assert.match(updated.net0, /rate=7\.515625$/);
     assert.match(updated.net1, /rate=3\.8125$/);
+    assert.equal(updated.net2, vmConfig.net2);
     assert.deepEqual((await call(base, path, {}, customer)).data.data.nics, [
       { slot: 'net0', bandwidthMbps: 60.125, currentMbps: 60.125 },
       { slot: 'net1', bandwidthMbps: 30.5, currentMbps: 30.5 },
     ]);
+    await driver.createSnapshot(vmid, { name: 'before-ipv6-removal' });
+    await driver.start(vmid);
+    const stillRunning = await call(base, `/instances/${instance.id}/ipv6`, { method: 'DELETE' }, customer);
+    assert.equal(stillRunning.data.error?.code, 'IPV6_REMOVAL_REQUIRES_SHUTDOWN');
+    assert.equal((await driver.config(vmid)).ipconfig1, updated.ipconfig1);
+    await driver.stop(vmid);
+    const removed = await call(base, `/instances/${instance.id}/ipv6`, { method: 'DELETE' }, customer);
+    assert.equal(removed.response.status, 200, JSON.stringify(removed.data));
+    assert.equal(removed.data.data.refundCents, 99);
+    assert.equal(store.read().instances[0].monthlyPrice, 200);
+    assert.equal(store.read().instances[0].ipv6, '');
+    assert.ok(!store.read().instances[0].ipv6Addresses);
+    assert.equal(store.read().ipAddresses.find(row => row.ip === '2001:db8::10').status, 'cooldown');
+    const afterRemoval = await driver.config(vmid);
+    assert.equal(afterRemoval.net1, undefined);
+    assert.match(afterRemoval.net0, /rate=12\.5(?:,|$)/);
+    assert.equal(afterRemoval.net2, 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0');
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, 999);
+    const oldSnapshot = await call(base, `/instances/${instance.id}/snapshots/before-ipv6-removal/rollback`,
+      { method: 'POST', body: {} }, customer);
+    assert.equal(oldSnapshot.data.error?.code, 'RESTORE_IPV6_REMOVED');
     await call(base, '/login', { method: 'POST', body: { email: 'admin@split.test', password: 'admin-password-123' } }, admin);
+    store.write(db => db.ipAddresses.push(normalizeIpEntry({
+      nodeId: node.id, poolType: 'ipv6', ip: '2001:db8::11', gateway: '2001:db8::1', prefix: 64,
+    })));
+    const readded = await call(base, `/instances/${instance.id}/ipv6`, { method: 'POST', body: { count: 1 } }, customer);
+    assert.equal(readded.response.status, 200, JSON.stringify(readded.data));
+    const dualConfig = await driver.config(vmid);
+    await driver.configure(vmid, {
+      delete: 'net1,ipconfig1', net0: afterRemoval.net0, ipconfig0: `${dualConfig.ipconfig0},${dualConfig.ipconfig1}`,
+    });
+    const adminRemoval = await call(base, `/admin/instances/${instance.id}/ipv6`, { method: 'DELETE' }, admin);
+    assert.equal(adminRemoval.response.status, 200, JSON.stringify(adminRemoval.data));
+    assert.equal(adminRemoval.data.data.removed[0], '2001:db8::11');
+    assert.equal((await driver.config(vmid)).ipconfig0, afterRemoval.ipconfig0);
+    const lastRefund = store.read().transactions.find(row => row.type === '退款');
+    assert.equal(lastRefund.userId, instance.userId);
+    assert.notEqual(lastRefund.actorId, instance.userId);
+    const noV6 = await call(base, `/admin/instances/${instance.id}/ipv6`, { method: 'DELETE' }, admin);
+    assert.equal(noV6.response.status, 409);
     const oldRoute = await call(base, '/admin/instances/' + instance.id, { method: 'PATCH', body: { bandwidth: 81 } }, admin);
     assert.equal(oldRoute.response.status, 400);
     assert.equal(store.read().instances[0].product.bandwidth, 100);

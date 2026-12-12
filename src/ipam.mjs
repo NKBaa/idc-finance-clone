@@ -13,6 +13,12 @@ export function isPublicIpv4(ip) {
 }
 const validIp6 = (value) => isIP(String(value || '')) === 6;
 const validAnyIp = (value) => isIP(String(value || '')) > 0;
+
+export function canonicalIpAddress(ip) {
+  if (isIP(ip) !== 6) return ip;
+  const [address, scope] = ip.split('%');
+  return new URL(`http://[${address}]`).hostname + (scope ? `%${scope}` : '');
+}
 const toInt = (ip) => ip.split('.').reduce((acc, part) => acc * 256 + Number(part), 0);
 const toIp = (value) => [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255].join('.');
 const text = (value, fallback = '') => value === undefined || value === null ? fallback : String(value).trim();

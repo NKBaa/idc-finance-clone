@@ -93,8 +93,9 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |
 | POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents }`（仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init） |
 | POST | `/instances/:id/ipv6` | `{ count? }` | `{ instance, added, chargedCents }`（从节点 IPv6 地址库自动分配并配置 PVE 双网卡/Cloud-Init） |
-| GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。`bandwidthMbps` 为表单预填值，`currentMbps` 为当前网卡限速（0 表示不限）。当前限速不符合套餐时，预填值改为均分。 |
-| PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交所有网卡的限速（单位 Mbps，最小 0.001，最多三位小数）。合计不得超过套餐带宽，超出返回 `NIC_BANDWIDTH_EXCEEDS_PLAN`。要求套餐含正数带宽且实例已配置至少两块网卡；不限 NAT/独立公网模式。 |
+| DELETE | `/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents }`。先关闭实例。移除托管的 IPv6 配置及专用网卡，地址回到地址池，并将可核对的剩余 IPv6 费用退回实例所有者的钱包。无限期实例不产生按期退款。移除前的快照和备份不可恢复到该实例。 |
+| GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。依据 PVE 中的网关、DNS、DHCP/SLAAC 和公网地址识别参与套餐限速的网卡。纯内网通信网卡不计入。PVE 无网卡地址配置时沿用现有分配规则。当前限速不符合套餐时，预填值改为均分。 |
+| PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交全部参与限速的网卡（单位 Mbps，最小 0.001，最多三位小数）；纯内网网卡不能提交，且重新下发限速时会清除其旧限速。合计不得超过套餐带宽。要求套餐含正数带宽且至少两块外网/NAT 网卡；不限 NAT/独立公网模式。 |
 | POST | `/instances/:id/network-mode` | `{ networkMode: 'dedicated' }` | `{ instance, releasedNatRules }`（需商品允许切换，自动分配独立 IPv4、切换网桥并清理 NAT） |
 | GET | `/instances/:id/upgrade-options` | 无 | `{ current, options, currentMonthlyPrice, expiresAt }`（获取当前实例可用升降级规格选项） |
 | POST | `/instances/:id/upgrade/quote` | `{ cpu?, memory?, bandwidth?, traffic? }` | `UpgradeQuote`（计算实时月费及折算差价/退款） |
@@ -194,8 +195,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | PATCH | `/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth` | `{ totalMbps?: number\|null, totalInMbps?: number\|null }` | `{ name, totalMbps, totalInMbps }`（设置单个物理网口的出口/入口总带宽，仅用于占用率显示，不修改网卡限速；入口 `null` 继承出口） |
 | PATCH | `/admin/compute-nodes/:id/bandwidth-total` | `{ totalMbps?, totalInMbps? }` | **旧版兼容接口**。全节点值只在检测到恰好一个物理网卡且没有逐网口配置时沿用；多网卡请用逐网口接口。 |
 | POST | `/admin/compute-nodes/ikuai/wan-interfaces` | `{ endpoint, authMethod?, mode?, username?, password?, apiToken?, tlsInsecure?, nodeId?, proxyViaSsh?, ssh?, sshAuth? }` | `{ interfaces: [{ name, enabled, address, publicAddress?, gateway }] }`，读取 WAN 口以便选择线路。向导用选定线路的公网 IPv4 填充公网入口，保留手填值。`authMethod` 接受 `token` 或 `password`，也接受旧字段 `mode` 的 `v4` 或 `legacy`。 |
-| GET | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | 路径 nodeId, vmid | `{ nics: [{ slot, bandwidthMbps }], cpuUnits, cpuLimit, planBandwidthMbps?, planRequired?, sources }`，返回节点上的 CPU 和各网卡实际限制。有关联实例时一并返回实例的套餐带宽。`sources` 提供各项配置来源，网卡限速为 0 表示不限。 |
-| PATCH | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | `{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, planBandwidthMbps?, exceedPlan?, cpuUnits?, cpuLimit? }` | 返回格式同 GET。可按网卡设置限速（Mbps，0 表示不限，最多三位小数），也可用 `bandwidthMbps` 对所有网卡设置相同值。修改 `planBandwidthMbps` 会同步关联实例的套餐带宽，并为未明确设置限速的网卡沿用有效分配或重新均分。套餐带宽大于 0 时，各网卡限速须大于 0 且合计不得超出套餐。管理员显式提交 `exceedPlan: true` 可解除本次保存的约束。CPU 权重为 1–10000，CPU 性能上限为 0–128 核、最多两位小数，0 表示不限。变更无需重启。 |
+| GET | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | 路径 nodeId, vmid | `{ nics: [{ slot, bandwidthMbps }], cpuUnits, cpuLimit, planBandwidthMbps?, planRequired?, sources }`，返回 CPU 和可限速的外网/NAT 网卡；纯内网网卡不参与套餐带宽。有关联实例时一并返回实例的套餐带宽。`sources` 提供各项配置来源，网卡限速为 0 表示不限。 |
+| PATCH | `/admin/pve/vms/:nodeId/:vmid/resource-limits` | `{ nics?: [{ slot, bandwidthMbps }], bandwidthMbps?, planBandwidthMbps?, exceedPlan?, cpuUnits?, cpuLimit? }` | 返回格式同 GET。可按参与限速的网卡设置限速（Mbps，0 表示不限，最多三位小数），也可用 `bandwidthMbps` 对所有参与限速网卡设置相同值。修改 `planBandwidthMbps` 会同步关联实例的套餐带宽，并为未明确设置限速的网卡沿用有效分配或重新均分；纯内网网卡不设置限速并清除旧限速。套餐带宽大于 0 时，参与限速的各网卡限速须大于 0 且合计不得超出套餐。管理员显式提交 `exceedPlan: true` 可解除本次保存的约束。CPU 权重为 1–10000，CPU 性能上限为 0–128 核、最多两位小数，0 表示不限。变更无需重启。 |
 | POST | `/admin/compute-nodes/ssh/host-key` | `{ host, port? }` | `{ fingerprint }`，只完成 SSH 握手读取宿主机公钥指纹（`SHA256:...`），不发送用户名或凭据，用于新建节点时填写主机指纹 |
 | POST | `/admin/compute-nodes/:id/ssh/test` | `{}` | SSH、Python、pvesm 可用性 |
 | POST | `/admin/compute-nodes/:id/backup-storage/test` | `{}` | 节点备份存储测试 |
@@ -221,10 +222,10 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/admin/nat-rules/:id` | 路径 ID | `{ id }` |
 | GET | `/admin/pve/direct-status` | 无 | `PveDirectStatus`，含节点与 VM 清单 |
 | GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。可划归的行带 `canReassignUser: true`，以 `userId`、`instanceId` 调用用户下的实例转移接口；模板、基础设施与未认领项不支持此操作。 |
-| GET | `/admin/pve/create-options` | `?nodeId=` | 节点的 VMID 建议值、存储、网桥、ISO、本地 `templates` 和云端 `cloudTemplates`（`key, name, alias, tag, cached, available`）。直连模式提供本地模板。 |
+| GET | `/admin/pve/create-options` | `?nodeId=` | 节点的 VMID 建议值、存储、网桥、ISO、本地 `templates` 和云端 `cloudTemplates`（`key, name, alias, tag, cached, available`）。已登记节点还返回可选 `ipAddresses`（`id, ip, prefix, poolType`）。 |
 | GET | `/admin/pve/checkout-options` | 可选 `?userId=` | 可开通的商品、归属用户及当前管理员的安全组。指定用户时只返回该用户的安全组。 |
 | POST | `/admin/pve/checkout` | `{ userId, expiryMode, productId, months, quantity, image, config?, options?, quoteKey, hostname?, initialPassword?, requestId }` | 以购买配置创建免扣款订单并立即排队，最多 10 台。有效期可选 `fixed`（1～36 月）或 `permanent`（报价按 1 月，交付为无限期）。 |
-| POST | `/admin/pve/vms` | `{ nodeId, mode, vmid, name, ... }`。自定义模式提交 `cores, memoryMB, diskGB, storage, bridge?, iso?`。模板模式提交 `templateVmid` 或 `cloudTemplateKey`，使用云端模板时可留空 `vmid`。 | `{ job }`（云端模板按需校验和导入，模板就绪后克隆） |
+| POST | `/admin/pve/vms` | `{ nodeId, mode, vmid, name, ... }`。自定义模式提交 `cores, memoryMB, diskGB, storage, bridge?, iso?, osType?, bios?, machine?, cpuType?, netModel?, tpm?`。模板模式提交 `templateVmid` 或 `cloudTemplateKey`，可覆盖核心、内存、系统盘及存储。云端模板可留空 `vmid`。其他参数见下文。 | `{ job }` |
 | GET | `/admin/pve/vms/:nodeId/:vmid` | 可选 `timeframe=hour\|day\|week\|month\|year` | `VmDetail`（实时 PVE 状态、硬件配置、结构化 `networkInterfaces` 和 `disks`、绑定实例详情。无绑定实例且指定时间范围时返回 PVE 历史采样 `metrics`。`capabilities.serial` 表示是否显示串口终端入口） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/vnc` | 无 | `{ token, wsUrl, expiresIn }`（直接打开未认领 VM 的 VNC 控制台） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/password` | `{ password, username? }` | `{ vmid, method }`（未认领 VM 重置密码） |
@@ -245,6 +246,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | `Instance` |
+| DELETE | `/admin/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents }`（有权限的管理员可替用户移除 IPv6；虚拟机须关闭） |
 | DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks, source }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |
@@ -321,6 +323,16 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/operations-notices` | 无 | `AdminOperationsNotice[]`（含撤回和确认数） |
 | POST | `/admin/operations-notices` | `{ title, content, userId? }`，缺省或 `null` 为全部登录用户 | `AdminOperationsNotice` |
 | POST | `/admin/operations-notices/:id/withdraw` | `{}` | `{ id, withdrawnAt }`，重复撤回保留首次时间 |
+
+### 高级创建虚拟机
+
+- 使用地址池须传 `userId, productId, networkMode`。每个协议可传具体地址 ID 或 `auto`，空值表示不分配该协议。`nat` 必须选择 NAT IPv4，`dedicated` 至少选择一种公网协议。后台任务从目标节点的地址池挑选并预留地址，经 PVE 配置确认后登记到实例。
+- `dataDiskGB` 可附加 1～4096 GiB 数据盘，`dataDiskStorage` 可覆盖默认存储。默认使用所选磁盘存储，其次使用节点的默认或首个可用磁盘存储；选用的磁盘 I/O 策略也会应用到该盘。
+- `bandwidthMbps` 和 `trafficGB` 分别覆盖带宽与流量配额，`0` 表示无限制。带宽上限按网卡分配，流量配额用于归属实例。
+- `cpuUnits` 可设置 1～10000 的 CPU 权重。`cpuLimit` 可设置 0～128 核，最多两位小数，`0` 表示无限制。
+- `diskIoLimits` 可覆盖系统盘及数据盘各自的读写限速，字段为 `readMiB, writeMiB, readIops, writeIops`，`0` 表示该项不限速。也可传 `useDefaultDiskIo: true` 采用归属商品和节点的配置，二者只能选择其一。
+- `initialPassword` 用于支持 Cloud-Init 登录密码的模板，须设置归属用户和商品。密码加密保存。
+- `securityGroupId` 须为归属用户的安全组。`startAfterCreate: true` 会在 PVE 配置及所选安全组同步后启动虚拟机。
 
 ## 易支付在线充值
 

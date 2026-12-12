@@ -2,6 +2,7 @@ import { isIP } from 'node:net';
 import { configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError, upgradeUnitPrice } from './pricing.mjs';
 import { nicAllocationProblem, NIC_BANDWIDTH_MAX_MBPS } from '../public/nic-allocation.js';
 import { createHash } from 'node:crypto';
+import { ipv6RemovalBilling, renewalIpv6MonthlyCents } from './ipv6-billing.mjs';
 import { createEpay, notifyPath, parseEpayMoney } from './epay.mjs';
 import { autoRenewDaysBefore, autoRenewEnabled } from './auto-renew.mjs';
 import { createEmailService, mailbox } from './email.mjs';
@@ -13,8 +14,8 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { detectedPveNetworkMode, extractPveVmSpecs, hasPveSerialConsole, pveNetworkInterfaces, pveVmDisks } from './compute/pve-driver.mjs';
-import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
+import { detectedPveNetworkMode, extractPveVmSpecs, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
+import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, canonicalIpAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
 import { normalizeCoupon, couponAvailable } from './coupons.mjs';
 import { addPendingJob, enqueueJob, runJobs, wakeJobWorkers } from './jobs.mjs';
 import { clearLogHistory, LOG_CLEANUP_CATEGORIES, LOG_RETENTION_DAY, previewLogCleanup } from './log-cleanup.mjs';
@@ -33,11 +34,11 @@ import { adminAuthSettingsView, buildOAuthAuthorizeUrl, DEFAULT_AUTH_SETTINGS, e
 import { adminBillingSettingsView, billingDiscountForAmount, DEFAULT_BILLING_SETTINGS, normalizeBillingSettings, publicRechargeOptions } from './billing-settings.mjs';
 import { adminLlmSettingsView, DEFAULT_LLM_SETTINGS, executeAssistantActions, normalizeLlmSettings, runLlmAssistantChat } from './llm-assistant.mjs';
 import { registerBackupRoutes } from './backup-routes.mjs';
-import { assignableOwner, registerAdminVmCreationRoutes, VM_CREATE_JOB } from './admin-vm-creation.mjs';
+import { assignableOwner, isAdminVmAddressReserved, publicAdminVmJob, registerAdminVmCreationRoutes, releaseAdminVmAddresses, VM_CREATE_JOB } from './admin-vm-creation.mjs';
 import { cancelPendingInstanceOperations, cleanupInstanceBackups, instanceBusy, resolveBackupLimit, resolveSnapshotLimit, withInstanceLock } from './snapshot-backup.mjs';
 import { appendVmIdentity, matchesVmIdentity, requireLiveInstance, verifyVmBinding, vmIdentityDescription } from './instance-guard.mjs';
 import { directPveEnabled } from './pve-direct.mjs';
-import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, nicBandwidthLimits, normalizeDiskIoLimits, pveDiskParts, pveNicBandwidth, pveNicSlots, readPveNicBandwidth, UNLIMITED_DISK_IO } from './disk-io.mjs';
+import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, nicBandwidthLimits, normalizeDiskIoLimits, pveDiskParts, pveNicSlots, readPveNicBandwidth, UNLIMITED_DISK_IO } from './disk-io.mjs';
 import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint, returnInstanceStock, returnUnpaidOrderStock } from './refunds.mjs';
 import { createLoginGuard, loginPolicy } from './login-guard.mjs';
 import { buildReconcileReport, beijingDay, beijingDayStart, saveReconcileReport } from './daily-reconcile.mjs';
@@ -290,6 +291,7 @@ const isProductlessVm = instance => instance.productId === 0 && Boolean(instance
 const isClaimedVm = (db, instance) => instance.provisionMode === 'pve'
   && (!instance.orderId || db.orders.some(order => order.id === instance.orderId && order.type === '人工订单'));
 const hasUnlimitedTerm = instance => instance.expiresAt === '';
+const ipv6RemovalOperation = 'ipv6-remove';
 const unlimitedTermBilling = () => conflict('无限期实例无需续费，按剩余有效期计费的配置变更请联系管理员');
 const canEditInstanceConfig = (instance, actor) => !isProductlessVm(instance) || canManageInstanceAsOperator(instance, actor);
 const requireInstanceConfigAccess = (instance, actor) => {
@@ -302,8 +304,18 @@ const canAdjustSuspendedTraffic = instance => instance.suspendReason === 'traffi
 const instanceConfigRoute = /^\/instances\/:id(?:$|\/(?:resize-disk|data-disk|nat-rules|ipv4|ipv6|network-bandwidth|network-mode|upgrade|security-group|firewall)(?:\/|$))/;
 const backupAndSnapshotRoute = /^\/instances\/:id\/(?:snapshots|backups|tasks)(?:\/|$)/;
 const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|upgrade|reinstall|security-group|firewall)(?:\/|$)/;
-const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, natSyncError, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
+const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, natSyncError, ipv6Addon, ipv6RefundOffsets, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
 const customerTicket = ticket => ({ ...ticket, messages: (ticket.messages || []).filter(message => !message.internal) });
+const usesManagedSlaac = instance => instance.networkProfile?.ipv6Mode === 'slaac'
+  || (!instance.ipv6RemovedAt && Number(instance.options?.ipv6) > 0 && !instance.ipv6);
+const canRemoveInstanceIpv6 = (db, instance, actor) => Boolean(instance.pve?.vmid && !instance.recordRemovedAt
+  && !instance.lifecycleAction && !instance.pendingBillingChange
+  && ['active', 'running', 'stopped', 'expired', 'suspended'].includes(instance.status)
+  && canEditInstanceConfig(instance, actor)
+  && (instance.userId === actor.id || (isOperator(actor) && db.users.some(owner => owner.id === instance.userId && canManageUserVmOwner(actor, owner))))
+  && (!instance.pendingNetworkChange || instance.pendingNetworkChange.operation === ipv6RemovalOperation)
+  && (instance.pendingNetworkChange || isIP(instance.ipv6 || '') === 6 || isIP(instance.ip || '') === 6
+    || instance.ipv6Addresses?.length || usesManagedSlaac(instance)));
 function productlessReinstallImages(db, node) {
   return nodeProductTemplates(node).filter(option => {
     if (option.source === 'local') return true;
@@ -330,9 +342,10 @@ const visibleInstance = async (c, instance) => {
   const hasLiveConfig = live && typeof live === 'object';
   const nics = hasLiveConfig ? pveNetworkInterfaces(live) : instance.networkNics || [];
   const detectedDisks = hasLiveConfig && isClaimedVm(db, instance) ? extractPveVmSpecs(live) : null;
-  const nicsWithPurpose = nics.map((nic, index) => ({ ...nic, purpose: index === 0 && instance.networkMode === 'nat' ? 'nat'
+  const nicsWithPurpose = nics.map((nic, index) => ({ ...nic, purpose: nic.bandwidthManaged === false ? 'private'
+    : index === 0 && instance.networkMode === 'nat' ? 'nat'
     : isPublicIpv4(nic.ip) || nic.publicIpv6 || nic.gateway || nic.ipv6Gateway || nic.dns ? 'public'
-    : index > 0 ? 'private' : '' }));
+    : nic.bandwidthManaged !== true && index > 0 ? 'private' : '' }));
   const reinstallImages = productless ? productlessReinstallImages(db, instanceNodeFor(db, instance)) : null;
   const autoTrafficConfigured = Number.isSafeInteger(instance.autoTrafficPackageGB) && instance.autoTrafficPackageGB > 0
     && Number.isSafeInteger(instance.autoTrafficCycleLimitCents) && instance.autoTrafficCycleLimitCents > 0;
@@ -359,7 +372,8 @@ const visibleInstance = async (c, instance) => {
       resize: config && canOperate && typeof driver?.resizeSystemDisk === 'function',
       dataDisk: canOperate && owner && instance.kind === 'cloud' && typeof driver?.resizeOrAttachDataDisk === 'function',
       nicBandwidth: canOperate && owner && !instance.pendingBillingChange && !instance.pendingNetworkChange
-        && Number(instance.product?.bandwidth) > 0 && (hasLiveConfig || nics.length ? nics.length > 1 : instance.dualNic === true)
+        && Number(instance.product?.bandwidth) > 0
+        && (hasLiveConfig || nics.length ? nicsWithPurpose.filter(nic => nic.purpose !== 'private').length > 1 : instance.dualNic === true)
         && typeof driver?.config === 'function' && typeof driver.configure === 'function',
       terminate: Boolean(originalOrder && isLocalWalletPurchase(db, originalOrder) && originalOrder.status === 'fulfilled'
         && instance.pve?.identity && !instance.deletionLocked && !instance.lifecycleAction
@@ -370,6 +384,7 @@ const visibleInstance = async (c, instance) => {
       reinstall: canOperate && canReinstall(driver) && !(Number(instance.options?.dataDisk) > 0) && (!productless || reinstallImages.length > 0),
       renew: hasTermBilling && !isLegacyUpstreamInstance(instance) && instance.userId === user.id && !instance.lifecycleAction && !instance.pendingBillingChange && !instance.pendingNetworkChange
         && !legacyDdosRenewalReview && ['active', 'running', 'stopped', 'expired', 'suspended'].includes(instance.status),
+      removeIpv6: typeof driver?.configure === 'function' && canRemoveInstanceIpv6(db, instance, user),
     },
     legacyDdosRenewalReview,
     activity: serviceActivity(db, instance, user),
@@ -739,7 +754,7 @@ addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => 
 });
 registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, integer, get, now, log });
 registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner });
-registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer });
+registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer, decimal });
 addRoute('POST', '/logout', 'customer', '{} → { ok: true }', async c => { await c.logout(); return { ok: true }; });
 function localCheckoutNode(db, product, image) {
   if (isLegacyUpstreamProduct(product) || product.kind !== 'cloud') return null;
@@ -1097,11 +1112,11 @@ function buildIpConfig0(ip, prefix = 24, gateway = '', ipv6Part = '') {
   return parts.join(',');
 }
 
-function netString(bridge, vlanTag, rate, model = 'virtio') {
-  const parts = [model, 'firewall=1'];
+function netString(bridge, vlanTag) {
+  const parts = ['virtio', 'firewall=1'];
   if (bridge) parts.push(`bridge=${bridge}`);
   if (vlanTag) parts.push(`tag=${Number(vlanTag)}`);
-  return pveNicBandwidth(parts.join(','), rate);
+  return parts.join(',');
 }
 
 function unitAddonMonthlyPrice(instance, key) {
@@ -1992,8 +2007,9 @@ function clearSupersededNicAllocation(instance, appliedNetwork) {
   const saved = instance.nicBandwidthAllocation;
   if (!saved) return;
   const slots = pveNicSlots(appliedNetwork);
-  if (slots.length && (slots.length !== Object.keys(saved).length
-      || slots.some(slot => readPveNicBandwidth(appliedNetwork[slot]) !== saved[slot]))) {
+  const limitedSlots = slots.filter(slot => readPveNicBandwidth(appliedNetwork[slot]) > 0);
+  if (slots.length && (limitedSlots.length !== Object.keys(saved).length
+      || limitedSlots.some(slot => readPveNicBandwidth(appliedNetwork[slot]) !== saved[slot]))) {
     delete instance.nicBandwidthAllocation;
   }
 }
@@ -2037,11 +2053,7 @@ async function assignInstanceAddress(c, family) {
   if (useDualNic) {
     const ipv6Slot = ipv6SlotFor(entry);
     patch[`ipconfig${ipv6Slot.slice(3)}`] = v6Part;
-    if (!live[ipv6Slot]) {
-      const nicRates = nicBandwidthLimits(instance.product?.bandwidth, [...existingSlots, ipv6Slot], instance.nicBandwidthAllocation);
-      patch[ipv6Slot] = netString(bridge, resolved.ipv6VlanTag, nicRates[ipv6Slot]);
-      for (const slot of existingSlots) patch[slot] = pveNicBandwidth(live[slot], nicRates[slot]);
-    }
+    if (!live[ipv6Slot]) patch[ipv6Slot] = netString(bridge, resolved.ipv6VlanTag);
   } else {
     const configKey = `ipconfig${primarySlot.slice(3)}`;
     const ipv4 = instance.ipv4 || (isIP(instance.ip || '') === 4 ? instance.ip : '');
@@ -2049,20 +2061,31 @@ async function assignInstanceAddress(c, family) {
     const unchanged = old.filter(part => !(v6 ? /^(ip6|gw6)=/ : /^(ip|gw)=/).test(part));
     patch[configKey] = [...unchanged, v6 ? v6Part : buildIpConfig0(entry.ip, entry.prefix, entry.gateway)].join(',');
   }
+  const nextNetwork = { ...live, ...patch };
+  const previousRateSlots = pveBandwidthNicSlots(live);
+  const nextRateSlots = pveBandwidthNicSlots(nextNetwork);
+  const topologyChanged = nextRateSlots.length !== previousRateSlots.length
+    || nextRateSlots.some((slot, index) => slot !== previousRateSlots[index]);
+  Object.assign(patch, topologyChanged && instance.product?.bandwidth != null
+    ? pvePlanBandwidthPatch(nextNetwork, instance.product.bandwidth, instance.nicBandwidthAllocation)
+    : pveNicBandwidthPatch(nextNetwork, {}));
   await applyNetworkChange(c, instance, driver, patch);
   const updated = c.write(db => {
     const row = instanceForActor(db, instance.id, c.user);
+    const requestedAt = row.pendingNetworkChange?.requestedAt;
     completeNetworkChange(db, row, entry);
     row[key] = entry.ip;
     row[key + 'Addresses'] = [entry.ip];
     row.monthlyPrice = Number(row.monthlyPrice || 0) + Number(entry.monthlyDelta || 0);
     row.options = { ...(row.options || {}), [key]: 1 };
     row.networkProfile ||= {};
+    clearSupersededNicAllocation(row, { ...live, ...patch });
     if (v6) {
+      row.ipv6Addon = { chargedCents: entry.chargeCents, monthlyCents: entry.monthlyDelta,
+        startAt: requestedAt, endAt: row.expiresAt, userId: row.userId, slot: useDualNic ? ipv6SlotFor(entry) : null };
       if (!row.ip) row.ip = entry.ip;
       Object.assign(row.networkProfile, { ipv6Mode: 'pool', ipv6Prefix: entry.prefix || 64, ipv6Gateway: entry.gateway || '' });
       if (useDualNic) {
-        clearSupersededNicAllocation(row, { ...live, ...patch });
         row.dualNic = true;
         row.bridge1 ||= bridge;
         Object.assign(row.networkProfile, { bridge1: row.bridge1, vlanTag1: resolved.ipv6VlanTag });
@@ -2081,6 +2104,127 @@ async function assignInstanceAddress(c, family) {
 addRoute('POST', '/instances/:id/ipv4', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 4));
 addRoute('POST', '/instances/:id/ipv6', 'customer', '{ count?: number } → { instance, added, chargedCents }', c => assignInstanceAddress(c, 6));
 
+function ipv6RemovalTargets(instance, live, addresses) {
+  const slots = pveNicSlots(live);
+  const automatic = !addresses.size && usesManagedSlaac(instance);
+  const targets = pveNetworkInterfaces(live).filter(nic => addresses.has(canonicalIpAddress(nic.ipv6)) || (automatic && nic.ipv6Auto));
+  if (addresses.size ? [...addresses].some(ip => !targets.some(nic => canonicalIpAddress(nic.ipv6) === ip)) : !targets.length) {
+    throw fail(409, 'IPV6_CONFIG_UNVERIFIED', '未能在虚拟机网卡配置中核对 IPv6，请联系管理员');
+  }
+  return targets.map(nic => ({ slot: nic.slot, ip6: nic.ipv6 ? canonicalIpAddress(nic.ipv6) : '',
+    removeNic: nic.slot !== slots[0] && !nic.ip && !nic.ipv4Auto
+      && (instance.ipv6Addon?.slot === nic.slot || (nic.slot === 'net1' && nic.bridge === instance.networkProfile?.bridge1)) }));
+}
+
+function ipv6RemovalPatch(instance, live, change) {
+  const next = { ...live };
+  const patch = {};
+  const deleted = [];
+  for (const { slot, ip6, removeNic } of change.targets) {
+    const key = `ipconfig${slot.slice(3)}`;
+    const fields = String(live[key] || '').split(',').filter(Boolean);
+    const applied = fields.find(field => field.startsWith('ip6='))?.slice(4).split('/')[0];
+    if (applied && (ip6 ? canonicalIpAddress(applied) !== ip6 : !['auto', 'dhcp'].includes(applied))) {
+      throw fail(409, 'IPV6_CONFIG_UNVERIFIED', '未能在虚拟机网卡配置中核对 IPv6，请联系管理员');
+    }
+    const remaining = fields.filter(field => !/^(?:ip6|gw6)=/.test(field)).join(',');
+    if (remaining) {
+      if (live[key] !== remaining) patch[key] = next[key] = remaining;
+    } else if (live[key]) {
+      deleted.push(key);
+      delete next[key];
+    }
+    if (removeNic && live[slot] && !remaining) {
+      deleted.push(slot);
+      delete next[slot];
+    }
+  }
+  if (deleted.length) patch.delete = deleted.join(',');
+  const oldSlots = pveBandwidthNicSlots(live);
+  const newSlots = pveBandwidthNicSlots(next);
+  if (oldSlots.join(',') !== newSlots.join(',') && instance.product?.bandwidth != null && !isProductlessVm(instance)) {
+    Object.assign(patch, pvePlanBandwidthPatch(next, instance.product.bandwidth));
+  }
+  return patch;
+}
+
+async function removeInstanceIpv6(c) {
+  const instance = firewallInstanceForActor(c.db, c.params.id, c.user);
+  requireInstanceConfigAccess(instance, c.user);
+  if (!canRemoveInstanceIpv6(c.db, instance, c.user)) conflict('当前实例没有可移除的 IPv6，或有操作待核对');
+  const driver = configuredNetworkDriver(c, instance, ipv6RemovalOperation);
+  const live = await verifyVmBinding(c.db, instance, driver);
+  if (typeof live !== 'object' || !live || /(?:^|,)network=/.test(live.cicustom || '')) {
+    throw fail(409, 'IPV6_CONFIG_UNVERIFIED', '未能在虚拟机网卡配置中核对 IPv6，请联系管理员');
+  }
+  const vmStatus = typeof driver.status === 'function' ? (await driver.status(instance.pve.vmid))?.status : live.status;
+  if (vmStatus !== 'stopped') throw fail(409, 'IPV6_REMOVAL_REQUIRES_SHUTDOWN', '请先关闭虚拟机，再移除 IPv6');
+  let change = instance.pendingNetworkChange;
+  if (!change) {
+    const entries = c.db.ipAddresses.filter(row => row.instanceId === instance.id && row.poolType === 'ipv6' && row.status === 'allocated');
+    const byAddress = new Map([instance.ipv6, ...(instance.ipv6Addresses || []), instance.ip, ...entries.map(row => row.ip)]
+      .filter(value => isIP(value || '') === 6).map(value => [canonicalIpAddress(value), value]));
+    const targets = ipv6RemovalTargets(instance, live, new Set(byAddress.keys()));
+    const billing = ipv6RemovalBilling(c.db, instance);
+    const owner = get(c.db, 'users', instance.userId);
+    if (!Number.isSafeInteger(owner.balance + billing.refundCents)) conflict('退款金额超出账户余额支持范围，请联系管理员核对');
+    change = { operation: ipv6RemovalOperation, addresses: [...byAddress.values()], entryIds: entries.map(row => row.id), targets, ...billing };
+    c.write(db => { get(db, 'instances', instance.id).pendingNetworkChange = change; });
+  }
+  const patch = ipv6RemovalPatch(instance, live, change);
+  await c.store.persist?.();
+  let configured;
+  try {
+    if (Object.keys(patch).length) await driver.configure(instance.pve.vmid, { ...patch, ...(live.digest && { digest: live.digest }) });
+    configured = await verifyVmBinding(c.store.read(), instance, driver);
+    if (Object.keys(ipv6RemovalPatch(instance, configured, change)).length) throw Error('IPv6 removal was not confirmed');
+    if (typeof driver.currentConfig === 'function') {
+      const current = await driver.currentConfig(instance.pve.vmid);
+      if (!current || (instance.pve.identity && !matchesVmIdentity(current, instance.pve.identity))
+        || Object.keys(ipv6RemovalPatch(instance, current, change)).length) throw Error('IPv6 removal has not taken effect');
+    }
+  } catch {
+    c.write(db => log(db, c.user, `实例 #${instance.id} IPv6 移除结果待核对`, { instanceId: instance.id }));
+    await c.store.persist?.();
+    throw fail(502, 'NETWORK_CHANGE_RECONCILIATION_REQUIRED', 'IPv6 移除结果待核对，重试可继续完成退款与地址释放');
+  }
+  return c.write(db => {
+    const row = get(db, 'instances', instance.id);
+    for (const entry of db.ipAddresses) {
+      if (change.entryIds.includes(entry.id) && entry.instanceId === row.id && entry.poolType === 'ipv6') releaseAddress(db, entry);
+    }
+    row.ipv6 = '';
+    delete row.ipv6Addresses;
+    if (isIP(row.ip || '') === 6) row.ip = row.ipv4 || row.ipv4Addresses?.[0] || '';
+    const sshIpv6 = row.sshEndpoint?.match(/^\[([^\]]+)\]/)?.[1];
+    if (sshIpv6 && change.addresses.some(ip => canonicalIpAddress(ip) === canonicalIpAddress(sshIpv6))) {
+      row.sshEndpoint = row.ip ? `${row.ip}:22` : '';
+    }
+    row.networkNics = pveNetworkInterfaces(configured);
+    row.dualNic = row.networkNics.length > 1;
+    row.bridge1 = row.networkNics[1]?.bridge || '';
+    row.networkProfile ||= {};
+    Object.assign(row.networkProfile, { ipv6Mode: 'none', bridge1: row.bridge1, vlanTag1: row.networkNics[1]?.vlanTag ?? null });
+    delete row.networkProfile.ipv6Prefix;
+    delete row.networkProfile.ipv6Gateway;
+    clearSupersededNicAllocation(row, configured);
+    row.monthlyPrice = Math.max(0, Number(row.monthlyPrice || 0) - Number(change.monthlyDelta || 0));
+    if (row.product) row.product = { ...row.product, monthlyPrice: row.monthlyPrice };
+    row.options = { ...row.options, ipv6: 0 };
+    row.ipv6RemovedAt = row.updatedAt = now();
+    if (change.offsets.length) (row.ipv6RefundOffsets ||= []).push(...change.offsets);
+    delete row.ipv6Addon;
+    delete row.pendingNetworkChange;
+    const { refundCents, addresses } = change;
+    const txn = refundCents ? money(db, get(db, 'users', row.userId), refundCents, '退款', `移除实例 #${row.id} 的 IPv6，退回剩余费用`, null, c.user.id) : null;
+    log(db, c.user, `移除实例 #${row.id} 的 IPv6 配置`, { instanceId: row.id, amount: refundCents, ...(txn && { transactionId: txn.id }) });
+    return { instance: customerInstance(row), removed: addresses, refundCents };
+  });
+}
+
+addRoute('DELETE', '/instances/:id/ipv6', 'customer', '无 → { instance, removed, refundCents }', removeInstanceIpv6);
+addRoute('DELETE', '/admin/instances/:id/ipv6', 'admin', '无 → { instance, removed, refundCents }', removeInstanceIpv6);
+
 function validateNicAllocation(allocation, totalMbps, exceedPlan = false) {
   const bounded = !exceedPlan && Number(totalMbps) > 0;
   const problem = nicAllocationProblem(allocation, bounded ? totalMbps : Infinity, { requirePositive: bounded });
@@ -2098,7 +2242,7 @@ async function nicAllocationTarget(c) {
     throw fail(409, 'NIC_ALLOCATION_UNAVAILABLE', '当前实例不支持分配网卡带宽');
   }
   const config = c.liveVmConfig || await verifyVmBinding(c.db, instance, driver);
-  const slots = pveNicSlots(config);
+  const slots = pveBandwidthNicSlots(config);
   if (slots.length < 2) throw fail(409, 'NIC_ALLOCATION_UNAVAILABLE', '当前实例不支持分配网卡带宽');
   return { instance, totalMbps, config, slots, driver };
 }
@@ -2118,8 +2262,8 @@ addRoute('PATCH', '/instances/:id/network-bandwidth', 'customer', '{ allocation:
       || Object.keys(requested).length !== slots.length || slots.some(slot => !Object.hasOwn(requested, slot))) invalid('allocation');
   const allocation = Object.fromEntries(slots.map(slot => [slot, requested[slot]]));
   validateNicAllocation(allocation, totalMbps);
-  const patch = Object.fromEntries(slots.map(slot => [slot, pveNicBandwidth(config[slot], allocation[slot])]));
-  if (slots.some(slot => patch[slot] !== config[slot])) {
+  const patch = pveNicBandwidthPatch(config, allocation);
+  if (Object.keys(patch).length) {
     await driver.configure(instance.pve.vmid, { ...patch, ...(config.digest ? { digest: config.digest } : {}) });
   }
   c.write(db => {
@@ -2211,11 +2355,10 @@ addRoute('POST', '/instances/:id/upgrade', 'customer', '{ cpu?, memory?, bandwid
   }
   if (q.current.memory !== q.target.memory) expected.memory = q.target.memory * 1024;
   if (q.current.bandwidth !== q.target.bandwidth) {
-    // 套餐带宽是总额，按实际网卡数量拆分后写入每块网卡。
-    const upgradeNicSlots = pveNicSlots(cfg);
-    const upgradeNicRates = nicBandwidthLimits(q.target.bandwidth, upgradeNicSlots, instance.nicBandwidthAllocation);
-    for (const key of upgradeNicSlots) expected[key] = pveNicBandwidth(cfg[key], upgradeNicRates[key]);
+    const upgradeNicSlots = pveBandwidthNicSlots(cfg);
     if (!upgradeNicSlots.length) conflict('未识别到虚拟网卡，无法安全下发带宽变更');
+    const upgradeNicRates = nicBandwidthLimits(q.target.bandwidth, upgradeNicSlots, instance.nicBandwidthAllocation);
+    Object.assign(expected, pveNicBandwidthPatch(cfg, upgradeNicRates, { includeUnchanged: true }));
   }
   const patch = { ...expected, ...(cfg.digest ? { digest: cfg.digest } : {}) };
 
@@ -2341,17 +2484,17 @@ addRoute('POST', '/instances/:id/network-mode', 'customer', '{ networkMode: dedi
   const targetBridge = pubEntry.bridgeOverride || resolvedDed.bridge;
   const live = c.liveVmConfig || {};
   const sameNicV6 = String(live.ipconfig0 || '').split(',').filter(part => /^(ip6|gw6)=/.test(part)).join(',');
-  const nicSlots = [...new Set([...pveNicSlots(live), 'net0'])];
-  const nicRates = nicBandwidthLimits(instance.product?.bandwidth, nicSlots, instance.nicBandwidthAllocation);
   const patch = {
     net0: live.net0
       ? [String(live.net0).split(',').filter(part => !/^(bridge|tag|firewall)=/.test(part)).join(','), 'bridge=' + targetBridge,
           ...(resolvedDed.vlanTag ? ['tag=' + resolvedDed.vlanTag] : []), 'firewall=1'].join(',')
-      : netString(targetBridge, resolvedDed.vlanTag, nicRates.net0),
+      : netString(targetBridge, resolvedDed.vlanTag),
     ipconfig0: buildIpConfig0(pubEntry.ip, pubEntry.prefix || 24, pubEntry.gateway || '', sameNicV6),
     ...(live.digest ? { digest: live.digest } : {}),
   };
-  for (const slot of nicSlots) patch[slot] = pveNicBandwidth(patch[slot] || live[slot], nicRates[slot]);
+  if (instance.product?.bandwidth != null) {
+    Object.assign(patch, pvePlanBandwidthPatch({ ...live, ...patch }, instance.product.bandwidth, instance.nicBandwidthAllocation));
+  }
   await applyNetworkChange(c, instance, driver, patch, async () => {
     for (const rule of oldNatRules) await removeNatMapping(c.store, target => createIkuaiClient(target, c.vault), rule);
   });
@@ -2365,6 +2508,7 @@ addRoute('POST', '/instances/:id/network-mode', 'customer', '{ networkMode: dedi
     db.natRules = (db.natRules || []).filter((r) => r.instanceId !== instance.id);
     const row = instanceForActor(db, instance.id, c.user);
     completeNetworkChange(db, row, pubEntry);
+    clearSupersededNicAllocation(row, { ...live, ...patch });
     row.networkMode = 'dedicated';
     row.ip = pubEntry.ip;
     row.ipv4 = pubEntry.ip;
@@ -2541,7 +2685,8 @@ addRoute('POST', '/instances/:id/renew', 'customer', '{ months, requestId } → 
   const startAt = new Date(Math.max(Date.parse(createdAt), Date.parse(instance.expiresAt) || 0)).toISOString();
   const endAt = new Date(Date.parse(startAt) + months * MONTH).toISOString();
   const order = addRow(db, 'orders', { createdAt, servicePeriod: { startAt, endAt }, userId: user.id, type: '续费订单', status: 'fulfilled', productId: instance.productId, product: instance.product,
-    image: instance.image, months, quantity: 1, total: instance.monthlyPrice * months, payment: '钱包', instanceIds: [instance.id] });
+    image: instance.image, months, quantity: 1, total: instance.monthlyPrice * months, payment: '钱包', instanceIds: [instance.id],
+    ipv6MonthlyCents: renewalIpv6MonthlyCents(db, instance) });
   money(db, user, -order.total, '续费订单', '续费扣款', order.id); instance.expiresAt = endAt;
   if (instance.status === 'expired') {
     instance.status = instance.stoppedAt ? 'stopped' : 'active';
@@ -3117,8 +3262,10 @@ addRoute('DELETE', '/admin/compute-nodes/:id/jobs', 'admin', '无 → { deleted 
 }));
 addRoute('GET', '/admin/jobs', 'admin', '无 → AsyncJob[]', c => {
   const byId = new Map(c.db.asyncJobs.map(job => [job.id, job]));
-  const jobs = c.db.asyncJobs.slice().sort((a, b) => b.id - a.id).slice(0, 200).map(job => {
-    if (job.type !== VM_CREATE_JOB || job.submissionStarted || !['pending', 'running'].includes(job.status)) return job;
+  const jobs = c.db.asyncJobs.slice().sort((a, b) => b.id - a.id).slice(0, 200).map(row => {
+    if (row.type !== VM_CREATE_JOB) return row;
+    const job = publicAdminVmJob(row);
+    if (job.submissionStarted || !['pending', 'running'].includes(job.status)) return job;
     const dependency = byId.get(job.payload?.templateJobId);
     if (dependency?.type !== 'node_template_import' || !['pending', 'running'].includes(dependency.status)) return job;
     return { ...job, templatePreparation: {
@@ -3180,7 +3327,7 @@ addRoute('POST', '/admin/jobs/:id/retry', 'admin', '{} → AsyncJob', async c =>
   });
   await c.store.persist?.();
   wakeJobWorkers(c.store);
-  return job;
+  return job.type === VM_CREATE_JOB ? publicAdminVmJob(job) : job;
 });
 addRoute('POST', '/admin/jobs/enqueue-lifecycle', 'admin', '{} → AsyncJob', c => enqueueJob(c.store || store, { type: 'lifecycle_tick' }));
 addRoute('POST', '/admin/jobs/enqueue-traffic', 'admin', '{} → AsyncJob', c => enqueueJob(c.store || store, { type: 'traffic_collect' }));
@@ -3258,6 +3405,7 @@ addRoute('POST', '/admin/ip-addresses', 'admin', '{ nodeId, poolType, addresses,
 addRoute('PATCH', '/admin/ip-addresses/:id', 'admin', 'Partial<IpAddressInput> → IpAddress', c => c.write(db => {
   const index = db.ipAddresses.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
+  if (isAdminVmAddressReserved(db, c.params.id)) conflict('地址已被虚拟机创建任务预留');
   const entry = normalizeIpEntry({ ...db.ipAddresses[index], ...c.body }, db.ipAddresses[index]);
   db.ipAddresses[index] = entry;
   log(db, c.user, `更新 IP 地址 ${entry.ip}`);
@@ -3969,7 +4117,7 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
     const hasAddress = nic.ip || nic.ipv6 || nic.ipv4Auto || nic.ipv6Auto;
     const nat = !publicIpv4 && (nic.ipv4Auto || (nic.ip && (nic.gateway || nic.dns)))
       && nic.bridge === natNetwork?.bridge && nic.vlanTag === natNetwork.vlanTag;
-    const purpose = nat ? (nic.publicIpv6 ? 'nat-public-v6' : 'nat')
+    const purpose = !nic.bandwidthManaged ? 'private' : nat ? (nic.publicIpv6 ? 'nat-public-v6' : 'nat')
       : publicIpv4 || nic.publicIpv6 ? 'public' : nic.routed ? 'routed' : hasAddress ? 'private' : '';
     return { ...nic, purpose };
   }) : [];
@@ -4147,6 +4295,10 @@ function removeInfraVm(db, infra) {
 
 async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templateOnly = false }) {
   c = { ...c, db: c.store.read() };
+  if (c.db.asyncJobs.some(job => job.type === VM_CREATE_JOB && job.targetId === nodeId
+      && job.payload?.vmid === vmid && ['pending', 'running'].includes(job.status))) {
+    conflict('虚拟机正在创建，请等待任务结束');
+  }
   if (c.db.asyncJobs.some(job => job.type === 'provision_instance' && job.status === 'running'
     && (job.payload?.nodeId || 'direct') === nodeId && job.payload?.cloneTemplateVmid === vmid)) {
     throw fail(409, 'PVE_TEMPLATE_IN_USE', '正在使用该模板开通实例，请稍后删除');
@@ -4165,6 +4317,13 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
     (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (node?.pve?.nodeName || driver.nodeName)))
   );
   const destroy = async () => {
+    const creationJobs = c.store.read().asyncJobs.filter(job => job.type === VM_CREATE_JOB && job.targetId === nodeId
+      && job.payload?.vmid === vmid && job.reservedIpIds?.length);
+    const creationConfig = creationJobs.length ? await driver.config?.(vmid).catch(() => null) : null;
+    const matchingJobs = new Set(creationJobs.filter(job => {
+      const identity = job.payload.assignment?.identity;
+      return identity && matchesVmIdentity(creationConfig, identity);
+    }).map(job => job.id));
     if (linkedInst) {
       const current = get(c.store.read(), 'instances', linkedInst.id);
       if (current.status === 'deleted') return { nodeId, vmid, deleted: true, instanceId: linkedInst.id };
@@ -4205,6 +4364,11 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
     await driver.destroy(vmid);
 
     c.write((db) => {
+      for (const job of db.asyncJobs) {
+        if (matchingJobs.has(job.id)) {
+          releaseAdminVmAddresses(db, job, { cooldown: true });
+        }
+      }
       if (db.unmanagedVmRescue) delete db.unmanagedVmRescue[`${nodeId}:${vmid}`];
       if (infraEntry) removeInfraVm(db, infraEntry);
       const nodeRow = node && (db.computeNodes || []).find(row => row.id === node.id);
@@ -4352,15 +4516,12 @@ function parseManagementIps(value) {
   return list.join(' ');
 }
 
-function claimAddressKey(ip) {
-  if (isIP(ip) !== 6) return ip;
-  const [address, scope] = ip.split('%');
-  return new URL(`http://[${address}]`).hostname + (scope ? `%${scope}` : '');
-}
-
 function claimAddressEntries(db, nodeId, addressesByPool) {
   const entries = (db.ipAddresses || []).filter(row => row.nodeId === nodeId && row.ip
-    && addressesByPool.get(row.poolType) === claimAddressKey(row.ip));
+    && addressesByPool.get(row.poolType) === canonicalIpAddress(row.ip));
+  if (entries.some(entry => isAdminVmAddressReserved(db, entry.id))) {
+    conflict('地址已被虚拟机创建任务预留');
+  }
   const occupied = entries.find(row => row.instanceId != null || row.orderId != null || row.status === 'allocated');
   if (occupied) conflict(`IP 地址 ${occupied.ip} 已关联其他订单或实例`);
   return entries.filter(row => ['available', 'reserved', 'cooldown'].includes(row.status));
@@ -4484,9 +4645,7 @@ async function claimAdminVm(c, vmid) {
 
   const vmPatch = {};
   if (c.body.applyPveBandwidth && vmConfig && actualBandwidth > 0) {
-    const claimSlots = pveNicSlots(vmConfig);
-    const claimRates = nicBandwidthLimits(actualBandwidth, claimSlots);
-    for (const key of claimSlots) vmPatch[key] = pveNicBandwidth(vmConfig[key], claimRates[key]);
+    Object.assign(vmPatch, pvePlanBandwidthPatch(vmConfig, actualBandwidth));
   }
 
   const ikuaiAction = choose(c.body.ikuaiAction || 'none', 'ikuaiAction', ['none', 'bind_existing', 'create_nat']);
@@ -4535,7 +4694,7 @@ async function claimAdminVm(c, vmid) {
   const instanceIdentity = vmConfig && typeof driver.configure === 'function' ? secret(16) : '';
   if (typeof driver.config === 'function' && !instanceIdentity) throw fail(409, 'PVE_VM_IDENTITY_UNVERIFIABLE', '无法核对或写入虚拟机身份');
   const addressesByPool = new Map([
-    [networkMode === 'nat' ? 'nat' : 'public', resolvedIp], ['ipv6', claimAddressKey(ipv6)],
+    [networkMode === 'nat' ? 'nat' : 'public', resolvedIp], ['ipv6', canonicalIpAddress(ipv6)],
   ]);
   if (node) claimAddressEntries(c.store.read(), nodeId, addressesByPool);
   if (instanceIdentity) {
@@ -4867,6 +5026,7 @@ addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => c.d
     ...instance,
     resourceLimitsTarget: instanceResourceLimitsTarget(c, instance, node),
     diskIoAvailable: canManage && diskIoAvailable(c, instance, node),
+    canRemoveIpv6: canRemoveInstanceIpv6(c.db, instance, c.user),
     canRemoveRecord: canManage && instance.status === 'deleted',
     ownerName: owner?.name ?? '',
     effectiveLimits: {
@@ -4975,7 +5135,7 @@ async function adminVmResourceTarget(c) {
 
 // 读取每块网卡各自的限速。创建时按 Mbps / 8 写入 rate，这里换算回 Mbps；未设限速的网卡为 0。
 function resourceLimitsView(config) {
-  const nics = pveNicSlots(config).map(slot => ({ slot, bandwidthMbps: readPveNicBandwidth(config[slot]) }));
+  const nics = pveBandwidthNicSlots(config).map(slot => ({ slot, bandwidthMbps: readPveNicBandwidth(config[slot]) }));
   return {
     nics,
     cpuUnits: Number(config?.cpuunits) || 100,
@@ -5709,7 +5869,8 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         && !['/instances/:id/termination', '/admin/users/:userId/instances/:id/transfer'].includes(item.path)
         && !backupAndSnapshotRoute.test(item.path);
       const adminVmOperation = writing && /^\/admin\/pve\/vms\/:nodeId\/:vmid\//.test(item.path);
-      const vmOperation = vmOperationRoute.test(item.path) && (writing || item.path.endsWith('/metrics')) && !item.path.endsWith('/quote');
+      const removingIpv6 = item.method === 'DELETE' && item.path === '/instances/:id/ipv6';
+      const vmOperation = !removingIpv6 && vmOperationRoute.test(item.path) && (writing || item.path.endsWith('/metrics')) && !item.path.endsWith('/quote');
       const nodeForAdminVm = adminVmOperation && store.read().computeNodes.find(row => row.id === params.nodeId);
       const adminDriver = adminVmOperation && (nodeForAdminVm ? createNodeDriver(nodeForAdminVm, vault) : params.nodeId === 'direct' ? resolveDirectPve() : null);
       const adminBinding = adminVmOperation && store.read().instances.find(row => row.status !== 'deleted' && String(row.pve?.vmid) === String(params.vmid)

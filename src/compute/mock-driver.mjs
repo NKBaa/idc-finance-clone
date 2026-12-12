@@ -52,7 +52,9 @@ export class MockDriver {
   async configure(vmid, patch) {
     const vm = this.machines.get(String(vmid));
     if (!vm) throw Object.assign(new Error('mock VM not found'), { status: 404 });
-    Object.assign(vm, patch);
+    const { delete: deleted, ...values } = patch;
+    for (const key of String(deleted || '').split(',').filter(Boolean)) delete vm[key];
+    Object.assign(vm, values);
     return {};
   }
   async status(vmid) { return { ...(this.machines.get(String(vmid)) || {}) }; }

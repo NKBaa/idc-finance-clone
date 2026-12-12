@@ -2,6 +2,7 @@ import { addRow, log, now } from './store.mjs';
 import { BILLING_MONTH, isLegacyUpstreamInstance } from './refunds.mjs';
 import { hasLegacyDdosCharge } from './pricing.mjs';
 import { enqueueEmail } from './email-outbox.mjs';
+import { renewalIpv6MonthlyCents } from './ipv6-billing.mjs';
 
 // 自动续费沿用 POST /instances/:id/renew 的计价、状态与账期语义：
 // startAt = max(当前时间, 原到期时间)，每期固定 BILLING_MONTH（30 天）。
@@ -88,6 +89,7 @@ export function runAutoRenew(store, opts = {}) {
         createdAt, servicePeriod: { startAt, endAt }, userId: owner.id, type: '续费订单', status: 'fulfilled',
         productId: instance.productId, product: instance.product, image: instance.image,
         months: 1, quantity: 1, total, payment: '钱包', instanceIds: [instance.id],
+        ipv6MonthlyCents: renewalIpv6MonthlyCents(db, instance),
       });
       if (!charge(db, owner, -total, order.id)) {
         db.orders.splice(db.orders.indexOf(order), 1);

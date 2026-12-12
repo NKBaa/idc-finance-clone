@@ -14,6 +14,12 @@ const BACKUP_JOB_TYPES = new Set(['backup_create', 'backup_upload', 'backup_rest
 export const INSTANCE_QUEUE_JOB_TYPES = new Set([...BACKUP_JOB_TYPES, 'snapshot_create', 'snapshot_rollback', 'snapshot_delete']);
 const INSTANCE_LOCKS = new WeakMap();
 const BACKUP_UPLOAD_ABORTS = new WeakMap();
+function ensureRestoreKeepsIpv6Removal(instance, capturedAt) {
+  if (instance.pendingNetworkChange?.operation === 'ipv6-remove'
+    || (instance.ipv6RemovedAt && !(Date.parse(capturedAt) > Date.parse(instance.ipv6RemovedAt)))) {
+    throw fail(409, 'RESTORE_IPV6_REMOVED', '无法恢复可能包含已释放 IPv6 地址的快照或备份');
+  }
+}
 function uploadAborters(store) {
   if (!BACKUP_UPLOAD_ABORTS.has(store)) BACKUP_UPLOAD_ABORTS.set(store, new Map());
   return BACKUP_UPLOAD_ABORTS.get(store);
@@ -231,6 +237,10 @@ async function rollbackSnapshotUnlocked({ store, vault, directPve = null, driver
   const snapName = snapshotName(name);
   const { driver } = instanceDriver({ store, vault, directPve, driverFactory }, instance);
   await verifyVmBinding(store.read(), instance, driver);
+  if (instance.ipv6RemovedAt || instance.pendingNetworkChange?.operation === 'ipv6-remove') {
+    const snapshots = await driver.listSnapshots?.(instance.pve.vmid);
+    ensureRestoreKeepsIpv6Removal(instance, snapshots?.find(snapshot => snapshot.name === snapName)?.createdAt);
+  }
   const diskIoLimits = instanceDiskIoLimits(instance);
   const result = await driver.rollbackSnapshot(instance.pve.vmid, snapName,
     diskIoLimits ? { diskIoLimits, vmIdentity: instance.pve.identity } : undefined);
@@ -307,7 +317,10 @@ export async function createAndEnqueueBackup(store, options) {
 export function enqueueBackup(store, backupId, type = 'backup_create', { allowLocked = true } = {}) {
   const row = (store.read().instanceBackups || []).find((item) => item.id === backupId);
   if (!row) throw fail(404, 'BACKUP_NOT_FOUND', '备份不存在');
-  if (type !== 'backup_delete') requireLiveInstance(store.read().instances.find(item => item.id === row.instanceId));
+  if (type !== 'backup_delete') {
+    const instance = requireLiveInstance(store.read().instances.find(item => item.id === row.instanceId));
+    if (type === 'backup_restore') ensureRestoreKeepsIpv6Removal(instance, row.createdAt);
+  }
   const existing = (store.read().asyncJobs || []).find((job) => job.targetType === 'backup' && job.targetId === String(backupId) && ACTIVE_JOB.has(job.status) && BACKUP_JOB_TYPES.has(job.type));
   if (existing) {
     if (existing.type === type) return existing;
@@ -440,6 +453,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
       updateBackupJobProgress(store, job.id, 'backup_preparing');
       const { instance, node } = backupNode(store, row);
       requireLiveInstance(instance);
+      ensureRestoreKeepsIpv6Removal(instance, row.createdAt);
       if (!instance.pve?.vmid || String(instance.pve.vmid) !== String(row.vmid) || (row.nodeId && row.nodeId !== (node?.id || instance.pve.nodeId || instance.node))) {
         throw fail(409, 'BACKUP_BINDING_MISMATCH', '备份记录与当前实例的节点或虚拟机编号不一致');
       }

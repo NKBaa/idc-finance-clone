@@ -153,7 +153,8 @@ test('admins can extend finite claims without billing, while unlimited claims ke
     configure: async (vmid, values) => Object.assign(vmConfigs.get(vmid), values),
     async setResourceLimits(vmid, { bandwidth, cpuUnits }) {
       const config = vmConfigs.get(vmid);
-      for (const [slot, limit] of Object.entries(bandwidth)) config[slot] = config[slot].replace(/rate=[\d.]+/, `rate=${limit / 8}`);
+      const { pveNicBandwidthPatch } = await import('../src/compute/pve-driver.mjs');
+      Object.assign(config, pveNicBandwidthPatch(config, bandwidth));
       config.cpuunits = cpuUnits;
     },
     resizeOrAttachDataDisk: async (vmid, args) => {
@@ -231,22 +232,21 @@ test('admins can extend finite claims without billing, while unlimited claims ke
   assert.equal(detail.data.data.capabilities.renew, false);
   assert.equal(detail.data.data.capabilities.upgrade, false);
   assert.equal(detail.data.data.capabilities.dataDisk, true);
-  assert.equal(detail.data.data.capabilities.nicBandwidth, true);
+  assert.equal(detail.data.data.capabilities.nicBandwidth, false);
   assert.deepEqual(detail.data.data.networkNics.map(nic => nic.purpose), ['public', 'private']);
-  assert.equal((await patch(path + '/network-bandwidth', { allocation: { net0: 70, net1: 40 } }, customer)).response.status, 400);
-  assert.equal((await patch(path + '/network-bandwidth', { allocation: { net0: 60, net1: 35 } }, customer)).response.status, 200);
-  assert.match(vmConfigs.get('102').net1, /rate=4\.375/);
+  assert.equal((await patch(path + '/network-bandwidth', { allocation: { net0: 60, net1: 35 } }, customer)).response.status, 409);
   const limitPath = '/admin/pve/vms/direct/102/resource-limits';
   const limits = await patch(limitPath, { planBandwidthMbps: 80, cpuUnits: 250 });
   assert.equal(limits.response.status, 200, JSON.stringify(limits.data));
-  assert.deepEqual(limits.data.data.nics.map(nic => nic.bandwidthMbps), [40, 40]);
+  assert.deepEqual(limits.data.data.nics, [{ slot: 'net0', bandwidthMbps: 80 }]);
+  assert.doesNotMatch(vmConfigs.get('102').net1, /rate=/);
   const ledger = (await call(base, '/admin/instances', {}, admin)).data.data.find(row => row.id === instance.id);
   const inventory = (await call(base, '/admin/pve/inventory', {}, admin)).data.data.vms.find(row => row.vmid === '102');
   assert.equal(ledger.resourceLimitsTarget, 'direct');
   assert.equal(inventory.instanceId, ledger.id);
   assert.equal(inventory.planBandwidthMbps, ledger.product.bandwidth);
   assert.equal(inventory.planBandwidthMbps, 80);
-  assert.equal((await call(base, path + '/network-bandwidth', {}, customer)).data.data.totalMbps, 80);
+  assert.equal((await call(base, path + '/network-bandwidth', {}, customer)).response.status, 409);
   const buyDisk = { sizeGB: 100, requestId: 'unlimited-data-disk' };
   const purchased = await post(path + '/data-disk', buyDisk, customer);
   assert.equal(purchased.response.status, 200, JSON.stringify(purchased.data));
@@ -494,6 +494,7 @@ test('PVE claim detects real VM specs & NIC rate (MB/s -> Mbps) and writes missi
     config: async () => ({
       name: 'real-vm', cores: 4, memory: 6144, scsi0: 'local-lvm:vm-108-disk-0,size=40G',
       net0: 'virtio=11:22:33:44:55:66,bridge=vmbr0', ipconfig0: 'ip=203.0.113.88/24,gw=203.0.113.1',
+      net1: 'virtio,bridge=vmbr0,rate=6.25', ipconfig1: 'ip=10.0.0.8/24',
     }),
     configure: async (vmid, body) => { configured.push({ vmid, body }); return {}; },
   };
@@ -524,6 +525,7 @@ test('PVE claim detects real VM specs & NIC rate (MB/s -> Mbps) and writes missi
     assert.equal(claimRes.data.data.instance.ip, '203.0.113.88');
     assert.equal(configured.length, 1);
     assert.match(configured[0].body.net0, /rate=25/);
+    assert.equal(configured[0].body.net1, 'virtio,bridge=vmbr0');
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

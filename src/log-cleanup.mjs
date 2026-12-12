@@ -38,6 +38,7 @@ function cleanupRows(db, category, { nodeId, before, includeFailed }) {
     }
     if (types ? !types.has(row.type) : KNOWN_JOB_TYPES.has(row.type)) return false;
     if (nodeScoped && (row.targetType !== 'node' || (nodeId && row.targetId !== nodeId))) return false;
+    if (row.reservedIpIds?.length) return false;
     if (category === 'node-downloads' && row.type === 'node_template_import') {
       if (templateJobInUse(db, row.id)) return false;
       if (row.payload?.archiveKind === 'multipart' && ['failed', 'cancelled'].includes(row.status)

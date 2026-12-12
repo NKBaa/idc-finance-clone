@@ -33,20 +33,27 @@ export async function clearManagedFirewallRules(driver, vmid) {
   return current.length - positions.length;
 }
 
+export async function applyPveSecurityGroup(driver, vmid, group) {
+  const rules = mapSecurityRules(group.rules || []);
+  if (typeof driver.ensureNicFirewall === 'function') await driver.ensureNicFirewall(vmid);
+  const first = await clearManagedFirewallRules(driver, vmid);
+  for (const [pos, rule] of rules.entries()) await driver.addFirewallRule(vmid, { ...rule, pos: first + pos });
+  await driver.setFirewallOptions(vmid, { enable: 1 });
+  return {
+    firewallSyncStatus: 'synced', firewallSyncedAt: now(), firewallSyncError: '',
+    firewallRuleCount: rules.length, firewallRulesHash: JSON.stringify(rules),
+  };
+}
+
 export async function syncInstanceFirewall(store, instanceId, driver, node = null) {
   const state = store.read();
   const instance = state.instances.find((row) => row.id === instanceId);
   if (!instance?.pve?.vmid) throw new Error('实例没有 PVE 虚拟机');
   const group = (state.groups || []).find((row) => row.id === instance.securityGroupId && row.userId === instance.userId);
-  let mapped;
+  let applied;
   try {
     if (!group) throw new Error('安全组不存在或与实例归属不一致');
-    mapped = mapSecurityRules(group.rules || []);
-    const vmid = instance.pve.vmid;
-    if (typeof driver.ensureNicFirewall === 'function') await driver.ensureNicFirewall(vmid);
-    const first = await clearManagedFirewallRules(driver, vmid);
-    for (const [pos, rule] of mapped.entries()) await driver.addFirewallRule(vmid, { ...rule, pos: first + pos });
-    await driver.setFirewallOptions(vmid, { enable: 1 });
+    applied = await applyPveSecurityGroup(driver, instance.pve.vmid, group);
   } catch {
     const message = group ? '节点未确认安全组规则已全部生效，可以重试同步' : '安全组不存在或与实例归属不一致，请重新绑定';
     store.write(db => {
@@ -61,14 +68,7 @@ export async function syncInstanceFirewall(store, instanceId, driver, node = nul
   store.write((db) => {
     const row = db.instances.find((item) => item.id === instanceId);
     if (!row) return;
-    Object.assign(row, {
-      firewallSyncStatus: 'synced',
-      firewallSyncedAt: now(),
-      firewallSyncError: '',
-      firewallRuleCount: mapped.length,
-      firewallRulesHash: JSON.stringify(mapped),
-      updatedAt: now(),
-    });
+    Object.assign(row, applied, { updatedAt: now() });
   });
-  return { instanceId, nodeId: node?.id || null, rules: mapped.length };
+  return { instanceId, nodeId: node?.id || null, rules: applied.firewallRuleCount };
 }

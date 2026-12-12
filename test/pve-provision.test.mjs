@@ -322,7 +322,10 @@ test('NAT VM with IPv6 option attaches dual NICs (net0=NAT iKuai + net1=public I
       createdBodies.push(body); return 'UPID:pve:1';
     },
     waitForTask: async () => ({ status: 'stopped', exitstatus: 'OK' }),
-    vmConfig: async () => ({ scsi0: configuredBodies[0]?.scsi0 || 'local-lvm:vm-310-disk-0,size=10G', description: createdBodies[0]?.description }),
+    vmConfig: async () => ({
+      net2: 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr1,rate=6.25', ipconfig2: 'ip=10.0.0.8/24',
+      scsi0: 'local-lvm:vm-310-disk-0,size=10G', description: createdBodies[0]?.description, ...configuredBodies[0],
+    }),
     resizeDisk: async () => 'UPID:pve:2',
     configureVm: async (_node, _vmid, body) => { configuredBodies.push(body); return 'UPID:pve:3'; },
     startVm: async () => 'UPID:pve:4',
@@ -384,6 +387,9 @@ test('NAT VM with IPv6 option attaches dual NICs (net0=NAT iKuai + net1=public I
   assert.match(configuredBodies[0].scsi0, /mbps_wr=50/);
   assert.match(configuredBodies[0].net1, /bridge=vmbr0/);
   assert.match(configuredBodies[0].net1, /tag=100/);
+  assert.match(configuredBodies[0].net0, /,rate=6\.25$/);
+  assert.match(configuredBodies[0].net1, /,rate=6\.25$/);
+  assert.equal(configuredBodies[0].net2, 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr1');
   assert.equal(configuredBodies[0].ipconfig0, 'ip=192.168.10.50/24,gw=192.168.10.1');
   assert.equal(configuredBodies[0].ipconfig1, 'ip6=240e:100::50/64,gw6=240e:100::1');
 

@@ -70,12 +70,14 @@ export function pveDiskParts(value) {
   return { parts, volume };
 }
 
+export const isPveCloudInitVolume = volume => /(?:^|[:/])(?:cloudinit|[^/]*-cloudinit)(?:\.qcow2|\.raw)?$/i.test(volume);
+
 export function pveDataDisks(config) {
   return Object.entries(config || {}).filter(([slot, value]) => {
     if (!/^(?:scsi|virtio|sata|ide)\d+$/.test(slot)) return false;
     const { parts, volume } = pveDiskParts(value);
     return volume && !['none', 'cdrom'].includes(volume) && !parts.includes('media=cdrom')
-      && !/(?:^|[:/])(?:cloudinit|[^/]*-cloudinit)(?:\.qcow2|\.raw)?$/i.test(volume)
+      && !isPveCloudInitVolume(volume)
       && !/:iso\//i.test(volume);
   });
 }

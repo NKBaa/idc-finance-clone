@@ -156,6 +156,7 @@ export function registerBackupRoutes(addRoute, helpers) {
       });
     }
     const job = cancelJob(c.store, c.params.id, { reason: '管理员取消', onCancel: (db, row) => {
+      if (row.type === VM_CREATE_JOB) delete row.adminVmPasswordEnc;
       if (isProvisionJob(row)) {
         const order = db.orders.find(item => item.id === Number(row.targetId));
         if (order?.createdByAdmin) adminCheckoutOwner(db, c.user, order.userId, { existingOrder: true });

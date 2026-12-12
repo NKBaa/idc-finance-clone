@@ -110,9 +110,11 @@ export function calculateServiceRefund(db, order, currentTime = Date.now(), targ
       if (ids.length !== row.quantity || index < 0 || new Set(ids).size !== ids.length) return no('账单关联的实例数量有误，请联系管理员核对');
       const share = Math.floor(row.total / ids.length) + (index < row.total % ids.length ? 1 : 0);
       const remaining = Math.max(0, Math.min(periodEnd-periodStart, periodEnd-currentTime));
-      const amount = Number(BigInt(share) * BigInt(remaining) / BigInt(periodEnd-periodStart));
+      const ipv6Paid = Math.min(share, instance.ipv6RefundOffsets?.find(offset => offset.orderId === row.id)?.paidCents || 0);
+      const prorate = cents => BigInt(cents) * BigInt(remaining) / BigInt(periodEnd-periodStart);
+      const amount = Number(prorate(share) - prorate(ipv6Paid));
       const line = lines.get(row.id) || { orderId: row.id, amount: 0, items: [] };
-      line.items.push({ instanceId: id, startAt: new Date(periodStart).toISOString(), endAt: new Date(periodEnd).toISOString(), amount, share });
+      line.items.push({ instanceId: id, startAt: new Date(periodStart).toISOString(), endAt: new Date(periodEnd).toISOString(), amount, share, ipv6Paid });
       line.amount += amount;
       lines.set(row.id, line);
     }
@@ -127,10 +129,10 @@ export function calculateServiceRefund(db, order, currentTime = Date.now(), targ
   const amount = entries.reduce((sum,row)=>sum+row.amount,0), user = db.users.find(row=>row.id===order.userId);
   if (!user || !Number.isSafeInteger(amount) || !Number.isSafeInteger(user.balance + amount)) return no('钱包余额超出支持范围');
   const key = createHash('sha256').update(JSON.stringify([order.id, bindings, entries.map(line => [
-    line.orderId, line.items.map(({ instanceId, startAt, endAt, share }) => [instanceId, startAt, endAt, share]),
+    line.orderId, line.items.map(({ instanceId, startAt, endAt, share, ipv6Paid }) => [instanceId, startAt, endAt, share, ipv6Paid]),
   ])])).digest('hex');
   return { eligible: true, kind: 'prorated', amount, instanceIds: targets, entries: entries.map(line => ({ ...line,
-    items: line.items.map(({ share, ...item }) => item),
+    items: line.items.map(({ share, ipv6Paid, ...item }) => item),
   })), key };
 }
 

@@ -231,7 +231,10 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
   const calls = [];
   let vmDescription;
   let failConfigure = false;
-  const liveConfig = { cores: 1, memory: 1024, net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0,rate=12.5' };
+  const liveConfig = {
+    cores: 1, memory: 1024, net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0,rate=12.5', ipconfig0: 'ip=dhcp',
+    net1: 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0,rate=12.5', ipconfig1: 'ip=10.0.0.12/24',
+  };
   const directPve = {
     nodeName: 'pve',
     nextVmId: async () => '250',
@@ -317,6 +320,7 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     assert.equal(calls.at(-1).body.cores, 4);
     assert.equal(calls.at(-1).body.memory, 4096);
     assert.match(calls.at(-1).body.net0, /rate=25/);
+    assert.equal(liveConfig.net1, 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0');
 
     const partialDowngrade = await call(base, '/instances/' + inst.id + '/upgrade/quote', { method: 'POST', body: { cpu: 2 } }, customer);
     assert.equal(partialDowngrade.response.status, 200);

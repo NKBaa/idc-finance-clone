@@ -43,6 +43,21 @@ test('bandwidth limits are set per network interface, in the unit PVE uses', asy
   assert.ok(pve.config().net0.includes('rate=6.3125'), 'net0 keeps its limit');
 });
 
+test('isolated VM-to-VM NICs are excluded and legacy rates are removed on routed limit updates', async () => {
+  const pve = fakePve({
+    ...base,
+    net1: 'virtio=CA:FE:00:00:00:02,bridge=vmbr0,rate=6.25',
+    ipconfig0: 'ip=203.0.113.8/24,gw=203.0.113.1',
+    ipconfig1: 'ip=10.0.0.8/24',
+  });
+  pve.attach();
+  const { pveBandwidthNicSlots } = await import('../src/compute/pve-driver.mjs');
+  assert.deepEqual(pveBandwidthNicSlots(pve.config()), ['net0']);
+  await pve.driver.setResourceLimits('101', { bandwidth: { net0: 100 } });
+  assert.ok(pve.config().net0.endsWith('rate=12.5'));
+  assert.equal(pve.config().net1, 'virtio=CA:FE:00:00:00:02,bridge=vmbr0');
+});
+
 test('an interface the VM does not have is refused without touching the VM', async () => {
   const pve = fakePve(base); pve.attach();
   await assert.rejects(pve.driver.setResourceLimits('101', { bandwidth: { net5: 100 } }), error => error.code === 'PVE_VM_NIC_NOT_FOUND');

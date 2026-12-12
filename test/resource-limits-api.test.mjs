@@ -109,24 +109,24 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
     }
     // 12.5 MB/s is read back as 100 Mbps.
     const before = await call(base, path, {}, admin);
-    assert.deepEqual(before.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 100 }, { slot: 'net1', bandwidthMbps: 100 }], cpuUnits: 100, cpuLimit: 0, sources: { planBandwidth: 'unset', nics: { net0: 'override', net1: 'override' }, cpuUnits: 'override', cpuLimit: 'default' } });
+    assert.deepEqual(before.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 100 }], cpuUnits: 100, cpuLimit: 0, sources: { planBandwidth: 'unset', nics: { net0: 'override' }, cpuUnits: 'override', cpuLimit: 'default' } });
     // Set both values.
-    const set = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5 } }, admin);
-    assert.deepEqual(set.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 200 }, { slot: 'net1', bandwidthMbps: 500 }], cpuUnits: 500, cpuLimit: 2.5, sources: { planBandwidth: 'unset', nics: { net0: 'override', net1: 'override' }, cpuUnits: 'override', cpuLimit: 'override' } });
-    assert.deepEqual(pve.calls, [['resource-limits', '101', { bandwidth: { net0: 200, net1: 500 }, cpuUnits: 500, cpuLimit: 2.5 }]]);
+    const set = await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 200 }], cpuUnits: 500, cpuLimit: 2.5 } }, admin);
+    assert.deepEqual(set.data.data, { nics: [{ slot: 'net0', bandwidthMbps: 200 }], cpuUnits: 500, cpuLimit: 2.5, sources: { planBandwidth: 'unset', nics: { net0: 'override' }, cpuUnits: 'override', cpuLimit: 'override' } });
+    assert.deepEqual(pve.calls, [['resource-limits', '101', { bandwidth: { net0: 200 }, cpuUnits: 500, cpuLimit: 2.5 }]]);
     assert.deepEqual((await call(base, path, {}, admin)).data.data, set.data.data);
     // 0 removes the bandwidth limit.
     await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 0 }], cpuUnits: 100, cpuLimit: 0 } }, admin);
-    assert.deepEqual((await call(base, path, {}, admin)).data.data.nics, [{ slot: 'net0', bandwidthMbps: 0 }, { slot: 'net1', bandwidthMbps: 500 }]);
+    assert.deepEqual((await call(base, path, {}, admin)).data.data.nics, [{ slot: 'net0', bandwidthMbps: 0 }]);
     // Out-of-range values are refused before reaching the node.
     const count = pve.calls.length;
-    for (const body of [{ nics: [{ slot: 'net0', bandwidthMbps: -1 }] }, { nics: [{ slot: 'net0', bandwidthMbps: 1000001 }] }, { nics: [{ slot: 'net9', bandwidthMbps: 100 }] }, { nics: [] }, { cpuUnits: 0 }, { bandwidthMbps: 100, cpuUnits: 10001 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: -1 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: 129 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: 1.234 }]) {
+    for (const body of [{ nics: [{ slot: 'net0', bandwidthMbps: -1 }] }, { nics: [{ slot: 'net0', bandwidthMbps: 1000001 }] }, { nics: [{ slot: 'net9', bandwidthMbps: 100 }] }, { nics: [{ slot: 'net1', bandwidthMbps: 100 }] }, { nics: [] }, { cpuUnits: 0 }, { bandwidthMbps: 100, cpuUnits: 10001 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: -1 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: 129 }, { bandwidthMbps: 100, cpuUnits: 100, cpuLimit: 1.234 }]) {
       await call(base, path, { method: 'PATCH', body, expect: 400 }, admin);
     }
     assert.equal(pve.calls.length, count, 'no change reached the node');
     // The change is written to the operation log.
     const entries = store.read().logs.map(row => row.description).filter(text => String(text).includes('#101'));
-    assert.ok(entries.some(text => text.includes('net0 200 Mbps') && text.includes('net1 500 Mbps') && text.includes('CPU 权重 500') && text.includes('CPU 性能上限 2.5 核')), 'the change is recorded: ' + JSON.stringify(entries));
+    assert.ok(entries.some(text => text.includes('net0 200 Mbps') && text.includes('CPU 权重 500') && text.includes('CPU 性能上限 2.5 核')), 'the change is recorded: ' + JSON.stringify(entries));
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });
@@ -138,7 +138,7 @@ test('changing one interface leaves a different limit on the other interface unt
   const store = await createTestStore();
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
   // Two interfaces with different limits: 100 Mbps on net0 and 500 Mbps on net1.
-  const pve = fakePve({ vmid: '102', name: 'dual', template: '0', net0: 'virtio=CA:FE:00:00:00:01,bridge=vmbr0,rate=12.5', net1: 'virtio=CA:FE:00:00:00:02,bridge=vmbr1,rate=62.5', cpuunits: '100' });
+  const pve = fakePve({ vmid: '102', name: 'dual', template: '0', net0: 'virtio=CA:FE:00:00:00:01,bridge=vmbr0,rate=12.5', net1: 'virtio=CA:FE:00:00:00:02,bridge=vmbr1,rate=62.5', ipconfig0: 'ip=203.0.113.10/24,gw=203.0.113.1', ipconfig1: 'ip=198.51.100.10/24,gw=198.51.100.1', cpuunits: '100' });
   const app = createApp({ store, directPve: pve.driver, secureCookie: false, bootstrapAdmin: false, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;

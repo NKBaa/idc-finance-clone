@@ -4,7 +4,7 @@ import { PveClient, PveError } from './pve-client.mjs';
 import { guestFamily, guestUsername } from '../windows-release-templates.mjs';
 import { matchesVmIdentity, vmIdentityDescription } from '../instance-guard.mjs';
 import { normalizeVmPreferences } from '../vm-preferences.mjs';
-import { diskIoConfigMatches, matchesPveDiskIo, nicBandwidthLimits, pveDataDisks, pveDiskIoOptions, pveDiskParts, pveNicBandwidth, pveNicSlots, readPveNicBandwidth, replacePveDiskIo } from '../disk-io.mjs';
+import { diskIoConfigMatches, isPveCloudInitVolume, matchesPveDiskIo, nicBandwidthLimits, pveDataDisks, pveDiskIoOptions, pveDiskParts, pveNicBandwidth, pveNicSlots, readPveNicBandwidth, replacePveDiskIo } from '../disk-io.mjs';
 
 const supportsIoThread = (diskKey, scsihw) => /^virtio\d+$/.test(diskKey) || (/^scsi\d+$/.test(diskKey) && scsihw === 'virtio-scsi-single');
 const supportsSsdEmulation = diskKey => /^(scsi|sata|ide)\d+$/.test(diskKey);
@@ -67,6 +67,32 @@ function nicConfig({ bridge, vlanTag, model = 'virtio', mac, queues, firewall = 
 const pveProperties = value => Object.fromEntries(String(value || '').split(',')
   .map(part => part.split('=')).filter(parts => parts.length === 2));
 
+function adminVmNetworkConfig(network, config = {}, model = 'virtio') {
+  const body = {};
+  const stale = new Set(Object.keys(config).filter(key => /^(?:net|ipconfig)\d+$/.test(key)));
+  for (const [index, nic] of network.nics.entries()) {
+    const slot = `net${index}`;
+    const ipconfig = `ipconfig${index}`;
+    const [device, ...settings] = String(config[slot] || model + ',firewall=1').split(',');
+    const options = settings.filter(setting => !/^(?:bridge|tag|trunks|link_down|rate)=/.test(setting));
+    const nicConfig = [device, ...options, `bridge=${nic.bridge}`, ...(nic.vlanTag ? [`tag=${nic.vlanTag}`] : [])].join(',');
+    body[slot] = nicConfig;
+    body[ipconfig] = nic.ipconfig;
+    stale.delete(slot);
+    stale.delete(ipconfig);
+  }
+  if (network.nameserver) body.nameserver = network.nameserver;
+  Object.assign(body, pvePlanBandwidthPatch(body, network.bandwidthMbps));
+  const snippets = String(config.cicustom || '').split(',').filter(Boolean);
+  if (snippets.some(item => item.startsWith('network='))) {
+    const remaining = snippets.filter(item => !item.startsWith('network='));
+    if (remaining.length) body.cicustom = remaining.join(',');
+    else stale.add('cicustom');
+  }
+  if (stale.size) body.delete = [...stale].join(',');
+  return body;
+}
+
 function pveInterfaceAddresses(value) {
   const values = pveProperties(value);
   const [ip, prefix] = (values.ip || '').split('/');
@@ -96,6 +122,18 @@ function pveDiskSizeGB(value) {
   return Number(match[1]) * 1024 ** exponent;
 }
 
+export function hasPveCloudInit(config) {
+  return Object.entries(config).some(([slot, value]) => /^(ide|sata|scsi)\d+$/.test(slot)
+    && isPveCloudInitVolume(pveDiskParts(value).volume));
+}
+
+export function adminVmDataDiskSlot(config) {
+  const slot = Array.from({ length: 30 }, (_, index) => 'scsi' + (index + 1))
+    .find(key => !config[key] && !config['pending_' + key]);
+  if (!slot) throw Object.assign(new PveError('没有可用的数据盘槽位', { status: 409, code: 'PVE_DATA_DISK_SLOT_UNAVAILABLE' }), { retryable: false });
+  return slot;
+}
+
 export function pveVmDisks(config, summary = {}) {
   const { key: systemDisk } = primaryDisk(config);
   return pveDataDisks(config).map(([slot, value]) => {
@@ -114,14 +152,42 @@ export function pveNetworkInterfaces(config) {
     };
   });
   const hasGateway = nics.some(nic => nic.gateway || nic.ipv6Gateway);
+  const isUplink = nic => Boolean(nic.gateway || nic.ipv6Gateway || nic.dns || nic.ipv4Auto || nic.ipv6Auto
+    || isPublicIpv4(nic.ip) || /^[23]/.test(nic.ipv6));
+  const hasUplink = nics.some(isUplink);
+  const hasAddressConfig = nics.some(nic => config[`ipconfig${nic.slot.slice(3)}`]);
   return nics.map((nic, index) => {
     // Cloud-Init nameserver is VM-wide. Use it as a hint for the primary NIC
     // only when no per-interface gateway identifies the routed NIC.
     const dns = nic.dns || (index === 0 && !hasGateway ? String(config.nameserver || '') : '');
     const routed = Boolean(nic.gateway || nic.ipv6Gateway || dns);
     const publicIpv6 = /^[23]/.test(nic.ipv6) || Boolean(nic.ipv6Auto && (routed || !nic.ip && !nic.ipv4Auto));
-    return { ...nic, dns, routed, publicIpv6 };
+    // A VM-wide DNS setting can identify the primary NIC only if no other
+    // interface is a known uplink. Preserve limits on guest-managed VMs
+    // when PVE has no address configuration to distinguish their interfaces.
+    const bandwidthManaged = isUplink(nic) || !hasAddressConfig || (index === 0 && !hasUplink && Boolean(dns && (nic.ip || nic.ipv6)));
+    return { ...nic, dns, routed, publicIpv6, bandwidthManaged };
   });
+}
+
+export function pveBandwidthNicSlots(config) {
+  return pveNetworkInterfaces(config).filter(nic => nic.bandwidthManaged).map(nic => nic.slot);
+}
+
+// Pass through rate changes for the selected uplinks and strip any previous
+// rate from internal NICs, including inherited limits on template clones.
+export function pveNicBandwidthPatch(config, limits, { includeUnchanged = false } = {}) {
+  const managed = new Set(pveBandwidthNicSlots(config));
+  return Object.fromEntries(pveNicSlots(config).flatMap(slot => {
+    if (managed.has(slot) && !Object.hasOwn(limits, slot)) return [];
+    const next = pveNicBandwidth(config[slot], managed.has(slot) ? limits[slot] : 0);
+    return next !== config[slot] || (includeUnchanged && managed.has(slot)) ? [[slot, next]] : [];
+  }));
+}
+
+export function pvePlanBandwidthPatch(config, bandwidthMbps, allocation) {
+  const limits = nicBandwidthLimits(bandwidthMbps, pveBandwidthNicSlots(config), allocation);
+  return pveNicBandwidthPatch(config, limits);
 }
 
 export function detectedPveNetworkMode(specs, natBridge = '') {
@@ -151,13 +217,11 @@ export function extractPveVmSpecs(config = {}, summary = {}) {
   }
   if (!diskGB && summary.maxdisk) diskGB = Math.max(1, Math.round(Number(summary.maxdisk) / 1024 ** 3));
 
-  // Read the primary bridge and sum the bandwidth limits configured on the NICs.
-  const totalRate = pveNicSlots(config).reduce((total, slot) => total + readPveNicBandwidth(config[slot]), 0);
-  const bandwidthMbps = totalRate > 0 ? Math.max(1, Math.round(totalRate)) : null;
-
   // Parse each NIC independently; its gateway/DNS presence is the best signal
   // for distinguishing routed public/NAT NICs from isolated private links.
   const nicDetails = pveNetworkInterfaces(config);
+  const totalRate = nicDetails.reduce((total, nic) => total + (nic.bandwidthManaged ? readPveNicBandwidth(config[nic.slot]) : 0), 0);
+  const bandwidthMbps = totalRate > 0 ? Math.max(1, Math.round(totalRate)) : null;
   const primary = nicDetails[0] || pveInterfaceAddresses(config.ipconfig0);
   const publicIpv4 = nicDetails.find(nic => isPublicIpv4(nic.ip))?.ip
     || (isPublicIpv4(primary.ip) ? primary.ip : '');
@@ -306,25 +370,99 @@ export class PveDriver {
     };
   }
 
-  submitVmCreation({ vmid, name, mode, templateVmid, cores, memoryMB, diskGB, storage, bridge, iso, identity }) {
+  submitVmCreation({ vmid, name, mode, templateVmid, cores, memoryMB, diskGB, storage, bridge, iso, identity, network,
+    dataDiskGB, dataDiskStorage, bandwidthMbps, diskIoLimits, cpuUnits, cpuLimit, osType = 'other', machine, bios, cpuType, netModel = 'virtio', tpm }) {
     const description = ['Created from the IDC administration console', ...(identity ? [vmIdentityDescription(identity)] : [])].join('\n');
     if (mode === 'template') {
-      return this.client.cloneVm(this.nodeName, templateVmid, { vmid, name, full: true, target: this.nodeName, description });
+      return this.client.cloneVm(this.nodeName, templateVmid, { vmid, name, full: true, target: this.nodeName, description, storage });
     }
     return this.client.request(`/nodes/${encodeURIComponent(this.nodeName)}/qemu`, {
       method: 'POST',
       body: {
         vmid, name, description, cores, memory: memoryMB,
-        ostype: 'other', vga: 'std', scsihw: 'virtio-scsi-single', serial0: 'socket',
-        scsi0: `${storage}:${diskGB}`,
-        ...(bridge ? { net0: nicConfig({ bridge }) } : {}),
-        ...(iso ? { ide2: `${iso},media=cdrom` } : {}),
-        boot: iso ? 'order=ide2;scsi0' : 'order=scsi0',
+        ostype: osType, machine, bios, cpu: cpuType, vga: 'std', scsihw: 'virtio-scsi-single', serial0: 'socket',
+        ...(bios === 'ovmf' ? { efidisk0: `${storage}:1,efitype=4m,pre-enrolled-keys=0` } : {}),
+        ...(tpm ? { tpmstate0: `${storage}:1,version=v2.0` } : {}),
+        scsi0: [`${storage}:${diskGB}`, ...pveDiskIoOptions(diskIoLimits)].join(','),
+        ...(dataDiskGB ? { scsi1: [`${dataDiskStorage}:${dataDiskGB}`, ...pveDiskIoOptions(diskIoLimits)].join(',') } : {}),
+        ...(cpuUnits != null ? { cpuunits: cpuUnits } : {}),
+        ...(cpuLimit != null ? { cpulimit: cpuLimit } : {}),
+        ...(network ? { ...adminVmNetworkConfig(network, {}, netModel), ide2: `${storage}:cloudinit`,
+          ...(guestFamily({ ostype: osType }) === 'windows' ? { citype: 'configdrive2' } : {}) }
+          : bridge ? { net0: pveNicBandwidth(nicConfig({ bridge, model: netModel }), bandwidthMbps) } : {}),
+        ...(iso ? network ? { sata0: `${iso},media=cdrom` } : { ide2: `${iso},media=cdrom` } : {}),
+        boot: iso ? network ? 'order=sata0;scsi0' : 'order=ide2;scsi0' : 'order=scsi0',
       },
     });
   }
 
   vmCreationTask(upid) { return this.client.taskStatus(this.nodeName, upid); }
+
+  async configureAdminVm(vmid, spec, config) {
+    const { key: diskKey, value: disk } = primaryDisk(config);
+    const body = {};
+    if (spec.cores && (Number(config.cores) !== spec.cores || Number(config.sockets || 1) !== 1)) {
+      Object.assign(body, { cores: spec.cores, sockets: 1 });
+      if (Number(config.vcpus) > spec.cores) body.vcpus = spec.cores;
+    }
+    if (spec.memoryMB && Number(config.memory) !== spec.memoryMB) {
+      body.memory = spec.memoryMB;
+      if (Number(config.balloon) > spec.memoryMB) body.balloon = spec.memoryMB;
+    }
+    if (spec.cpuUnits != null && Number(config.cpuunits) !== spec.cpuUnits) body.cpuunits = spec.cpuUnits;
+    if (spec.cpuLimit != null && Number(config.cpulimit || 0) !== spec.cpuLimit) body.cpulimit = spec.cpuLimit;
+    if (spec.diskIoLimits) {
+      for (const [slot, value] of pveDataDisks(config)) {
+        if (!matchesPveDiskIo(value, spec.diskIoLimits)) body[slot] = replacePveDiskIo(value, spec.diskIoLimits);
+      }
+    }
+    if (spec.network) {
+      const network = adminVmNetworkConfig(spec.network, config);
+      const cloudInitSlots = ['ide2', 'ide0', 'ide1', 'ide3', 'sata5', 'sata4', 'sata3', 'sata2', 'sata1', 'sata0'];
+      if (!hasPveCloudInit(config)) {
+        const slot = cloudInitSlots.find(key => !config[key]);
+        const [systemStorage, volume] = String(pveDiskParts(disk).volume || '').split(':');
+        if (!slot || !systemStorage || !volume) {
+          throw new PveError('无法为模板配置 Cloud-Init 磁盘', { status: 409, code: 'VM_CREATE_CLOUD_INIT_DISK' });
+        }
+        network[slot] = `${systemStorage}:cloudinit`;
+        if (guestFamily(config) === 'windows') network.citype = 'configdrive2';
+      }
+      for (const [key, value] of Object.entries(network)) if (config[key] !== value) body[key] = value;
+    } else if (spec.bandwidthMbps != null) {
+      Object.assign(body, pvePlanBandwidthPatch(config, spec.bandwidthMbps));
+    }
+    if (spec.dataDiskGB) {
+      const slot = spec.dataDiskSlot;
+      const attached = config[slot];
+      if (!/^scsi(?:[1-9]|[12]\d|30)$/.test(slot) || (attached && (pveDiskSizeGB(attached) !== spec.dataDiskGB
+          || !pveDiskParts(attached).volume.startsWith(spec.dataDiskStorage + ':')))) {
+        throw new PveError('无法核对新数据盘的槽位或容量', { status: 409, code: 'VM_CREATE_DATA_DISK_UNCONFIRMED' });
+      }
+      if (!attached) body[slot] = [`${spec.dataDiskStorage}:${spec.dataDiskGB}`, ...pveDiskIoOptions(spec.diskIoLimits)].join(',');
+    }
+    if (spec.initialPassword) {
+      body.cipassword = spec.initialPassword;
+      body.ciuser = guestFamily(config) === 'windows' ? 'Administrator' : (config.ciuser || 'root');
+    }
+    const size = pveDiskSizeGB(disk);
+    if (spec.diskGB && (size == null || size > spec.diskGB)) {
+      throw new PveError('系统盘容量不能小于模板的系统盘，或模板容量无法读取', { status: 409, code: 'VM_CREATE_TEMPLATE_DISK_SIZE' });
+    }
+    if (Object.keys(body).length) {
+      try {
+        await this.configure(vmid, { ...body, ...(config.digest ? { digest: config.digest } : {}) });
+      } catch (cause) {
+        if (spec.initialPassword) throw new PveError('无法将 Cloud-Init 登录密码写入虚拟机', { status: cause.status, code: cause.code });
+        throw cause;
+      }
+    }
+    if (spec.diskGB && size < spec.diskGB) {
+      const task = await this.client.resizeDisk(this.nodeName, vmid, diskKey, `${spec.diskGB}G`);
+      if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
+    }
+    return Object.keys(body).length || (spec.diskGB && size < spec.diskGB) ? this.config(vmid) : config;
+  }
 
   #prefs(options = {}) {
     return normalizeVmPreferences({ ...this.vmPreferences, ...options.vmPreferences }, undefined, { partial: true });
@@ -515,9 +653,9 @@ export class PveDriver {
       onboot: prefs.onboot ? 1 : 0,
     };
     if (options.bandwidthMbps !== undefined && options.bandwidthMbps !== null) {
-      const nics = { ...config, net0: options.network, ...(options.network1 ? { net1: options.network1 } : {}) };
-      const limits = nicBandwidthLimits(options.bandwidthMbps, pveNicSlots(nics), options.nicBandwidthAllocation);
-      for (const [slot, limit] of Object.entries(limits)) body[slot] = pveNicBandwidth(nics[slot], limit);
+      const effectiveConfig = { ...config, ...Object.fromEntries(Object.entries(body).filter(([, value]) => value !== undefined)) };
+      Object.assign(body, pvePlanBandwidthPatch(effectiveConfig, options.bandwidthMbps, options.nicBandwidthAllocation));
+      if (config.digest) body.digest = config.digest;
     }
     if (options.diskIoLimits) {
       for (const [slot, value] of pveDataDisks(config)) {
@@ -586,20 +724,19 @@ export class PveDriver {
     }
     const patch = {};
     if (bandwidth !== undefined) {
-      const nics = pveNicSlots(config);
+      const nics = pveBandwidthNicSlots(config);
       if (!nics.length) throw new PveError('虚拟机没有可设置带宽的网卡', { status: 409, code: 'PVE_VM_NICS_NOT_FOUND' });
       if (!bandwidth || typeof bandwidth !== 'object' || Array.isArray(bandwidth)) {
         throw new PveError('网卡带宽格式不正确', { status: 400, code: 'PVE_BANDWIDTH_INVALID' });
       }
       for (const [slot, limit] of Object.entries(bandwidth)) {
-        if (!nics.includes(slot)) throw new PveError(`虚拟机没有网卡 ${slot}`, { status: 409, code: 'PVE_VM_NIC_NOT_FOUND' });
+        if (!nics.includes(slot)) throw new PveError(`虚拟机没有可设置带宽的网卡 ${slot}`, { status: 409, code: 'PVE_VM_NIC_NOT_FOUND' });
         const mbps = limit;
         if (!Number.isFinite(mbps) || mbps < 0 || mbps > 1000000 || Number(mbps.toFixed(3)) !== mbps) {
           throw new PveError('带宽上限须为 0–1000000 Mbps，最多三位小数', { status: 400, code: 'PVE_BANDWIDTH_INVALID' });
         }
-        const next = pveNicBandwidth(config[slot], mbps);
-        if (next !== config[slot]) patch[slot] = next;
       }
+      Object.assign(patch, pveNicBandwidthPatch(config, bandwidth));
     }
     if (cpuUnits !== undefined) {
       const units = Number(cpuUnits);

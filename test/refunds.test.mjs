@@ -12,6 +12,7 @@ import { processLifecycleActions } from '../src/lifecycle.mjs';
 import { openDatabase } from '../src/db/index.mjs';
 import { createDatabaseStateStore } from '../src/db/state-store.mjs';
 import { BILLING_MONTH, calculateServiceRefund, refundNodeFingerprint, settleServiceRefund } from '../src/refunds.mjs';
+import { ipv6RemovalBilling, renewalIpv6MonthlyCents } from '../src/ipv6-billing.mjs';
 import { addRow, addUser, createEmptyState } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
 
@@ -94,6 +95,26 @@ test('a multi-instance purchase allocates actual payment, and a future renewal r
   assert.equal(calculateServiceRefund(db, renewal, time).amount, 2500, 'a free extension adds no refundable amount');
   instances[0].expiresAt = stamp(time + BILLING_MONTH);
   assert.equal(calculateServiceRefund(db, renewal, time).eligible, false);
+});
+
+test('whole-server refund excludes IPv6 charges already refunded on removal', () => {
+  const db = createEmptyState();
+  db.users.push({ id: 1, balance: 200 });
+  const time = Date.UTC(2026, 11, 8);
+  const { order, renewal, instances: [instance] } = seedPeriods(db, time, 1, 1);
+  Object.assign(order, { options: { ipv6: 1 }, product: { ...localProduct, addonPrices: { ipv6: 300 } },
+    monthlyPrice: 2000, discount: 400 });
+  instance.monthlyPrice = 2000;
+  renewal.ipv6MonthlyCents = 200;
+  assert.equal(renewalIpv6MonthlyCents(db, instance), 250);
+  const { refundCents, monthlyDelta, offsets } = ipv6RemovalBilling(db, instance, time);
+  assert.equal(monthlyDelta, 250);
+  assert.equal(refundCents, 325);
+  instance.ipv6RefundOffsets = offsets;
+  instance.ipv6RemovedAt = stamp(time);
+  assert.equal(renewalIpv6MonthlyCents(db, instance), 0);
+  assert.equal(ipv6RemovalBilling(db, instance, time).refundCents, 0);
+  assert.equal(calculateServiceRefund(db, renewal, time).amount + refundCents, 2500);
 });
 
 test('multi-instance settlement waits for every confirmed deletion and can retry a blocked wallet credit', () => {

@@ -4,12 +4,18 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
 import { PveDriver } from '../src/compute/pve-driver.mjs';
+import { canonicalIpAddress, normalizeIpEntry } from '../src/ipam.mjs';
 import { runJobs } from '../src/jobs.mjs';
 import { normalizeComputeNode } from '../src/node-management.mjs';
 import { addRow, addUser } from '../src/store.mjs';
 import { approvedCloudTemplates, cacheKeyFor, importedTemplateName, templateJobInUse } from '../src/template-delivery.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { createTestStore } from './test-store.mjs';
+
+test('IPv6 address identity is canonical across equivalent textual forms', () => {
+  assert.equal(canonicalIpAddress('2001:0db8:0:0:0:0:0:7'), canonicalIpAddress('2001:db8::7'));
+  assert.equal(canonicalIpAddress('::ffff:192.0.2.7'), canonicalIpAddress('::ffff:c000:207'));
+});
 
 async function listen(t, server) {
   server.listen(0, '127.0.0.1');
@@ -84,7 +90,7 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   assert.deepEqual(pveOptions, {
     storages: ['local-lvm'], bridges: ['vmbr1'], isos: ['local:iso/debian.iso'],
     templates: [{ vmid: '900', name: 'debian-template' }], isoListIncomplete: false,
-    defaultBridge: 'vmbr1', defaultStorage: 'local-lvm', vmid: '100',
+    defaultBridge: 'vmbr1', defaultStorage: 'local-lvm', vmid: '100', canSetTemplatePassword: false,
   });
   assert.equal(assignableUsers.some(row => row.email === 'customer@example.test'), true);
   assert.equal(assignableUsers.some(row => row.email === 'super@example.test'), false);
@@ -112,11 +118,12 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   assert.equal(getJob(invalidTemplate.data.job.id).status, 'failed');
   assert.equal((await call('/admin/jobs/' + cloneJob + '/cancel', {}, admin)).status, 409);
   assert.equal(writes.length, 3);
-  const createRequest = writes.find(row => row.path === '/nodes/pve/qemu');
+  const createRequest = writes.find(row => row.body.vmid === '100');
   assert.equal(createRequest.body.scsi0, 'local-lvm:32');
   assert.equal(createRequest.body.net0, 'virtio,bridge=vmbr1,firewall=1');
   assert.equal(createRequest.body.ide2, 'local:iso/debian.iso,media=cdrom');
   assert.equal(createRequest.body.boot, 'order=ide2;scsi0');
+  assert.equal(writes.find(row => row.body.vmid === '103').body.net0, 'virtio,bridge=vmbr1,firewall=1,rate=12.5');
   const cloneRequest = writes.find(row => row.path === '/nodes/pve/qemu/900/clone');
   assert.equal(cloneRequest.body.full, '1');
   assert.equal(cloneRequest.body.newid, '101');
@@ -147,19 +154,65 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
 test('a cloud template is prepared on the selected node before the VMID is allocated and cloned', async t => {
   const vms = [];
   const clones = [];
+  const writes = [];
+  const templateConfig = {
+    cores: 2, sockets: 2, memory: 2048, scsi0: 'local-lvm:vm-100-disk-0,size=32G',
+    ide2: 'local-lvm:vm-100-cloudinit,media=cdrom',
+    net0: 'e1000=02:00:00:00:00:01,bridge=old,tag=7', net3: 'virtio,bridge=old', ipconfig3: 'ip=dhcp',
+    cicustom: 'network=local:snippets/old.yml,user=local:snippets/user.yml',
+  };
+  const configs = new Map();
+  let settled = false;
   const remote = await listen(t, createServer(async (req, res) => {
     const path = new URL(req.url, 'http://localhost').pathname;
-    let data;
-    if (path.endsWith('/clone') && req.method === 'POST') {
+    const vmid = path.split('/').at(-2);
+    const requestBody = async () => {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      clones.push({ path, vmid: new URLSearchParams(Buffer.concat(chunks).toString()).get('newid') });
+      return Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString()));
+    };
+    let data;
+    if (path.endsWith('/clone') && req.method === 'POST') {
+      const { newid, storage, name, description } = await requestBody();
+      clones.push({ path, vmid: newid, storage });
+      configs.set(newid, { ...(vmid === '900' ? configs.get('900') : templateConfig), name, description });
       data = 'UPID:pve:cloud';
+    } else if (path.endsWith('/config') && req.method === 'POST') {
+      const { delete: removed, ...body } = await requestBody();
+      writes.push({ vmid, body, removed });
+      const config = configs.get(vmid);
+      Object.assign(config, body);
+      if (body.scsi1?.startsWith('local-lvm:64')) config.scsi1 += ',size=64G';
+      for (const key of (removed || '').split(',')) delete config[key];
+      data = null;
+    } else if (path.endsWith('/resize') && req.method === 'PUT') {
+      const { disk, size } = await requestBody();
+      const config = configs.get(vmid);
+      config[disk] = config[disk].replace(/size=\w+/, 'size=' + size);
+      data = null;
+    } else if (path.endsWith('/qemu') && req.method === 'POST') {
+      const body = await requestBody();
+      configs.set(body.vmid, { ...body, scsi0: body.scsi0 + ',size=48G',
+        ...(body.scsi1 && { scsi1: body.scsi1 + ',size=64G' }) });
+      vms.push({ vmid: body.vmid, name: body.name });
+      data = 'UPID:pve:custom';
     } else if (path.endsWith('/nextid')) data = vms.length ? 101 : 100;
     else if (path.endsWith('/qemu')) data = vms;
-    else if (path.endsWith('/100/config')) data = { ostype: asset.ostype, citype: 'configdrive2' };
-    else if (path.includes('/tasks/')) data = { status: 'stopped', exitstatus: 'OK' };
-    else if (path.endsWith('/storage') || path.endsWith('/network')) data = [];
+    else if (path.endsWith('/100/config')) data = { ...templateConfig, ostype: asset.ostype, citype: 'configdrive2' };
+    else if (path.endsWith('/config')) data = configs.get(vmid);
+    else if (path.endsWith('/firewall/rules')) data = [];
+    else if (path.endsWith('/firewall/options') && req.method === 'PUT') {
+      configs.get(path.split('/').at(-3)).firewallSet = true;
+      data = null;
+    } else if (path.endsWith('/status/start') && req.method === 'POST') {
+      const vm = configs.get(path.split('/').at(-3));
+      assert.equal(vm.firewallSet, true);
+      vm.running = true;
+      data = 'UPID:pve:start';
+    } else if (path.endsWith('/status/current')) data = { status: configs.get(path.split('/').at(-3))?.running ? 'running' : 'stopped' };
+    else if (path.includes('/tasks/')) data = settled ? { status: 'stopped', exitstatus: 'OK' } : { status: 'running' };
+    else if (path.endsWith('/storage')) data = [{ storage: 'local-lvm', active: 1, content: 'images' }];
+    else if (path.endsWith('/network')) data = ['vmbr1', 'vmbr2'].map(iface => ({ iface, type: 'bridge' }));
     else { res.writeHead(404).end(); return; }
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ data }));
@@ -169,13 +222,26 @@ test('a cloud template is prepared on the selected node before the VMID is alloc
   const asset = approvedCloudTemplates(store.read())[0];
   const node = store.write(db => {
     addUser(db, { name: 'Admin', email: 'admin@example.test', role: 'admin', password: 'admin-password-123' });
+    addUser(db, { name: 'Customer', email: 'customer@example.test', password: 'customer-password-123' });
+    addRow(db, 'products', { name: 'Cloud server', kind: 'cloud', networkMode: 'dedicated', bandwidth: 100, stock: 2 });
+    addRow(db, 'groups', { userId: 1002, name: 'Customer group', rules: [] });
     const node = normalizeComputeNode({
       id: 'pve-test', name: 'PVE', driverType: 'pve', enabled: true,
-      pve: { endpoint: remote, nodeName: 'pve' }, pveToken: 'root@pam!test=token',
+      pve: { endpoint: remote, nodeName: 'pve', nameserver: '1.1.1.1' }, pveToken: 'root@pam!test=token',
+      ikuai: { publicHost: '198.51.100.10' },
       ssh: { enabled: true, host: '192.0.2.20', username: 'root', hostKeyFingerprint: 'SHA256:dGVzdA' },
       sshPassword: 'fake-node-password',
     }, null, { vault });
     db.computeNodes.push(node);
+    db.nodeNetworkBindings.push({ nodeId: node.id, natBridge: 'vmbr1', dedicatedBridge: 'vmbr1', ipv6Bridge: 'vmbr2', ipv6VlanTag: 27 });
+    db.ipAddresses.push(
+      normalizeIpEntry({ nodeId: node.id, poolType: 'nat', ip: '10.0.0.7', gateway: '10.0.0.1' }),
+      normalizeIpEntry({ nodeId: node.id, poolType: 'ipv6', ip: '2001:db8::7', gateway: '2001:db8::1' }),
+      normalizeIpEntry({ nodeId: node.id, poolType: 'ipv6', ip: '2001:db8::8', gateway: '2001:db8::1' }),
+      normalizeIpEntry({ nodeId: node.id, poolType: 'nat', ip: '10.0.0.8', status: 'disabled' }),
+      normalizeIpEntry({ nodeId: node.id, poolType: 'public', ip: '198.51.100.8', bridgeOverride: 'vmbr-missing' }),
+      normalizeIpEntry({ nodeId: node.id, poolType: 'ipv6', ip: '2001:db8::9', cooldownUntil: '2099-01-01T00:00:00Z' }),
+    );
     return node;
   });
   const app = createApp({ store, vault, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
@@ -200,12 +266,18 @@ test('a cloud template is prepared on the selected node before the VMID is alloc
   assert.deepEqual(options.cloudTemplates.find(row => row.key === asset.key), {
     key: asset.key, name: asset.alias, alias: asset.alias, tag: asset.tag, cached: false, available: true,
   });
-  const spec = { nodeId: node.id, mode: 'template', name: 'cloud-clone', cloudTemplateKey: asset.key };
+  const [nat, ipv6, ipv6Only] = options.ipAddresses;
+  assert.deepEqual(options.ipAddresses.map(row => row.ip), ['10.0.0.7', '2001:db8::7', '2001:db8::8']);
+  const assignment = { userId: 1002, productId: 1003, expiresAt: '' };
+  const spec = { nodeId: node.id, mode: 'template', name: 'cloud-clone', cloudTemplateKey: asset.key,
+    ...assignment, cores: 6, memoryMB: 4096, diskGB: 48, storage: 'local-lvm',
+    networkMode: 'nat', ipv4Id: 'auto', ipv6Id: ipv6.id };
   assert.equal((await call('/admin/pve/vms', { ...spec, cloudTemplateKey: '0'.repeat(64) }, 409)).code, 'VM_CREATE_TEMPLATE_UNAVAILABLE');
+  assert.equal((await call('/admin/pve/vms', { ...spec, ipv4Id: ipv6.id }, 409)).code, 'VM_CREATE_IP_UNAVAILABLE');
   const { job } = await call('/admin/pve/vms', spec);
   const readJob = () => store.read().asyncJobs.find(row => row.id === job.id);
   const advance = () => store.write(db => { db.asyncJobs.find(row => row.id === job.id).nextRunAt = new Date(0).toISOString(); });
-  const runCreation = () => runJobs(store, app.jobHandlers, { matches: row => row.type === 'admin_vm_create' });
+  const runCreation = (id) => runJobs(store, app.jobHandlers, { matches: row => row.type === 'admin_vm_create' && (!id || row.id === id) });
   await runCreation();
   const importId = readJob().payload.templateJobId;
   assert.equal(templateJobInUse(store.read(), importId), true);
@@ -245,6 +317,100 @@ test('a cloud template is prepared on the selected node before the VMID is alloc
   assert.equal(cachedOption.available, true);
   advance();
   await runCreation();
-  assert.deepEqual(clones, [{ path: '/api2/json/nodes/pve/qemu/100/clone', vmid: '101' }]);
-  assert.deepEqual(readJob().result, { nodeId: node.id, vmid: '101', name: spec.name });
+  assert.deepEqual(clones, [{ path: '/api2/json/nodes/pve/qemu/100/clone', vmid: '101', storage: 'local-lvm' }]);
+  assert.deepEqual((await call(optionsPath)).ipAddresses.map(row => row.ip), [ipv6Only.ip]);
+  assert.equal((await call('/admin/pve/vms', { ...spec, vmid: '102' }, 409)).code, 'VM_CREATE_IP_POOL_EMPTY');
+  settled = true;
+  advance();
+  await runCreation();
+  assert.equal(readJob().status, 'completed', readJob().error);
+  assert.deepEqual(writes, [{
+    vmid: '101', removed: 'net3,ipconfig3',
+    body: { cores: '6', sockets: '1', memory: '4096', net0: 'e1000=02:00:00:00:00:01,bridge=vmbr1,rate=6.25',
+      ipconfig0: 'ip=10.0.0.7/24,gw=10.0.0.1', net1: 'virtio,firewall=1,bridge=vmbr2,tag=27,rate=6.25',
+      ipconfig1: 'ip6=2001:db8::7/64,gw6=2001:db8::1', nameserver: '1.1.1.1', cicustom: 'user=local:snippets/user.yml' },
+  }]);
+  const instance = store.read().instances.find(row => row.id === readJob().result.instanceId);
+  assert.deepEqual(instance.spec, { cpu: 6, memory: 4, disk: 48, bandwidth: 100 });
+  assert.equal(instance.networkMode, 'nat');
+  assert.deepEqual(instance.ipv4Addresses, [nat.ip]);
+  assert.deepEqual(instance.ipv6Addresses, [ipv6.ip]);
+  assert.ok(instance.dualNic);
+  assert.deepEqual(instance.networkProfile, {
+    bridge: 'vmbr1', vlanTag: null, type: 'linux-bridge', mode: 'nat', gateway: '10.0.0.1', prefix: 24,
+    bridge1: 'vmbr2', vlanTag1: 27, ipv6Mode: 'pool', ipv6Gateway: '2001:db8::1', ipv6Prefix: 64,
+  });
+  assert.deepEqual(store.read().ipAddresses.filter(row => row.instanceId === instance.id).map(row => row.status), ['allocated', 'allocated']);
+  assert.equal(store.read().asyncJobs.filter(row => row.type === 'instance_nat_sync' && row.targetId === String(instance.id)).length, 1);
+
+  const customSpec = { ...assignment, nodeId: node.id, vmid: '102', name: 'custom-ipv6',
+    mode: 'custom', cores: 2, memoryMB: 2048, diskGB: 48, storage: 'local-lvm', networkMode: 'dedicated', ipv6Id: 'auto',
+    dataDiskGB: 64, dataDiskStorage: 'local-lvm', trafficGB: 80, bandwidthMbps: 60,
+    osType: 'win11', machine: 'q35', bios: 'ovmf', cpuType: 'host', netModel: 'e1000e', tpm: true,
+    cpuUnits: 200, cpuLimit: 1.5, diskIoLimits: { readMiB: 40, writeIops: 500 },
+    securityGroupId: 1004, startAfterCreate: true };
+  assert.equal((await call('/admin/pve/vms', { ...customSpec, securityGroupId: 1005 }, 409)).code, 'VM_CREATE_GROUP_UNAVAILABLE');
+  await call('/admin/pve/vms', { ...customSpec, cpuLimit: 1.555 }, 400);
+  const custom = await call('/admin/pve/vms', customSpec);
+  const racing = await call('/admin/pve/vms', { ...customSpec, vmid: '103', name: 'racing-ipv6' });
+  const badBridge = await call('/admin/pve/vms', { ...customSpec, vmid: '104', ipv6Id: '', ipv4Id: 'auto' });
+  await runCreation(custom.job.id);
+  await runCreation();
+  const customJob = store.read().asyncJobs.find(row => row.id === custom.job.id);
+  assert.equal(customJob.status, 'completed', customJob.error);
+  assert.equal(configs.get('102').ipconfig0, 'ip6=2001:db8::8/64,gw6=2001:db8::1');
+  assert.equal(configs.get('102').ide2, 'local-lvm:cloudinit');
+  assert.equal(configs.get('102').citype, 'configdrive2');
+  assert.equal(configs.get('102').bios, 'ovmf');
+  assert.equal(configs.get('102').machine, 'q35');
+  assert.equal(configs.get('102').cpu, 'host');
+  assert.equal(configs.get('102').cpuunits, '200');
+  assert.equal(configs.get('102').cpulimit, '1.5');
+  assert.match(configs.get('102').scsi0, /,mbps_rd=40,iops_wr=500,/);
+  assert.match(configs.get('102').scsi1, /,mbps_rd=40,iops_wr=500,/);
+  assert.match(configs.get('102').net0, /^e1000e,.*rate=7\.5$/);
+  assert.equal(configs.get('102').tpmstate0, 'local-lvm:1,version=v2.0');
+  assert.equal(configs.get('102').net1, undefined);
+  const customInstance = store.read().instances.find(row => row.id === customJob.result.instanceId);
+  assert.equal(customInstance.ip, ipv6Only.ip);
+  assert.equal(customInstance.ipv4, '');
+  assert.equal(customInstance.status, 'active');
+  assert.equal(customInstance.firewallSyncStatus, 'synced');
+  assert.equal(customInstance.trafficLimitBytes, 80 * 1024 ** 3);
+  assert.equal(customInstance.spec.bandwidth, 60);
+  assert.equal(customInstance.options.dataDisk, 64);
+  assert.equal(customInstance.pve.dataDiskSlot, 'scsi1');
+  assert.deepEqual(customInstance.diskIoPolicy, { readMiB: 40, writeMiB: 0, readIops: 0, writeIops: 500 });
+  assert.deepEqual(customInstance.diskIoOverride, customInstance.diskIoPolicy);
+  for (const result of [racing, badBridge]) {
+    const failed = store.read().asyncJobs.find(row => row.id === result.job.id);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error, /地址池已无可用地址/);
+    assert.equal(failed.submissionStarted, undefined);
+  }
+  const password = 'Template!Pass12';
+  configs.set('900', { ...templateConfig, cicustom: '', ostype: 'l26', ciuser: 'debian', cpulimit: 2 });
+  vms.push({ vmid: 900, name: 'local-template', template: 1 });
+  const local = await call('/admin/pve/vms', { ...assignment, nodeId: node.id, vmid: '105', name: 'local-clone',
+    mode: 'template', templateVmid: '900', initialPassword: password, dataDiskGB: 64, bandwidthMbps: 0,
+    cpuUnits: 150, cpuLimit: 0, useDefaultDiskIo: true });
+  for (const job of [local.job, (await call('/admin/jobs')).jobs.find(row => row.id === local.job.id)]) {
+    assert.equal(job.adminVmPasswordEnc, undefined);
+    assert.equal(job.payload.initialPassword, undefined);
+  }
+  await runCreation(local.job.id);
+  const localJob = store.read().asyncJobs.find(row => row.id === local.job.id);
+  assert.equal(localJob.status, 'completed', localJob.error);
+  assert.equal(configs.get('105').cipassword, password);
+  assert.equal(configs.get('105').ciuser, 'debian');
+  assert.equal(configs.get('105').cpuunits, '150');
+  assert.equal(configs.get('105').cpulimit, '0');
+  assert.match(configs.get('105').scsi0, /,mbps_rd=100,mbps_wr=50,iops_rd=3000,iops_wr=1500/);
+  assert.match(configs.get('105').scsi1, /,mbps_rd=100,mbps_wr=50,iops_rd=3000,iops_wr=1500/);
+  assert.equal(localJob.adminVmPasswordEnc, undefined);
+  const localInstance = store.read().instances.find(row => row.id === localJob.instanceId);
+  assert.equal(vault.decrypt(localInstance.initialPasswordEnc), password);
+  assert.equal(localInstance.options.dataDisk, 64);
+  assert.equal(localInstance.diskIoOverride, null);
+  assert.equal(localInstance.diskIoPolicy.writeMiB, 50);
 });

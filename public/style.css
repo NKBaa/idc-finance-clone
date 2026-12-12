@@ -430,6 +430,7 @@ main.console{padding:16px}
 .z-more-menu summary::-webkit-details-marker{display:none}
 .z-more-dropdown{position:absolute;right:0;top:calc(100% + 6px);z-index:15;min-width:168px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 10px 28px #0004;display:grid;gap:2px}
 .z-more-dropdown .btn{justify-content:flex-start;width:100%}
+.z-more-menu .admin-create-chevron{rotate:90deg}
 .z-setting-content>.z-more-menu>.z-more-dropdown{left:0;right:auto}
 .z-server-tabs .tabs{margin-bottom:24px}
 .z-bento-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;grid-auto-rows:24px}

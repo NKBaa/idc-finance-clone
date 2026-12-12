@@ -115,10 +115,13 @@ export async function adminPage(section = 'overview') {
         await rerender();
       },
       action: link('/admin/vms', '刷新列表', 'secondary', 'pulse')
-        + (nodes.some(node => node.canCreate) ? link('/admin/vm-purchase', '创建虚拟机', 'primary', 'plus') + btn('PVE 高级创建', 'secondary', 'data-create-admin-vm', 'cog') : ''),
+        + (nodes.some(node => node.canCreate) ? `<details class="z-more-menu"><summary class="btn primary">${icon('plus')}<span>创建虚拟机</span>${icon('next', 'admin-create-chevron')}</summary><div class="z-more-dropdown">${link('/admin/vm-purchase', '按购买流程创建', 'text-btn', 'cart')}${btn('高级创建', 'text-btn', 'data-create-admin-vm', 'cog')}</div></details>` : ''),
       afterMount: root => {
         root.addEventListener('click', event => {
-          if (event.target.closest('[data-create-admin-vm]')) adminVmCreationModal(nodes.filter(node => node.canCreate));
+          const advanced = event.target.closest('[data-create-admin-vm]');
+          if (!advanced) return;
+          advanced.closest('details').open = false;
+          adminVmCreationModal(nodes.filter(node => node.canCreate));
         });
       },
       afterNavigation: failed ? alertBox(e(`部分节点扫描失败：${failed}`), 'warning') : '',
@@ -235,6 +238,7 @@ export async function adminPage(section = 'overview') {
       const actions = row.status === 'deleted'
         ? (row.canRemoveRecord ? btn('删除记录', 'text-btn danger', `data-remove-instance-record="${row.id}"`) : '—')
         : btn('实例设置', 'text-btn', `data-register-ip="${row.id}"`)
+          + (row.canRemoveIpv6 ? btn('移除 IPv6 并退款', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : '')
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '')
             : '');
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
@@ -247,6 +251,24 @@ export async function adminPage(section = 'overview') {
       rows,
       emptyMarkup:empty('暂无实例','','','server'),
       afterMount: (root, replaceRows) => root.addEventListener('click', event => {
+        const removeIpv6 = event.target.closest('[data-admin-remove-ipv6]');
+        if (removeIpv6) {
+          const row = rows.find(item => item.id === Number(removeIpv6.dataset.adminRemoveIpv6));
+          if (!row) return;
+          modal('移除 IPv6 配置', `<p>${e(t('确认移除 {name} 的 IPv6 配置？', { name: row.name }))}</p>${zNoticeCard('移除 IPv6 并退款', [
+            '操作前请先关闭服务器。',
+            '系统会移除 IPv6 地址和专用网卡（如有），不影响 IPv4 与内网通信。',
+            '按剩余有效期将 IPv6 费用退回账户余额。无限期实例不产生按剩余期限退款。',
+            '移除前的快照和备份不能恢复到此实例。',
+          ], 'warning')}`, '确认移除并退款', async () => {
+            const result = await api(`/admin/instances/${row.id}/ipv6`, 'DELETE');
+            dialog.close();
+            flash(t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) }));
+            if (root.isConnected) await rerender({ preserveScroll: true });
+          }, { draft: false });
+          dialog.querySelector('button[type="submit"]')?.classList.add('danger');
+          return;
+        }
         const button = event.target.closest('[data-remove-instance-record]');
         if (!button) return;
         const row = rows.find(item => item.id === Number(button.dataset.removeInstanceRecord));
@@ -790,28 +812,17 @@ export async function adminEmailLogsPage(section) {
 export const pvePowerBadge = status => status === 'running' ? statusBadge('active','运行中') : statusBadge('stopped','已停止');
 export const pveGiB = bytes => (bytes / 2 ** 30).toFixed(1);
 function adminVmCreationModal(nodes) {
-  modal('创建虚拟机', `
+  modal('高级创建', `
     <div class="modal-grid">
       ${field('计算节点', select('nodeId', nodes.map(node => [node.nodeId, node.nodeId === node.nodeName ? node.nodeName : `${node.nodeName} · ${node.nodeId}`]), nodes[0].nodeId, '', { id: 'create-vm-node' }))}
-      ${field('归属用户', select('userId', [], '', '', { id: 'create-vm-user', required: true }))}
-      ${field('商品规格', select('productId', [], '', '', { id: 'create-vm-product', required: true }))}
+      ${field('归属用户', select('userId', [], '', '', { id: 'create-vm-user' }))}
+      ${field('关联商品', select('productId', [], '', '', { id: 'create-vm-product' }))}
       ${field('有效期', select('expiryMode', [['fixed','设置到期日'],['permanent','永久有效']], 'permanent'))}
       <div data-create-vm-expiry hidden>${field('到期日', input('expiresAt', { type: 'date' }))}</div>
       ${field('创建方式', select('mode', [['custom', '自定义'], ['template', '从模板创建']], 'custom', '', { id: 'create-vm-mode' }))}
       ${field('虚拟机名称', input('name', { required: true, maxlength: 63, placeholder: 'vm-01', pattern: '[A-Za-z0-9](?:[A-Za-z0-9\\-]*[A-Za-z0-9])?' }))}
       ${field('VMID', input('vmid', { type: 'number', min: 100, max: 999999999, required: true }))}
     </div>
-    <fieldset class="config-field" data-create-vm-custom>
-      <legend>虚拟机规格</legend>
-      <div class="modal-grid">
-        ${field('CPU 核心数', input('cores', { type: 'number', value: 2, min: 1, max: 128, required: true }))}
-        ${field('内存 (MiB)', input('memoryMB', { type: 'number', value: 2048, min: 256, max: 1048576, required: true }))}
-        ${field('系统盘 (GiB)', input('diskGB', { type: 'number', value: 32, min: 1, max: 4096, required: true }))}
-        ${field('磁盘存储', select('storage', [], '', '', { id: 'create-vm-storage' }))}
-        ${field('网桥', select('bridge', [], '', '', { id: 'create-vm-bridge' }))}
-        ${field('安装 ISO', select('iso', [], '', '', { id: 'create-vm-iso' }))}
-      </div>
-    </fieldset>
     <fieldset class="config-field" data-create-vm-template hidden disabled>
       <legend>系统模板</legend>
       <div class="modal-grid">
@@ -821,14 +832,93 @@ function adminVmCreationModal(nodes) {
       <div class="modal-grid">${field('源模板', select('templateChoice', [], '', '', { id: 'create-vm-source' }))}</div>
       <div data-create-vm-template-preview></div>
     </fieldset>
+    <fieldset class="config-field">
+      <legend>虚拟机规格</legend>
+      <div class="modal-grid">
+        ${field('CPU 核心数', input('cores', { type: 'number', min: 1, max: 128 }))}
+        ${field('内存 (MiB)', input('memoryMB', { type: 'number', min: 256, max: 1048576 }))}
+        ${field('系统盘 (GiB)', input('diskGB', { type: 'number', min: 1, max: 4096 }))}
+        ${field('磁盘存储', select('storage', [], '', '', { id: 'create-vm-storage' }))}
+        ${field('附加数据盘 (GiB)', input('dataDiskGB', { type: 'number', min: 1, max: 4096, placeholder: '不添加' }))}
+        <div data-create-vm-data-storage hidden>${field('数据盘存储', select('dataDiskStorage', [], '', '', { id: 'create-vm-data-storage' }))}</div>
+        <div data-create-vm-iso>${field('安装 ISO', select('iso', [], '', '', { id: 'create-vm-iso' }))}</div>
+      </div>
+    </fieldset>
+    <fieldset class="config-field">
+      <legend>网络与 IP</legend>
+      <div class="modal-grid">
+        ${field('网络模式', select('networkMode', [], '', '', { id: 'create-vm-network-mode' }))}
+        <div data-create-vm-bridge>${field('网桥', select('bridge', [], '', '', { id: 'create-vm-bridge' }))}</div>
+        <div data-create-vm-ipv4 hidden>${field('IPv4 地址', select('ipv4Id', [], '', '', { id: 'create-vm-ipv4' }))}</div>
+        <div data-create-vm-ipv6 hidden>${field('IPv6 地址', select('ipv6Id', [], '', '', { id: 'create-vm-ipv6' }))}</div>
+        <div data-create-vm-bandwidth>${explicitLimitField('bandwidth', '带宽上限（Mbps）', null, { inherit: true, inheritLabel: '沿用商品或模板' })}</div>
+        ${explicitLimitField('traffic', '流量配额（GiB）', null, { inherit: true, max: 100000000, inheritLabel: '沿用商品设置' })}
+        <div data-create-vm-security-group hidden>${field('安全组', select('securityGroupId', [['', '不绑定安全组']], ''))}</div>
+      </div>
+    </fieldset>
+    <fieldset class="config-field">
+      <legend>登录与启动</legend>
+      <div class="modal-grid">
+        <div data-create-vm-password hidden>${field('Cloud-Init 登录密码', input('initialPassword', {
+          type: 'password', minlength: 12, maxlength: 64, pattern: '[!-~]{12,64}', autocomplete: 'new-password',
+          placeholder: '留空沿用模板', title: '仅支持已配置 Cloud-Init 且未覆盖用户数据的模板',
+        }))}</div>
+        ${field('创建完成后', select('startAfterCreate', [['stopped', '保持关机'], ['start', '启动虚拟机']], 'stopped'))}
+      </div>
+    </fieldset>
+    <details>
+      <summary>${e('CPU 与磁盘 I/O 限制')}</summary>
+      <fieldset class="config-field">
+        <div class="modal-grid">
+          ${field('CPU 权重', input('cpuUnits', { type: 'number', min: 1, max: 10000, placeholder: '沿用 PVE 或模板' }))}
+          ${explicitLimitField('cpuLimit', 'CPU 性能上限（核心）', null, { inherit: true, min: 0.01, max: 128, step: 0.01, inheritLabel: '沿用 PVE 或模板' })}
+        </div>
+        ${diskIoFields(null, null, '沿用商品与节点设置', 'diskIo', true)}
+      </fieldset>
+    </details>
+    <details data-create-vm-hardware>
+      <summary>${e('高级硬件')}</summary>
+      <fieldset class="config-field">
+        <div class="modal-grid">
+          ${field('操作系统类型', select('osType', [['other', '其他'], ['l26', 'Linux'], ['win10', 'Windows 10 / Server 2019'], ['win11', 'Windows 11 / Server 2022 及以上']], 'other'))}
+          ${field('固件', select('bios', [['seabios', 'SeaBIOS'], ['ovmf', 'OVMF (UEFI)']], 'seabios'))}
+          ${field('机器类型', select('machine', [['pc', 'i440fx'], ['q35', 'q35']], 'pc'))}
+          ${field('CPU 型号', select('cpuType', [['', 'PVE 默认'], 'host', 'x86-64-v2-AES', 'x86-64-v3', 'kvm64'], ''))}
+          ${field('网卡型号', select('netModel', ['virtio', 'e1000', 'e1000e', 'vmxnet3', 'rtl8139'], 'virtio'))}
+          ${field('TPM 2.0', select('tpm', [['', '不添加'], ['on', '启用']], ''))}
+        </div>
+      </fieldset>
+    </details>
     <p class="muted" role="status" data-create-vm-status hidden></p>
   `, '提交创建', async values => {
     const { nodeId, mode, vmid, name } = values;
     const useCloud = mode === 'template' && values.templateSource === 'cloud';
-    const spec = mode === 'template' ? (useCloud ? { cloudTemplateKey: values.templateChoice } : { templateVmid: values.templateChoice }) : {
-      cores: Number(values.cores), memoryMB: Number(values.memoryMB), diskGB: Number(values.diskGB),
-      storage: values.storage, bridge: values.bridge, iso: values.iso,
-    };
+    const spec = mode === 'template'
+      ? (useCloud ? { cloudTemplateKey: values.templateChoice } : { templateVmid: values.templateChoice })
+      : { bridge: values.bridge, iso: values.iso };
+    for (const key of ['cores', 'memoryMB', 'diskGB', 'dataDiskGB', 'cpuUnits']) {
+      if (values[key]) spec[key] = Number(values[key]);
+    }
+    for (const key of ['dataDiskStorage', 'initialPassword', 'osType', 'bios', 'machine', 'cpuType', 'netModel']) {
+      if (values[key]) spec[key] = values[key];
+    }
+    if (values.bandwidthMode && values.bandwidthMode !== 'inherit') spec.bandwidthMbps = readExplicitLimit(values, 'bandwidth');
+    const traffic = readExplicitLimit(values, 'traffic');
+    if (traffic != null && values.trafficMode !== 'inherit') spec.trafficGB = traffic;
+    const cpuLimit = readExplicitLimit(values, 'cpuLimit');
+    if (cpuLimit != null) spec.cpuLimit = cpuLimit;
+    if (values.diskIoMode === 'inherit') spec.useDefaultDiskIo = true;
+    else {
+      const diskIo = readDiskIoFields(values);
+      if (diskIo) spec.diskIoLimits = diskIo;
+    }
+    if (values.securityGroupId) spec.securityGroupId = Number(values.securityGroupId);
+    if (values.tpm === 'on') spec.tpm = true;
+    spec.startAfterCreate = values.startAfterCreate === 'start';
+    if (values.storage) spec.storage = values.storage;
+    if (['nat', 'dedicated'].includes(values.networkMode)) {
+      Object.assign(spec, { networkMode: values.networkMode, ipv4Id: values.ipv4Id, ipv6Id: values.ipv6Id });
+    }
     await api('/admin/pve/vms', 'POST', { nodeId, mode, vmid, name, userId: Number(values.userId), productId: Number(values.productId), expiresAt: values.expiryMode === 'permanent' ? '' : values.expiresAt, ...spec });
     dialog.close();
     flash('虚拟机创建任务已提交');
@@ -836,10 +926,27 @@ function adminVmCreationModal(nodes) {
   }, { draft: false });
 
   const form = dialog.querySelector('form');
-  const { nodeId, mode, vmid, storage, bridge, iso, templateSource, templateGroup, templateChoice, userId, productId, expiresAt } = form.elements;
+  const { nodeId, mode, vmid, storage, bridge, iso, templateSource, templateGroup, templateChoice, userId, productId,
+    networkMode, ipv4Id, ipv6Id, dataDiskGB, dataDiskStorage, initialPassword, bandwidthMode, bandwidthValue,
+    securityGroupId } = form.elements;
+  bindExplicitLimitFields(form);
+  form.elements.diskIoMode.addEventListener('change', () => syncDiskIoFields(form));
+  form.addEventListener('invalid', event => {
+    const section = event.target.closest('details');
+    if (section) section.open = true;
+  }, true);
   const submit = form.querySelector('[type=submit]');
   const statusBox = form.querySelector('[data-create-vm-status]');
-  const customFields = form.querySelector('[data-create-vm-custom]');
+  const isoField = form.querySelector('[data-create-vm-iso]');
+  const bridgeField = form.querySelector('[data-create-vm-bridge]');
+  const ipv4Field = form.querySelector('[data-create-vm-ipv4]');
+  const ipv6Field = form.querySelector('[data-create-vm-ipv6]');
+  const dataStorageField = form.querySelector('[data-create-vm-data-storage]');
+  const passwordField = form.querySelector('[data-create-vm-password]');
+  const hardware = form.querySelector('[data-create-vm-hardware]');
+  const bandwidthField = form.querySelector('[data-create-vm-bandwidth]');
+  const securityGroupField = form.querySelector('[data-create-vm-security-group]');
+  userId.required = productId.required = true;
   const expiryFields = form.querySelector('[data-create-vm-expiry]');
   const expiryInput = form.elements.expiresAt;
   const syncExpiry = () => {
@@ -855,6 +962,11 @@ function adminVmCreationModal(nodes) {
   let revision = 0;
   let options;
   let loadError = '';
+  let groupRequest = 0;
+  let previousNetwork;
+  let networkOverride = '';
+  const sizesByMode = { custom: { cores: '2', memoryMB: '2048', diskGB: '32' }, template: {} };
+  let previousMode;
   const setOptions = (control, rows, selected = control.value) => {
     control.replaceChildren(...rows.map(([value, label, unavailable]) => {
       const option = new Option(label, value);
@@ -868,28 +980,111 @@ function adminVmCreationModal(nodes) {
     ? (options?.cloudTemplates || []).map(row => ({ ...row, value: row.key, family: imageGroup(row.alias || row.name) }))
     : (options?.templates || []).map(row => ({ ...row, value: row.vmid, family: imageGroup(templateMappingSuggestion(row)), available: true }));
   const groupRows = () => sources().filter(row => !templateGroup.value || row.family === templateGroup.value);
+  const syncNetwork = () => {
+    const managed = ['nat', 'dedicated'].includes(networkMode.value);
+    const nat = networkMode.value === 'nat';
+    const networkChanged = previousNetwork !== networkMode.value;
+    previousNetwork = networkMode.value;
+    bridgeField.hidden = bridge.disabled = networkMode.value !== 'bridge';
+    ipv4Field.hidden = ipv4Id.disabled = !managed;
+    ipv6Field.hidden = ipv6Id.disabled = !managed;
+    const addressRows = pool => (options?.ipAddresses || []).filter(row => row.poolType === pool)
+      .map(row => [row.id, `${row.ip}/${row.prefix}`]);
+    if (managed) {
+      const ipv4 = addressRows(nat ? 'nat' : 'public');
+      const ipv6 = addressRows('ipv6');
+      setOptions(ipv4Id, [['auto', t('自动分配 IPv4'), !ipv4.length], ...ipv4, ...(!nat ? [['', t('不分配 IPv4')]] : [])],
+        networkChanged ? (ipv4.length ? 'auto' : '') : ipv4Id.value);
+      setOptions(ipv6Id, [['', t('不分配 IPv6')], ['auto', t('自动分配 IPv6'), !ipv6.length], ...ipv6],
+        networkChanged ? (ipv4.length ? '' : 'auto') : ipv6Id.value);
+    }
+    ipv4Id.required = managed && nat;
+    bandwidthField.hidden = (networkMode.value === 'bridge' && !bridge.value);
+    bandwidthMode.disabled = bandwidthField.hidden;
+    bandwidthValue.disabled = bandwidthField.hidden || bandwidthMode.value !== 'limited';
+    bandwidthValue.required = !bandwidthValue.disabled;
+    bandwidthMode.options[0].textContent = t(networkMode.value === 'inherit' ? '沿用模板' : '沿用商品设置');
+  };
   const syncMode = () => {
     const useTemplate = mode.value === 'template';
     const useCloud = useTemplate && templateSource.value === 'cloud';
-    customFields.disabled = customFields.hidden = useTemplate;
+    const modeChanged = mode.value !== previousMode;
+    if (modeChanged) {
+      for (const key of ['cores', 'memoryMB', 'diskGB']) {
+        const control = form.elements[key];
+        if (previousMode) sizesByMode[previousMode][key] = control.value;
+        control.value = sizesByMode[mode.value][key] ?? '';
+        control.required = !useTemplate;
+        control.placeholder = useTemplate ? t('沿用模板') : '';
+      }
+      previousMode = mode.value;
+    }
+    isoField.hidden = iso.disabled = useTemplate;
+    storage.required = !useTemplate;
+    const storages = (options?.storages || []).map(id => [id, id]);
+    setOptions(dataDiskStorage, [['', t('默认存储')], ...storages], dataDiskStorage.value);
+    dataStorageField.hidden = dataDiskStorage.disabled = !dataDiskGB.value;
+    hardware.hidden = hardware.querySelector('fieldset').disabled = useTemplate;
+    if (useTemplate) storages.unshift(['', t('沿用模板')]);
+    setOptions(storage, storages, modeChanged || storage.selectedIndex < 0
+      ? (useTemplate ? '' : options?.defaultStorage) : storage.value);
+    const pools = new Set(options?.ipAddresses?.map(row => row.poolType));
+    const managedModes = options?.ipAddresses ? [
+      ['nat', t('NAT 内网映射（爱快）'), !pools.has('nat')],
+      ['dedicated', t('独立公网 IPv4 / IPv6'), !pools.has('public') && !pools.has('ipv6')],
+    ] : [];
+    const fallback = useTemplate ? ['inherit', t('沿用模板网络')] : ['bridge', t('仅连接网桥')];
+    const availableModes = managedModes.filter(([, , unavailable]) => !unavailable);
+    const productNetwork = options?.products?.find(row => String(row.id) === productId.value)?.networkMode;
+    const preferred = productNetwork ? availableModes.find(([value]) => value === productNetwork)?.[0] : availableModes[0]?.[0];
+    if (!availableModes.some(([value]) => value === networkOverride) && networkOverride !== fallback[0]) networkOverride = '';
+    const productPoolEmpty = !networkOverride && managedModes.some(([value, , unavailable]) => value === productNetwork && unavailable);
+    setOptions(networkMode, [...managedModes, fallback], networkOverride || preferred || fallback[0]);
+    if (productPoolEmpty) {
+      const placeholder = new Option(t('请选择网络模式'), '');
+      placeholder.disabled = true;
+      networkMode.prepend(placeholder);
+      networkMode.value = '';
+    }
+    syncNetwork();
     templateFields.disabled = templateFields.hidden = !useTemplate;
     if (useCloud && vmid.dataset.suggested === vmid.value) vmid.value = '';
     else if (!useCloud && !vmid.value && options) vmid.value = options.vmid;
     vmid.required = !useCloud;
     vmid.placeholder = useCloud ? t('自动分配 VMID') : '';
     const selected = groupRows().find(row => row.value === templateChoice.value && row.available);
+    passwordField.hidden = initialPassword.disabled = !useTemplate || !selected || !options?.canSetTemplatePassword;
     preview.innerHTML = useTemplate && selected ? templateOsLabel(selected.name, [selected.alias].filter(Boolean)) : '';
-    const hasAssignment = Boolean(userId.value && productId.value);
+    const hasAssignment = Boolean(options && userId.value && productId.value);
+    const needsIp = (networkMode.value === 'nat' && !ipv4Id.value)
+      || (networkMode.value === 'dedicated' && !ipv4Id.value && !ipv6Id.value);
     const available = Boolean(options && hasAssignment && (useTemplate ? selected : options.storages.length));
-    if (!submit.classList.contains('is-loading')) submit.disabled = !available;
+    if (!submit.classList.contains('is-loading')) submit.disabled = !available || needsIp || productPoolEmpty;
     const message = loadError || (!options ? '正在读取节点配置…'
       : !hasAssignment ? '此节点没有可用的归属用户或商品'
       : !available ? (useCloud ? '此节点没有可用的云端模板，请检查节点 SSH 配置'
         : useTemplate ? '此节点没有可用的 PVE 模板' : '此节点没有可用的磁盘存储')
+      : needsIp ? '请选择该网络模式下的 IP 地址'
+      : productPoolEmpty ? '商品对应的地址池暂无可用 IP，请选择其他网络模式'
       : useCloud && !selected.cached ? '提交后自动下载、校验和导入模板，再创建虚拟机'
       : !useTemplate && options.isoListIncomplete ? '部分 ISO 存储读取失败' : '');
     statusBox.textContent = message ? t(message) : '';
     statusBox.hidden = !message;
+    securityGroupField.hidden = securityGroupId.disabled = !hasAssignment;
+  };
+  const loadGroups = async () => {
+    const request = ++groupRequest;
+    setOptions(securityGroupId, [['', t('不绑定安全组')]], '');
+    if (!userId.value) return;
+    try {
+      const result = await api('/admin/pve/checkout-options?userId=' + encodeURIComponent(userId.value));
+      if (request !== groupRequest || !form.isConnected || !dialog.open) return;
+      setOptions(securityGroupId, [['', t('不绑定安全组')], ...(result.groups || []).map(row =>
+        [row.id, `${row.name} · ${row.ruleCount} 条规则`])]);
+    } catch {
+      if (request !== groupRequest || !form.isConnected || !dialog.open) return;
+      setOptions(securityGroupId, [['', t('无法读取安全组')]], '');
+    }
   };
   const syncChoices = () => {
     const cloud = templateSource.value === 'cloud';
@@ -906,9 +1101,14 @@ function adminVmCreationModal(nodes) {
   const loadOptions = async () => {
     const request = ++revision;
     options = undefined;
+    ++groupRequest;
+    setOptions(securityGroupId, [['', t('不绑定安全组')]], '');
+    previousNetwork = undefined;
+    networkOverride = '';
     loadError = '';
     vmid.value = '';
-    for (const control of [storage, bridge, iso, templateGroup, templateChoice]) control.replaceChildren();
+    delete vmid.dataset.suggested;
+    for (const control of [storage, bridge, iso, templateGroup, templateChoice, ipv4Id, ipv6Id, dataDiskStorage]) control.replaceChildren();
     syncMode();
     try {
       const result = await api('/admin/pve/create-options?nodeId=' + encodeURIComponent(nodeId.value));
@@ -918,12 +1118,12 @@ function adminVmCreationModal(nodes) {
       vmid.dataset.suggested = options.vmid;
       setOptions(userId, (options.users || []).map(row => [row.id, `${row.name}${row.email ? ` · ${row.email}` : ''}`]));
       setOptions(productId, (options.products || []).map(row => [row.id, row.name]));
-      setOptions(storage, options.storages.map(id => [id, id]), options.defaultStorage);
       setOptions(bridge, [['', t('不添加网卡')], ...options.bridges.map(id => [id, id])], options.defaultBridge);
       setOptions(iso, [['', t('不挂载 ISO')], ...options.isos.map(id => [id, id])]);
       const cloud = options.cloudTemplates?.some(row => row.available);
       if (!options.templates.length && cloud) templateSource.value = 'cloud';
       else if (!cloud && options.templates.length) templateSource.value = 'local';
+      void loadGroups();
     } catch (cause) {
       if (request !== revision || !form.isConnected || !dialog.open) return;
       loadError = cause.message || '无法读取节点配置';
@@ -931,6 +1131,12 @@ function adminVmCreationModal(nodes) {
     syncSource();
   };
   mode.addEventListener('change', syncMode);
+  networkMode.addEventListener('change', () => { networkOverride = networkMode.value; syncMode(); });
+  for (const control of [bridge, ipv4Id, ipv6Id, bandwidthMode]) control.addEventListener('change', syncMode);
+  dataDiskGB.addEventListener('input', syncMode);
+  userId.addEventListener('change', syncMode);
+  productId.addEventListener('change', () => { networkOverride = ''; syncMode(); });
+  userId.addEventListener('change', loadGroups);
   vmid.addEventListener('input', () => { delete vmid.dataset.suggested; });
   templateSource.addEventListener('change', syncSource);
   templateGroup.addEventListener('change', syncChoices);
@@ -2367,7 +2573,7 @@ export async function adminResourceLimitsModal(nodeId, vmid, name, trigger, inst
       <div class="action-row"><output class="nic-bandwidth-total" data-resource-bandwidth-total></output>
       ${editPlan && state.nics.length > 1 ? btn('一键均分', 'secondary', 'data-resource-bandwidth-split') : ''}</div>
       ${editPlan ? '<label class="check switch-check"><input type="checkbox" role="switch" name="exceedPlan"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>解除套餐上限</span></label>' : ''}`
-    : alertBox('这台虚拟机没有网卡，无法设置带宽上限。');
+    : alertBox('虚拟机没有可设置带宽的网卡');
   const diskFields = disk?.state ? instanceDiskIoFields(disk.state, true)
     : disk?.error ? alertBox(e(t(disk.error.message)), 'warning') : alertBox('该实例没有可设置磁盘 I/O 的节点');
   const cpuFields = `<div class="modal-grid">
