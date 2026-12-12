@@ -129,6 +129,8 @@ export const orderBadge = row => {
   if (row.legacyUpstreamOrder && ['unpaid', 'pending', 'provisioning'].includes(row.status)) return statusBadge('pending', '历史订单 · 待人工处理');
   if (row.provisionStatus === 'cancelled') return statusBadge('pending', '开通已暂停');
   if (row.provisionStatus === 'reconciliation_required') return statusBadge('pending', '节点结果待核对');
+  if (row.type === '升降级订单' && row.upgradeQuote && row.status === 'provisioning') return statusBadge('pending', '等待节点确认');
+  if (row.type === '升降级订单' && row.upgradeQuote && row.status === 'fulfilled') return statusBadge('fulfilled', '配置已应用');
   if (deploymentFailed(row)) return statusBadge('pending', '部署失败 · 待处理');
   if (templateStage(row)) return statusBadge('warning', templateStage(row));
   if (row.provisionStatus === 'waiting_guest') return statusBadge('warning', '正在配置 Windows 登录');

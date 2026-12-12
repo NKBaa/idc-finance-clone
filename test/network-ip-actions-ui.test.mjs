@@ -14,7 +14,7 @@ const bind = new Function('env', `with (env) {
   return finishInstanceIpChange;
 }`);
 
-function mount({ powerStatus = 'running', ownerId, power = true, failedMethod } = {}) {
+function mount({ powerStatus = 'running', restartRequired = false, ownerId, power = true, failedMethod } = {}) {
   const requests = [];
   const refreshes = [];
   const flashes = [];
@@ -50,7 +50,7 @@ function mount({ powerStatus = 'running', ownerId, power = true, failedMethod } 
     async api(path, method, body) {
       requests.push([path, method, body]);
       if (method === failedMethod || (failedMethod === 'power' && path.endsWith('/power'))) throw new Error('PVE failed');
-      return { added: [path.endsWith('/ipv4') ? '192.0.2.10' : '2001:db8::10'], refundCents: 320, powerStatus };
+      return { added: [path.endsWith('/ipv4') ? '192.0.2.10' : '2001:db8::10'], refundCents: 320, powerStatus, restartRequired };
     },
   });
   const change = async selector => {
@@ -94,14 +94,12 @@ test('an unverified power state still reports a successful IP assignment without
 });
 
 for (const ownerId of [undefined, 7]) {
-  test(`IPv6 removal (${ownerId ? 'admin' : 'owner'}) shows the refund and offers to start the VM`, async () => {
+  test(`IPv6 removal (${ownerId ? 'admin' : 'owner'}) refreshes after automatic restart without another power request`, async () => {
     const ui = mount({ ownerId });
     await ui.change('[data-remove-ipv6]');
-    assert.equal(ui.confirm.button, '立即开机');
-    assert.match(ui.confirm.markup, /已退回 ¥3\.20/);
+    assert.deepEqual(ui.flashes, ['IPv6 已移除，已退回 ¥3.20']);
+    assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
     assert.deepEqual(ui.requests, [[`${ownerId ? '/admin' : ''}/instances/42/ipv6`, 'DELETE', undefined]]);
-    await ui.confirm.submit();
-    assert.deepEqual(ui.requests[1], ['/instances/42/power', 'POST', { action: 'start' }]);
   });
 }
 
@@ -110,11 +108,12 @@ test('failed IP changes do not prompt for power and power failures do not retry 
   await assert.rejects(failedChange.change('[data-remove-ipv6]'), /PVE failed/);
   assert.equal(failedChange.confirm.button, '确认移除并退款');
 
-  const failedPower = mount({ failedMethod: 'power' });
+  const failedPower = mount({ failedMethod: 'power', powerStatus: 'stopped', restartRequired: true });
   await failedPower.change('[data-remove-ipv6]');
   await assert.rejects(failedPower.confirm.submit(), /PVE failed/);
   assert.deepEqual(failedPower.refreshes, []);
   assert.equal(failedPower.confirm.button, '立即开机');
+  assert.match(failedPower.confirm.markup, /自动开机未能确认/);
   await assert.rejects(failedPower.confirm.submit(), /PVE failed/);
   assert.deepEqual(failedPower.requests.map(([path]) => path), [
     '/instances/42/ipv6', '/instances/42/power', '/instances/42/power',
@@ -130,7 +129,7 @@ test('when power management is unavailable the IP change still completes and ref
   assert.equal(ui.requests.length, 1);
 });
 
-test('the admin instance ledger uses the shared post-removal start prompt', async () => {
+test('the admin instance ledger refreshes after automatic restart', async () => {
   const source = section('        const removeIpv6 = event.target.closest', '        const button = event.target.closest(\'[data-remove-instance-record]\')');
   let submit;
   const calls = [];
@@ -139,7 +138,7 @@ test('the admin instance ledger uses the shared post-removal start prompt', asyn
     modal(_title, _markup, _label, callback) { submit = callback; },
     api: async (path, method) => {
       assert.deepEqual([path, method], ['/admin/instances/42/ipv6', 'DELETE']);
-      return { instance: { status: 'stopped' }, refundCents: 320 };
+      return { instance: { status: 'running' }, refundCents: 320, powerStatus: 'running', restartRequired: false };
     },
     dialog: { querySelector: () => null },
     zNoticeCard: () => '',
@@ -150,5 +149,15 @@ test('the admin instance ledger uses the shared post-removal start prompt', asyn
   });
   click({ target: { closest: () => ({ dataset: { adminRemoveIpv6: '42' } }) } });
   await submit();
-  assert.deepEqual(calls, [[42, 'IPv6 已移除，已退回 {amount}', 'start']]);
+  assert.deepEqual(calls, [[42, 'IPv6 已移除，已退回 {amount}', null]]);
+});
+
+test('removing IPv6 preserves a stopped VM and reports an unconfirmed restart without repeating removal', async () => {
+  for (const powerStatus of ['stopped', null]) {
+    const ui = mount({ powerStatus, restartRequired: powerStatus === null });
+    await ui.change('[data-remove-ipv6]');
+    assert.equal(ui.requests.length, 1);
+    assert.equal(ui.refreshes.length, 1);
+    assert.equal(ui.flashes[0].includes('自动开机未能确认'), powerStatus === null);
+  }
 });

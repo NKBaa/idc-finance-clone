@@ -23,7 +23,7 @@ test('the instance ledger removes an archived record only after confirmation', a
     api(path, method) {
       if (method === 'DELETE') { calls.push(path); return { id: 2 }; }
       return [
-        { id: 1, status: 'active' },
+        { id: 1, status: 'active', canRemoveIpv6: true, resourceLimitsTarget: 'node-1', pve: { vmid: 101 } },
         { id: 2, status: 'deleted', canRemoveRecord: true, name: '历史实例' },
         { id: 3, status: 'deleted', canRemoveRecord: false },
       ];
@@ -32,11 +32,14 @@ test('the instance ledger removes an archived record only after confirmation', a
     btn: (_label, _style, attrs) => attrs,
     record: (row, cells) => ({ ...row, cells }),
     e: String, expiryDate: String, empty: String, instanceBillingBadge: row => row.status,
-    t: (message, { name, id }) => message.replace('{name}', name).replace('{id}', id),
+    icon: () => '', resourceLimitsButton: () => 'data-resource-limits="node-1:101"',
+    t: (message, { name, id } = {}) => message.replace('{name}', name).replace('{id}', id),
     dialog: { close() {} }, flash() {},
     modal(_title, html, _button, confirm) { assert.match(html, /历史实例.*#2/); submit = confirm; },
   });
   assert.match(ledger.rows[0].cells.at(-1), /data-register-ip=/);
+  assert.match(ledger.rows[0].cells.at(-1), /popovertarget="instance-manage-1"[^>]*>管理/);
+  assert.match(ledger.rows[0].cells.at(-1), /popover="auto">[\s\S]*data-register-ip="1"[\s\S]*data-resource-limits=[\s\S]*data-admin-remove-ipv6="1"[\s\S]*<\/div>/);
   assert.match(ledger.rows[1].cells.at(-1), /data-remove-instance-record="2"/);
   assert.equal(ledger.rows[2].cells.at(-1), '—');
   ledger.afterMount({ isConnected: true, addEventListener(_type, handler) { onClick = handler; } }, rows => { displayed = rows; });

@@ -237,10 +237,12 @@ export async function adminPage(section = 'overview') {
       const bwLabel = `${row.product?.bandwidth ?? '—'} Mbps · ${natLabel}`;
       const actions = row.status === 'deleted'
         ? (row.canRemoveRecord ? btn('删除记录', 'text-btn danger', `data-remove-instance-record="${row.id}"`) : '—')
-        : btn('实例设置', 'text-btn', `data-register-ip="${row.id}"`)
-          + (row.canRemoveIpv6 ? btn('移除 IPv6 并退款', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : '')
-          + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '')
-            : '');
+        : `<button type="button" class="btn text-btn instance-manage-trigger" data-instance-manage popovertarget="instance-manage-${row.id}" aria-expanded="false">${e(t('管理'))}${icon('next')}</button>
+          <div id="instance-manage-${row.id}" class="z-more-dropdown instance-manage-dropdown" popover="auto">
+            ${btn('实例设置', 'text-btn', `data-register-ip="${row.id}"`)}
+            ${row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '') : ''}
+            ${row.canRemoveIpv6 ? btn('移除 IPv6 并退款', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''}
+          </div>`;
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
@@ -250,38 +252,70 @@ export async function adminPage(section = 'overview') {
       title:'实例台账', columns:['ID','名称','客户','区域','地址','套餐带宽 / 配额','到期时间','计费状态','PVE 资产','操作'],
       rows,
       emptyMarkup:empty('暂无实例','','','server'),
-      afterMount: (root, replaceRows) => root.addEventListener('click', event => {
-        const removeIpv6 = event.target.closest('[data-admin-remove-ipv6]');
-        if (removeIpv6) {
-          const row = rows.find(item => item.id === Number(removeIpv6.dataset.adminRemoveIpv6));
+      afterMount: (root, replaceRows) => {
+        root.addEventListener('beforetoggle', event => {
+          if (!event.target.matches('.instance-manage-dropdown')) return;
+          root.querySelector(`[popovertarget="${event.target.id}"]`)?.setAttribute('aria-expanded', String(event.newState === 'open'));
+        }, true);
+        root.addEventListener('scroll', event => {
+          if (event.target.closest?.('.instance-manage-dropdown')) return;
+          root.querySelector('.instance-manage-dropdown:popover-open')?.hidePopover();
+        }, true);
+        root.addEventListener('click', event => {
+          const manage = event.target.closest('[data-instance-manage]');
+          if (manage) {
+            event.preventDefault();
+            const menu = root.querySelector(`#${manage.getAttribute('popovertarget')}`);
+            if (menu.matches(':popover-open')) {
+              menu.hidePopover();
+              return;
+            }
+            menu.showPopover({ source: manage });
+            const anchor = manage.getBoundingClientRect();
+            const bounds = menu.getBoundingClientRect();
+            const width = document.documentElement.clientWidth;
+            const height = document.documentElement.clientHeight;
+            const below = anchor.bottom + 6;
+            const top = below + bounds.height <= height - 8 ? below : anchor.top - bounds.height - 6;
+            menu.style.left = `${Math.max(8, Math.min(anchor.right - bounds.width, width - bounds.width - 8))}px`;
+            menu.style.top = `${Math.max(8, Math.min(top, height - bounds.height - 8))}px`;
+            menu.querySelector('button')?.focus();
+            return;
+          }
+          event.target.closest('.instance-manage-dropdown')?.hidePopover();
+          const removeIpv6 = event.target.closest('[data-admin-remove-ipv6]');
+          if (removeIpv6) {
+            const row = rows.find(item => item.id === Number(removeIpv6.dataset.adminRemoveIpv6));
+            if (!row) return;
+            modal('移除 IPv6 配置', `<p>${e(t('确认移除 {name} 的 IPv6 配置？', { name: row.name }))}</p>${zNoticeCard('移除 IPv6 并退款', [
+              '运行中的服务器会自动关机，移除完成后自动开机；已关机的服务器保持关机。',
+              '系统会移除 IPv6 地址和专用网卡（如有），不影响 IPv4 与内网通信。',
+              '按剩余有效期将 IPv6 费用退回账户余额。无限期实例不产生按剩余期限退款。',
+              '移除前的快照和备份不能恢复到此实例。',
+            ], 'warning')}`, '确认移除并退款', async () => {
+              const result = await api(`/admin/instances/${row.id}/ipv6`, 'DELETE');
+              let message = t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) });
+              if (result.restartRequired) message += ' ' + t('自动开机未能确认，请检查电源状态。');
+              const canPower = ['active', 'running', 'stopped'].includes(result.instance.status) && !result.instance.lifecycleAction;
+              await finishInstanceIpChange(row.id, message, canPower && result.restartRequired && result.powerStatus === 'stopped' ? 'start' : null);
+            }, { draft: false });
+            dialog.querySelector('button[type="submit"]')?.classList.add('danger');
+            return;
+          }
+          const button = event.target.closest('[data-remove-instance-record]');
+          if (!button) return;
+          const row = rows.find(item => item.id === Number(button.dataset.removeInstanceRecord));
           if (!row) return;
-          modal('移除 IPv6 配置', `<p>${e(t('确认移除 {name} 的 IPv6 配置？', { name: row.name }))}</p>${zNoticeCard('移除 IPv6 并退款', [
-            '操作前请先关闭服务器。',
-            '系统会移除 IPv6 地址和专用网卡（如有），不影响 IPv4 与内网通信。',
-            '按剩余有效期将 IPv6 费用退回账户余额。无限期实例不产生按剩余期限退款。',
-            '移除前的快照和备份不能恢复到此实例。',
-          ], 'warning')}`, '确认移除并退款', async () => {
-            const result = await api(`/admin/instances/${row.id}/ipv6`, 'DELETE');
-            const message = t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) });
-            const canPower = ['active', 'running', 'stopped'].includes(result.instance.status) && !result.instance.lifecycleAction;
-            await finishInstanceIpChange(row.id, message, canPower ? 'start' : null);
+          const message = t('确定从实例列表删除「{name}」（#{id}）吗？', { name: row.name, id: row.id });
+          modal('删除实例记录', `<p>${e(message)}</p>`, '确认删除', async () => {
+            const { id } = await api(`/admin/instances/${row.id}`, 'DELETE');
+            dialog.close();
+            rows = rows.filter(item => item.id !== id);
+            if (root.isConnected) replaceRows(rows);
+            flash('实例记录已删除');
           }, { draft: false });
-          dialog.querySelector('button[type="submit"]')?.classList.add('danger');
-          return;
-        }
-        const button = event.target.closest('[data-remove-instance-record]');
-        if (!button) return;
-        const row = rows.find(item => item.id === Number(button.dataset.removeInstanceRecord));
-        if (!row) return;
-        const message = t('确定从实例列表删除「{name}」（#{id}）吗？', { name: row.name, id: row.id });
-        modal('删除实例记录', `<p>${e(message)}</p>`, '确认删除', async () => {
-          const { id } = await api(`/admin/instances/${row.id}`, 'DELETE');
-          dialog.close();
-          rows = rows.filter(item => item.id !== id);
-          if (root.isConnected) replaceRows(rows);
-          flash('实例记录已删除');
-        }, { draft: false });
-      }),
+        });
+      },
     });
   }
   if (section === 'backups') {

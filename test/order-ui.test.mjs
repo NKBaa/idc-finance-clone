@@ -7,6 +7,33 @@ import { runInNewContext } from 'node:vm';
 const app = appSource;
 const css = await readFile(new URL('../public/style.css', import.meta.url), 'utf8');
 
+test('configuration changes create an unpaid order and open its payment page', async () => {
+  const source = await readFile(new URL('../public/app-customer.js', import.meta.url), 'utf8');
+  const start = source.indexOf("modal('实例配置升降级'");
+  const end = source.indexOf("dialog.classList.add('wizard-dialog')", start);
+  const calls = [];
+  let submit;
+  let label;
+  const selection = { cpu: 4, memory: 8, bandwidth: 100, traffic: 1024 };
+  runInNewContext(source.slice(start, end), {
+    id: 7, bodyHtml: '', reqKey: 'upgrade-request', sel: selection,
+    modal(_title, _body, button, callback) { label = button; submit = callback; },
+    api: async (...args) => { calls.push(args); return { order: { id: 123, status: 'unpaid' } }; },
+    dialog: { close: () => calls.push(['close']) },
+    goTo: async path => calls.push([path]),
+  });
+  assert.equal(label, '创建升降级订单');
+  await submit();
+  assert.equal(calls[0][0], '/instances/7/upgrade');
+  assert.equal(calls[0][1], 'POST');
+  assert.equal(calls[0][2].requestId, 'upgrade-request');
+  assert.deepEqual({ ...calls[0][2] }, { ...selection, requestId: 'upgrade-request' });
+  assert.deepEqual(calls.slice(1), [['close'], ['/orders/order?id=123']]);
+  assert.match(source, /row.provisionStatus === 'reconciliation_required'/);
+  assert.match(source, /'升降级订单': 'upgrade'/);
+  assert.ok(source.includes("upgrade && order.total === 0 ? '确认变更'"));
+});
+
 test('order UI exposes advanced cloud options, bulk selection and stable pagination', () => {
   assert.match(app, /data-option="\$\{key\}"/);
   assert.match(app, /quantity-stepper/);
@@ -31,7 +58,32 @@ test('order UI exposes advanced cloud options, bulk selection and stable paginat
   assert.match(css, /\.z-setting-content>\.z-instance-task-list\{width:100%;min-width:0\}/);
 });
 
-test('dynamic CPU and memory use fixed-value selects for discrete choices and ranges', () => {
+test('choosing a compute resource keeps one selection and refreshes pricing', () => {
+  const start = app.indexOf('      } else if (d.option || d.resource) {');
+  const end = app.indexOf('      } else if (d.quantityStep)', start);
+  const config = { cpu: 1, memory: 1 };
+  const buttons = [
+    { key: 'cpu', value: 1 }, { key: 'cpu', value: 2 },
+    { key: 'memory', value: 1 }, { key: 'memory', value: 2 },
+  ].map(({ key, value }) => ({
+    dataset: { resource: key, resourceValue: String(value) },
+    classList: { toggle(_name, selected) { this.selected = selected; } },
+    setAttribute(name, value) { this[name] = value; },
+  }));
+  let updates = 0;
+  const selectResource = runInNewContext(`d => { ${app.slice(start, end).replace(/^\s*} else if \(d.option \|\| d.resource\) \{/, '')} }`, {
+    config, options: {}, root: { querySelectorAll: () => buttons },
+    checkCoupon() { updates++; },
+  });
+  selectResource(buttons[1].dataset);
+  selectResource(buttons[3].dataset);
+  assert.deepEqual(config, { cpu: 2, memory: 2 });
+  assert.deepEqual(buttons.map(button => button.classList.selected), [false, true, false, true]);
+  assert.deepEqual(buttons.map(button => button['aria-pressed']), ['false', 'true', 'false', 'true']);
+  assert.equal(updates, 2);
+});
+
+test('dynamic CPU and memory use single-choice buttons for discrete choices and ranges', () => {
   const start = app.indexOf('const memoryChoicesPerRange =');
   const end = app.indexOf('const optionChoices =', start);
   const resources = {
@@ -45,26 +97,32 @@ test('dynamic CPU and memory use fixed-value selects for discrete choices and ra
     app.slice(app.indexOf('const select ='), app.indexOf('const area =')),
     app.slice(start, end),
     'resourceForm',
-  ].join('\n'), { chosen: { resources }, config, e: String, input: () => '<input type="number">' });
+  ].join('\n'), {
+    chosen: { resources }, config, e: String, input: () => '<input type="number">',
+    btn: (label, classes, attrs) => `<button class="${classes}" type="button" ${attrs}>${label}</button>`,
+  });
   const fields = [['cpu', 'CPU', '核'], ['memory', '内存', 'GB'], ['disk', '系统盘', 'GB']];
   const selectOptions = (html, key) => [...(html.match(new RegExp(`<select name="config-${key}"[^>]*>(.*?)</select>`))?.[1] || '')
     .matchAll(/<option value="(\d+)" (selected)?>([^<]*)<\/option>/g)];
+  const buttonOptions = (html, key) => [...html.matchAll(new RegExp(`data-resource="${key}" data-resource-value="(\\d+)" aria-pressed="(true|false)">([^<]*)</button>`, 'g'))];
   const values = options => options.map(([, value]) => Number(value));
   const html = renderResources(fields);
-  const cpu = selectOptions(html, 'cpu');
-  const memory = selectOptions(html, 'memory');
+  const cpu = buttonOptions(html, 'cpu');
+  const memory = buttonOptions(html, 'memory');
   assert.deepEqual(values(cpu), [1, 2, 4, 8]);
   assert.deepEqual(values(memory), Array.from({ length: 16 }, (_, i) => 4 * (i + 1)));
-  assert.equal(cpu.find(([, , selected]) => selected)?.[3], '4 vCPU');
-  assert.equal(memory.find(([, , selected]) => selected)?.[3], '16 GB');
-  assert.doesNotMatch(html, /data-resource-slider="(?:cpu|memory)"|name="config-(?:cpu|memory)" type="number"/);
+  assert.equal(cpu.filter(([, , selected]) => selected === 'true').length, 1);
+  assert.equal(memory.filter(([, , selected]) => selected === 'true').length, 1);
+  assert.equal(cpu.find(([, , selected]) => selected === 'true')?.[3], '4核');
+  assert.equal(memory.find(([, , selected]) => selected === 'true')?.[3], '16GB');
+  assert.doesNotMatch(html, /data-resource-slider="(?:cpu|memory)"|name="config-(?:cpu|memory)"/);
   assert.match(html, /type="range"[^>]*data-resource-slider="disk"/);
 
   delete resources.cpu.choices;
   resources.memory.choices = [4, 16, 64];
   const switched = renderResources(fields);
-  assert.deepEqual(values(selectOptions(switched, 'cpu')), [1, 2, 3, 4, 5, 6, 7, 8]);
-  assert.deepEqual(values(selectOptions(switched, 'memory')), [4, 16, 64]);
+  assert.deepEqual(values(buttonOptions(switched, 'cpu')), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(values(buttonOptions(switched, 'memory')), [4, 16, 64]);
 
   delete resources.memory.choices;
   resources.memory.max = 8196;
@@ -72,14 +130,14 @@ test('dynamic CPU and memory use fixed-value selects for discrete choices and ra
   const grouped = renderResources(fields);
   assert.match(grouped, /内存范围/);
   const ranges = selectOptions(grouped, 'memory-range');
-  const block = selectOptions(grouped, 'memory');
+  const block = buttonOptions(grouped, 'memory');
   assert.deepEqual(values(ranges), [4, 4100, 8196]);
   assert.equal(ranges[1][2], 'selected');
   assert.equal(block.length, 1024);
-  assert.equal(block.at(-1)[2], 'selected');
+  assert.equal(block.at(-1)[2], 'true');
   assert.equal(block.at(-1)[1], '8192');
   config.memory = 8196;
-  assert.deepEqual(values(selectOptions(renderResources(fields), 'memory')), [8196]);
+  assert.deepEqual(values(buttonOptions(renderResources(fields), 'memory')), [8196]);
 });
 
 

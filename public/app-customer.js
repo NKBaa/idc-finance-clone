@@ -12,7 +12,7 @@ export async function ordersPage() {
   let orders = await api('/orders');
   const orderRow = row => record(row, [date(row.createdAt), aId(`/orders/order?id=${row.id}`, row.id), e(row.type),
     e(row.product.name), e(row.payment), deliveryProgressHtml(row) || orderBadge(row), formatMoney(row.total), ''], {
-    choice: ({ '新订单': 'new', '续费订单': 'renew', '充值订单': 'recharge' }[row.type] || 'manual'),
+    choice: ({ '新订单': 'new', '续费订单': 'renew', '升降级订单': 'upgrade', '充值订单': 'recharge' }[row.type] || 'manual'),
     search: `${row.id} ${row.product.name} ${row.type}`,
   });
   const isTracking = row => deliveryIsActive(row) || deliveryAwaitsScheduling(row);
@@ -758,8 +758,11 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
       const start = grouped ? min + Math.floor((current - min) / blockSize) * blockSize : min;
       const size = grouped ? Math.min(memoryChoicesPerRange, (max - start) / step + 1) : count;
       const values = choices || Array.from({ length: size }, (_, i) => start + step * i);
-      const optionUnit = key === 'cpu' ? 'vCPU' : unit;
-      const control = field(label, select(name, values.map(value => [value, `${value} ${optionUnit}`]), current, '', { id: name }));
+      const buttons = values.map(value => {
+        const selected = current === value;
+        return btn(`${value}${unit}`, `option ${selected ? 'selected' : ''}`, `data-resource="${key}" data-resource-value="${value}" aria-pressed="${selected}"`);
+      }).join('');
+      const control = fieldGroup(label, `<div class="option-row cvm-compute-options">${buttons}</div>`);
       if (!grouped) return control;
       const ranges = Array.from({ length: Math.ceil(count / memoryChoicesPerRange) }, (_, i) => {
         const first = min + blockSize * i;
@@ -1218,7 +1221,8 @@ export async function orderDetail(id, { operator = false } = {}) {
     .map(instanceId => aId(`/${row.product.kind === 'cloud' ? 'cloud' : 'dedicated'}-servers/server?id=${instanceId}${operator ? `&owner=${row.userId}` : ''}`, instanceId)).join('　') || '—';
   const deliveryStatus = row => deliveryIsActive(row) && !deploymentFailed(row) && row.refundStatus !== 'processing'
     ? statusBadge('warning', '开通中') : orderBadge(row);
-  const deliveryNotice = row => deploymentFailed(row) || (operator && row.provisionStatus === 'reconciliation_required')
+  const upgrade = order.type === '升降级订单' && Boolean(order.upgradeQuote);
+  const deliveryNotice = row => deploymentFailed(row) || row.provisionStatus === 'reconciliation_required'
     ? alertBox(`${e(row.provisionError || '订单部署失败，仍待处理。')} ${operator ? '' : link('/tickets/create', '提交工单', 'text-btn')}`) : '';
   const refundRow = row => {
     if (operator) {
@@ -1238,7 +1242,7 @@ export async function orderDetail(id, { operator = false } = {}) {
     }
     return credited;
   };
-  const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn('立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
+  const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn(upgrade && order.total === 0 ? '确认变更' : '立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
   return view('订单详情', pageHead(`订单 #${order.id}`, operator ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
     ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
     ...(operator ? [['归属用户', `${e(order.ownerName)} #${order.userId}`]] : []),
@@ -1250,8 +1254,11 @@ export async function orderDetail(id, { operator = false } = {}) {
     }),
     ...(order.options ? [['数据盘', order.options.dataDisk ? `${order.options.dataDisk}GB` : '未添加'], ['公网 IP', `${order.options.ipv4}IPv4`], ['IPv6', `${order.options.ipv6}IPv6`], ['安全组', order.options.securityGroup ? '已启用' : '未启用'], ...(operator ? [] : [['优惠码', order.options.discountCode || '未使用']])] : []),
     ...ddosGradeRow(ddosGradeFromSnapshot(order), order.legacyDdosRefundRequired),
-    [operator ? '有效期' : '购买时长', order.permanent || (order.type === '人工订单' && order.months === 0) ? t('无限期') : `${order.months}个月`], [operator ? '开通数量' : '购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)],
-    ['创建时间', date(order.createdAt)], [operator ? '实付金额' : '总价', `<strong style="font-size:18px;color:var(--blue)">${formatMoney(order.total)}</strong>`],
+    ...(upgrade ? [['当前月费', formatMoney(order.upgradeQuote.currentMonthlyPrice)], ['变更后月费', formatMoney(order.upgradeQuote.newMonthlyPrice)],
+      [order.upgradeQuote.proratedCents < 0 ? '退回差价' : '应补差价', `<strong>${formatMoney(Math.abs(order.upgradeQuote.proratedCents))}</strong>`],
+      ['配置应用', '支付或确认变更后应用配置，运行中的虚拟机会自动重启。']]
+      : [[operator ? '有效期' : '购买时长', order.permanent || (order.type === '人工订单' && order.months === 0) ? t('无限期') : `${order.months}个月`], [operator ? '开通数量' : '购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)]]),
+    ['创建时间', date(order.createdAt)], ...(!upgrade ? [[operator ? '实付金额' : '总价', `<strong style="font-size:18px;color:var(--blue)">${formatMoney(order.total)}</strong>`]] : []),
     ['关联服务', `<span data-delivery-instances>${instanceLinks(order)}</span>`],
     ...(unpaidActions ? [['操作', unpaidActions]] : [])
   ], `<div data-refund-row aria-live="polite">${refundRow(order)}</div>`)}</section></div>`, () => {
@@ -1299,10 +1306,18 @@ export async function orderDetail(id, { operator = false } = {}) {
     }
     const payButton = section.querySelector('[data-pay-order]');
     payButton?.addEventListener('click', () => runAction(payButton, async () => {
-      await api(`/orders/${order.id}/pay`, 'POST', {});
-      flash('订单已支付'); await rerender();
-    }, '支付中…'));
-    document.querySelector('[data-cancel-order]')?.addEventListener('click', () => localAction('取消订单', '取消后会释放库存和优惠码占用。', async () => {
+      try {
+        const paid = await api(`/orders/${order.id}/pay`, 'POST', {});
+        if (!upgrade) flash('订单已支付');
+        else if (paid.status === 'fulfilled') flash('升降级订单已处理');
+        else flash('升降级订单正在等待节点确认');
+      } catch (error) {
+        if (!upgrade || (error.status && error.status < 500)) throw error;
+        flash(error.message, true);
+      }
+      await rerender();
+    }, upgrade ? '正在应用配置…' : '支付中…'));
+    document.querySelector('[data-cancel-order]')?.addEventListener('click', () => localAction('取消订单', upgrade ? '确认取消本次配置变更订单？' : '取消后会释放库存和优惠码占用。', async () => {
       await api(`/orders/${order.id}/cancel`, 'POST', {}); dialog.close(); flash('订单已取消'); await rerender();
     }));
     section.addEventListener('click', event => {
@@ -1839,13 +1854,14 @@ export async function serviceDetail(id) {
 
       const bodyHtml = `
         ${zNoticeCard('升降级配置计费说明', [
-          '可根据需求随时调整 CPU、内存、带宽与流量配额，确认后自动同步至实例配置。',
-          '中途变更按当前计费周期剩余天数折算差价；降级差价自动退回钱包余额。',
+          '先创建差价订单，支付或确认变更后应用配置。',
+          '硬件变更会自动关机并恢复开机；原本关机的实例保持关机。仅调整流量配额时即时生效。',
+          '中途变更按当前计费周期剩余天数折算差价；降级差价在配置应用成功后退回钱包余额。',
         ], 'info')}
         <div class="z-upg-body">
           <div class="z-upg-group"><div class="z-upg-head"><strong>CPU</strong><span data-upg-badge="cpu"></span></div><div class="option-row">${optBtns('cpu', opts.cpu, '核')}</div></div>
           <div class="z-upg-group"><div class="z-upg-head"><strong>内存</strong><span data-upg-badge="memory"></span></div><div class="option-row">${optBtns('memory', opts.memory, 'GB')}</div></div>
-          <div class="z-upg-group"><div class="z-upg-head"><strong>带宽上限</strong><span data-upg-badge="bandwidth"></span></div>${bwControl}<small class="muted">确认后自动应用虚拟网卡限速。</small></div>
+          <div class="z-upg-group"><div class="z-upg-head"><strong>带宽上限</strong><span data-upg-badge="bandwidth"></span></div>${bwControl}</div>
           <div class="z-upg-group"><div class="z-upg-head"><strong>流量配额</strong><span data-upg-badge="traffic"></span></div><div class="option-row">${optBtns('traffic', opts.traffic, 'GB')}</div></div>
           <div class="z-setting-panel">
             ${zSettingRow('当前月费', `<strong>${formatMoney(upData.currentMonthlyPrice)} / 月</strong>`)}
@@ -1855,23 +1871,28 @@ export async function serviceDetail(id) {
         </div>
       `;
 
-      modal('实例配置升降级', bodyHtml, '确认升降级', async () => {
+      modal('实例配置升降级', bodyHtml, '创建升降级订单', async () => {
         const res = await api(`/instances/${id}/upgrade`, 'POST', { ...sel, requestId: reqKey });
         dialog.close();
-        flash(res.pveSyncWarning ? `升降级已生效（提示：${res.pveSyncWarning}）` : '升降级完成，实例配置已自动同步');
-        await rerender();
+        await goTo(`/orders/order?id=${res.order.id}`);
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
 
+      let quoteVersion = 0;
       const refreshQuote = async () => {
+        const version = ++quoteVersion;
         const unitMap = { cpu: '核', memory: 'GB', bandwidth: 'Mbps', traffic: 'GB' };
         for (const k of Object.keys(unitMap)) {
           const b = dialog.querySelector(`[data-upg-badge="${k}"]`);
           if (b) b.innerHTML = changeTag(k, cur[k], sel[k], unitMap[k]);
         }
         const submitBtn = dialog.querySelector('.modal-footer [type="submit"]');
+        if (submitBtn) submitBtn.disabled = true;
         try {
-          const q = await api(`/instances/${id}/upgrade/quote`, 'POST', sel);
+          const q = await api(`/instances/${id}/upgrade/quote`, 'POST', { ...sel });
+          if (version !== quoteVersion || !dialog.open || !submitBtn?.isConnected) return;
+          const errBox = dialog.querySelector('.form-error');
+          if (errBox) errBox.textContent = '';
           const nm = dialog.querySelector('#upg-new-monthly');
           const pr = dialog.querySelector('#upg-prorated');
           if (nm) nm.textContent = `${formatMoney(q.newMonthlyPrice)} / 月`;
@@ -1882,6 +1903,7 @@ export async function serviceDetail(id) {
           }
           if (submitBtn) submitBtn.disabled = !q.changed;
         } catch (err) {
+          if (version !== quoteVersion || !dialog.open || !submitBtn?.isConnected) return;
           const errBox = dialog.querySelector('.form-error');
           if (errBox) errBox.textContent = err.message;
           if (submitBtn) submitBtn.disabled = true;
@@ -2084,14 +2106,15 @@ export async function serviceDetail(id) {
     document.querySelector('[data-remove-ipv6]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
       const path = ownerId ? `/admin/instances/${id}/ipv6` : `/instances/${id}/ipv6`;
       modal('移除 IPv6 配置', zNoticeCard('确认移除这台服务器的 IPv6 配置？', [
-        '操作前请先关闭服务器。',
+        '运行中的服务器会自动关机，移除完成后自动开机；已关机的服务器保持关机。',
         '系统会从虚拟机网卡移除 IPv6；如使用独立网卡，只移除 IPv6 专用网卡，不影响 IPv4 与内网通信网卡。',
         '按剩余有效期将 IPv6 费用退回账户余额。无限期实例不产生按剩余期限退款。',
         '移除前的快照和备份不能恢复到此实例。',
       ], 'warning'), '确认移除并退款', async () => {
         const result = await api(path, 'DELETE');
-        const message = t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) });
-        await finishInstanceIpChange(id, message, cap.power ? 'start' : null);
+        let message = t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) });
+        if (result.restartRequired) message += ' ' + t('自动开机未能确认，请检查电源状态。');
+        await finishInstanceIpChange(id, message, cap.power && result.restartRequired && result.powerStatus === 'stopped' ? 'start' : null);
       }, { draft: false });
       dialog.querySelector('button[type="submit"]')?.classList.add('danger');
     }));

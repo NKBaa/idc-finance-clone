@@ -303,7 +303,7 @@ const canAdjustSuspendedTraffic = instance => instance.suspendReason === 'traffi
   && Date.parse(instance.expiresAt) > Date.now();
 const instanceConfigRoute = /^\/instances\/:id(?:$|\/(?:resize-disk|data-disk|nat-rules|ipv4|ipv6|network-bandwidth|network-mode|upgrade|security-group|firewall)(?:\/|$))/;
 const backupAndSnapshotRoute = /^\/instances\/:id\/(?:snapshots|backups|tasks)(?:\/|$)/;
-const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|upgrade|reinstall|security-group|firewall)(?:\/|$)/;
+const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|reinstall|security-group|firewall)(?:\/|$)/;
 const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, natSyncError, ipv6Addon, ipv6RefundOffsets, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
 const customerTicket = ticket => ({ ...ticket, messages: (ticket.messages || []).filter(message => !message.internal) });
 const usesManagedSlaac = instance => instance.networkProfile?.ipv6Mode === 'slaac'
@@ -1178,7 +1178,7 @@ async function setGuestPassword(driver, vmid, username, password, verifiedConfig
 }
 
 function publicOrder(order, operator = false, db = null) {
-  const { provisionResources, provisionError, provisionErrorCode, hardwareVerification, templateSelection, refundPlan, ...visible } = order;
+  const { provisionResources, provisionError, provisionErrorCode, hardwareVerification, templateSelection, refundPlan, upgradeBaseline, ...visible } = order;
   const templateProgress = db && orderTemplateProgress(db, order);
   if (templateProgress) visible.templateProgress = templateProgress;
   if (db && order.status === 'provisioning') {
@@ -1415,6 +1415,10 @@ function submitCheckout(c, admin = false) {
 addRoute('POST', '/orders', 'customer', '{ productId, months, quantity, image, config?, options?, quoteKey?, hostname?, initialPassword?, autoRenew?, deferPayment?, requestId } → Order', c => submitCheckout(c));
 addRoute('POST', '/admin/pve/checkout', 'admin', '{ userId, expiryMode, productId, months, quantity, image, config?, options?, quoteKey, hostname?, initialPassword?, requestId } → Order', c => submitCheckout(c, true));
 addRoute('POST', '/orders/:id/pay', 'customer', '{} → Order', async c => {
+  const requested = get(c.db, 'orders', c.params.id, c.user.id);
+  if (requested.type === '升降级订单' && requested.upgradeQuote && requested.upgradeBaseline) {
+    return withInstanceLock(c.store, requested.instanceIds[0], () => payUpgradeOrder(c, requested.id));
+  }
   const order = c.write(db => {
   const order = get(db, 'orders', c.params.id, c.user.id);
   if (order.status !== 'unpaid') conflict('订单当前状态不可支付');
@@ -1447,8 +1451,10 @@ addRoute('POST', '/orders/:id/pay', 'customer', '{} → Order', async c => {
 addRoute('POST', '/orders/:id/cancel', 'customer', '{} → Order', c => c.write(db => {
   const order = get(db, 'orders', c.params.id, c.user.id);
   if (order.status !== 'unpaid') conflict('仅未支付订单可以取消');
-  const product = get(db, 'products', order.productId);
-  returnUnpaidOrderStock(product, order);
+  if (order.type === '新订单') {
+    const product = get(db, 'products', order.productId);
+    returnUnpaidOrderStock(product, order);
+  }
   if (order.couponId) {
     const coupon = (db.coupons || []).find((row) => row.id === order.couponId);
     if (coupon && coupon.usedCount > 0) coupon.usedCount -= 1;
@@ -2190,12 +2196,18 @@ async function removeInstanceIpv6(c) {
   requireInstanceConfigAccess(instance, c.user);
   if (!canRemoveInstanceIpv6(c.db, instance, c.user)) conflict('当前实例没有可移除的 IPv6，或有操作待核对');
   const driver = configuredNetworkDriver(c, instance, ipv6RemovalOperation);
-  const live = await verifyVmBinding(c.db, instance, driver);
+  let live = await verifyVmBinding(c.db, instance, driver);
   if (typeof live !== 'object' || !live || /(?:^|,)network=/.test(live.cicustom || '')) {
     throw fail(409, 'IPV6_CONFIG_UNVERIFIED', '未能在虚拟机网卡配置中核对 IPv6，请联系管理员');
   }
+  if (live.lock) conflict('虚拟机正在执行其他任务，请稍后重试');
   const vmStatus = typeof driver.status === 'function' ? (await driver.status(instance.pve.vmid))?.status : live.status;
-  if (vmStatus !== 'stopped') throw fail(409, 'IPV6_REMOVAL_REQUIRES_SHUTDOWN', '请先关闭虚拟机，再移除 IPv6');
+  if (!['running', 'stopped'].includes(vmStatus)) throw fail(409, 'IPV6_POWER_UNVERIFIED', '无法确认虚拟机电源状态，请稍后重试');
+  if ((vmStatus === 'running' || instance.pendingNetworkChange?.restartAfterRemoval)
+    && (typeof driver.shutdown !== 'function' || typeof driver.start !== 'function' || typeof driver.status !== 'function')) {
+    throw fail(409, 'IPV6_AUTO_RESTART_UNAVAILABLE', '节点不支持自动关机和开机，请联系管理员');
+  }
+  const retry = Boolean(instance.pendingNetworkChange);
   let change = instance.pendingNetworkChange;
   if (!change) {
     const entries = c.db.ipAddresses.filter(row => row.instanceId === instance.id && row.poolType === 'ipv6' && row.status === 'allocated');
@@ -2206,27 +2218,63 @@ async function removeInstanceIpv6(c) {
     const owner = get(c.db, 'users', instance.userId);
     if (!Number.isSafeInteger(owner.balance + billing.refundCents)) conflict('退款金额超出账户余额支持范围，请联系管理员核对');
     change = { operation: ipv6RemovalOperation, addresses: [...byAddress.values()], entryIds: entries.map(row => row.id), targets, ...billing };
-    c.write(db => { get(db, 'instances', instance.id).pendingNetworkChange = change; });
   }
-  const patch = ipv6RemovalPatch(instance, live, change);
+  if (change.restartAfterRemoval == null || vmStatus === 'running') {
+    change = { ...change, restartAfterRemoval: change.restartAfterRemoval || vmStatus === 'running' };
+  }
+  const patchNeeded = Object.keys(ipv6RemovalPatch(instance, live, change)).length > 0;
+  c.write(db => { get(db, 'instances', instance.id).pendingNetworkChange = change; });
   await c.store.persist?.();
   let configured;
+  let powerStatus = vmStatus;
+  const vmid = instance.pve.vmid;
+  const currentIpv6Removed = async () => {
+    if (typeof driver.currentConfig !== 'function') return true;
+    const current = await driver.currentConfig(vmid);
+    return current && !current.lock && (!instance.pve.identity || matchesVmIdentity(current, instance.pve.identity))
+      && Object.keys(ipv6RemovalPatch(instance, current, change)).length === 0;
+  };
   try {
-    if (Object.keys(patch).length) await driver.configure(instance.pve.vmid, { ...patch, ...(live.digest && { digest: live.digest }) });
+    // A previous request may have successfully restarted the VM but lost the settlement response.
+    if (vmStatus === 'running' && (!retry || patchNeeded || !await currentIpv6Removed())) {
+      await driver.shutdown(vmid);
+      if (await observedPowerStatus(driver, vmid) !== 'stopped') throw Error('VM shutdown was not confirmed');
+      powerStatus = 'stopped';
+      live = await verifyVmBinding(c.store.read(), instance, driver);
+    }
+    if (live.lock || /(?:^|,)network=/.test(live.cicustom || '')) throw Error('VM network configuration is no longer editable');
+    const patch = ipv6RemovalPatch(instance, live, change);
+    if (Object.keys(patch).length) {
+      if (powerStatus !== 'stopped') throw Error('VM network configuration changed while running');
+      await driver.configure(vmid, { ...patch, ...(live.digest && { digest: live.digest }) });
+    }
     configured = await verifyVmBinding(c.store.read(), instance, driver);
     if (Object.keys(ipv6RemovalPatch(instance, configured, change)).length) throw Error('IPv6 removal was not confirmed');
-    if (typeof driver.currentConfig === 'function') {
-      const current = await driver.currentConfig(instance.pve.vmid);
-      if (!current || (instance.pve.identity && !matchesVmIdentity(current, instance.pve.identity))
-        || Object.keys(ipv6RemovalPatch(instance, current, change)).length) throw Error('IPv6 removal has not taken effect');
-    }
+    if (!await currentIpv6Removed()) throw Error('IPv6 removal has not taken effect');
   } catch {
     c.write(db => log(db, c.user, `实例 #${instance.id} IPv6 移除结果待核对`, { instanceId: instance.id }));
     await c.store.persist?.();
     throw fail(502, 'NETWORK_CHANGE_RECONCILIATION_REQUIRED', 'IPv6 移除结果待核对，重试可继续完成退款与地址释放');
   }
+  let restartRequired = false;
+  const latestInstance = get(c.store.read(), 'instances', instance.id);
+  const canRestart = !latestInstance.lifecycleAction && ['active', 'running', 'stopped'].includes(latestInstance.status)
+    && (hasUnlimitedTerm(latestInstance) || Date.parse(latestInstance.expiresAt) > Date.now());
+  if (change.restartAfterRemoval && canRestart && powerStatus === 'stopped') {
+    try {
+      const ioBeforePowerOn = await ensureManagedDiskIo(driver, instance);
+      await driver.start(instance.pve.vmid);
+      if (ioBeforePowerOn?.status === 'pending') await ensureManagedDiskIo(driver, instance, { requireApplied: true });
+      powerStatus = await observedPowerStatus(driver, instance.pve.vmid);
+      restartRequired = powerStatus !== 'running';
+    } catch {
+      powerStatus = await observedPowerStatus(driver, instance.pve.vmid);
+      restartRequired = true;
+    }
+  }
   return c.write(db => {
     const row = get(db, 'instances', instance.id);
+    if (powerStatus && !row.lifecycleAction && ['active', 'running', 'stopped'].includes(row.status)) row.status = powerStatus;
     for (const entry of db.ipAddresses) {
       if (change.entryIds.includes(entry.id) && entry.instanceId === row.id && entry.poolType === 'ipv6') releaseAddress(db, entry);
     }
@@ -2255,12 +2303,13 @@ async function removeInstanceIpv6(c) {
     const { refundCents, addresses } = change;
     const txn = refundCents ? money(db, get(db, 'users', row.userId), refundCents, '退款', `移除实例 #${row.id} 的 IPv6，退回剩余费用`, null, c.user.id) : null;
     log(db, c.user, `移除实例 #${row.id} 的 IPv6 配置`, { instanceId: row.id, amount: refundCents, ...(txn && { transactionId: txn.id }) });
-    return { instance: customerInstance(row), removed: addresses, refundCents };
+    if (restartRequired) log(db, c.user, `实例 #${row.id} IPv6 已移除，自动开机待核对`, { instanceId: row.id });
+    return { instance: customerInstance(row), removed: addresses, refundCents, powerStatus, restartRequired };
   });
 }
 
-addRoute('DELETE', '/instances/:id/ipv6', 'customer', '无 → { instance, removed, refundCents }', removeInstanceIpv6);
-addRoute('DELETE', '/admin/instances/:id/ipv6', 'admin', '无 → { instance, removed, refundCents }', removeInstanceIpv6);
+addRoute('DELETE', '/instances/:id/ipv6', 'customer', '无 → { instance, removed, refundCents, powerStatus, restartRequired }', removeInstanceIpv6);
+addRoute('DELETE', '/admin/instances/:id/ipv6', 'admin', '无 → { instance, removed, refundCents, powerStatus, restartRequired }', removeInstanceIpv6);
 
 function validateNicAllocation(allocation, totalMbps, exceedPlan = false) {
   const bounded = !exceedPlan && Number(totalMbps) > 0;
@@ -2359,14 +2408,68 @@ addRoute('POST', '/instances/:id/upgrade', 'customer', '{ cpu?, memory?, bandwid
     // A retry of a completed pre-change request never re-applies billing.
     if (prior.payload !== signature && prior.payload !== JSON.stringify([...signatureFields, c.body?.ddos ?? null])) conflict('请求编号已用于其他操作');
     const order = get(c.db, 'orders', prior.orderId, instance.userId);
-    if (order.status !== 'fulfilled') throw fail(409, 'INSTANCE_BILLING_PENDING', '升降级变更待核对，未重复提交或扣款');
+    if (!order.upgradeBaseline && order.status !== 'fulfilled') throw fail(409, 'INSTANCE_BILLING_PENDING', '升降级变更待核对，未重复提交或扣款');
     return { instance: customerInstance(instance), order: publicOrder(order), quote: order.upgradeQuote };
   }
+  if (instance.userId !== c.user.id) forbidden();
   if (instance.pendingBillingChange) throw fail(409, 'INSTANCE_BILLING_PENDING', '实例有待核对的费用变更，暂不能再次提交');
   if (instance.pendingNetworkChange) conflict('实例有配置操作待核对');
   if (isLegacyUpstreamInstance(instance)) throw fail(409, 'UPSTREAM_UPGRADE_UNAVAILABLE', '该实例不支持在线升降级，请联系管理员');
+  if (!canAdjustSuspendedTraffic(instance)) requireLiveInstance(instance);
   const q = computeUpgradePricing(c.db, instance, c.body || {});
   if (!q.changed) conflict('未修改任何配置参数');
+  const existing = c.db.orders.find(order => order.userId === c.user.id && order.type === '升降级订单'
+    && order.status === 'unpaid' && Date.parse(order.lockedUntil) > Date.now() && order.instanceIds?.includes(instance.id));
+  if (existing) {
+    if (JSON.stringify(existing.upgradeQuote.target) !== JSON.stringify(q.target)) conflict('已有待支付的升降级订单，请先支付或取消');
+    if (reqKey) c.write(db => db.idempotency.push({ userId: c.user.id, key: reqKey, payload: signature, orderId: existing.id }));
+    return { instance: customerInstance(instance), order: publicOrder(existing), quote: existing.upgradeQuote };
+  }
+
+  const order = c.write(db => {
+    const row = instanceForActor(db, instance.id, c.user);
+    const order = addRow(db, 'orders', {
+      userId: row.userId, type: '升降级订单', status: 'unpaid', upgradeQuote: q,
+      upgradeBaseline: upgradeBaseline(row),
+      lockedUntil: new Date(Date.now() + Math.max(1, parseEnvNonNegInt(process.env.UNPAID_ORDER_LOCK_MINUTES, 15)) * 60000).toISOString(),
+      productId: row.productId, nodeId: instanceNodeFor(db, row)?.id || null,
+      product: { ...(row.product || {}), ...q.target, monthlyPrice: q.newMonthlyPrice },
+      months: 1, quantity: 1, image: row.image || '', monthlyPrice: q.newMonthlyPrice,
+      total: Math.max(0, q.proratedCents), instanceIds: [row.id], payment: '钱包',
+      deliveryMode: row.deliveryMode || (row.pve ? 'pve' : ''),
+    });
+    if (reqKey) db.idempotency.push({ userId: c.user.id, key: reqKey, payload: signature, orderId: order.id });
+    log(db, c.user, `创建实例 #${row.id} 升降级订单 #${order.id}`, { orderId: order.id, instanceId: row.id });
+    return structuredClone(order);
+  });
+  return { instance: customerInstance(instance), order: publicOrder(order), quote: q };
+});
+
+function upgradeBaseline(instance) {
+  return JSON.stringify([instance.userId, instance.productId, instance.node,
+    [instance.pve?.nodeId, instance.pve?.node, instance.pve?.vmid, instance.pve?.identity], instance.expiresAt,
+    instance.monthlyPrice, instance.product, instance.spec, instance.nicBandwidthAllocation, instance.networkMode, instance.options]);
+}
+
+async function payUpgradeOrder(c, orderId) {
+  c.db = c.store.read();
+  const order = get(c.db, 'orders', orderId, c.user.id);
+  if (['fulfilled', 'provisioning'].includes(order.status)) return publicOrder(order);
+  if (order.status !== 'unpaid') conflict('订单当前状态不可支付');
+  if (Date.parse(order.lockedUntil) <= Date.now()) conflict('订单已超时，请重新下单');
+  const instance = instanceForActor(c.db, order.instanceIds[0], c.user);
+  if (instance.userId !== c.user.id) forbidden();
+  requireInstanceConfigAccess(instance, c.user);
+  if (!canAdjustSuspendedTraffic(instance)) requireLiveInstance(instance);
+  if (isProductlessVm(instance)) conflict('未关联商品的虚拟机不参与在线计费');
+  if (hasUnlimitedTerm(instance)) unlimitedTermBilling();
+  if (instance.pendingBillingChange || instance.pendingNetworkChange) conflict('实例有配置操作待核对');
+  if (upgradeBaseline(instance) !== order.upgradeBaseline) conflict('实例配置或有效期已变更，请取消订单后重新下单');
+  if (Date.parse(instance.expiresAt) <= Date.now()) conflict('实例已到期，请先续费');
+  if (isLegacyUpstreamInstance(instance)) throw fail(409, 'UPSTREAM_UPGRADE_UNAVAILABLE', '该实例不支持在线升降级，请联系管理员');
+  const q = order.upgradeQuote;
+  // Revalidate current product options and resource caps; the short-lived order locks its price.
+  computeUpgradePricing(c.db, instance, q.target);
 
   const node = instanceNodeFor(c.db, instance);
   const cpuDiff = q.target.cpu - q.current.cpu;
@@ -2383,7 +2486,13 @@ addRoute('POST', '/instances/:id/upgrade', 'customer', '{ cpu?, memory?, bandwid
     throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '节点不支持下发规格变更');
   }
 
-  const cfg = c.liveVmConfig || {};
+  const cfg = hardwareChanged ? await verifyVmBinding(c.db, instance, driver) : {};
+  const powerStatus = hardwareChanged ? await observedPowerStatus(driver, instance.pve.vmid) : null;
+  if (cfg.lock) conflict('虚拟机正在执行其他任务，请稍后重试');
+  if (hardwareChanged && (!powerStatus || typeof driver.currentConfig !== 'function'
+    || (powerStatus === 'running' && (typeof driver.shutdown !== 'function' || typeof driver.start !== 'function')))) {
+    conflict('无法确认节点支持自动应用配置和恢复开机，请联系管理员');
+  }
   const expected = {};
   if (q.current.cpu !== q.target.cpu) {
     expected.cores = q.target.cpu;
@@ -2397,62 +2506,90 @@ addRoute('POST', '/instances/:id/upgrade', 'customer', '{ cpu?, memory?, bandwid
     const upgradeNicRates = nicBandwidthLimits(q.target.bandwidth, upgradeNicSlots, instance.nicBandwidthAllocation);
     Object.assign(expected, pveNicBandwidthPatch(cfg, upgradeNicRates, { includeUnchanged: true }));
   }
-  const patch = { ...expected, ...(cfg.digest ? { digest: cfg.digest } : {}) };
-
+  const plan = hardwareChanged ? {
+    config: expected,
+    previousConfig: Object.fromEntries(Object.keys(expected).map(key => [key, cfg[key] ?? null])),
+    restartAfterApply: powerStatus === 'running',
+  } : null;
   // Reserve funds before changing node configuration. Downgrade credits are applied after success.
-  const settled = c.write((db) => {
+  c.write((db) => {
+    const pending = get(db, 'orders', order.id, c.user.id);
+    if (pending.status !== 'unpaid' || Date.parse(pending.lockedUntil) <= Date.now()) conflict('订单当前状态不可支付');
     const row = instanceForActor(db, instance.id, c.user);
+    if (upgradeBaseline(row) !== pending.upgradeBaseline || row.pendingBillingChange || row.pendingNetworkChange) conflict('实例配置或有效期已变更，请取消订单后重新下单');
+    if (!canAdjustSuspendedTraffic(row)) requireLiveInstance(row);
+    if (Date.parse(row.expiresAt) <= Date.now()) conflict('实例已到期，请先续费');
+    if (node && (cpuDiff > 0 || memDiff > 0) && !canFitNode(db, node.id,
+      { cpu: Math.max(0, cpuDiff), memoryMB: Math.max(0, memDiff) * 1024, diskGB: 0 })) {
+      throw fail(409, 'NODE_CAPACITY_INSUFFICIENT', '节点容量不足');
+    }
     const owner = get(db, 'users', row.userId);
     if (q.proratedCents > 0 && owner.balance < q.proratedCents) {
       throw fail(409, 'INSUFFICIENT_FUNDS', '钱包余额不足以支付升降级差价');
     }
-    const order = addRow(db, 'orders', {
-      userId: owner.id,
-      type: '升降级订单',
-      status: 'provisioning',
-      upgradeQuote: q,
-      ...(hardwareChanged && { hardwareVerification: { config: expected } }),
-      productId: row.productId,
-      product: {
-        ...(row.product || {}),
-        cpu: q.target.cpu,
-        memory: q.target.memory,
-        bandwidth: q.target.bandwidth,
-        traffic: q.target.traffic,
-        monthlyPrice: q.newMonthlyPrice,
-      },
-      months: 1,
-      quantity: 1,
-      image: row.image || '',
-      monthlyPrice: q.newMonthlyPrice,
-      total: q.proratedCents,
-      instanceIds: [row.id],
-      payment: '钱包',
-      deliveryMode: row.deliveryMode || (row.pve ? 'pve' : ''),
+    if (q.proratedCents < 0 && !Number.isSafeInteger(owner.balance - q.proratedCents)) conflict('钱包余额超出支持范围');
+    Object.assign(pending, { status: 'provisioning', paidAt: now(), lockedUntil: '', nodeId: node?.id || null,
+      ...(plan && { hardwareVerification: plan }),
     });
     row.pendingBillingChange = { orderId: order.id, operation: 'upgrade', requestedAt: now() };
     if (q.proratedCents > 0) {
       money(db, owner, -q.proratedCents, '升降级订单', `实例 #${row.id} 规格升降级`, order.id, c.user.id);
     }
-    if (reqKey) {
-      db.idempotency.push({ userId: c.user.id, key: reqKey, payload: signature, orderId: order.id });
-    }
-    return { order: structuredClone(order) };
+    if (!hardwareChanged) settleUpgrade(db, row, pending, c.user);
   });
 
-  if (hardwareChanged) {
-    await c.store.persist?.();
-    try { await driver.configure(instance.pve.vmid, patch); }
-    catch (error) { await recordPendingHardwareError(c, settled.order.id, error); }
+  if (!hardwareChanged) return publicOrder(get(c.store.read(), 'orders', order.id));
+  await c.store.persist?.();
+  try {
+    await applyUpgradeHardware(c, instance, driver, plan);
+    const confirmedPower = await confirmUpgradeHardware(c, instance, driver, plan);
+    return c.write(db => {
+      const row = instanceForActor(db, instance.id, c.user);
+      if (confirmedPower && !row.lifecycleAction && ['active', 'running', 'stopped'].includes(row.status)) row.status = confirmedPower;
+      settleUpgrade(db, row, get(db, 'orders', order.id), c.user);
+      return publicOrder(get(db, 'orders', order.id));
+    });
+  } catch (error) { await recordPendingHardwareError(c, order.id, error); }
+}
+
+async function applyUpgradeHardware(c, instance, driver, plan) {
+  const vmid = instance.pve.vmid;
+  let cfg = await verifyVmBinding(c.store.read(), instance, driver);
+  const matchesPrevious = config => !config.lock && matchesHardwareConfig(config, plan.previousConfig);
+  if (!matchesPrevious(cfg)) conflict('虚拟机配置已变更，请核对订单');
+  const power = await observedPowerStatus(driver, vmid);
+  if (power === 'running' && plan.restartAfterApply) {
+    await driver.shutdown(vmid);
+    if (await observedPowerStatus(driver, vmid) !== 'stopped') throw Error('VM shutdown was not confirmed');
+    cfg = await verifyVmBinding(c.store.read(), instance, driver);
+  } else if (power !== 'stopped') {
+    conflict('无法确认节点支持自动应用配置和恢复开机，请联系管理员');
   }
+  if (!matchesPrevious(cfg)) conflict('虚拟机配置已变更，请核对订单');
+  await driver.configure(vmid, { ...plan.config, ...(cfg.digest ? { digest: cfg.digest } : {}) });
+}
 
-  const updated = c.write(db => {
-    const row = instanceForActor(db, instance.id, c.user);
-    settleUpgrade(db, row, get(db, 'orders', settled.order.id), c.user);
-    return customerInstance(row);
-  });
-  return { instance: updated, order: publicOrder(get(c.store.read(), 'orders', settled.order.id)), quote: q };
-});
+async function confirmUpgradeHardware(c, instance, driver, plan) {
+  instance = get(c.store.read(), 'instances', instance.id);
+  const bound = await verifyVmBinding(c.store.read(), instance, driver);
+  if (bound.lock || !matchesHardwareConfig(bound, plan.config)) conflict('节点尚未确认目标配置，请继续核对订单');
+  const vmid = instance.pve.vmid;
+  let power = await observedPowerStatus(driver, vmid);
+  const shouldRestart = plan.restartAfterApply && Date.parse(instance.expiresAt) > Date.now()
+    && ['active', 'running', 'stopped'].includes(instance.status) && !instance.lifecycleAction;
+  if (shouldRestart && power !== 'running') {
+    if (power !== 'stopped') throw Error('VM power status was not confirmed');
+    await ensureManagedDiskIo(driver, instance);
+    await driver.start(vmid);
+    power = await observedPowerStatus(driver, vmid);
+    if (power !== 'running') throw Error('VM restart was not confirmed');
+  }
+  if (shouldRestart) await ensureManagedDiskIo(driver, instance, { requireApplied: true });
+  const applied = await driver.currentConfig(vmid);
+  if (!applied || applied.lock || !matchesHardwareConfig(applied, plan.config)
+    || (instance.pve.identity && !matchesVmIdentity(applied, instance.pve.identity))) conflict('节点尚未确认目标配置，请继续核对订单');
+  return power;
+}
 
 function settleDataDisk(db, row, order, diskResult, actor) {
   const sizeGB = order.requestedDataDiskGB;
@@ -3214,6 +3351,7 @@ addRoute('GET', '/admin/orders', 'admin', '无 → Order[]（全平台）', c =>
   const pending = pendingRefundRequests(c.db);
   const checkoutOwners = new Set(c.db.users.filter(user => canManageUserVmOwner(c.user, user)).map(user => user.id));
   return c.db.orders.map(row => ({ ...orderWithRefundState(c.db, row, pending.get(row.id), true), provisionJobActive: activeOrders.has(row.id),
+    canReconcileHardware: Boolean(row.hardwareVerification && checkoutOwners.has(row.userId)),
     canViewAdminCheckout: Boolean(row.createdByAdmin && checkoutOwners.has(row.userId)),
     canRefundProvision: row.type === '新订单' && !row.createdByAdmin && canReleasePaidOrder(c.db, row, activeOrders.has(row.id)),
     legacyDdosRefundRequired: hasLegacyDdosCharge(row),
@@ -5024,7 +5162,7 @@ addRoute('POST', '/admin/orders/:id/manual-ddos-refund', 'admin', '{ amount, not
 }));
 function matchesHardwareConfig(config, desired) {
   const network = value => String(value || '').split(',').filter(Boolean).sort().join(',');
-  return Object.entries(desired).every(([key, value]) => key.startsWith('net')
+  return Object.entries(desired).every(([key, value]) => value == null ? config[key] == null : key.startsWith('net')
     ? network(config[key]) === network(value)
     : Number(config[key]) === Number(value));
 }
@@ -5050,24 +5188,40 @@ addRoute('POST', '/admin/orders/:id/reconcile-hardware', 'admin', '{ confirmed: 
     c.db = c.store.read();
     const order = get(c.db, 'orders', requested.id);
     const instance = instanceForActor(c.db, instanceId, c.user);
+    assertUserVmRole(c.user, get(c.db, 'users', instance.userId));
     if (order.status === 'fulfilled') return publicOrder(order, true);
     if (instance.userId !== order.userId || instance.pendingBillingChange?.orderId !== order.id
       || order.status !== 'provisioning' || !order.hardwareVerification) conflict('订单缺少可自动核对的节点变更记录');
     const driver = instanceDriverFor(c, instance);
     if (typeof driver?.config !== 'function') conflict('无法读取节点配置');
-    const boundConfig = await verifyVmBinding(c.db, instance, driver);
-    const config = typeof driver.currentConfig === 'function' ? await driver.currentConfig(instance.pve.vmid) : boundConfig;
     const plan = order.hardwareVerification;
-    const diskIoLimits = plan.disk && instanceDiskIoLimits(instance);
-    if (diskIoLimits && !diskIoConfigMatches({ [plan.disk.disk]: config?.[plan.disk.disk] }, diskIoLimits)) {
-      conflict('数据盘 I/O 限制尚未与实例策略一致，请在节点核对后再结算');
+    const newUpgrade = !plan.disk && Boolean(order.upgradeBaseline);
+    const boundConfig = await verifyVmBinding(c.db, instance, driver);
+    let confirmedPower;
+    if (newUpgrade) {
+      if (boundConfig.lock || !plan.config) conflict('节点尚未确认目标配置，请继续核对订单');
+      const needsApply = !matchesHardwareConfig(boundConfig, plan.config);
+      // Resume an interrupted paid change only when the editable fields still match the saved pre-change configuration.
+      if (needsApply && (!plan.previousConfig || !matchesHardwareConfig(boundConfig, plan.previousConfig)
+        || typeof driver.configure !== 'function')) conflict('节点尚未确认目标配置，请继续核对订单');
+      try {
+        if (needsApply) await applyUpgradeHardware(c, instance, driver, plan);
+        confirmedPower = await confirmUpgradeHardware(c, instance, driver, plan);
+      } catch (error) { await recordPendingHardwareError(c, order.id, error); }
+    } else {
+      const config = typeof driver.currentConfig === 'function' ? await driver.currentConfig(instance.pve.vmid) : boundConfig;
+      const diskIoLimits = plan.disk && instanceDiskIoLimits(instance);
+      if (diskIoLimits && !diskIoConfigMatches({ [plan.disk.disk]: config?.[plan.disk.disk] }, diskIoLimits)) {
+        conflict('数据盘 I/O 限制尚未与实例策略一致，请在节点核对后再结算');
+      }
+      if (!config || config.lock || boundConfig?.lock || (instance.pve.identity && !matchesVmIdentity(config, instance.pve.identity))
+        || !(plan.disk ? matchesHardwareDisk(config, order, plan.disk, instance.pve.vmid)
+          : plan.config && matchesHardwareConfig(config, plan.config))) conflict('节点尚未确认目标配置，请继续核对订单');
     }
-    if (!config || config.lock || boundConfig?.lock || (instance.pve.identity && !matchesVmIdentity(config, instance.pve.identity))
-      || !(plan.disk ? matchesHardwareDisk(config, order, plan.disk, instance.pve.vmid)
-      : plan.config && matchesHardwareConfig(config, plan.config))) conflict('节点尚未确认目标配置，请继续核对订单');
     return c.write(db => {
       const row = get(db, 'instances', instanceId);
       const pending = get(db, 'orders', order.id);
+      if (confirmedPower && !row.lifecycleAction && ['active', 'running', 'stopped'].includes(row.status)) row.status = confirmedPower;
       if (plan.disk) settleDataDisk(db, row, pending, plan.disk, c.user);
       else settleUpgrade(db, row, pending, c.user);
       log(db, c.user, '使用节点实际配置确认订单 #' + pending.id, { orderId: pending.id, instanceId });
@@ -5959,7 +6113,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         if (vmOperation) {
           const firewallOperation = item.path.endsWith('/security-group') || item.path.endsWith('/firewall/sync');
           const instance = (firewallOperation ? firewallInstanceForActor : instanceForActor)(ctx.db, params.id, user);
-          if (!(item.path === '/instances/:id/upgrade' && canAdjustSuspendedTraffic(instance))) requireLiveInstance(instance);
+          requireLiveInstance(instance);
           if (item.path === '/instances/:id/nat-rules' && instance.pendingNetworkChange) throw fail(409, 'NETWORK_CHANGE_PENDING', '实例网络变更待核对，暂不能创建端口映射');
           if (instance.pve?.vmid) {
             const driver = instanceDriverFor(ctx, instance);

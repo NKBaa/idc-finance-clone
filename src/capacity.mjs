@@ -13,6 +13,13 @@ export function nodeCapacity(state, nodeId, { excludeOrderId = null } = {}) {
     used.diskGB += num(instance.product?.disk ?? instance.spec?.disk) + num(instance.options?.dataDisk);
   }
   for (const order of reservedOrders) {
+    if (order.type === '升降级订单') {
+      if (order.status === 'provisioning' && order.upgradeQuote && order.upgradeBaseline) {
+        used.cpu += Math.max(0, order.upgradeQuote.target.cpu - order.upgradeQuote.current.cpu);
+        used.memoryMB += Math.max(0, order.upgradeQuote.target.memory - order.upgradeQuote.current.memory) * 1024;
+      }
+      continue;
+    }
     const remaining = Math.max(0, num(order.quantity, 1) - (order.instanceIds || []).filter(id => instances.some(row => row.id === id)).length);
     used.cpu += num(order.product?.cpu) * remaining;
     used.memoryMB += num(order.product?.memory) * 1024 * remaining;

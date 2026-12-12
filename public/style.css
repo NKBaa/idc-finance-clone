@@ -390,8 +390,8 @@ dialog.wizard-dialog .modal-content{max-height:66vh;overflow-y:auto;padding-righ
 .assistant-input-bar .btn{min-height:54px;padding-inline:20px}
 
 /* Zouter Cloud Server Detail & Console 1:1 Layout */
-.btn.danger-solid{background:#ef4444;color:#fff;border-color:#ef4444}
-.btn.danger-solid:hover{background:#dc2626;border-color:#dc2626}
+.btn.primary.danger,.btn.danger-solid{background:#dc2626;color:#fff;border-color:#dc2626}
+.btn.primary.danger:hover,.btn.danger-solid:hover{background:#b91c1c;border-color:#b91c1c}
 .btn.w-full{width:100%}
 .topbar{height:64px;background:rgba(255,255,255,.8);backdrop-filter:blur(12px);border-bottom:1px solid rgba(226,232,240,.8);box-shadow:none}
 :root[data-theme=dark] .topbar{background:rgba(2,6,23,.8);border-bottom-color:rgba(51,65,85,.8)}
@@ -454,6 +454,9 @@ main.console{padding:16px}
 .z-more-menu summary::-webkit-details-marker{display:none}
 .z-more-dropdown{position:absolute;right:0;top:calc(100% + 6px);z-index:15;min-width:168px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 10px 28px #0004;display:grid;gap:2px}
 .z-more-dropdown .btn{justify-content:flex-start;width:100%}
+.instance-manage-trigger .icon{width:14px;height:14px;rotate:90deg}
+.instance-manage-dropdown{position:fixed;inset:auto;margin:0;max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px);overflow:auto}
+.instance-manage-dropdown:not(:popover-open){display:none}
 .z-more-menu .admin-create-chevron{rotate:90deg}
 .z-setting-content>.z-more-menu>.z-more-dropdown{left:0;right:auto}
 .z-server-tabs .tabs{margin-bottom:24px}
@@ -544,8 +547,6 @@ main.console{padding:16px}
 .z-address-table .z-address-endpoint{width:38%}
 .z-address-table th,.z-address-table td{padding:9px 10px;white-space:normal;overflow-wrap:anywhere}
 @media(max-width:1023px){.z-setting-row{grid-template-columns:1fr}.z-setting-label{padding:14px 16px;border-bottom:1px solid var(--line)}.z-setting-content{padding:14px 16px}}
-.z-setting-row.z-nic-bandwidth-row{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:10px 16px;padding:14px 16px}
-.z-nic-bandwidth-row .z-setting-label,.z-nic-bandwidth-row .z-setting-content{padding:0;border:0}
 .z-nic-bandwidth-row .z-setting-label{display:flex;align-items:center;gap:6px}
 .z-nic-bandwidth-row .z-help-dot{flex:none}
 .z-nic-bandwidth-row .z-setting-content{max-width:100%}
@@ -760,6 +761,9 @@ dialog.wizard-dialog:has(.product-editor,.claim-editor) .modal-content{scrollbar
 .cvm-purchase .config-field>.option-row:not(.cvm-disk-options)>.option:last-child{border-radius:0 6px 6px 0}
 .cvm-purchase .config-field>.option-row:not(.cvm-disk-options)>.option:only-child{border-radius:6px}
 .cvm-purchase .config-field>.option-row:not(.cvm-disk-options)>.option.selected{color:var(--text);border-color:var(--blue);box-shadow:inset 0 0 0 1px var(--blue);background:color-mix(in srgb,var(--blue) 22%,var(--card))}
+.cvm-purchase .config-field>.option-row.cvm-compute-options:not(.cvm-disk-options){gap:10px;max-height:264px;overflow-y:auto;padding:2px}
+.cvm-purchase .config-field>.option-row.cvm-compute-options:not(.cvm-disk-options)>.option{min-width:66px;min-height:44px;border-radius:8px}
+.cvm-purchase .config-field>.option-row.cvm-compute-options>.option.selected{color:var(--blue)}
 .cvm-purchase .cvm-compute-resource{border:1px solid var(--line);border-radius:8px;background:var(--card);padding:14px}
 .cvm-purchase .cvm-disk-head{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:7px}
 .cvm-purchase .cvm-disk-head strong{font-weight:600}

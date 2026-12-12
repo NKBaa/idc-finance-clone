@@ -32,6 +32,7 @@ export function hasWalletDebit(db, order) {
 }
 
 export function returnUnpaidOrderStock(product, order) {
+  if (order.type !== '新订单') return;
   product.stock = Math.min(100000, Number(product.stock || 0) + Number(order.quantity || 0));
   for (const [key, amount] of Object.entries(order.resourceReservation || {})) {
     const resource = product.resources?.[key];

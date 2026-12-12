@@ -9,6 +9,7 @@ import { createApp } from '../server.mjs';
 import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
 import { runJobs } from '../src/jobs.mjs';
+import { runLifecycle } from '../src/lifecycle.mjs';
 import { SecretVault } from '../src/vault.mjs';
 
 async function call(base, path, options = {}, state = {}) {
@@ -294,6 +295,12 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
   const calls = [];
   let vmDescription;
   let failConfigure = false;
+  let power = 'running';
+  let failStart = false;
+  const powerEvents = [];
+  let pendingOnNode = false;
+  let appliedBeforeRestart;
+  let onStatus;
   const liveConfig = {
     cores: 1, memory: 1024, net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0,rate=12.5', ipconfig0: 'ip=dhcp',
     net1: 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0,rate=12.5', ipconfig1: 'ip=10.0.0.12/24',
@@ -302,11 +309,22 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     nodeName: 'pve',
     nextVmId: async () => '250',
     create: async (options) => { vmDescription = 'idc-instance:' + options.vmIdentity; return { vmid: options.vmid, name: options.name }; },
-    start: async () => ({ status: 'running' }),
+    start: async () => {
+      powerEvents.push('start');
+      if (failStart) throw Error('start timeout');
+      appliedBeforeRestart = undefined;
+      power = 'running';
+      return { status: power };
+    },
+    shutdown: async () => { powerEvents.push('shutdown'); power = 'stopped'; return { status: power }; },
+    status: async () => { if (onStatus) await onStatus(); return { status: power }; },
     config: async () => ({ description: vmDescription, ...liveConfig }),
+    currentConfig: async () => ({ description: vmDescription, ...(appliedBeforeRestart || liveConfig) }),
+    setDiskIoLimits: async () => ({ status: 'applied' }),
     configure: async (vmid, body) => {
       calls.push({ vmid, body });
       if (failConfigure) throw Object.assign(new Error('node acknowledgement timed out'), { code: 'PVE_TIMEOUT' });
+      if (pendingOnNode) appliedBeforeRestart = { ...liveConfig };
       Object.assign(liveConfig, body);
       return {};
     },
@@ -369,17 +387,35 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     assert.equal(quoteRes.data.data.changed, true);
     assert.ok(quoteRes.data.data.proratedCents > 0);
 
-    // Execute Upgrade
+    // Creation locks a quote without debiting or touching the VM; payment applies it once.
+    const beforeUpgrade = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    const beforeCalls = calls.length;
     const upgRes = await call(base, `/instances/${inst.id}/upgrade`, {
       method: 'POST',
       body: { cpu: 4, memory: 4, bandwidth: 200, traffic: 2048, requestId: 'upg-exec-123456' },
     }, customer);
     assert.equal(upgRes.response.status, 200, JSON.stringify(upgRes.data));
-    assert.equal(upgRes.data.data.instance.product.cpu, 4);
-    assert.equal(upgRes.data.data.instance.product.memory, 4);
-    assert.equal(upgRes.data.data.instance.product.bandwidth, 200);
-    assert.equal(upgRes.data.data.instance.product.traffic, 2048);
+    assert.equal(upgRes.data.data.instance.product.cpu, 1);
+    assert.equal(upgRes.data.data.order.status, 'unpaid');
+    assert.equal(upgRes.data.data.order.upgradeBaseline, undefined);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, beforeUpgrade);
+    assert.equal(calls.length, beforeCalls);
     assert.equal(upgRes.data.data.order.type, '升降级订单');
+    const payPath = `/orders/${upgRes.data.data.order.id}/pay`;
+    store.write(db => { db.users.find(row => row.id === customerId).balance = 0; });
+    assert.equal((await call(base, payPath, { method: 'POST', body: {} }, customer)).data.error.code, 'INSUFFICIENT_FUNDS');
+    assert.equal(calls.length, beforeCalls);
+    store.write(db => { db.users.find(row => row.id === customerId).balance = beforeUpgrade; });
+    const paid = await call(base, payPath, { method: 'POST', body: {} }, customer);
+    assert.equal(paid.response.status, 200, JSON.stringify(paid.data));
+    assert.equal(paid.data.data.status, 'fulfilled');
+    assert.deepEqual(powerEvents.slice(-2), ['shutdown', 'start']);
+    assert.equal(power, 'running');
+    const paidBalance = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    assert.equal((await call(base, payPath, { method: 'POST', body: {} }, customer)).data.data.status, 'fulfilled');
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, paidBalance);
+    assert.equal(calls.length, beforeCalls + 1);
+    assert.equal(store.read().instances.find(row => row.id === inst.id).product.cpu, 4);
     assert.equal(calls.at(-1).body.cores, 4);
     assert.equal(calls.at(-1).body.memory, 4096);
     assert.match(calls.at(-1).body.net0, /rate=25/);
@@ -396,8 +432,12 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
       body: { cpu: 2, memory: 2, bandwidth: 100, traffic: 1000, ddos: 10, requestId: 'down-exec-123456' },
     }, customer);
     assert.equal(downRes.response.status, 200, JSON.stringify(downRes.data));
-    assert.equal(downRes.data.data.instance.product.cpu, 2);
-    assert.equal(downRes.data.data.instance.product.bandwidth, 100);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, beforeWallet);
+    power = 'stopped';
+    const beforePowerEvents = powerEvents.length;
+    assert.equal((await call(base, `/orders/${downRes.data.data.order.id}/pay`, { method: 'POST', body: {} }, customer)).data.data.status, 'fulfilled');
+    assert.equal(power, 'stopped');
+    assert.equal(powerEvents.length, beforePowerEvents);
     assert.match(calls.at(-1).body.net0, /rate=12.5/);
     assert.equal(store.read().instances.find(row => row.id === inst.id).nicBandwidthAllocation, undefined,
       'a saved allocation superseded by downgrade is cleared, so a later upgrade cannot restore it');
@@ -421,21 +461,41 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     failConfigure = true;
     const timed = { cpu: 4, requestId: 'upgrade-timeout-123' };
     const target = '/instances/' + inst.id + '/upgrade';
-    assert.equal((await call(base, target, { method: 'POST', body: timed }, customer)).response.status, 502);
+    power = 'running';
+    const timeoutOrder = (await call(base, target, { method: 'POST', body: timed }, customer)).data.data.order;
+    assert.equal((await call(base, `/orders/${timeoutOrder.id}/pay`, { method: 'POST', body: {} }, customer)).response.status, 502);
     const pendingBalance = (await call(base, '/wallet', {}, customer)).data.data.balance;
     assert.ok(pendingBalance < beforeTimeout);
     const row = store.read().orders.find(r => r.provisionStatus === 'reconciliation_required');
     assert.equal(store.read().instances.find(r => r.id === inst.id).product.cpu, 2);
-    assert.equal((await call(base, target, { method: 'POST', body: timed }, customer)).response.status, 409);
+    assert.equal((await call(base, target, { method: 'POST', body: timed }, customer)).data.data.order.id, timeoutOrder.id);
+    assert.equal((await call(base, `/orders/${timeoutOrder.id}/pay`, { method: 'POST', body: {} }, customer)).data.data.provisionStatus, 'reconciliation_required');
     assert.equal((await call(base, target, { method: 'POST', body: { ...timed, requestId: 'other-attempt-123' } }, customer)).response.status, 409);
     assert.equal(calls.length, attempts + 1);
     const orderView = await call(base, '/orders/' + row.id, {}, customer);
     assert.equal(orderView.data.data.hardwareVerification, undefined);
     const review = '/admin/orders/' + row.id + '/reconcile-hardware';
     assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, customer)).response.status, 403);
+    store.write(db => { db.users.find(user => user.id === customerId).role = 'super_admin'; });
+    assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).response.status, 403);
+    assert.equal((await call(base, '/admin/orders', {}, admin)).data.data.find(order => order.id === row.id).canReconcileHardware, false);
+    assert.equal(calls.length, attempts + 1);
+    assert.equal(power, 'stopped');
+    store.write(db => { db.users.find(user => user.id === customerId).role = 'customer'; });
+    liveConfig.cores = 3;
     assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).response.status, 409);
-    liveConfig.cores = 4;
+    assert.equal(calls.length, attempts + 1, 'an unrelated change is not overwritten during recovery');
+    liveConfig.cores = 2;
+    failConfigure = false;
+    failStart = true;
+    assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).response.status, 502);
+    assert.equal(liveConfig.cores, 4, 'the paid change can resume when the node still has the original configuration');
+    assert.equal(calls.length, attempts + 2);
+    assert.equal(store.read().instances.find(r => r.id === inst.id).product.cpu, 2);
+    failStart = false;
     assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).data.data.status, 'fulfilled');
+    assert.equal(power, 'running');
+    assert.equal(calls.length, attempts + 2, 'configuration is not submitted again after a startup failure');
     assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).data.data.status, 'fulfilled');
     assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, pendingBalance);
     assert.equal(store.read().instances.find(r => r.id === inst.id).product.cpu, 4);
@@ -450,11 +510,61 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     }));
     const unlimited = await call(base, target, { method: 'POST', body: { traffic: 0 } }, customer);
     assert.equal(unlimited.response.status, 200, JSON.stringify(unlimited.data));
-    assert.equal(unlimited.data.data.instance.trafficLimitBytes, 0);
-    assert.equal(unlimited.data.data.instance.lifecycleAction, '');
+    const eventsBeforeTraffic = powerEvents.length;
+    assert.equal((await call(base, `/orders/${unlimited.data.data.order.id}/pay`, { method: 'POST', body: {} }, customer)).data.data.status, 'fulfilled');
+    assert.equal(store.read().instances.find(r => r.id === inst.id).trafficLimitBytes, 0);
+    assert.equal(store.read().instances.find(r => r.id === inst.id).lifecycleAction, '');
     const finite = await call(base, target, { method: 'POST', body: { traffic: 1000 } }, customer);
     assert.equal(finite.response.status, 200, JSON.stringify(finite.data));
-    assert.equal(finite.data.data.instance.trafficLimitBytes, 1005 * gb, 'paid quota remains available until the cycle resets');
+    assert.equal((await call(base, `/orders/${finite.data.data.order.id}/pay`, { method: 'POST', body: {} }, customer)).data.data.status, 'fulfilled');
+    assert.equal(store.read().instances.find(r => r.id === inst.id).trafficLimitBytes, 1005 * gb, 'paid quota remains available until the cycle resets');
+    assert.equal(powerEvents.length, eventsBeforeTraffic, 'software quota changes need no restart');
+
+    failConfigure = false;
+    const createChange = async (body = { cpu: 8 }) => {
+      const result = await call(base, target, { method: 'POST', body }, customer);
+      assert.equal(result.response.status, 200, JSON.stringify(result.data));
+      return result.data.data.order;
+    };
+    const stockBefore = store.read().products.find(row => row.id === product.data.data.id).stock;
+    const unchangedBalance = (await call(base, '/wallet', {}, customer)).data.data.balance;
+    const cancelled = await createChange();
+    assert.equal((await call(base, `/orders/${cancelled.id}/cancel`, { method: 'POST', body: {} }, customer)).data.data.status, 'cancelled');
+    assert.equal(store.read().products.find(row => row.id === product.data.data.id).stock, stockBefore);
+    assert.equal((await call(base, `/orders/${cancelled.id}/pay`, { method: 'POST', body: {} }, customer)).response.status, 409);
+    const expired = await createChange();
+    store.write(db => {
+      db.orders.find(row => row.id === expired.id).lockedUntil = new Date(Date.now() - 1000).toISOString();
+      db.instances.find(row => row.id === inst.id).trafficUsedBytes = 0;
+    });
+    assert.equal((await call(base, `/orders/${expired.id}/pay`, { method: 'POST', body: {} }, customer)).response.status, 409);
+    runLifecycle(store);
+    assert.equal(store.read().orders.find(row => row.id === expired.id).status, 'cancelled');
+    assert.equal(store.read().products.find(row => row.id === product.data.data.id).stock, stockBefore);
+
+    const stale = await createChange();
+    store.write(db => { const row = db.instances.find(row => row.id === inst.id); row.expiresAt = new Date(Date.parse(row.expiresAt) + 86400000).toISOString(); });
+    assert.equal((await call(base, `/orders/${stale.id}/pay`, { method: 'POST', body: {} }, customer)).response.status, 409);
+    await call(base, `/orders/${stale.id}/cancel`, { method: 'POST', body: {} }, customer);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, unchangedBalance);
+
+    const free = await createChange({ bandwidth: 200 });
+    assert.equal(free.total, 0);
+    pendingOnNode = true;
+    assert.equal((await call(base, `/orders/${free.id}/pay`, { method: 'POST', body: {} }, customer)).data.data.status, 'fulfilled');
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, unchangedBalance);
+    assert.deepEqual(powerEvents.slice(-2), ['shutdown', 'start']);
+    pendingOnNode = false;
+
+    const race = await createChange();
+    const callsBeforeRace = calls.length;
+    onStatus = async () => {
+      onStatus = undefined;
+      assert.equal((await call(base, `/orders/${race.id}/cancel`, { method: 'POST', body: {} }, customer)).data.data.status, 'cancelled');
+    };
+    assert.equal((await call(base, `/orders/${race.id}/pay`, { method: 'POST', body: {} }, customer)).response.status, 409);
+    assert.equal(calls.length, callsBeforeRace);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, unchangedBalance);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

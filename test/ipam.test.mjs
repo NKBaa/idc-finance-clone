@@ -330,8 +330,119 @@ test('IP addresses can be deleted in bulk, and only available ones are removed',
   }
 });
 
-// Adding IPv6 gives the VM a second network interface. The plan's bandwidth is a total for the VM, so the new
-// interface gets half of it and the existing one is lowered to half as well. Together they stay within the plan.
+for (const scenario of ['shutdown', 'shutdown-unconfirmed', 'configure', 'configure-response', 'current-config', 'start', 'already-restarted', 'expired', 'suspended']) {
+  test(`IPv6 removal safely handles ${scenario} without duplicating refunds`, async () => {
+    const inactive = ['expired', 'suspended'].includes(scenario);
+    const failure = scenario === 'already-restarted' ? 'configure-response' : inactive ? null : scenario;
+    const store = await createTestStore();
+    const node = { id: `ipv6-retry-${failure}`, driverType: 'mock', createdAt: new Date().toISOString() };
+    const driver = createNodeDriver(node);
+    const vmid = '241', identity = `ipv6-retry-${failure}`;
+    await driver.create({ vmid, vmIdentity: identity });
+    await driver.configure(vmid, {
+      net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0',
+      ipconfig0: 'ip=192.0.2.10/24,gw=192.0.2.1,ip6=2001:db8::10/64,gw6=2001:db8::1',
+    });
+    await driver.start(vmid);
+    store.write(db => {
+      const owner = addUser(db, { email: 'ipv6-retry@test.example', name: 'User', password: 'customer-password-123' });
+      owner.balance = 1000;
+      db.computeNodes.push(node);
+      const instance = addRow(db, 'instances', {
+        userId: owner.id, kind: 'cloud', status: inactive ? scenario : 'active', name: 'IPv6 retry',
+        ...(scenario === 'suspended' && { suspendReason: 'traffic_limit' }),
+        expiresAt: new Date(Date.now() + (scenario === 'expired' ? -1 : 1) * 86400000).toISOString(),
+        productId: 1, product: { bandwidth: 100, addonPrices: { ipv6: 200 } }, monthlyPrice: 400,
+        ipv6Addon: { userId: owner.id, monthlyCents: 200, chargedCents: 200,
+          startAt: new Date(Date.now() - 86400000).toISOString(), endAt: new Date(Date.now() + 86400000).toISOString() },
+        ipv6: '2001:db8::10', ip: '192.0.2.10', node: node.id, pve: { nodeId: node.id, vmid, identity },
+      });
+      db.ipAddresses.push(normalizeIpEntry({ nodeId: node.id, poolType: 'ipv6', ip: instance.ipv6,
+        status: 'allocated', instanceId: instance.id }));
+    });
+    const server = createServer(createApp({ store, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } }));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const base = `http://127.0.0.1:${server.address().port}`, customer = {};
+    const events = [];
+    const original = { shutdown: driver.shutdown, configure: driver.configure, start: driver.start };
+    let injected = false;
+    driver.shutdown = async function (id) {
+      events.push('shutdown');
+      assert.equal(store.read().instances[0].pendingNetworkChange.restartAfterRemoval, true);
+      if (!injected && failure?.startsWith('shutdown')) {
+        injected = true;
+        if (failure === 'shutdown') throw Error('shutdown failed');
+        return { status: 'stopped' }; // The driver response alone cannot confirm shutdown.
+      }
+      return original.shutdown.call(this, id);
+    };
+    driver.configure = async function (id, patch) {
+      events.push('configure');
+      assert.equal((await this.status(id)).status, 'stopped');
+      if (!injected && failure?.startsWith('configure')) {
+        injected = true;
+        if (failure === 'configure-response') await original.configure.call(this, id, patch);
+        throw Error('configure failed');
+      }
+      return original.configure.call(this, id, patch);
+    };
+    driver.start = async function (id) {
+      events.push('start');
+      assert.doesNotMatch((await this.config(id)).ipconfig0, /ip6=/);
+      if (!injected && failure === 'start') { injected = true; throw Error('start failed'); }
+      return original.start.call(this, id);
+    };
+    if (failure === 'current-config') {
+      const before = await driver.config(vmid);
+      driver.currentConfig = async () => {
+        if (!injected) { injected = true; return before; }
+        return driver.config(vmid);
+      };
+    }
+    try {
+      await call(base, '/login', { method: 'POST', body: { email: 'ipv6-retry@test.example', password: 'customer-password-123' } }, customer);
+      const path = `/instances/${store.read().instances[0].id}/ipv6`;
+      let result = await call(base, path, { method: 'DELETE' }, customer);
+      if (failure && failure !== 'start') {
+        assert.equal(result.response.status, 502, JSON.stringify(result.data));
+        assert.equal(store.read().users[0].balance, 1000);
+        assert.equal(store.read().ipAddresses[0].status, 'allocated');
+        assert.equal(store.read().instances[0].pendingNetworkChange.restartAfterRemoval, true);
+        assert.equal(events.includes('start'), false);
+        if (scenario === 'already-restarted') await original.start.call(driver, vmid);
+        result = await call(base, path, { method: 'DELETE' }, customer);
+      }
+      assert.equal(result.response.status, 200, JSON.stringify(result.data));
+      assert.ok(result.data.data.refundCents > 0);
+      assert.equal(result.data.data.restartRequired, failure === 'start');
+      assert.equal(result.data.data.powerStatus, inactive || failure === 'start' ? 'stopped' : 'running');
+      if (inactive) {
+        assert.equal(result.data.data.instance.status, scenario);
+        assert.equal(store.read().instances[0].status, scenario);
+        assert.equal(events.includes('start'), false);
+      }
+      if (scenario === 'already-restarted') assert.deepEqual(events, ['shutdown', 'configure']);
+      assert.equal(store.read().instances[0].pendingNetworkChange, undefined);
+      assert.equal(store.read().ipAddresses[0].status, 'cooldown');
+      assert.equal(store.read().users[0].balance, 1000 + result.data.data.refundCents);
+      if (failure === 'start') {
+        const started = await call(base, path.replace('/ipv6', '/power'), { method: 'POST', body: { action: 'start' } }, customer);
+        assert.equal(started.response.status, 200, JSON.stringify(started.data));
+      }
+      assert.equal((await call(base, path, { method: 'DELETE' }, customer)).response.status, 409);
+      assert.equal(store.read().transactions.filter(row => row.type === '退款').length, 1);
+      assert.equal((await driver.status(vmid)).status, inactive ? 'stopped' : 'running');
+      assert.equal(events[0], 'shutdown');
+    } finally {
+      Object.assign(driver, original);
+      delete driver.currentConfig;
+      server.close();
+    }
+  });
+}
+
+// Adding IPv6 splits the plan's total bandwidth across the public-facing interfaces.
 test('adding IPv6 splits the plan bandwidth between the existing and the new interface', async () => {
   const store = await createTestStore();
   const node = { id: 'split-node', driverType: 'mock', createdAt: new Date().toISOString() };
@@ -402,12 +513,12 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     ]);
     await driver.createSnapshot(vmid, { name: 'before-ipv6-removal' });
     await driver.start(vmid);
-    const stillRunning = await call(base, `/instances/${instance.id}/ipv6`, { method: 'DELETE' }, customer);
-    assert.equal(stillRunning.data.error?.code, 'IPV6_REMOVAL_REQUIRES_SHUTDOWN');
-    assert.equal((await driver.config(vmid)).ipconfig1, updated.ipconfig1);
-    await driver.stop(vmid);
     const removed = await call(base, `/instances/${instance.id}/ipv6`, { method: 'DELETE' }, customer);
     assert.equal(removed.response.status, 200, JSON.stringify(removed.data));
+    assert.equal(removed.data.data.powerStatus, 'running');
+    assert.equal(removed.data.data.restartRequired, false);
+    assert.equal((await driver.status(vmid)).status, 'running');
+    assert.equal(store.read().instances[0].status, 'running');
     assert.equal(removed.data.data.refundCents, 99);
     assert.equal(store.read().instances[0].monthlyPrice, 200);
     assert.equal(store.read().instances[0].ipv6, '');
@@ -431,9 +542,13 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     await driver.configure(vmid, {
       delete: 'net1,ipconfig1', net0: afterRemoval.net0, ipconfig0: `${dualConfig.ipconfig0},${dualConfig.ipconfig1}`,
     });
+    await driver.stop(vmid);
     const adminRemoval = await call(base, `/admin/instances/${instance.id}/ipv6`, { method: 'DELETE' }, admin);
     assert.equal(adminRemoval.response.status, 200, JSON.stringify(adminRemoval.data));
     assert.equal(adminRemoval.data.data.removed[0], '2001:db8::11');
+    assert.equal(adminRemoval.data.data.powerStatus, 'stopped');
+    assert.equal(adminRemoval.data.data.restartRequired, false);
+    assert.equal((await driver.status(vmid)).status, 'stopped');
     assert.equal((await driver.config(vmid)).ipconfig0, afterRemoval.ipconfig0);
     const lastRefund = store.read().transactions.find(row => row.type === '退款');
     assert.equal(lastRefund.userId, instance.userId);

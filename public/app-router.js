@@ -450,7 +450,7 @@ document.addEventListener('click', async event => {
     }
     if (el.matches('[data-reconcile-hardware]')) {
       const orderId = el.dataset.reconcileHardware;
-      localAction('核对节点配置', '读取节点配置。目标配置匹配时确认原订单并结算费用。', async () => {
+      localAction('核对节点配置', '核对节点配置后结算；待应用的升降级可在节点配置未被改动时继续执行，并按原电源状态恢复。', async () => {
         await api('/admin/orders/' + orderId + '/reconcile-hardware', 'POST', { confirmed: true });
         dialog.close(); flash('节点配置已核对，订单已结算'); await render();
       });

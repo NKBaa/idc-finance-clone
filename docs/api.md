@@ -70,7 +70,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/orders` | 无 | 当前用户服务订单与充值订单 |
 | GET | `/orders/:id` | 路径 ID | 服务订单详情（含退款资格、预估金额与进度）或充值订单详情 |
 | POST | `/orders` | `{ productId, months, quantity, image, config?, options?, quoteKey?, hostname?, initialPassword?, autoRenew?, deferPayment?, requestId }` | 待交付或待支付订单 |
-| POST | `/orders/:id/pay` | `{}` | 已支付订单 |
+| POST | `/orders/:id/pay` | `{}` | 已支付订单。配置升降级单通过此接口支付正差价，零差价或降配单确认后执行；降配差价在应用成功后退回钱包。硬件变更会正常关机、应用配置并恢复原开机状态，仅流量额度变更无需重启。重复支付不会再次扣款；节点未确认配置或开机时保留订单与待核对标记，返回 `INSTANCE_BILLING_RECONCILIATION_REQUIRED`，由管理员核对后结算。 |
 | POST | `/orders/:id/cancel` | `{}` | 已取消订单 |
 | POST | `/orders/:id/refund` | `{ quoteKey? }` | `Order` 含退款状态。比例退款须携带订单详情返回的 `refundQuote.key` |
 | GET | `/instances/:id/termination` | 路径 ID | `{ eligible, reason? }`；符合条件时返回 `{ eligible, kind, amount, instanceIds, entries, key }`，用于确认单台实例自助删除的按剩余服务期退款报价 |
@@ -94,13 +94,13 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |
 | POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init。变更后电源状态为 `running`、`stopped` 或 `null`（无法确认）。 |
 | POST | `/instances/:id/ipv6` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。从节点 IPv6 地址库自动分配并配置 PVE 双网卡/Cloud-Init。`powerStatus` 与 IPv4 接口相同。 |
-| DELETE | `/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents }`。先关闭实例。移除托管的 IPv6 配置及专用网卡，地址回到地址池，并将可核对的剩余 IPv6 费用退回实例所有者的钱包。无限期实例不产生按期退款。移除前的快照和备份不可恢复到该实例。 |
+| DELETE | `/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired }`。运行中实例自动正常关机，移除完成后自动开机；已关闭实例保持关闭。移除托管的 IPv6 配置及专用网卡，地址回到地址池，并将可核对的剩余 IPv6 费用退回实例所有者的钱包。无限期实例不产生按期退款。移除前的快照和备份不可恢复到该实例。关机或配置未确认时保留待核对操作，不释放地址和退款，可重试；重试保留原开机意图。移除成功但自动开机未确认时仍完成退款，返回 `restartRequired: true`，只需核对电源或单独开机，不应重复移除。`powerStatus` 为 `running`、`stopped` 或 `null`。 |
 | GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。依据 PVE 中的网关、DNS、DHCP/SLAAC 和公网地址识别参与套餐限速的网卡。纯内网通信网卡不计入。PVE 无网卡地址配置时沿用现有分配规则。当前限速不符合套餐时，预填值改为均分。 |
 | PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交全部参与限速的网卡（单位 Mbps，最小 0.001，最多三位小数）；纯内网网卡不能提交，且重新下发限速时会清除其旧限速。合计不得超过套餐带宽。要求套餐含正数带宽且至少两块外网/NAT 网卡；不限 NAT/独立公网模式。 |
 | POST | `/instances/:id/network-mode` | `{ networkMode: 'dedicated' }` | `{ instance, releasedNatRules }`（需商品允许切换，自动分配独立 IPv4、切换网桥并清理 NAT） |
 | GET | `/instances/:id/upgrade-options` | 无 | `{ current, options, currentMonthlyPrice, expiresAt }`（获取当前实例可用升降级规格选项） |
 | POST | `/instances/:id/upgrade/quote` | `{ cpu?, memory?, bandwidth?, traffic? }` | `UpgradeQuote`（计算实时月费及折算差价/退款） |
-| POST | `/instances/:id/upgrade` | `{ cpu?, memory?, bandwidth?, traffic?, requestId? }` | `{ instance, order, quote }`（自动钱包结算、创建升降级订单并热更新 PVE CPU/内存/网卡限速） |
+| POST | `/instances/:id/upgrade` | `{ cpu?, memory?, bandwidth?, traffic?, requestId? }` | `{ instance, order, quote }`。仅创建待支付差价单，不扣款或修改实例。报价有效期由 `UNPAID_ORDER_LOCK_MINUTES` 控制；每实例仅一张有效待支付配置升降级单。正差价为应付金额，降配订单 `total` 为 0，退款金额见 `upgradeQuote.proratedCents` 的绝对值。付款时重新检查归属、规格、有效期与节点容量，实例基线已变化须取消重下；取消和超时不归还商品库存。 |
 | GET | `/instances/:id/security-groups` | 无 | 实例所有者的可选安全组 `{ id, name }[]` |
 | POST | `/instances/:id/security-group` | `{ groupId }`，传 `null` 解除绑定 | `Instance`，绑定后立即下发；按 `firewallSyncStatus` 区分成功或待重试 |
 | POST | `/instances/:id/firewall/sync` | `{}` | 同步后的 `Instance` |
@@ -169,7 +169,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/log-cleanup` | `{ category, keepDays, nodeId, includeFailed, before, revision, confirm: true }` | 按预览条件清理一个类别并返回 `{ deleted }`。预览过期或记录发生变化时返回 `409` |
 | POST | `/admin/orders/:id/decision` | `{ action: fulfill\|refund\|cancel }` | 订单。管理员开通订单无活跃开通任务或遗留节点资源时可用 `cancel` 释放预留库存。 |
 | POST | `/admin/orders/:id/manual-ddos-refund` | `{ amount, note, requestId }` | 将管理员核定的历史防护费用退入原客户钱包，并关联原账单 |
-| POST | `/admin/orders/:id/reconcile-hardware` | `{ confirmed: true }` | 核对节点实际配置，确认待处理的规格或数据盘订单 |
+| POST | `/admin/orders/:id/reconcile-hardware` | `{ confirmed: true }` | 有实例管理权限的管理员可核对并结算待处理的规格或数据盘订单。已支付的规格变更若未写入节点，仅在相关配置仍与变更前一致时继续下发；不覆盖节点上另行修改过的配置。 |
 | POST | `/admin/orders/:id/deployment-failure` | `{}` | 保留为待交付并登记部署失败的订单 |
 | GET | `/admin/compute-nodes` | 无 | `{ nodes, bindings, vmPreferencePreset }`（包含新节点的虚拟机偏好预设） |
 | POST | `/admin/compute-nodes` | `ComputeNodeInput` | 节点 |
@@ -247,7 +247,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | `Instance` |
-| DELETE | `/admin/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents }`（有权限的管理员可替用户移除 IPv6；虚拟机须关闭） |
+| DELETE | `/admin/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired }`（有权限的管理员可替用户移除 IPv6；自动关机及恢复开机、失败重试与退款语义同用户端接口） |
 | DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks, source }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |

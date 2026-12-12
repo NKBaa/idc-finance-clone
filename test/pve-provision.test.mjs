@@ -17,6 +17,25 @@ import { createProvisionJobHandlers } from '../src/provisioning.mjs';
 import { nodeCapacity } from '../src/capacity.mjs';
 import { DEFAULT_DEDICATED_DISK_IO, DEFAULT_NAT_DISK_IO } from '../src/disk-io.mjs';
 
+test('upgrade orders reserve only paid CPU and memory increments until settlement', () => {
+  const state = {
+    computeNodes: [{ id: 'node1', capacity: { cpuBase: 8, memMbBase: 8192, diskGbBase: 200 } }],
+    instances: [{ id: 1, status: 'running', pve: { nodeId: 'node1' }, product: { cpu: 2, memory: 2, disk: 20 } }],
+    orders: [{ id: 1, type: '升降级订单', nodeId: 'node1', status: 'unpaid', quantity: 1, instanceIds: [1],
+      lockedUntil: new Date(Date.now() + 60000).toISOString(), upgradeBaseline: 'saved',
+      upgradeQuote: { current: { cpu: 2, memory: 2 }, target: { cpu: 4, memory: 4 } } }],
+  };
+  assert.deepEqual(nodeCapacity(state, 'node1').used, { cpu: 2, memoryMB: 2048, diskGB: 20 });
+  state.orders[0].status = 'provisioning';
+  assert.deepEqual(nodeCapacity(state, 'node1').used, { cpu: 4, memoryMB: 4096, diskGB: 20 });
+  assert.deepEqual(nodeCapacity(state, 'node1', { excludeOrderId: 1 }).used, { cpu: 2, memoryMB: 2048, diskGB: 20 });
+  state.orders[0].upgradeQuote.target = { cpu: 1, memory: 1 };
+  assert.deepEqual(nodeCapacity(state, 'node1').used, { cpu: 2, memoryMB: 2048, diskGB: 20 });
+  state.orders[0].status = 'fulfilled';
+  state.instances[0].product = { cpu: 1, memory: 1, disk: 20 };
+  assert.deepEqual(nodeCapacity(state, 'node1').used, { cpu: 1, memoryMB: 1024, diskGB: 20 });
+});
+
 async function call(base, path, options = {}, state = {}) {
   const headers = { ...options.headers, ...(options.body === undefined ? {} : { 'content-type': 'application/json' }), ...(state.cookie ? { cookie: state.cookie } : {}), ...(state.csrf ? { 'x-csrf-token': state.csrf } : {}) };
   const response = await fetch(base + '/api/v1' + path, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
