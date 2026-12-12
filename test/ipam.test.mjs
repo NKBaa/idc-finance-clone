@@ -430,7 +430,15 @@ for (const scenario of ['shutdown', 'shutdown-unconfirmed', 'configure', 'config
         const started = await call(base, path.replace('/ipv6', '/power'), { method: 'POST', body: { action: 'start' } }, customer);
         assert.equal(started.response.status, 200, JSON.stringify(started.data));
       }
-      assert.equal((await call(base, path, { method: 'DELETE' }, customer)).response.status, 409);
+      const eventsBeforeRetry = [...events];
+      const balanceBeforeRetry = store.read().users[0].balance;
+      const repeated = await call(base, path, { method: 'DELETE' }, customer);
+      assert.equal(repeated.response.status, 200, JSON.stringify(repeated.data));
+      const { instance: settled, ...resultWithoutInstance } = repeated.data.data;
+      assert.ok(settled.ipv6RemovedAt);
+      assert.deepEqual(resultWithoutInstance, { removed: [], refundCents: 0, powerStatus: null, restartRequired: false, alreadyRemoved: true });
+      assert.deepEqual(events, eventsBeforeRetry);
+      assert.equal(store.read().users[0].balance, balanceBeforeRetry);
       assert.equal(store.read().transactions.filter(row => row.type === '退款').length, 1);
       assert.equal((await driver.status(vmid)).status, inactive ? 'stopped' : 'running');
       assert.equal(events[0], 'shutdown');
@@ -477,6 +485,10 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     });
     await call(base, '/login', { method: 'POST', body: { email: 'user@split.test', password: 'customer-password-123' } }, customer);
     const instance = store.read().instances[0];
+    const ipPath = `/instances/${instance.id}/ipv6`;
+    const notAssigned = await call(base, ipPath, { method: 'DELETE' }, customer);
+    assert.equal(notAssigned.response.status, 409);
+    assert.equal(notAssigned.data.error.code, 'IPV6_NOT_ASSIGNED');
     const added = await call(base, `/instances/${instance.id}/ipv6`, { method: 'POST', body: { count: 1 } }, customer);
     assert.equal(added.response.status, 200, JSON.stringify(added.data));
     assert.equal(added.data.data.instance.dualNic, true);
@@ -513,6 +525,25 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     ]);
     await driver.createSnapshot(vmid, { name: 'before-ipv6-removal' });
     await driver.start(vmid);
+    const beforeBlockedRemoval = await driver.config(vmid);
+    for (const [field, value, code] of [
+      ['status', 'deleted', 'IPV6_REMOVAL_UNAVAILABLE'],
+      ['lifecycleAction', 'suspend_traffic', 'INSTANCE_LIFECYCLE_PENDING'],
+      ['pendingBillingChange', { orderId: 123 }, 'INSTANCE_BILLING_PENDING'],
+      ['pendingNetworkChange', { operation: 'assign-ipv4' }, 'NETWORK_CHANGE_PENDING'],
+    ]) {
+      store.write(db => { db.instances[0][field] = value; });
+      const blocked = await call(base, ipPath, { method: 'DELETE' }, customer);
+      assert.equal(blocked.response.status, 409, JSON.stringify(blocked.data));
+      assert.equal(blocked.data.error.code, code);
+      store.write(db => {
+        if (field === 'status') db.instances[0].status = 'active';
+        else delete db.instances[0][field];
+      });
+    }
+    assert.deepEqual(await driver.config(vmid), beforeBlockedRemoval);
+    assert.equal((await driver.status(vmid)).status, 'running');
+    assert.equal(store.read().transactions.filter(row => row.type === '退款').length, 0);
     const removed = await call(base, `/instances/${instance.id}/ipv6`, { method: 'DELETE' }, customer);
     assert.equal(removed.response.status, 200, JSON.stringify(removed.data));
     assert.equal(removed.data.data.powerStatus, 'running');
@@ -538,6 +569,15 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     })));
     const readded = await call(base, `/instances/${instance.id}/ipv6`, { method: 'POST', body: { count: 1 } }, customer);
     assert.equal(readded.response.status, 200, JSON.stringify(readded.data));
+    // Older records can have an allocated address without a duplicate address in the instance ledger.
+    store.write(db => {
+      db.instances[0].ipv6 = '';
+      delete db.instances[0].ipv6Addresses;
+    });
+    const details = await call(base, `/instances/${instance.id}`, {}, customer);
+    assert.equal(details.data.data.capabilities.removeIpv6, true);
+    const ledger = await call(base, '/admin/instances', {}, admin);
+    assert.equal(ledger.data.data.find(row => row.id === instance.id).canRemoveIpv6, true);
     const dualConfig = await driver.config(vmid);
     await driver.configure(vmid, {
       delete: 'net1,ipconfig1', net0: afterRemoval.net0, ipconfig0: `${dualConfig.ipconfig0},${dualConfig.ipconfig1}`,
@@ -553,8 +593,11 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
     const lastRefund = store.read().transactions.find(row => row.type === '退款');
     assert.equal(lastRefund.userId, instance.userId);
     assert.notEqual(lastRefund.actorId, instance.userId);
-    const noV6 = await call(base, `/admin/instances/${instance.id}/ipv6`, { method: 'DELETE' }, admin);
-    assert.equal(noV6.response.status, 409);
+    const repeated = await call(base, `/admin/instances/${instance.id}/ipv6`, { method: 'DELETE' }, admin);
+    assert.equal(repeated.response.status, 200);
+    assert.equal(repeated.data.data.alreadyRemoved, true);
+    assert.equal(repeated.data.data.refundCents, 0);
+    assert.equal(store.read().transactions.filter(row => row.type === '退款').length, 2);
     const oldRoute = await call(base, '/admin/instances/' + instance.id, { method: 'PATCH', body: { bandwidth: 81 } }, admin);
     assert.equal(oldRoute.response.status, 400);
     assert.equal(store.read().instances[0].product.bandwidth, 100);

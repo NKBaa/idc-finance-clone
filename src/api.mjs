@@ -308,14 +308,25 @@ const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendi
 const customerTicket = ticket => ({ ...ticket, messages: (ticket.messages || []).filter(message => !message.internal) });
 const usesManagedSlaac = instance => instance.networkProfile?.ipv6Mode === 'slaac'
   || (!instance.ipv6RemovedAt && Number(instance.options?.ipv6) > 0 && !instance.ipv6);
-const canRemoveInstanceIpv6 = (db, instance, actor) => Boolean(instance.pve?.vmid && !instance.recordRemovedAt
-  && !instance.lifecycleAction && !instance.pendingBillingChange
-  && ['active', 'running', 'stopped', 'expired', 'suspended'].includes(instance.status)
-  && canEditInstanceConfig(instance, actor)
+const isAllocatedIpv6 = row => row.poolType === 'ipv6' && row.status === 'allocated';
+function ipv6RemovalBlocker(db, instance, allocatedInstanceIds) {
+  if (!instance.pve?.vmid || instance.recordRemovedAt
+    || !['active', 'running', 'stopped', 'expired', 'suspended'].includes(instance.status)) {
+    return { code: 'IPV6_REMOVAL_UNAVAILABLE', message: '当前实例状态不支持移除 IPv6，请刷新页面确认' };
+  }
+  if (instance.lifecycleAction) return { code: 'INSTANCE_LIFECYCLE_PENDING', message: '实例正在执行生命周期任务，请待任务完成后重试' };
+  if (instance.pendingBillingChange) return { code: 'INSTANCE_BILLING_PENDING', message: '实例有待核对的费用变更，请联系管理员处理后再移除 IPv6' };
+  if (instance.pendingNetworkChange && instance.pendingNetworkChange.operation !== ipv6RemovalOperation) {
+    return { code: 'NETWORK_CHANGE_PENDING', message: '实例有待核对的网络变更，请联系管理员' };
+  }
+  if (instance.pendingNetworkChange || [instance.ipv6, instance.ip, ...(instance.ipv6Addresses || [])].some(ip => isIP(ip || '') === 6)
+    || usesManagedSlaac(instance)
+    || (allocatedInstanceIds ? allocatedInstanceIds.has(instance.id) : db.ipAddresses.some(row => row.instanceId === instance.id && isAllocatedIpv6(row)))) return null;
+  return { code: 'IPV6_NOT_ASSIGNED', message: '当前实例没有平台托管的 IPv6 配置，无需移除' };
+}
+const canRemoveInstanceIpv6 = (db, instance, actor, allocatedInstanceIds) => Boolean(canEditInstanceConfig(instance, actor)
   && (instance.userId === actor.id || (isOperator(actor) && db.users.some(owner => owner.id === instance.userId && canManageUserVmOwner(actor, owner))))
-  && (!instance.pendingNetworkChange || instance.pendingNetworkChange.operation === ipv6RemovalOperation)
-  && (instance.pendingNetworkChange || isIP(instance.ipv6 || '') === 6 || isIP(instance.ip || '') === 6
-    || instance.ipv6Addresses?.length || usesManagedSlaac(instance)));
+  && !ipv6RemovalBlocker(db, instance, allocatedInstanceIds));
 function productlessReinstallImages(db, node) {
   return nodeProductTemplates(node).filter(option => {
     if (option.source === 'local') return true;
@@ -2194,7 +2205,14 @@ function ipv6RemovalPatch(instance, live, change) {
 async function removeInstanceIpv6(c) {
   const instance = firewallInstanceForActor(c.db, c.params.id, c.user);
   requireInstanceConfigAccess(instance, c.user);
-  if (!canRemoveInstanceIpv6(c.db, instance, c.user)) conflict('当前实例没有可移除的 IPv6，或有操作待核对');
+  const blocker = ipv6RemovalBlocker(c.db, instance);
+  if (blocker) {
+    // A lost response or stale page must not turn an already settled removal into an error.
+    if (blocker.code === 'IPV6_NOT_ASSIGNED' && instance.ipv6RemovedAt) {
+      return { instance: customerInstance(instance), removed: [], refundCents: 0, powerStatus: null, restartRequired: false, alreadyRemoved: true };
+    }
+    throw fail(409, blocker.code, blocker.message);
+  }
   const driver = configuredNetworkDriver(c, instance, ipv6RemovalOperation);
   let live = await verifyVmBinding(c.db, instance, driver);
   if (typeof live !== 'object' || !live || /(?:^|,)network=/.test(live.cicustom || '')) {
@@ -2210,7 +2228,7 @@ async function removeInstanceIpv6(c) {
   const retry = Boolean(instance.pendingNetworkChange);
   let change = instance.pendingNetworkChange;
   if (!change) {
-    const entries = c.db.ipAddresses.filter(row => row.instanceId === instance.id && row.poolType === 'ipv6' && row.status === 'allocated');
+    const entries = c.db.ipAddresses.filter(row => row.instanceId === instance.id && isAllocatedIpv6(row));
     const byAddress = new Map([instance.ipv6, ...(instance.ipv6Addresses || []), instance.ip, ...entries.map(row => row.ip)]
       .filter(value => isIP(value || '') === 6).map(value => [canonicalIpAddress(value), value]));
     const targets = ipv6RemovalTargets(instance, live, new Set(byAddress.keys()));
@@ -2308,8 +2326,8 @@ async function removeInstanceIpv6(c) {
   });
 }
 
-addRoute('DELETE', '/instances/:id/ipv6', 'customer', '无 → { instance, removed, refundCents, powerStatus, restartRequired }', removeInstanceIpv6);
-addRoute('DELETE', '/admin/instances/:id/ipv6', 'admin', '无 → { instance, removed, refundCents, powerStatus, restartRequired }', removeInstanceIpv6);
+addRoute('DELETE', '/instances/:id/ipv6', 'customer', '无 → { instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }', removeInstanceIpv6);
+addRoute('DELETE', '/admin/instances/:id/ipv6', 'admin', '无 → { instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }', removeInstanceIpv6);
 
 function validateNicAllocation(allocation, totalMbps, exceedPlan = false) {
   const bounded = !exceedPlan && Number(totalMbps) > 0;
@@ -5234,24 +5252,27 @@ function resourceLimitsInstanceActive(instance) {
     && !instance.pendingBillingChange && !instance.pendingNetworkChange;
 }
 
-addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => c.db.instances.filter(instance => !instance.recordRemovedAt).map(instance => {
-  const node = instanceNodeFor(c.db, instance);
-  const owner = c.db.users.find(user => user.id === instance.userId);
-  const canManage = Boolean(owner && canManageUserVmOwner(c.user, owner));
-  return {
-    ...instance,
-    resourceLimitsTarget: instanceResourceLimitsTarget(c, instance, node),
-    diskIoAvailable: canManage && diskIoAvailable(c, instance, node),
-    canRemoveIpv6: canRemoveInstanceIpv6(c.db, instance, c.user),
-    canRemoveRecord: canManage && instance.status === 'deleted',
-    ownerName: owner?.name ?? '',
-    effectiveLimits: {
-      maxNatRules: resolveNatRuleLimit(instance, node, c.db),
-      maxSnapshots: resolveSnapshotLimit(node, instance, c.db),
-      maxBackups: resolveBackupLimit(node, instance, c.db),
-    },
-  };
-}));
+addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => {
+  const allocatedInstanceIds = new Set(c.db.ipAddresses.filter(isAllocatedIpv6).map(row => row.instanceId));
+  return c.db.instances.filter(instance => !instance.recordRemovedAt).map(instance => {
+    const node = instanceNodeFor(c.db, instance);
+    const owner = c.db.users.find(user => user.id === instance.userId);
+    const canManage = Boolean(owner && canManageUserVmOwner(c.user, owner));
+    return {
+      ...instance,
+      resourceLimitsTarget: instanceResourceLimitsTarget(c, instance, node),
+      diskIoAvailable: canManage && diskIoAvailable(c, instance, node),
+      canRemoveIpv6: canRemoveInstanceIpv6(c.db, instance, c.user, allocatedInstanceIds),
+      canRemoveRecord: canManage && instance.status === 'deleted',
+      ownerName: owner?.name ?? '',
+      effectiveLimits: {
+        maxNatRules: resolveNatRuleLimit(instance, node, c.db),
+        maxSnapshots: resolveSnapshotLimit(node, instance, c.db),
+        maxBackups: resolveBackupLimit(node, instance, c.db),
+      },
+    };
+  });
+});
 const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? } → Instance';
 addRoute('PATCH', '/admin/instances/:id', 'admin', adminInstanceFields, updateAdminInstance);
 addRoute('DELETE', '/admin/instances/:id', 'admin', '路径 id → { id }（移除已删除实例的列表记录）', c => c.write(db => {

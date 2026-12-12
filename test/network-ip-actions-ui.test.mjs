@@ -14,7 +14,7 @@ const bind = new Function('env', `with (env) {
   return finishInstanceIpChange;
 }`);
 
-function mount({ powerStatus = 'running', restartRequired = false, ownerId, power = true, failedMethod } = {}) {
+function mount({ powerStatus = 'running', restartRequired = false, ownerId, power = true, failedMethod, refundCents = 320, alreadyRemoved } = {}) {
   const requests = [];
   const refreshes = [];
   const flashes = [];
@@ -50,7 +50,7 @@ function mount({ powerStatus = 'running', restartRequired = false, ownerId, powe
     async api(path, method, body) {
       requests.push([path, method, body]);
       if (method === failedMethod || (failedMethod === 'power' && path.endsWith('/power'))) throw new Error('PVE failed');
-      return { added: [path.endsWith('/ipv4') ? '192.0.2.10' : '2001:db8::10'], refundCents: 320, powerStatus, restartRequired };
+      return { added: [path.endsWith('/ipv4') ? '192.0.2.10' : '2001:db8::10'], refundCents, powerStatus, restartRequired, alreadyRemoved };
     },
   });
   const change = async selector => {
@@ -129,28 +129,38 @@ test('when power management is unavailable the IP change still completes and ref
   assert.equal(ui.requests.length, 1);
 });
 
-test('the admin instance ledger refreshes after automatic restart', async () => {
-  const source = section('        const removeIpv6 = event.target.closest', '        const button = event.target.closest(\'[data-remove-instance-record]\')');
-  let submit;
-  const calls = [];
-  const click = new Function('env', `with (env) { return event => { ${source} }; }`)({
-    rows: [{ id: 42, name: 'my-vm' }],
-    modal(_title, _markup, _label, callback) { submit = callback; },
-    api: async (path, method) => {
-      assert.deepEqual([path, method], ['/admin/instances/42/ipv6', 'DELETE']);
-      return { instance: { status: 'running' }, refundCents: 320, powerStatus: 'running', restartRequired: false };
-    },
-    dialog: { querySelector: () => null },
-    zNoticeCard: () => '',
-    e: String,
-    t: String,
-    formatMoney: String,
-    finishInstanceIpChange: (...args) => calls.push(args),
-  });
-  click({ target: { closest: () => ({ dataset: { adminRemoveIpv6: '42' } }) } });
-  await submit();
-  assert.deepEqual(calls, [[42, 'IPv6 已移除，已退回 {amount}', null]]);
+test('a repeated IPv6 removal refreshes without claiming another refund or prompting for power', async () => {
+  const ui = mount({ alreadyRemoved: true, refundCents: 0, powerStatus: null });
+  await ui.change('[data-remove-ipv6]');
+  assert.deepEqual(ui.flashes, ['IPv6 已移除']);
+  assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
+  assert.deepEqual(ui.requests, [['/instances/42/ipv6', 'DELETE', undefined]]);
 });
+
+for (const alreadyRemoved of [false, true]) {
+  test(`the admin instance ledger refreshes after ${alreadyRemoved ? 'a repeated removal' : 'automatic restart'}`, async () => {
+    const source = section('        const removeIpv6 = event.target.closest', '        const button = event.target.closest(\'[data-remove-instance-record]\')');
+    let submit;
+    const calls = [];
+    const click = new Function('env', `with (env) { return event => { ${source} }; }`)({
+      rows: [{ id: 42, name: 'my-vm' }],
+      modal(_title, _markup, _label, callback) { submit = callback; },
+      api: async (path, method) => {
+        assert.deepEqual([path, method], ['/admin/instances/42/ipv6', 'DELETE']);
+        return { instance: { status: 'running' }, refundCents: alreadyRemoved ? 0 : 320, powerStatus: alreadyRemoved ? null : 'running', restartRequired: false, alreadyRemoved };
+      },
+      dialog: { querySelector: () => null },
+      zNoticeCard: () => '',
+      e: String,
+      t: String,
+      formatMoney: String,
+      finishInstanceIpChange: (...args) => calls.push(args),
+    });
+    click({ target: { closest: () => ({ dataset: { adminRemoveIpv6: '42' } }) } });
+    await submit();
+    assert.deepEqual(calls, [[42, alreadyRemoved ? 'IPv6 已移除' : 'IPv6 已移除，已退回 {amount}', null]]);
+  });
+}
 
 test('removing IPv6 preserves a stopped VM and reports an unconfirmed restart without repeating removal', async () => {
   for (const powerStatus of ['stopped', null]) {

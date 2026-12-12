@@ -94,7 +94,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |
 | POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init。变更后电源状态为 `running`、`stopped` 或 `null`（无法确认）。 |
 | POST | `/instances/:id/ipv6` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。从节点 IPv6 地址库自动分配并配置 PVE 双网卡/Cloud-Init。`powerStatus` 与 IPv4 接口相同。 |
-| DELETE | `/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired }`。运行中实例自动正常关机，移除完成后自动开机；已关闭实例保持关闭。移除托管的 IPv6 配置及专用网卡，地址回到地址池，并将可核对的剩余 IPv6 费用退回实例所有者的钱包。无限期实例不产生按期退款。移除前的快照和备份不可恢复到该实例。关机或配置未确认时保留待核对操作，不释放地址和退款，可重试；重试保留原开机意图。移除成功但自动开机未确认时仍完成退款，返回 `restartRequired: true`，只需核对电源或单独开机，不应重复移除。`powerStatus` 为 `running`、`stopped` 或 `null`。 |
+| DELETE | `/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`。运行中实例自动关机，移除完成后自动开机；已关闭实例保持关闭。移除托管的 IPv6 配置及专用网卡，释放地址，并将可核对的剩余费用退回实例所有者的钱包。无限期实例不产生按期退款。移除前的快照和备份不可恢复到该实例。关机或配置未确认时保留待核对操作，不释放地址、不退款；可重试以继续原流程。自动开机未确认时仍完成退款，返回 `restartRequired: true`，此时应核对电源或单独开机。`powerStatus` 为 `running`、`stopped` 或 `null`。 |
 | GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。依据 PVE 中的网关、DNS、DHCP/SLAAC 和公网地址识别参与套餐限速的网卡。纯内网通信网卡不计入。PVE 无网卡地址配置时沿用现有分配规则。当前限速不符合套餐时，预填值改为均分。 |
 | PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交全部参与限速的网卡（单位 Mbps，最小 0.001，最多三位小数）；纯内网网卡不能提交，且重新下发限速时会清除其旧限速。合计不得超过套餐带宽。要求套餐含正数带宽且至少两块外网/NAT 网卡；不限 NAT/独立公网模式。 |
 | POST | `/instances/:id/network-mode` | `{ networkMode: 'dedicated' }` | `{ instance, releasedNatRules }`（需商品允许切换，自动分配独立 IPv4、切换网桥并清理 NAT） |
@@ -247,7 +247,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays? }` | `Instance` |
-| DELETE | `/admin/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired }`（有权限的管理员可替用户移除 IPv6；自动关机及恢复开机、失败重试与退款语义同用户端接口） |
+| DELETE | `/admin/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`（有权限的管理员可替用户移除 IPv6；重试、电源和退款语义同用户端接口） |
 | DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks, source }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |
@@ -512,6 +512,8 @@ SMTP 使用 `SMTP_ENABLED=1` 启用。连接配置、发件人、运营收件人
 ## 幂等与状态
 
 `POST /orders`、续费、提现和管理员充值要求客户端提供唯一 `requestId`。同一用户的相同请求编号重复提交会返回首次结果。相同编号携带不同参数会返回 `409 CONFLICT`。
+
+两条 IPv6 移除接口在上次已结算且当前没有托管 IPv6、没有冲突操作时返回 `200` 和 `alreadyRemoved: true`。此时 `removed` 为空、`refundCents` 为 `0`、`powerStatus` 为 `null`，且 `restartRequired` 为 `false`。从未移除且没有托管地址时返回 `409 IPV6_NOT_ASSIGNED`。生命周期任务、待核对的费用或其他网络变更分别返回 `INSTANCE_LIFECYCLE_PENDING`、`INSTANCE_BILLING_PENDING` 或 `NETWORK_CHANGE_PENDING`。
 
 新订单创建时服务端重新读取商品价格和库存。浏览器先带 `image`、规格、周期和数量获取 `quoteKey`，确认后携带相同配置与 `quoteKey` 下单；报价变化时返回 `QUOTE_CHANGED`，需重新获取并确认报价。兼容旧客户端不传 `quoteKey`，此时按最新价格成交。余额扣款和库存预留同事务更新，订单进入 `pending`。管理员 `fulfill` 按成交快照创建实例，`refund` 会退款并恢复台数和资源库存。实例续费沿用成交月价并延长 `expiresAt`。提现会先预留余额，拒绝后退回。
 

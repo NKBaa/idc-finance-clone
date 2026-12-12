@@ -294,7 +294,8 @@ export async function adminPage(section = 'overview') {
               '移除前的快照和备份不能恢复到此实例。',
             ], 'warning')}`, '确认移除并退款', async () => {
               const result = await api(`/admin/instances/${row.id}/ipv6`, 'DELETE');
-              let message = t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents || 0) });
+              let message = result.refundCents > 0
+                ? t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents) }) : t('IPv6 已移除');
               if (result.restartRequired) message += ' ' + t('自动开机未能确认，请检查电源状态。');
               const canPower = ['active', 'running', 'stopped'].includes(result.instance.status) && !result.instance.lifecycleAction;
               await finishInstanceIpChange(row.id, message, canPower && result.restartRequired && result.powerStatus === 'stopped' ? 'start' : null);
