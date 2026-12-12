@@ -234,10 +234,10 @@ dialog[open]{animation:dialog-enter .18s cubic-bezier(.2,.8,.2,1)}
 .quantity-stepper .btn{min-height:36.33px;border-radius:0;border-color:var(--control-line);background:var(--control-bg);color:var(--control-text);padding:0 11px}
 .quantity-stepper .btn:first-child{border-radius:6px 0 0 6px}.quantity-stepper .btn:last-child{border-radius:0 6px 6px 0}
 .quantity-stepper input{border-radius:0;border-inline:0;text-align:center;min-width:0;flex:1}
-.pill-switch{display:inline-flex;align-items:center;gap:10px;min-height:36.33px;padding:4px 12px 4px 6px;border:1px solid var(--secondary-line);border-radius:5px;background:var(--panel);color:var(--text);cursor:pointer;font-weight:500;white-space:nowrap;transition:border-color .18s,background-color .18s}
+.pill-switch{display:inline-flex;align-items:center;gap:10px;min-height:36.33px;padding:4px 12px 4px 6px;border:1px solid var(--secondary-line);border-radius:999px;background:var(--panel);color:var(--text);cursor:pointer;font-weight:500;white-space:nowrap;transition:border-color .18s,background-color .18s}
 .pill-switch:hover{border-color:var(--blue)}
 .pill-switch.is-on{background:var(--tint);border-color:color-mix(in srgb,var(--blue) 45%,var(--line))}
-.pill-switch-track{position:relative;display:inline-flex;align-items:center;width:40px;height:22px;padding:2px;border-radius:5px;background:var(--control-line);flex:none;transition:background-color .18s}
+.pill-switch-track{position:relative;display:inline-flex;align-items:center;width:40px;height:22px;padding:2px;border-radius:999px;background:var(--control-line);flex:none;transition:background-color .18s}
 .pill-switch-thumb{width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0003;transform:translateX(0);transition:transform .18s}
 .pill-switch.is-on .pill-switch-track{background:var(--accent)}
 .pill-switch.is-on .pill-switch-thumb{transform:translateX(18px)}
@@ -1020,7 +1020,6 @@ select option,select optgroup{background-color:var(--card);color:var(--text)}
 .resource-bandwidth-summary{justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
 .resource-bandwidth-summary .nic-bandwidth-total{margin:0;text-align:start;font-variant-numeric:tabular-nums}
 .resource-bandwidth-actions .switch-check{gap:8px;font-size:13px;max-width:100%;overflow-wrap:anywhere}
-.resource-bandwidth-actions .pill-switch-track{border-radius:999px}
 .badge.success{background:color-mix(in srgb,var(--ok) 16%,transparent);color:var(--ok);padding:3px 10px}
 :root[data-theme=dark] .badge.success{background:rgba(34,197,94,.18);color:#4ade80}
 .badge.warning{padding:3px 10px}
