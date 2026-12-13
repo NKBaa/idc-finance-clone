@@ -293,7 +293,7 @@ export async function adminPage(section = 'overview') {
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
-      return record(row, [`#${row.id}`, e(row.name), `${e(row.ownerName)} #${row.userId}`, e(row.region), e(row.ip || '待登记'), e(bwLabel), expiryDate(row.expiresAt), instanceBillingBadge(row), assetCell, actions]);
+      return record(row, [`#${row.id}`, e(row.name), `${e(row.ownerName)} #${row.userId}`, e(Number(row.productId) > 0 ? (row.region || '—') : '—'), e(row.ip || '待登记'), e(bwLabel), expiryDate(row.expiresAt), instanceBillingBadge(row), assetCell, actions]);
     });
     return adminTab(section, {
       title:'实例台账', columns:['ID','名称','客户','区域','地址','套餐带宽 / 配额','到期时间','计费状态','PVE 资产','操作'],

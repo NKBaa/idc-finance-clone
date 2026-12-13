@@ -5827,8 +5827,10 @@ function parseVmClaimEdit(c, instance) {
     product.addonPrices.dataDisk = Number(instance.product?.addonPrices?.dataDisk || 0);
   }
   Object.assign(product, { id: productId, traffic, monthlyPrice });
+  if (!productId) product.region = '';
   return {
     productId, product, monthlyPrice, expiresAt,
+    region: productId ? (productId === instance.productId ? (instance.product?.region || instance.region || '') : (selected?.region || '')) : '',
     image: text(body.image ?? instance.image ?? '', 'image', 0, 80),
     initialUser: body.initialUser === undefined ? instance.initialUser : text(body.initialUser, 'initialUser', 1, 64),
     currentPassword, trafficChanged,

@@ -25,8 +25,8 @@ test('the instance ledger removes an archived record only after confirmation', a
       if (method === 'DELETE') { calls.push(path); return { id: 2 }; }
       return [
         { id: 1, status: 'active', canRemoveIpv6: true, resourceLimitsTarget: 'node-1', pve: { vmid: 101 } },
-        { id: 2, status: 'deleted', canRemoveRecord: true, name: '历史实例' },
-        { id: 3, status: 'deleted', canRemoveRecord: false },
+        { id: 2, status: 'deleted', canRemoveRecord: true, name: '历史实例', productId: 0, region: '美国' },
+        { id: 3, status: 'deleted', canRemoveRecord: false, productId: 7, region: '香港' },
       ];
     },
     adminTab: (_section, spec) => spec,
@@ -43,6 +43,8 @@ test('the instance ledger removes an archived record only after confirmation', a
   assert.match(ledger.rows[0].cells.at(-1), /popover="auto">[\s\S]*data-register-ip="1"[\s\S]*data-resource-limits=[\s\S]*data-admin-remove-ipv6="1"[\s\S]*<\/div>/);
   assert.match(ledger.rows[1].cells.at(-1), /data-remove-instance-record="2"/);
   assert.equal(ledger.rows[2].cells.at(-1), '—');
+  assert.equal(ledger.rows[1].cells[3], '—');
+  assert.equal(ledger.rows[2].cells[3], '香港');
   ledger.afterMount({ isConnected: true, addEventListener(_type, handler) { onClick = handler; } }, rows => { displayed = rows; });
   onClick({ target: { closest: selector => selector === '[data-remove-instance-record]' ? { dataset: { removeInstanceRecord: '2' } } : null } });
   assert.deepEqual(calls, []);

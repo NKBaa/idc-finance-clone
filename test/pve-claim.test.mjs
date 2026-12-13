@@ -154,13 +154,13 @@ test('admins can edit claim settings while preserving hardware, paid periods and
   await call(base, '/login', { method: 'POST', body: { email: owner.email, password: 'owner-password-123' } }, customer);
   const productFields = { kind: 'cloud', region: 'PVE', family: 'Claim', monthlyPrice: 1000, stock: 2, cpu: 8,
     memory: 8, disk: 64, bandwidth: 100, traffic: 1000, images: ['Ubuntu'], maxNatRules: 0, maxSnapshots: 0, maxBackups: 0, active: true };
-  const makeProduct = async name => {
-    const result = await call(base, '/admin/products', { method: 'POST', body: { ...productFields, name } }, admin);
+  const makeProduct = async (name, region = 'PVE') => {
+    const result = await call(base, '/admin/products', { method: 'POST', body: { ...productFields, name, region } }, admin);
     assert.equal(result.response.status, 200, JSON.stringify(result.data));
     return result.data.data.id;
   };
   const productId = await makeProduct('Claim product');
-  const replacement = await makeProduct('New claim product');
+  const replacement = await makeProduct('New claim product', 'HK');
   const claimed = await call(base, '/admin/pve/claim', { method: 'POST',
     body: { nodeId: 'direct', vmid: '103', userId: owner.id, productId, dataDiskUnitPrice: 300, currentPassword: 'original secret' } }, admin);
   assert.equal(claimed.response.status, 200, JSON.stringify(claimed.data));
@@ -192,6 +192,8 @@ test('admins can edit claim settings while preserving hardware, paid periods and
   assert.equal(updated.response.status, 200, JSON.stringify(updated.data));
   assert.equal('initialPasswordEnc' in updated.data.data, false);
   assert.equal(stored().productId, replacement);
+  assert.equal(stored().region, 'HK');
+  assert.equal(stored().product.region, 'HK');
   assert.equal(stored().orderId, originalOrder);
   assert.deepEqual(store.read().orders, [order]);
   assert.deepEqual(store.read().products.filter(row => [productId, replacement].includes(row.id)).map(row => row.stock), [2, 2]);
@@ -218,6 +220,16 @@ test('admins can edit claim settings while preserving hardware, paid periods and
     assert.equal((await patch({ claim })).response.status, 400, JSON.stringify(claim));
     assert.deepEqual(stored(), before);
   }
+  const detached = await patch({ maxNatRules: 0, maxBackups: 0, claim: { productId: 0, monthlyPrice: 0 } });
+  assert.equal(detached.response.status, 200, JSON.stringify(detached.data));
+  assert.equal(detached.data.data.region, '');
+  assert.equal(stored().region, '');
+  assert.equal(stored().product.region, '');
+  assert.equal(stored().product.cpu, 4);
+  assert.equal(stored().orderId, originalOrder);
+  const reattached = await patch({ claim: { productId: replacement, monthlyPrice: 1500 } }, admin, scoped);
+  assert.equal(reattached.response.status, 200, JSON.stringify(reattached.data));
+  assert.equal(reattached.data.data.region, 'HK');
   store.write(db => db.orders.push({ id: 999, type: '续费订单', status: 'fulfilled', total: 1500, instanceIds: [instance.id], servicePeriod: { endAt: expiresAt } }));
   assert.equal((await patch({ claim: { expiryMode: 'unlimited' } })).response.status, 409);
   store.write(db => { db.instances.find(row => row.id === instance.id).pendingNetworkChange = { operation: 'test' }; });
