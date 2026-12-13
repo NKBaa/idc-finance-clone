@@ -230,7 +230,7 @@ export async function syncRelationalState(db, state) {
         status: text(ticket.status, 'open'), assigned_to: ticket.assignedTo || null, sla_due_at: ticket.slaDueAt || null,
         created_at: ticket.createdAt || now(), updated_at: ticket.updatedAt || ticket.createdAt || now(),
       }, driver);
-      for (const [index, message] of (ticket.messages || []).entries()) {
+      for (const message of ticket.messages || []) {
         await insertRow(tx, 'ticket_messages', {
           ticket_id: ticket.id, author_id: message.authorId || null, author_role: text(message.author, message.author === 'admin' ? 'admin' : 'customer'),
           content: text(message.content), internal: asBool(message.internal) ? 1 : 0, created_at: message.createdAt || ticket.createdAt || now(),

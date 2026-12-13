@@ -449,6 +449,8 @@ main.console{padding:16px}
 .z-fact{display:flex;flex-direction:column;justify-content:space-between;min-height:28px;min-width:128px;gap:2px}
 .z-fact>span{color:var(--muted)}
 .z-hero-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.z-hero-actions>[data-admin-options]{min-width:168px}
+.z-hero-actions>[data-admin-options]>summary{width:100%}
 .z-more-menu{position:relative}
 .z-more-menu summary{list-style:none;cursor:pointer}
 .z-more-menu summary::-webkit-details-marker{display:none}

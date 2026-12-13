@@ -1,8 +1,7 @@
-import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, finishInstanceIpChange, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, shell, snapshotSection, snapshotTable, status, theme, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
-import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, labels, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
+import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, finishInstanceIpChange, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
 import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
 import { withdrawModal } from './app-home.js';
-import { render } from './app-router.js';
 import { imageGroup, matchOsIcon, osFamily, osIconImage, osName, osSelectHtml, resourceFields } from './catalog.js';
 import { adminNav, periods } from './admin-nav.js';
 import { t } from './i18n.js';
@@ -1446,14 +1445,20 @@ export async function serviceDetail(id) {
   const relatedOrder = item.orderId && item.orderAccessible !== false ? aId(`/orders/order?id=${item.orderId}`, item.orderId) : '—';
   const serialAvailable = cap.serial && !/^windows/i.test(item.image || '');
   const remoteControlMenu = cap.console || serialAvailable ? `<details class="z-more-menu">
-    <summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary>
+    <summary class="btn primary">${icon('desktop')}<span>远程控制</span></summary>
     <div class="z-more-dropdown">
       ${cap.console ? btn('VNC 控制台', 'text-btn', 'data-vnc', 'desktop') : ''}
       ${serialAvailable ? btn('串口终端', 'text-btn', 'data-serial', 'desktop') : ''}
     </div>
   </details>` : '';
-  const claimEdit = item.canEditClaim && !isOwner
+  const claimEdit = isAdmin(session.user) && item.canEditClaim && !isOwner
     ? btn('编辑认领资料', 'text-btn', `data-user-vm-edit="${e(`${userVmsPath(item.userId)}/${item.id}`)}"`, 'pencil') : '';
+  const adminActions = isAdmin(session.user) && !isOwner ? claimEdit
+    + (item.resourceLimitsTarget ? resourceLimitsButton(item.resourceLimitsTarget, item.resourceLimitsVmid, item.name, item.diskIoAvailable ? item.id : '', 'text-btn', '编辑资源限制') : '') : '';
+  const adminOptionsMenu = adminActions ? `<details class="z-more-menu" data-admin-options>
+    <summary class="btn secondary">${icon('cog')}<span>管理员选项</span></summary>
+    <div class="z-more-dropdown">${adminActions}</div>
+  </details>` : '';
   const heroHeader = `<div class="z-detail-topbar">${ownerId ? link(userVmsPath(ownerId), '返回用户虚拟机', 'secondary', 'back') : fromVms ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link(back, '返回服务器列表', 'secondary', 'back')}</div>
   <header class="z-detail-hero">
     <div class="z-hero-left">
@@ -1469,7 +1474,7 @@ export async function serviceDetail(id) {
         </div>
       </div>
     </div>
-    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${remoteControlMenu}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${claimEdit}${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${canEditConfig && !claimEdit ? btn('编辑实例设置', 'text-btn', 'data-instance-edit') : ''}${cap.terminate ? btn('删除实例', 'text-btn danger', 'data-terminate-instance') : ''}</div></details></div>` : ''}
+    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${remoteControlMenu}${cap.renew ? btn('续费', 'secondary', 'data-renew') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${canEditConfig && !claimEdit ? btn('编辑实例设置', 'text-btn', 'data-instance-edit') : ''}${cap.terminate ? btn('删除实例', 'text-btn danger', 'data-terminate-instance') : ''}</div></details>${adminOptionsMenu}</div>` : ''}
   </header>`;
   const navTabs = `<div class="z-server-tabs">${tabs(sections.map(([value, label]) => [value, label, instancesLink(item) + (value === 'overview' ? '' : `&tab=${value}`) + detailContext]), active)}</div>`;
   const rescueBanner = item.rescueMode
@@ -1567,7 +1572,6 @@ export async function serviceDetail(id) {
         </div>
         <div class="z-setting-panel">
           ${zSettingRow('带宽上限', `<strong>${item.product.bandwidth}Mbps</strong>`)}
-          ${item.resourceLimitsTarget ? zSettingRow('资源限制', resourceLimitsButton(item.resourceLimitsTarget, item.resourceLimitsVmid, item.name, item.diskIoAvailable ? item.id : '', 'secondary', '编辑资源限制')) : ''}
           ${cap.nicBandwidth && !item.resourceLimitsTarget ? zSettingRow('多网卡带宽分配', btn('分配各网卡限速', 'secondary', 'data-nic-bandwidth', 'cog'),
             t('各网卡限额合计不超过套餐 {bandwidth} Mbps', { bandwidth: item.product.bandwidth }), 'z-nic-bandwidth-row') : ''}
           ${ddosGradeRow(ddosGradeFromSnapshot(item), item.legacyDdosRenewalReview).map(([label, value]) => zSettingRow(label, `<strong>${e(value)}</strong>`)).join('')}
@@ -1601,6 +1605,7 @@ export async function serviceDetail(id) {
         <div class="z-section-head"><h2>网络流量</h2><p class="muted">当前周期已用流量 <strong>${usedTrafficGB.toFixed(2)} GB</strong> / 总配额 <strong>${totalTrafficGB} GB</strong>（剩余 ${remainTrafficGB.toFixed(0)} GB）。</p></div>
         <div class="z-setting-panel">
           ${zSettingRow('流量进度', `<div class="z-meter" style="margin:0"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${totalTrafficGB > 0 ? `已用 ${trafficPct.toFixed(1)}%` : `已用流量 ${usedTrafficGB.toFixed(2)}GB (不限)`} · 重置时间：${e(resetText)}</span></div></div>`)}
+          ${zSettingRow('超额处理', e(t('流量用尽后不停机，对外带宽合计限速 5 Mbps；额度恢复后还原带宽。')))}
           ${!item.productless ? `<form data-auto-traffic-form class="z-auto-traffic-form" aria-labelledby="auto-traffic-title">
             <div class="z-auto-traffic-head">
               <div>

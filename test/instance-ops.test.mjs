@@ -9,7 +9,7 @@ import { createApp } from '../server.mjs';
 import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
 import { runJobs } from '../src/jobs.mjs';
-import { runLifecycle } from '../src/lifecycle.mjs';
+import { runLifecycle, processLifecycleActions } from '../src/lifecycle.mjs';
 import { SecretVault } from '../src/vault.mjs';
 
 async function call(base, path, options = {}, state = {}) {
@@ -519,6 +519,7 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     assert.equal((await call(base, `/orders/${finite.data.data.order.id}/pay`, { method: 'POST', body: {} }, customer)).data.data.status, 'fulfilled');
     assert.equal(store.read().instances.find(r => r.id === inst.id).trafficLimitBytes, 1005 * gb, 'paid quota remains available until the cycle resets');
     assert.equal(powerEvents.length, eventsBeforeTraffic, 'software quota changes need no restart');
+    await processLifecycleActions(store, { driverFor: () => directPve });
 
     failConfigure = false;
     const createChange = async (body = { cpu: 8 }) => {
@@ -539,6 +540,7 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     });
     assert.equal((await call(base, `/orders/${expired.id}/pay`, { method: 'POST', body: {} }, customer)).response.status, 409);
     runLifecycle(store);
+    await processLifecycleActions(store, { driverFor: () => directPve });
     assert.equal(store.read().orders.find(row => row.id === expired.id).status, 'cancelled');
     assert.equal(store.read().products.find(row => row.id === product.data.data.id).stock, stockBefore);
 

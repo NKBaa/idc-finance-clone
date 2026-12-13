@@ -1,9 +1,9 @@
-import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, status, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
-import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, info, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
+import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
 import { instanceBillingBadge, rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
-import { infraRoleLabel, pvePowerBadge } from './app-admin.js';
+import { infraRoleLabel, pvePowerBadge, resourceLimitsButton } from './app-admin.js';
 export async function homePage() {
   const data = await api('/dashboard');
   const instances = data.instances;
@@ -263,7 +263,7 @@ export async function adminVmDetail(nodeId, vmid) {
     .map(key => zSettingRow(key === 'cicustom' ? 'Snippet' : key, `<code>${e(cfg[key])}</code>`));
   const dns = [...new Set([cfg.nameserver, ...networkInterfaces.map(nic => nic.dns)].flatMap(value => String(value || '').split(/[\s,]+/).filter(Boolean)))];
   const remoteControlMenu = `<details class="z-more-menu">
-    <summary class="btn secondary">${icon('desktop')}<span>远程控制</span></summary>
+    <summary class="btn primary">${icon('desktop')}<span>远程控制</span></summary>
     <div class="z-more-dropdown">
       ${btn('VNC 控制台', 'text-btn', 'data-vm-op-vnc', 'desktop')}
       ${detail.capabilities?.serial ? btn('串口终端', 'text-btn', 'data-vm-op-serial', 'desktop') : ''}
@@ -288,7 +288,6 @@ export async function adminVmDetail(nodeId, vmid) {
       ${isRunning ? btn('关机', 'danger-solid', 'data-vm-op-power="stop"', 'power') : btn('开机', 'primary', 'data-vm-op-power="start"', 'power')}
       ${btn('重启', 'secondary', 'data-vm-op-power="reboot"', 'refresh')}
       ${remoteControlMenu}
-      ${infra ? '' : btn('认领虚拟机', 'primary', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
       <details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
         <div class="z-more-dropdown">
@@ -296,7 +295,14 @@ export async function adminVmDetail(nodeId, vmid) {
           ${canResize ? btn('扩容系统盘', 'text-btn', 'data-vm-op-resize') : ''}
           ${btn(detail.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-vm-op-rescue')}
           ${detail.capabilities?.reinstall ? btn('重装系统', 'text-btn danger', 'data-vm-op-reinstall') : ''}
-          ${infra ? btn('编辑认领资料', 'text-btn', `data-edit-infra="${e(infra.id)}"`) + btn('解除基础设施认领', 'text-btn', `data-unclaim-infra="${e(infra.id)}" data-infra-name="${e(displayName)}"`) : ''}
+        </div>
+      </details>
+      <details class="z-more-menu" data-admin-options>
+        <summary class="btn secondary">${icon('cog')}<span>管理员选项</span></summary>
+        <div class="z-more-dropdown">
+          ${infra ? btn('编辑认领资料', 'text-btn', `data-edit-infra="${e(infra.id)}"`) : btn('认领虚拟机', 'text-btn', `data-claim-node="${e(nodeId)}" data-claim-vmid="${e(vmid)}" data-claim-name="${e(vmName)}"`)}
+          ${detail.resourceLimitsAvailable ? resourceLimitsButton(nodeId, vmid, displayName) : ''}
+          ${infra ? btn('解除基础设施认领', 'text-btn danger', `data-unclaim-infra="${e(infra.id)}" data-infra-name="${e(displayName)}"`) : ''}
         </div>
       </details>
     </div>

@@ -53,23 +53,22 @@ test('the instance ledger removes an archived record only after confirmation', a
   assert.deepEqual(Array.from(displayed, row => row.id), [1, 3]);
 });
 
-test('administrator VM ownership actions are separate and explain their non-destructive, non-refund behavior', async () => {
+test('revoking VM ownership requires confirmation and explains the effect on the VM and orders', async () => {
   const path = '/admin/users/7/instances/3';
-  const users = [{ id: 7, name: 'Owner' }, { id: 8, name: 'Recipient' }];
+  const users = [{ id: 7, name: 'Owner' }];
   const calls = [];
   let displayed;
-  const dialogs = vm.runInNewContext(source.slice(source.indexOf('async function adminUserVmTransferModal'), source.indexOf('function couponModal'))
-    + '\n({ transfer: adminUserVmTransferModal, unclaim: adminUserVmUnclaimModal });', {
+  const unclaim = vm.runInNewContext(source.slice(source.indexOf('async function adminUserVmUnclaimModal'), source.indexOf('function couponModal'))
+    + '\nadminUserVmUnclaimModal;', {
     api: async (url, method, body) => {
       if (method) { calls.push({ url, method, body: JSON.parse(JSON.stringify(body)) }); return {}; }
       return url === '/admin/users' ? users : { id: 3, userId: 7, name: 'VM' };
     },
-    e: String, info: JSON.stringify, alertBox: String, field: (_label, body) => body, select: () => '',
-    vmAccountLabel: user => user.name, canManageUserVms: () => true,
+    e: String, info: JSON.stringify, alertBox: String, vmAccountLabel: user => user.name,
     modal(title, html, button, submit) { displayed = { title, html, button, submit }; },
     dialog: { close() {} }, flash() {}, rerender() {},
   });
-  await dialogs.unclaim(path, { isConnected: true });
+  await unclaim(path, { isConnected: true });
   assert.equal(displayed.title, '确认撤销归属');
   assert.match(displayed.html, /解除账户绑定，回到未认领列表/);
   assert.match(displayed.html, /虚拟机保持当前电源状态，磁盘、网络和带宽配置不变/);
@@ -77,19 +76,6 @@ test('administrator VM ownership actions are separate and explain their non-dest
   assert.deepEqual(calls, []);
   await displayed.submit();
   assert.deepEqual(calls, [{ url: path + '/unclaim', method: 'POST', body: {} }]);
-
-  calls.length = 0;
-  await dialogs.transfer(path, { isConnected: true });
-  assert.equal(displayed.title, '转移虚拟机');
-  await assert.rejects(displayed.submit({ recipientId: '' }), /请选择目标账户/);
-  await displayed.submit({ recipientId: '8' });
-  assert.equal(displayed.title, '确认转移虚拟机');
-  assert.match(displayed.html, /Recipient/);
-  assert.match(displayed.html, /仅变更平台账户归属，不迁移虚拟机/);
-  assert.match(displayed.html, /订单和钱包余额不变，退款由管理员另行处理/);
-  assert.deepEqual(calls, []);
-  await displayed.submit();
-  assert.deepEqual(calls, [{ url: path + '/transfer', method: 'POST', body: { recipientId: 8 } }]);
 });
 
 test('PVE template bindings suggest a canonical OS and release name', () => {
@@ -810,7 +796,7 @@ test('disk I/O presets submit numeric limits and reopen as the selected tier', (
 });
 
 test('admin VM settings only submit an explicitly entered extension for a finite term', async () => {
-  const modalSource = source.slice(source.indexOf('function adminInstanceEditModal('), source.indexOf('async function adminUserVmTransferModal('));
+  const modalSource = source.slice(source.indexOf('function adminInstanceEditModal('), source.indexOf('async function adminUserVmUnclaimModal('));
   let submit, markup, draftExclude;
   const patches = [];
   const errors = [];
@@ -1026,7 +1012,8 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
     '/api/v1/admin/pve/inventory': {
       nodes: [{ nodeName: '测试节点', ok: true }, { nodeName: '离线节点', ok: false, error: '连接超时' }],
       vms: [
-        { ...vmRow, vmid: 100, name: '客户主机', instanceId: 1, canEditClaim: true, status: 'running' },
+        { ...vmRow, vmid: 100, name: '客户主机', instanceId: 1, userId: 7, canEditClaim: true, status: 'running',
+          canReassignUser: true, canRevokeOwnership: true, resourceLimitsAvailable: true, canSetDeletionLock: true },
         { ...vmRow, vmid: 101, name: '网关主机', infraId: 2, infraRole: 'gateway', infraProtected: true, canSetDeletionLock: true, deletionLockTargetId: 2, deletionLocked: true },
         { ...vmRow, vmid: 102, name: '待认领主机' },
         { ...vmRow, vmid: 103, name: '模板主机', template: true },
@@ -1048,6 +1035,10 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
     const menu = row.match(/<button[^>]*data-instance-manage[\s\S]*?<\/div>/)?.[0];
     assert.ok(menu, 'each VM should expose a single 管理 menu');
     assert.match(menu, /data-vm-detail=/);
+    assert.doesNotMatch(menu, /data-user-vm-transfer|转移虚拟机/);
+    if (row.includes('客户主机')) {
+      assert.match(menu, /data-vm-detail=.*data-register-ip="1".*data-resource-limits=.*data-vm-power="pve-main:100:stop".*data-vm-power="pve-main:100:reboot".*data-vm-deletion-lock="1".*data-user-vm-unclaim="\/admin\/users\/7\/instances\/1".*data-vm-delete="pve-main:100"/s);
+    }
     assert.doesNotMatch(row.replace(menu, ''), /data-vm-detail|data-vm-power|data-claim-node|data-vm-delete/);
   }
   assert.match(ui.tableRows, /popover="auto">[\s\S]*data-register-ip="1"[\s\S]*data-vm-power="pve-main:100:stop"[\s\S]*data-unclaim-infra="2"/);
@@ -1077,7 +1068,7 @@ test('the per-user VM list also puts row actions inside 管理', async () => {
   assert.match(menu, /href="\/cloud-servers\/server\?/);
   assert.match(menu, /data-user-vm-edit="\/admin\/users\/7\/instances\/31"/);
   assert.match(menu, /data-resource-limits="pve-main:1031"/);
-  assert.match(menu, /data-user-vm-transfer=/);
+  assert.doesNotMatch(menu, /data-user-vm-transfer|转移虚拟机/);
   assert.match(menu, /data-user-vm-unclaim=/);
 });
 
@@ -1119,7 +1110,13 @@ test('administrator uses the same detail tabs and controls for unclaimed and inf
     detail.infra = claim;
     await ui.visit(path);
     assert.match(ui.html, /data-vm-op-power="stop"/);
-    assert.doesNotMatch(ui.html, /data-resource-limits=/);
+    const adminMenu = ui.html.match(/<details class="z-more-menu" data-admin-options>([\s\S]*?)<\/details>/)?.[1];
+    assert.ok(adminMenu);
+    assert.match(adminMenu, /管理员选项[\s\S]*data-resource-limits="pve-main:100"/);
+    assert.match(adminMenu, claim ? /data-edit-infra="20"[\s\S]*data-unclaim-infra="20"/ : /data-claim-node="pve-main"/);
+    const moreMenu = ui.html.match(/<details class="z-more-menu">\s*<summary[^>]*>[\s\S]*?<span>更多<\/span><\/summary>([\s\S]*?)<\/details>/)?.[1];
+    assert.ok(moreMenu);
+    assert.doesNotMatch(moreMenu, /data-resource-limits|data-edit-infra|data-unclaim-infra|data-claim-node/);
     assert.equal((ui.html.match(/<span>远程控制<\/span>/g) || []).length, 1);
     if (claim) {
       assert.match(ui.html, /<h1[^>]*>主路由爱快<\/h1>/);
@@ -1209,8 +1206,45 @@ test('an administrator sees the customer bandwidth controls from every own VM de
   for (const entry of ['&id=1002', '&id=1002&from=vms', '&nodeId=pve-main&vmid=100&from=vms', '&id=1002&owner=' + admin.id]) {
     await ui.visit(path + entry);
     assert.match(ui.html, /data-nic-bandwidth/);
-    assert.doesNotMatch(ui.html, /data-resource-limits=|加载失败/);
+    assert.doesNotMatch(ui.html, /data-admin-options|data-resource-limits=|加载失败/);
   }
+});
+
+test('VM details separate administrator actions from the customer menu', async () => {
+  const instance = {
+    id: 1002, userId: 7, name: '客户主机', kind: 'cloud', status: 'active',
+    product: { cpu: 2, memory: 4, disk: 40, bandwidth: 100 },
+    capabilities: { nodeControls: true, config: true, password: true, console: true, resize: true },
+    canEditClaim: true, resourceLimitsTarget: 'pve-main', resourceLimitsVmid: 100, diskIoAvailable: true,
+  };
+  const fixtures = {
+    '/api/v1/instances/1002': instance,
+    '/api/v1/admin/users/7/instances/1002': instance,
+    '/api/v1/instances/1002/metrics?timeframe=hour': { source: 'none', points: [] },
+    '/api/v1/instances/1002/security-groups': [],
+  };
+  const path = '/cloud-servers/server?id=1002&tab=network';
+  const ui = await boot(path, admin, { fixtures });
+  for (const entry of ['', '&from=vms', '&owner=7']) {
+    await ui.visit(path + entry);
+    assert.doesNotMatch(ui.html, /加载失败/);
+    const adminMenu = ui.html.match(/<details class="z-more-menu" data-admin-options>([\s\S]*?)<\/details>/)?.[1];
+    assert.match(adminMenu, /管理员选项[\s\S]*data-user-vm-edit="\/admin\/users\/7\/instances\/1002"[\s\S]*data-resource-limits="pve-main:100"/);
+    assert.match(adminMenu, /data-resource-limits-instance="1002"/);
+    assert.equal((ui.html.match(/data-resource-limits=/g) || []).length, 1);
+    const moreMenu = ui.html.match(/<span>更多<\/span><\/summary>([\s\S]*?)<\/details>/)?.[1];
+    assert.match(moreMenu, /data-password[\s\S]*data-resize/);
+    assert.doesNotMatch(moreMenu, /data-user-vm-edit|data-resource-limits/);
+    assert.match(ui.html, /<\/details><details class="z-more-menu" data-admin-options>/);
+  }
+  instance.canEditClaim = false;
+  delete instance.resourceLimitsTarget;
+  await ui.visit(path);
+  assert.doesNotMatch(ui.html, /data-admin-options|加载失败/);
+  instance.canEditClaim = true;
+  const customer = await boot(path, { user: { id: 7, name: '客户', role: 'user' }, csrf: 'customer' }, { fixtures });
+  assert.match(customer.html, /data-password/);
+  assert.doesNotMatch(customer.html, /data-admin-options|data-user-vm-edit|data-resource-limits|加载失败/);
 });
 
 test('template inventory stays separate from the VM list', async () => {

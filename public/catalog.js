@@ -1,5 +1,5 @@
 // 操作系统镜像目录：家族识别、图标、选择控件与规格字段。
-import { e, icon, select } from './ui.js';
+import { e, icon } from './ui.js';
 
 export const resourceFields = [['cpu','CPU','核'],['memory','内存','GB'],['disk','系统盘','GB'],['bandwidth','带宽上限','Mbps'],['traffic','流量配额','GB']];
 export const OS_FAMILIES = [

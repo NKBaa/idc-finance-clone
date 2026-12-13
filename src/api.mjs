@@ -28,6 +28,7 @@ import { realnameView, registerIdentityRoutes } from './identity-routes.mjs';
 import { normalizeNetworkBinding, resolveNodeNetwork } from './network-bindings.mjs';
 import { createNatMapping, NAT_SYNC_JOB, natPortInUse, natRulesOverlap, normalizeImportedDnat, queueInstanceNat, removeNatMapping, resolveNatRuleLimit, sameNatRouter, syncInstanceNat } from './nat-service.mjs';
 import { configuredTrafficWarnRatio, reconcileTrafficSuspension } from './lifecycle.mjs';
+import { trafficExhausted, trafficNicLimits } from './traffic-policy.mjs';
 import { nodeCapacity, canFitNode } from './capacity.mjs';
 import { addRow, addUser, asUser, DEFAULT_BRANDING, hashPassword, INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME, log, normalizeBranding, normalizeUsername, now, secret, verifyPassword } from './store.mjs';
 import { adminAuthSettingsView, buildOAuthAuthorizeUrl, DEFAULT_AUTH_SETTINGS, exchangeOAuthUser, findOrCreateOAuthUser, normalizeAuthSettings, OAUTH_PROVIDERS, publicAuthOptions, validateRegistrationPolicy, verifyTurnstileToken } from './auth-settings.mjs';
@@ -2067,6 +2068,7 @@ function completeNetworkChange(db, row, entry) {
 }
 
 function clearSupersededNicAllocation(instance, appliedNetwork) {
+  if (trafficExhausted(instance) || instance.trafficThrottledAt) return;
   const saved = instance.nicBandwidthAllocation;
   if (!saved) return;
   const slots = pveNicSlots(appliedNetwork);
@@ -2129,8 +2131,8 @@ async function assignInstanceAddress(c, family) {
   const nextRateSlots = pveBandwidthNicSlots(nextNetwork);
   const topologyChanged = nextRateSlots.length !== previousRateSlots.length
     || nextRateSlots.some((slot, index) => slot !== previousRateSlots[index]);
-  Object.assign(patch, topologyChanged && instance.product?.bandwidth != null
-    ? pvePlanBandwidthPatch(nextNetwork, instance.product.bandwidth, instance.nicBandwidthAllocation)
+  Object.assign(patch, topologyChanged && (instance.product?.bandwidth != null || trafficExhausted(instance))
+    ? pveNicBandwidthPatch(nextNetwork, trafficNicLimits(instance, nextRateSlots))
     : pveNicBandwidthPatch(nextNetwork, {}));
   await applyNetworkChange(c, instance, driver, patch);
   const updated = c.write(db => {
@@ -2207,7 +2209,7 @@ function ipv6RemovalPatch(instance, live, change) {
   const oldSlots = pveBandwidthNicSlots(live);
   const newSlots = pveBandwidthNicSlots(next);
   if (oldSlots.join(',') !== newSlots.join(',') && instance.product?.bandwidth != null && !isProductlessVm(instance)) {
-    Object.assign(patch, pvePlanBandwidthPatch(next, instance.product.bandwidth));
+    Object.assign(patch, pveNicBandwidthPatch(next, trafficNicLimits(instance, newSlots)));
   }
   return patch;
 }
@@ -2362,9 +2364,9 @@ async function nicAllocationTarget(c) {
 }
 
 addRoute('GET', '/instances/:id/network-bandwidth', 'customer', '无 → { totalMbps, nics }', async c => {
-  const { totalMbps, config, slots } = await nicAllocationTarget(c);
+  const { instance, totalMbps, config, slots } = await nicAllocationTarget(c);
   const live = Object.fromEntries(slots.map(slot => [slot, readPveNicBandwidth(config[slot])]));
-  const proposed = nicBandwidthLimits(totalMbps, slots, live);
+  const proposed = nicBandwidthLimits(totalMbps, slots, instance.nicBandwidthAllocation || instance.trafficBandwidthRestore || live);
   return { totalMbps, nics: slots.map(slot => ({ slot, bandwidthMbps: proposed[slot], currentMbps: live[slot] })) };
 });
 
@@ -2376,13 +2378,14 @@ addRoute('PATCH', '/instances/:id/network-bandwidth', 'customer', '{ allocation:
       || Object.keys(requested).length !== slots.length || slots.some(slot => !Object.hasOwn(requested, slot))) invalid('allocation');
   const allocation = Object.fromEntries(slots.map(slot => [slot, requested[slot]]));
   validateNicAllocation(allocation, totalMbps);
-  const patch = pveNicBandwidthPatch(config, allocation);
+  const patch = pveNicBandwidthPatch(config, trafficNicLimits(instance, slots, allocation));
   if (Object.keys(patch).length) {
     await driver.configure(instance.pve.vmid, { ...patch, ...(config.digest ? { digest: config.digest } : {}) });
   }
   c.write(db => {
     const row = instanceForActor(db, instance.id, c.user);
     row.nicBandwidthAllocation = allocation;
+    if (trafficExhausted(row) || row.trafficBandwidthRestore) row.trafficBandwidthRestore = allocation;
     log(db, c.user, `实例 #${instance.id} 调整网卡带宽分配`, { instanceId: instance.id });
   });
   return { totalMbps, allocation };
@@ -2531,7 +2534,9 @@ async function payUpgradeOrder(c, orderId) {
   if (q.current.bandwidth !== q.target.bandwidth) {
     const upgradeNicSlots = pveBandwidthNicSlots(cfg);
     if (!upgradeNicSlots.length) conflict('未识别到虚拟网卡，无法安全下发带宽变更');
-    const upgradeNicRates = nicBandwidthLimits(q.target.bandwidth, upgradeNicSlots, instance.nicBandwidthAllocation);
+    const upgradedTrafficLimit = Number(q.target.traffic || 0) * 1024 ** 3;
+    const upgraded = { ...instance, trafficLimitBytes: upgradedTrafficLimit > 0 ? upgradedTrafficLimit + Number(instance.autoTrafficAddedBytes || 0) : 0 };
+    const upgradeNicRates = trafficNicLimits(upgraded, upgradeNicSlots, undefined, q.target.bandwidth);
     Object.assign(expected, pveNicBandwidthPatch(cfg, upgradeNicRates, { includeUnchanged: true }));
   }
   const plan = hardwareChanged ? {
@@ -2647,7 +2652,14 @@ function settleUpgrade(db, row, order, actor) {
     monthlyPrice: q.newMonthlyPrice,
   };
   row.spec = { ...(row.spec || {}), cpu: q.target.cpu, memory: q.target.memory, bandwidth: q.target.bandwidth };
-  if (q.target.bandwidth !== q.current.bandwidth) delete row.planBandwidthOverridden;
+  if (q.target.bandwidth !== q.current.bandwidth) {
+    delete row.planBandwidthOverridden;
+    if (row.trafficBandwidthRestore) {
+      const slots = pveBandwidthNicSlots(order.hardwareVerification?.config);
+      row.trafficBandwidthRestore = nicBandwidthLimits(q.target.bandwidth, slots.length ? slots : Object.keys(row.trafficBandwidthRestore), row.nicBandwidthAllocation);
+      row.nicBandwidthAllocation = { ...row.trafficBandwidthRestore };
+    }
+  }
   row.monthlyPrice = q.newMonthlyPrice;
   const upgradedTrafficLimit = Number(q.target.traffic || 0) * 1024 ** 3;
   const autoTrafficAddedBytes = Number(row.autoTrafficAddedBytes || 0);
@@ -2694,8 +2706,9 @@ addRoute('POST', '/instances/:id/network-mode', 'customer', '{ networkMode: dedi
     ipconfig0: buildIpConfig0(pubEntry.ip, pubEntry.prefix || 24, pubEntry.gateway || '', sameNicV6),
     ...(live.digest ? { digest: live.digest } : {}),
   };
-  if (instance.product?.bandwidth != null) {
-    Object.assign(patch, pvePlanBandwidthPatch({ ...live, ...patch }, instance.product.bandwidth, instance.nicBandwidthAllocation));
+  if (instance.product?.bandwidth != null || trafficExhausted(instance)) {
+    const next = { ...live, ...patch };
+    Object.assign(patch, pveNicBandwidthPatch(next, trafficNicLimits(instance, pveBandwidthNicSlots(next))));
   }
   await applyNetworkChange(c, instance, driver, patch, async () => {
     for (const rule of oldNatRules) await removeNatMapping(c.store, target => createIkuaiClient(target, c.vault), rule);
@@ -2800,8 +2813,8 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
       cloudInitCustom: live.cicustom || node?.pve?.cicustom || undefined,
       bridge: specs.bridge || profile.bridge || node?.pve?.bridge || 'vmbr0',
       vlanTag: specs.vlanTag ?? profile.vlanTag, mac: nicMac(live.net0),
-      bandwidthMbps: product.bandwidth || specs.bandwidthMbps,
-      nicBandwidthAllocation: instance.nicBandwidthAllocation,
+      bandwidthMbps: trafficExhausted(instance) ? Math.min(Number(product.bandwidth) || 5, 5) : product.bandwidth || specs.bandwidthMbps,
+      nicBandwidthAllocation: trafficNicLimits(instance, pveBandwidthNicSlots(live)),
       ...(bridge1 ? { bridge1, vlanTag1: profile.vlanTag1, mac1: nicMac(live.net1), ipconfig1: live.ipconfig1 || ipv6 } : {}),
       ipconfig0,
     });
@@ -4391,7 +4404,7 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/serial', 'admin', '路径 nodeId,
   return serialTicket(c, driver, vmid, c.linkedInstanceId);
 });
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/password', 'admin', '{ password, username? } → { vmid, method }', async c => {
-  const { nodeId, vmid, node, driver } = resolveAdminPveVm(c);
+  const { nodeId, vmid, driver } = resolveAdminPveVm(c);
   const pass = String(c.body.password || '');
   if (pass.length < 10 || pass.length > 128) invalid('password');
   const targetUser = text(c.body.username || guestUsername(guestFamily(c.liveVmConfig || await driver.config(vmid))), 'username', 1, 32);
@@ -5511,6 +5524,10 @@ function resourceLimitsView(config) {
 }
 function adminResourceLimitsView(db, { node, instance }, config) {
   const state = resourceLimitsView(config);
+  if (instance && (instance.trafficThrottledAt || instance.trafficBandwidthRestore)) {
+    const normalRates = trafficNicLimits({ ...instance, trafficUsedBytes: 0 }, state.nics.map(nic => nic.slot));
+    state.nics = state.nics.map(nic => ({ ...nic, currentMbps: nic.bandwidthMbps, bandwidthMbps: normalRates[nic.slot] }));
+  }
   const plan = instance?.product?.bandwidth ?? null;
   const product = db.products.find(row => row.id === instance?.productId);
   const order = instance?.orderId && db.orders.find(row => row.id === instance.orderId);
@@ -5579,15 +5596,17 @@ addRoute('PATCH', adminVmResourceLimitsRoute, 'admin', '{ nics?: [{ slot, bandwi
   const cpuLimit = Object.hasOwn(body, 'cpuLimit') ? decimal(body.cpuLimit, 'cpuLimit', 0, 128) : null;
   if (Object.hasOwn(body, 'bandwidthMbps') && !hasNicLimits && !current.nics.length) throw fail(409, 'PVE_VM_NICS_NOT_FOUND', '虚拟机没有可设置带宽的网卡');
   const plan = planChanged ? planBandwidth : instance?.product?.bandwidth;
+  const normal = instance && (instance.trafficThrottledAt || instance.trafficBandwidthRestore)
+    ? trafficNicLimits({ ...instance, trafficUsedBytes: 0 }, current.nics.map(nic => nic.slot)) : {};
+  const desiredAllocation = Object.fromEntries(current.nics.map(nic => [nic.slot, nicLimits[nic.slot] ?? normal[nic.slot] ?? nic.bandwidthMbps]));
   if (Object.keys(nicLimits).length) {
     if (instance?.productId && !(Number(plan) > 0)) {
       throw fail(409, 'PLAN_BANDWIDTH_NOT_CONFIGURED', '请先填写套餐带宽');
     }
-    const allocation = Object.fromEntries(current.nics.map(nic => [nic.slot, nicLimits[nic.slot] ?? nic.bandwidthMbps]));
-    validateNicAllocation(allocation, plan, body.exceedPlan);
+    validateNicAllocation(desiredAllocation, plan, body.exceedPlan);
   }
   const applied = await driver.setResourceLimits(vmid, {
-    ...(Object.keys(nicLimits).length ? { bandwidth: nicLimits } : {}),
+    ...(Object.keys(nicLimits).length ? { bandwidth: instance ? trafficNicLimits(instance, current.nics.map(nic => nic.slot), desiredAllocation, plan) : nicLimits } : {}),
     ...(cpuUnits === null ? {} : { cpuUnits }),
     ...(cpuLimit === null ? {} : { cpuLimit }),
   }, { vmIdentity: instance?.pve?.identity, includeConfig: true, expectedDigest: target.config.digest });
@@ -5603,11 +5622,12 @@ addRoute('PATCH', adminVmResourceLimitsRoute, 'admin', '{ nics?: [{ slot, bandwi
       row.updatedAt = now();
       log(db, c.user, `实例 #${row.id} 设置套餐带宽 ${planBandwidth} Mbps`, { instanceId: row.id });
     }
-    if (row && Object.keys(nicLimits).length && (hasNicLimits || Object.hasOwn(body, 'bandwidthMbps') || row.nicBandwidthAllocation)) {
-      const rates = Object.fromEntries(result.nics.map(nic => [nic.slot, nic.bandwidthMbps]));
+    if (row && Object.keys(nicLimits).length) {
+      const rates = desiredAllocation;
       if (Number(plan) > 0 && !nicAllocationProblem(rates, plan, { requirePositive: true })) {
         row.nicBandwidthAllocation = rates;
       } else delete row.nicBandwidthAllocation;
+      if (trafficExhausted(row) || row.trafficThrottledAt) row.trafficBandwidthRestore = rates;
     }
     log(db, c.user, `虚拟机 ${nodeId} #${vmid} 设置带宽上限 ${nics}，CPU 权重 ${result.cpuUnits}，CPU 性能上限 ${result.cpuLimit ? result.cpuLimit + ' 核' : '不限'}${instance ? '（实例 #' + instance.id + '）' : ''}`);
     return adminResourceLimitsView(db, { ...target, instance: row }, resultConfig);

@@ -4,6 +4,7 @@ import { deleteRemoteNatRule } from './nat-service.mjs';
 import { requireLiveInstance, sameVmBinding, verifyVmBinding } from './instance-guard.mjs';
 import { cancelPendingInstanceOperations, instanceBusy, withInstanceLock } from './snapshot-backup.mjs';
 import { ensureManagedDiskIo } from './disk-io.mjs';
+import { applyTrafficBandwidth, trafficExhausted } from './traffic-policy.mjs';
 import { returnInstanceStock, returnUnpaidOrderStock, settleServiceRefund, isLegacyUpstreamInstance, refundNodeFingerprint } from './refunds.mjs';
 import { upgradeUnitPrice } from './pricing.mjs';
 
@@ -22,12 +23,18 @@ function dateValue(value) {
 }
 
 export function reconcileTrafficSuspension(instance) {
-  const limit = Number(instance.trafficLimitBytes ?? Number(instance.product?.traffic || 0) * 1024 ** 3);
-  if (limit > 0 && Number(instance.trafficUsedBytes || 0) >= limit) return;
+  const exhausted = trafficExhausted(instance);
   if (instance.lifecycleAction === 'suspend_traffic') {
-    Object.assign(instance, { lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0, suspendReason: '' });
-  } else if (!instance.lifecycleAction && instance.pve?.vmid && instance.status === 'suspended' && instance.suspendReason === 'traffic_limit') {
-    Object.assign(instance, { lifecycleAction: 'start_traffic', lifecycleActionAt: now(), lifecycleError: '', lifecycleAttempts: 0 });
+    Object.assign(instance, { lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0,
+      suspendReason: instance.status === 'suspended' ? instance.suspendReason : '' });
+  }
+  if (!instance.pve?.vmid || (instance.lifecycleAction && !['throttle_traffic', 'restore_traffic', 'start_traffic'].includes(instance.lifecycleAction))) return;
+  const legacySuspended = instance.status === 'suspended' && instance.suspendReason === 'traffic_limit';
+  const desired = legacySuspended ? 'start_traffic' : exhausted && !instance.trafficThrottledAt ? 'throttle_traffic'
+    : !exhausted && (instance.trafficThrottledAt || instance.trafficBandwidthRestore) ? 'restore_traffic' : '';
+  if (!trafficStatuses.has(instance.status) && !legacySuspended) return;
+  if (instance.lifecycleAction !== desired) {
+    Object.assign(instance, { lifecycleAction: desired, lifecycleActionAt: desired ? now() : '', lifecycleError: '', lifecycleAttempts: 0 });
   }
 }
 
@@ -66,7 +73,8 @@ export function runLifecycle(store, opts = {}) {
     for (const instance of db.instances) {
       if (instanceBusy(store, instance.id, { includePending: false })) continue;
       const expires = dateValue(instance.expiresAt);
-      if (['active', 'running', 'stopped', 'suspended'].includes(instance.status) && expires !== null && expires <= currentTime && !instance.lifecycleAction) {
+      const trafficAction = ['suspend_traffic', 'start_traffic', 'throttle_traffic', 'restore_traffic'].includes(instance.lifecycleAction);
+      if (['active', 'running', 'stopped', 'suspended'].includes(instance.status) && expires !== null && expires <= currentTime && (!instance.lifecycleAction || trafficAction)) {
         instance.statusBeforeExpiry = instance.status;
         instance.status = 'expired';
         instance.expiredAt = now();
@@ -171,12 +179,7 @@ export function runLifecycle(store, opts = {}) {
         else if (user && Number.isSafeInteger(price) && user.balance < price) instance.trafficPurchaseError = '钱包余额不足';
       }
       if (trafficStatuses.has(instance.status) && instance.pve?.vmid && trafficLimit > 0 && trafficUsed >= trafficLimit && !instance.lifecycleAction) {
-        instance.lifecycleAction = 'suspend_traffic';
-        instance.lifecycleActionAt = now();
-        instance.suspendReason = 'traffic_limit';
-        instance.updatedAt = now();
-        const owner = db.users.find((user) => user.id === instance.userId);
-        if (owner) log(db, owner, `实例 #${instance.id} 流量已用尽，正在自动停机`, { instanceId: instance.id, source: 'lifecycle' });
+        reconcileTrafficSuspension(instance);
       } else if (trafficStatuses.has(instance.status) && trafficLimit > 0 && trafficUsed >= trafficLimit * trafficWarnRatio && !instance.trafficWarningAt) {
         instance.trafficWarningAt = now();
         instance.updatedAt = now();
@@ -315,7 +318,7 @@ export async function processLifecycleActions(store, { driverFor, ikuaiFor = nul
         const db = store.read();
         const instance = db.instances.find(row => row.id === candidate.id);
         if (instance?.lifecycleAction !== action || instance.lifecycleActionAt !== candidate.lifecycleActionAt) return;
-        if (action === 'suspend_traffic') {
+        if (['suspend_traffic', 'throttle_traffic', 'restore_traffic', 'start_traffic'].includes(action)) {
           store.write(next => reconcileTrafficSuspension(next.instances.find(row => row.id === instance.id)));
           if (store.read().instances.find(row => row.id === instance.id)?.lifecycleAction !== action) return;
         }
@@ -331,14 +334,14 @@ export async function processLifecycleActions(store, { driverFor, ikuaiFor = nul
         const driver = refunding ? null : driverFor?.(instance);
         if (!refunding && vmid && !driver) throw new Error('实例所属驱动未配置');
         const vmExists = !refunding && vmid && await verifyVmBinding(db, instance, driver, { allowMissing: action === 'destroy' || action === 'stop' });
-        if (action === 'stop' || action === 'suspend_traffic') {
+        if (action === 'stop') {
           if (vmExists && typeof driver.stop !== 'function') throw new Error('实例所属驱动不支持停机');
           if (vmExists && (typeof driver.status !== 'function' || (await driver.status(vmid))?.status !== 'stopped')) await driver.stop(vmid);
           revokeConsole?.(instance.id);
           store.write((db) => {
             const row = db.instances.find((item) => item.id === instance.id);
             if (!row) return;
-            row.status = action === 'suspend_traffic' ? 'suspended' : 'expired';
+            row.status = 'expired';
             row.lifecycleAction = '';
             row.lifecycleActionAt = '';
             row.lifecycleError = '';
@@ -349,24 +352,29 @@ export async function processLifecycleActions(store, { driverFor, ikuaiFor = nul
             if (owner) log(db, owner, `实例 #${row.id} 已自动停机`, { instanceId: row.id, source: 'lifecycle' });
           });
           results.push({ instanceId: instance.id, action, status: 'completed' });
-        } else if (action === 'start_traffic') {
-          if (!vmExists || typeof driver.start !== 'function') throw new Error('实例所属驱动不支持开机');
-          const io = await ensureManagedDiskIo(driver, instance);
-          if (typeof driver.status !== 'function' || (await driver.status(vmid))?.status !== 'running') await driver.start(vmid);
-          if (io?.status === 'pending') await ensureManagedDiskIo(driver, instance, { requireApplied: true });
+        } else if (action === 'throttle_traffic' || action === 'restore_traffic' || action === 'start_traffic') {
+          const exhausted = trafficExhausted(instance);
+          await applyTrafficBandwidth(store, instance, driver, vmExists);
+          if (action === 'start_traffic') {
+            if (!vmExists || typeof driver.start !== 'function') throw new Error('实例所属驱动不支持开机');
+            const io = await ensureManagedDiskIo(driver, instance);
+            if (typeof driver.status !== 'function' || (await driver.status(vmid))?.status !== 'running') await driver.start(vmid);
+            if (io?.status === 'pending') await ensureManagedDiskIo(driver, instance, { requireApplied: true });
+          }
           store.write((db) => {
             const row = db.instances.find((item) => item.id === instance.id);
             if (!row) return;
-            row.status = 'active';
+            if (action === 'start_traffic') { row.status = 'active'; row.startedAt = now(); }
+            row.trafficThrottledAt = exhausted ? now() : '';
+            if (!exhausted) delete row.trafficBandwidthRestore;
             row.lifecycleAction = '';
             row.lifecycleActionAt = '';
             row.lifecycleError = '';
             row.lifecycleAttempts = 0;
             row.suspendReason = '';
-            row.startedAt = now();
             row.updatedAt = now();
             const owner = db.users.find((user) => user.id === row.userId);
-            if (owner) log(db, owner, `实例 #${row.id} 新账期流量已恢复，自动开机`, { instanceId: row.id, source: 'lifecycle' });
+            if (owner) log(db, owner, `实例 #${row.id} ${exhausted ? '流量已用尽，对外带宽合计限制为 5 Mbps' : '流量额度已恢复，恢复原带宽配置'}`, { instanceId: row.id, source: 'lifecycle' });
           });
           results.push({ instanceId: instance.id, action, status: 'completed' });
         } else if (action === 'destroy' || refunding) {

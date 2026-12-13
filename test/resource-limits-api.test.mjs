@@ -8,6 +8,8 @@ import { once } from 'node:events';
 import { createApp } from '../server.mjs';
 import { createTestStore } from './test-store.mjs';
 import { addUser } from '../src/store.mjs';
+import { runLifecycle, processLifecycleActions } from '../src/lifecycle.mjs';
+import { readPveNicBandwidth } from '../src/disk-io.mjs';
 
 // A PVE driver that keeps one VM and records the changes asked of it.
 function fakePve(initial) {
@@ -17,6 +19,7 @@ function fakePve(initial) {
     calls,
     config: () => config,
     driver: {
+      configure: async (_id, patch) => Object.assign(config, patch),
       config: async () => ({ ...config }),
       currentConfig: async () => ({ ...config }),
       async setResourceLimits(vmid, limits) {
@@ -185,3 +188,49 @@ test('changing one interface leaves a different limit on the other interface unt
   await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const override of [false, true]) {
+  test(`admin edits during throttling preserve normal rates (override=${override})`, async t => {
+    const store = await createTestStore();
+    store.write(db => {
+      addUser(db, { email: 'admin@traffic.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+      const owner = addUser(db, { email: 'owner@traffic.test', name: 'Owner', password: 'owner-password-123' });
+      db.instances.push({ id: 1, userId: owner.id, status: 'active', kind: 'cloud', node: 'direct', pve: { nodeId: 'direct', vmid: '102' },
+        product: { bandwidth: 100 }, trafficLimitBytes: 100, trafficUsedBytes: 100 });
+    });
+    const pve = fakePve({ net0: 'virtio,rate=10', ipconfig0: 'ip=192.0.2.2/24,gw=192.0.2.1',
+      net1: 'virtio,rate=2.5', ipconfig1: 'ip6=2001:db8::2/64,gw6=2001:db8::1' });
+    const app = createApp({ store, directPve: pve.driver, secureCookie: false, bootstrapAdmin: false, pve: {},
+      epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
+    const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const admin = {};
+    await call(base, '/login', { method: 'POST', body: { email: 'admin@traffic.test', password: 'admin-password-123' } }, admin);
+    const path = '/admin/pve/vms/direct/102/resource-limits';
+    if (override) await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net0', bandwidthMbps: 0 }], exceedPlan: true } }, admin);
+    const expected = override ? [0, 20] : [80, 20];
+    runLifecycle(store);
+    await processLifecycleActions(store, { driverFor: () => pve.driver });
+    assert.deepEqual((await call(base, path, {}, admin)).data.data.nics.map(nic => nic.bandwidthMbps), expected);
+    const edited = (await call(base, path, { method: 'PATCH', body: { nics: [{ slot: 'net1', bandwidthMbps: override ? 200 : 2 }], exceedPlan: override } }, admin)).data.data;
+    expected[1] = override ? 200 : 2;
+    assert.deepEqual(edited.nics.map(nic => nic.bandwidthMbps), expected);
+    assert.ok(readPveNicBandwidth(pve.config().net0) + readPveNicBandwidth(pve.config().net1) <= 5);
+    store.write(db => { db.instances[0].trafficUsedBytes = 0; });
+    runLifecycle(store);
+    await processLifecycleActions(store, { driverFor: () => pve.driver });
+    assert.deepEqual([readPveNicBandwidth(pve.config().net0), readPveNicBandwidth(pve.config().net1)], expected);
+    assert.equal(store.read().instances[0].trafficBandwidthRestore, undefined);
+    store.write(db => { db.instances[0].trafficUsedBytes = 100; });
+    runLifecycle(store);
+    await processLifecycleActions(store, { driverFor: () => pve.driver });
+    const changedPlan = (await call(base, path, { method: 'PATCH', body: { planBandwidthMbps: 50 } }, admin)).data.data;
+    assert.deepEqual(changedPlan.nics.map(nic => nic.bandwidthMbps), [25, 25]);
+    assert.ok(readPveNicBandwidth(pve.config().net0) + readPveNicBandwidth(pve.config().net1) <= 5);
+    store.write(db => { db.instances[0].trafficUsedBytes = 0; });
+    runLifecycle(store);
+    await processLifecycleActions(store, { driverFor: () => pve.driver });
+    assert.deepEqual([readPveNicBandwidth(pve.config().net0), readPveNicBandwidth(pve.config().net1)], [25, 25]);
+  });
+}

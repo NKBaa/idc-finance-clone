@@ -1,7 +1,7 @@
 import { brand, isAdmin, rerender, session } from './context.js';
 import { adminGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
-import { alertBox, btn, date, e, empty, field, icon, info, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zSettingRow } from './ui.js';
+import { alertBox, btn, date, e, empty, field, icon, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zSettingRow } from './ui.js';
 export const app = document.querySelector('#app');
 export const dialog = document.querySelector('#dialog');
 export const status = document.querySelector('#status');

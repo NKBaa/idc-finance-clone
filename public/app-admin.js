@@ -1,11 +1,11 @@
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, sidebar, status, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, canManageUserVms, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, userVmsPath, vmAccountLabel } from './app-customer.js';
-import { alertBox, area, backupProgressHtml, btn, categories, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, requestId, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
+import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods } from './admin-nav.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal, NIC_BANDWIDTH_MAX_MBPS } from './nic-allocation.js';
-import { brand, defaultBranding, goTo, rerender, session } from './context.js';
+import { defaultBranding, goTo, rerender, session } from './context.js';
 const infrastructureRoles = new Map([
   ['ikuai', '爱快软路由'], ['router', '路由器'], ['gateway', '网关 / 防火墙'], ['dns', 'DNS / 内网服务'],
   ['storage', '存储 / 备份节点'], ['monitor', '监控 / 探针节点'], ['control', '控制台 / 管控节点'], ['other', '其他基础设施'],
@@ -109,7 +109,6 @@ export async function adminUserVmsPage(userId) {
         instanceManageMenu(`user-vm-manage-${row.id}`, link(detail, '查看详情', 'text-btn')
           + btn(row.canEditClaim ? '编辑认领资料' : '修改', 'text-btn', `data-user-vm-edit="${e(path)}"`)
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
-          + btn('转移虚拟机', 'text-btn', `data-user-vm-transfer="${e(path)}"`)
           + (row.canRevokeOwnership ? btn('撤销归属', 'text-btn danger', `data-user-vm-unclaim="${e(path)}"`) : '')),
       ]);
     }),
@@ -196,14 +195,13 @@ export async function adminPage(section = 'overview') {
           vm.canEditClaim ? btn('编辑认领资料', 'text-btn', `data-register-ip="${e(vm.instanceId)}"`) : '',
           vm.infraId ? btn('编辑认领资料', 'text-btn', `data-edit-infra="${e(vm.infraId)}"`) : '',
           vm.resourceLimitsAvailable ? resourceLimitsButton(vm.nodeId, vm.vmid, vm.name, vm.diskIoAvailable ? vm.instanceId : '') : '',
-          vm.canReassignUser ? btn('转移虚拟机', 'text-btn', `data-user-vm-transfer="${e(`${userVmsPath(vm.userId)}/${vm.instanceId}`)}"`) : '',
-          vm.canRevokeOwnership ? btn('撤销归属', 'text-btn danger', `data-user-vm-unclaim="${e(`${userVmsPath(vm.userId)}/${vm.instanceId}`)}"`) : '',
           vm.status === 'running'
             ? btn('关机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:stop"`) + btn('重启', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:reboot"`)
             : btn('开机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:start"`),
           claimed ? '' : btn('认领', 'text-btn', `data-claim-node="${e(vm.nodeId)}" data-claim-vmid="${e(vm.vmid)}" data-claim-name="${e(vm.name)}"`),
-          vm.infraId ? btn('解除设施', 'text-btn', `data-unclaim-infra="${e(vm.infraId)}" data-infra-name="${e(vm.infraName || vm.name)}"`) : '',
           vm.canSetDeletionLock ? btn(vm.deletionLocked ? '解除销毁保护' : '开启销毁保护', 'text-btn', `data-vm-deletion-lock="${e(vm.deletionLockTargetId ?? vm.instanceId)}" data-locked="${vm.deletionLocked}"`) : '',
+          vm.infraId ? btn('解除设施', 'text-btn', `data-unclaim-infra="${e(vm.infraId)}" data-infra-name="${e(vm.infraName || vm.name)}"`) : '',
+          vm.canRevokeOwnership ? btn('撤销归属', 'text-btn danger', `data-user-vm-unclaim="${e(`${userVmsPath(vm.userId)}/${vm.instanceId}`)}"`) : '',
           vm.infraId || vm.deletionLocked ? '' : btn('删除', 'text-btn danger', `data-vm-delete="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-name="${e(vm.name)}" data-vm-inst="${e(vm.instanceId || '')}"`),
         ].filter(Boolean).join('');
         return record({ ...vm, id: `${vm.nodeId}:${vm.vmid}` }, [
@@ -3037,30 +3035,6 @@ export async function infraVmEditModal(trigger) {
   role.addEventListener('change', updateSync);
   boundNodeId.addEventListener('change', updateSync);
   updateSync();
-}
-
-export async function adminUserVmTransferModal(path, trigger) {
-  const [instance, users] = await Promise.all([api(path), api('/admin/users')]);
-  if (!trigger.isConnected) return;
-  const owner = users.find(user => user.id === instance.userId);
-  const recipients = users.filter(user => user.id !== instance.userId && !user.disabled && canManageUserVms(user))
-    .sort((a, b) => vmAccountLabel(a).localeCompare(vmAccountLabel(b), 'zh-CN'));
-  if (!recipients.length) throw new Error('暂无可接收虚拟机的其他账户');
-  const summary = [['虚拟机', e(`#${instance.id} · ${instance.name}`)], ['当前账户', e(owner ? vmAccountLabel(owner) : `#${instance.userId}`)]];
-  modal('转移虚拟机', info(summary)
-    + field('目标账户', select('recipientId', recipients.map(user => [user.id, vmAccountLabel(user)]), '', '请选择目标账户')),
-  '下一步', async values => {
-    const recipient = recipients.find(user => user.id === Number(values.recipientId));
-    if (!recipient) throw new Error('请选择目标账户');
-    modal('确认转移虚拟机', info([...summary, ['接收账户', e(vmAccountLabel(recipient))]])
-      + alertBox('仅变更平台账户归属，不迁移虚拟机。接收方立即获得控制权限，原账户失去平台控制权限，自动续费与自动购流关闭。订单和钱包余额不变，退款由管理员另行处理。原账户已知的系统密码和 SSH 密钥需在系统内更换。', 'warning'),
-    '确认转移', async () => {
-      await api(`${path}/transfer`, 'POST', { recipientId: recipient.id });
-      dialog.close();
-      flash(`虚拟机已转移至 ${vmAccountLabel(recipient)}`);
-      await rerender({ preserveScroll: true });
-    }, { draft: false });
-  }, { draft: false });
 }
 
 export async function adminUserVmUnclaimModal(path, trigger) {

@@ -5,6 +5,101 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createTestStore } from './test-store.mjs';
 import { runLifecycle, collectPveTraffic, processLifecycleActions } from '../src/lifecycle.mjs';
+import { readPveNicBandwidth } from '../src/disk-io.mjs';
+import { trafficNicLimits } from '../src/traffic-policy.mjs';
+
+test('exhausted traffic throttles uplinks without stopping the VM and restores the saved allocation on reset', async () => {
+  const store = await createTestStore();
+  const config = {
+    net0: 'virtio,bridge=vmbr0,rate=10', ipconfig0: 'ip=10.0.0.2/24,gw=10.0.0.1',
+    net1: 'virtio,bridge=vmbr1,rate=2.5', ipconfig1: 'ip6=2001:db8::2/64,gw6=2001:db8::1',
+    net2: 'virtio,bridge=vmbr2,rate=1', ipconfig2: 'ip=10.2.0.2/24',
+  };
+  store.write(db => db.instances.push({ id: 1, status: 'active', pve: { vmid: '301' }, product: { bandwidth: 100 },
+    trafficLimitBytes: 100, trafficUsedBytes: 100, nicBandwidthAllocation: { net0: 80, net1: 20 } }));
+  let writes = 0;
+  const driver = {
+    config: async () => ({ ...config }),
+    configure: async (_vmid, patch) => { writes++; Object.assign(config, patch); },
+    stop: () => assert.fail('traffic exhaustion must not stop the VM'),
+    start: () => assert.fail('throttling must not change power state'),
+  };
+  runLifecycle(store);
+  assert.equal(store.read().instances[0].lifecycleAction, 'throttle_traffic');
+  assert.equal((await processLifecycleActions(store, { driverFor: () => driver }))[0].status, 'completed');
+  assert.equal(store.read().instances[0].status, 'active');
+  assert.ok(store.read().instances[0].trafficThrottledAt);
+  assert.ok(readPveNicBandwidth(config.net0) + readPveNicBandwidth(config.net1) <= 5);
+  assert.equal(readPveNicBandwidth(config.net2), 0);
+  assert.deepEqual(store.read().instances[0].nicBandwidthAllocation, { net0: 80, net1: 20 });
+  runLifecycle(store);
+  await processLifecycleActions(store, { driverFor: () => driver });
+  assert.equal(writes, 1, 'a completed throttle is not repeatedly applied');
+  store.write(db => { db.instances[0].trafficResetAt = new Date(Date.now() - 1).toISOString(); });
+  runLifecycle(store);
+  await processLifecycleActions(store, { driverFor: () => driver });
+  assert.equal(readPveNicBandwidth(config.net0), 80);
+  assert.equal(readPveNicBandwidth(config.net1), 20);
+  assert.equal(store.read().instances[0].trafficThrottledAt, '');
+  assert.equal(store.read().instances[0].trafficBandwidthRestore, undefined);
+});
+
+test('failed throttling retries, quota recovery cancels it, and expiry still takes priority', async () => {
+  const store = await createTestStore();
+  let fail = true;
+  const config = { net0: 'virtio,rate=12.5' };
+  const driver = { config: async () => ({ ...config }), configure: async (_id, patch) => {
+    if (fail) throw Error('temporary network error');
+    Object.assign(config, patch);
+  } };
+  store.write(db => db.instances.push({ id: 1, status: 'stopped', pve: { vmid: '301' }, product: { bandwidth: 100 },
+    trafficLimitBytes: 100, trafficUsedBytes: 100 }));
+  runLifecycle(store);
+  assert.equal((await processLifecycleActions(store, { driverFor: () => driver }))[0].status, 'failed');
+  assert.equal(store.read().instances[0].lifecycleAttempts, 1);
+  fail = false;
+  await processLifecycleActions(store, { driverFor: () => driver });
+  assert.equal(readPveNicBandwidth(config.net0), 5);
+  assert.equal(store.read().instances[0].status, 'stopped');
+  store.write(db => { db.instances[0].trafficLimitBytes = 200; });
+  runLifecycle(store);
+  await processLifecycleActions(store, { driverFor: () => driver });
+  assert.equal(readPveNicBandwidth(config.net0), 100);
+  store.write(db => Object.assign(db.instances[0], { trafficLimitBytes: 100, lifecycleAction: 'throttle_traffic', expiresAt: new Date(Date.now() - 1).toISOString() }));
+  assert.equal(runLifecycle(store).expired, 1);
+  assert.equal(store.read().instances[0].lifecycleAction, 'stop');
+});
+
+test('traffic cap never increases a slower plan or emits unlimited rates for tiny allocations', () => {
+  const instance = { trafficLimitBytes: 100, trafficUsedBytes: 100, product: { bandwidth: 3 } };
+  assert.deepEqual(trafficNicLimits(instance, ['net0', 'net1']), { net0: 1.5, net1: 1.5 });
+  const rates = trafficNicLimits(instance, ['net0', 'net1'], { net0: 0.001, net1: 1000 });
+  assert.ok(rates.net0 > 0 && rates.net1 > 0 && rates.net0 + rates.net1 <= 5);
+});
+
+test('legacy traffic-suspended VMs resume with the cap and an obsolete throttle cannot stop an unlimited VM', async () => {
+  const store = await createTestStore();
+  const config = { net0: 'virtio,rate=12.5' };
+  let starts = 0;
+  const driver = {
+    config: async () => ({ ...config }), configure: async (_id, patch) => Object.assign(config, patch),
+    status: async () => ({ status: 'stopped' }), start: async () => { starts++; },
+    stop: () => assert.fail('traffic actions never stop a VM'),
+  };
+  store.write(db => db.instances.push({ id: 1, status: 'suspended', suspendReason: 'traffic_limit', pve: { vmid: '301' },
+    product: { bandwidth: 100 }, trafficLimitBytes: 100, trafficUsedBytes: 100 }));
+  runLifecycle(store);
+  await processLifecycleActions(store, { driverFor: () => driver });
+  assert.equal(starts, 1);
+  assert.equal(readPveNicBandwidth(config.net0), 5);
+  assert.equal(store.read().instances[0].status, 'active');
+  store.write(db => Object.assign(db.instances[0], { trafficLimitBytes: 0, lifecycleAction: 'throttle_traffic', lifecycleActionAt: new Date().toISOString() }));
+  await processLifecycleActions(store, { driverFor: () => driver });
+  assert.equal(store.read().instances[0].lifecycleAction, 'restore_traffic');
+  await processLifecycleActions(store, { driverFor: () => driver });
+  assert.equal(readPveNicBandwidth(config.net0), 100);
+  assert.equal(starts, 1);
+});
 
 test('deletion protection skips elapsed grace periods and stops already queued destruction', async () => {
   const store = await createTestStore();

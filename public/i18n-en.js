@@ -1,6 +1,10 @@
 // 用户端界面的英文文案。键是界面上的中文原文（整段文字或带插值的片段），值是英文。
 // 自动翻译的补充词条在 i18n-auto.js；这份文件是人工维护与校对过的文案。
 export const en = {
+  '管理员选项': 'Administrator options',
+  '节点不支持流量超额限速': 'This node does not support bandwidth throttling after traffic quota exhaustion.',
+  '超额处理': 'Quota exhaustion',
+  '流量用尽后不停机，对外带宽合计限速 5 Mbps；额度恢复后还原带宽。': 'When traffic runs out, the VM stays online with a combined external bandwidth cap of 5 Mbps. Normal bandwidth returns when quota is available again.',
   '撤销归属': 'Revoke ownership',
   '确认撤销归属': 'Confirm revocation',
   '操作结果': 'Result',
@@ -8,7 +12,6 @@ export const en = {
   '归属已撤销，虚拟机已回到未认领列表': 'Ownership revoked. The VM is now unclaimed.',
   '原账户将失去平台控制权限，现有远程控制连接会断开。虚拟机保持当前电源状态，磁盘、网络和带宽配置不变。自动续费与自动购流关闭；不会退款或修改历史订单，退款由管理员另行处理。': 'The original account loses platform access and its remote console connections are closed. VM power, disks, network and bandwidth remain unchanged. Automatic renewal and traffic purchases are disabled. No refund is issued and existing orders remain unchanged; an administrator must handle refunds separately.',
   '原账户已知的系统密码和 SSH 密钥仍然有效，请管理员自行更换。': 'Existing OS passwords and SSH keys remain valid. An administrator must replace them separately.',
-  '仅变更平台账户归属，不迁移虚拟机。接收方立即获得控制权限，原账户失去平台控制权限，自动续费与自动购流关闭。订单和钱包余额不变，退款由管理员另行处理。原账户已知的系统密码和 SSH 密钥需在系统内更换。': 'Only platform ownership changes; the VM is not migrated. The recipient gains control immediately and the original account loses platform access. Automatic renewal and traffic purchases are disabled. Orders and wallet balances remain unchanged; an administrator must handle refunds separately and replace any OS passwords and SSH keys known to the previous owner.',
   '仅已归属用户的 PVE 业务虚拟机可以撤销归属': 'Only PVE service VMs assigned to an account can have ownership revoked.',
   '实例还有操作正在处理，请等待完成后再撤销归属': 'Wait for pending instance operations to finish before revoking ownership.',
   '该虚拟机曾撤销用户归属，请先按业务实例重新认领': 'Reclaim this previously unbound VM as a service instance first.',

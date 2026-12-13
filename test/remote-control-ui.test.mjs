@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appSource } from './app-source.mjs';
 
-const remoteControlMenu = '<summary class="btn secondary">${icon(\'desktop\')}<span>远程控制</span></summary>';
+const remoteControlMenu = '<summary class="btn primary">${icon(\'desktop\')}<span>远程控制</span></summary>';
 const section = (startMarker, endMarker) => {
   const start = appSource.indexOf(startMarker);
   const end = appSource.indexOf(endMarker, start);
@@ -10,7 +10,7 @@ const section = (startMarker, endMarker) => {
   return appSource.slice(start, end);
 };
 const instanceTopBar = section("item.kind === 'cloud' ? `<div class=\"z-hero-actions\">", 'data-renew');
-const instanceMenu = section('const serialAvailable = cap.serial', 'const heroHeader =');
+const instanceMenu = section('const serialAvailable = cap.serial', 'const claimEdit =');
 const instanceAccess = section('<h2>访问控制</h2>', '    disks:');
 
 test('the instance action bar uses one Remote control menu', () => {

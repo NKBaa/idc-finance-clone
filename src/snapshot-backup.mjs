@@ -6,6 +6,7 @@ import { createNodeTransfer, removeNodeFile, resolveStorageVolumePath } from './
 import { addPendingJob, cancelJob, enqueueJob, wakeJobWorkers } from './jobs.mjs';
 import { requireLiveInstance, verifyVmBinding } from './instance-guard.mjs';
 import { ensureManagedDiskIo, instanceDiskIoLimits } from './disk-io.mjs';
+import { applyTrafficBandwidth, captureTrafficBandwidth, trafficExhausted } from './traffic-policy.mjs';
 
 const SNAPSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
 const BACKUP_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$/;
@@ -241,6 +242,7 @@ async function rollbackSnapshotUnlocked({ store, vault, directPve = null, driver
     const snapshots = await driver.listSnapshots?.(instance.pve.vmid);
     ensureRestoreKeepsIpv6Removal(instance, snapshots?.find(snapshot => snapshot.name === snapName)?.createdAt);
   }
+  await prepareTrafficRestore(store, instance, driver);
   const diskIoLimits = instanceDiskIoLimits(instance);
   const result = await driver.rollbackSnapshot(instance.pve.vmid, snapName,
     diskIoLimits ? { diskIoLimits, vmIdentity: instance.pve.identity } : undefined);
@@ -253,7 +255,42 @@ async function rollbackSnapshotUnlocked({ store, vault, directPve = null, driver
     }
     log(db, user, `回滚实例 #${instance.id} 到快照 ${snapName}`, { instanceId: instance.id });
   });
+  await restoreTrafficBandwidth(store, instance.id, driver);
   return { name: snapName, rolledBack: true };
+}
+
+// Persist the retry before the remote restore, including when its result is unknown.
+async function prepareTrafficRestore(store, instance, driver) {
+  const exhausted = trafficExhausted(instance);
+  if (!exhausted && !instance.trafficThrottledAt && !instance.trafficBandwidthRestore) return;
+  const config = await verifyVmBinding(store.read(), instance, driver);
+  await captureTrafficBandwidth(store, instance, config);
+  store.write(db => {
+    const row = db.instances.find(item => item.id === instance.id);
+    Object.assign(row, { trafficThrottledAt: '', lifecycleAction: exhausted ? 'throttle_traffic' : 'restore_traffic',
+      lifecycleActionAt: now(), lifecycleError: '', lifecycleAttempts: 0 });
+  });
+  await store.persist?.();
+}
+
+async function restoreTrafficBandwidth(store, instanceId, driver) {
+  const instance = store.read().instances.find(item => item.id === instanceId);
+  if (!['throttle_traffic', 'restore_traffic'].includes(instance?.lifecycleAction)) return;
+  try {
+    const config = await verifyVmBinding(store.read(), instance, driver);
+    await applyTrafficBandwidth(store, instance, driver, config);
+    store.write(db => {
+      const row = db.instances.find(item => item.id === instanceId);
+      const exhausted = trafficExhausted(row);
+      Object.assign(row, { trafficThrottledAt: exhausted ? now() : '', lifecycleAction: '', lifecycleActionAt: '', lifecycleError: '', lifecycleAttempts: 0 });
+      if (!exhausted) delete row.trafficBandwidthRestore;
+    });
+  } catch (error) {
+    store.write(db => {
+      db.instances.find(item => item.id === instanceId).lifecycleError = String(error.message || error).slice(0, 1000);
+    });
+    throw error;
+  }
 }
 
 export async function deleteSnapshot(options, instance, name) {
@@ -621,6 +658,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
           if (target && ['active', 'running'].includes(target.status)) Object.assign(target, { status: 'stopped', updatedAt: now() });
         });
       }
+      await prepareTrafficRestore(store, instance, driver);
       restoreMayUseArchive = true;
       updateBackupJobProgress(store, job.id, 'restoring', { bytes: Number(row.sizeBytes || 0), total: Number(row.sizeBytes || 0) });
       if (downloadedPath) {
@@ -631,6 +669,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
       restoreMayUseArchive = false;
       if (downloadedPath) updateBackup(store, row.id, { restoreArchiveInUse: false });
       if (instance.pve.identity) await verifyVmBinding(store.read(), instance, driver);
+      await restoreTrafficBandwidth(store, instance.id, driver);
       const io = await ensureManagedDiskIo(driver, instance);
       if (resumeAfterRestore) {
         await driver.start(instance.pve.vmid);

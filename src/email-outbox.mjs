@@ -16,8 +16,6 @@ const brandName = (lang) => (lang === 'en' ? 'IDC Console' : 'IDC 控制台');
 const footer = (lang) => (lang === 'en'
   ? 'This message was sent automatically. Please do not reply. If you did not expect this, sign in to the console and check your account.'
   : '此邮件由系统自动发送，请勿直接回复。如非本人操作，请登录控制台检查账户。');
-// 模板用 {name} 占位符；fill 只做字面替换。
-const fill = (template, params) => Object.entries(params).reduce((text, [key, value]) => text.replaceAll(`{${key}}`, String(value)), template);
 
 function userRecipient(user) {
   const email = mailbox(user?.email);

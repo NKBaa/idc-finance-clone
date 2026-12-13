@@ -527,6 +527,15 @@ test('adding IPv6 splits the plan bandwidth between the existing and the new int
       { slot: 'net0', bandwidthMbps: 60.125, currentMbps: 60.125 },
       { slot: 'net1', bandwidthMbps: 30.5, currentMbps: 30.5 },
     ]);
+    store.write(db => Object.assign(db.instances[0], { trafficLimitBytes: 100, trafficUsedBytes: 100 }));
+    const cappedAllocation = { net0: 80, net1: 20 };
+    assert.equal((await call(base, path, { method: 'PATCH', body: { allocation: cappedAllocation } }, customer)).response.status, 200);
+    const capped = (await call(base, path, {}, customer)).data.data.nics;
+    assert.deepEqual(capped.map(nic => nic.bandwidthMbps), [80, 20]);
+    assert.ok(capped.reduce((sum, nic) => sum + nic.currentMbps, 0) <= 5);
+    assert.deepEqual(store.read().instances[0].nicBandwidthAllocation, cappedAllocation);
+    store.write(db => { db.instances[0].trafficUsedBytes = 0; });
+    await call(base, path, { method: 'PATCH', body: { allocation } }, customer);
     await driver.createSnapshot(vmid, { name: 'before-ipv6-removal' });
     await driver.start(vmid);
     const beforeBlockedRemoval = await driver.config(vmid);

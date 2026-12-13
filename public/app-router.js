@@ -1,10 +1,10 @@
-import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, sidebar, status, switchTheme, theme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
-import { brand, clearSession, defaultBranding, goTo, isAdmin, registerRouter, rerender, session, setSession } from './context.js';
+import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { brand, clearSession, defaultBranding, isAdmin, registerRouter, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
-import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmTransferModal, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
+import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
 import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage } from './app-home.js';
 import { adminSections } from './admin-nav.js';
-import { alertBox, area, btn, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
+import { alertBox, area, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
 import { language, setLanguage, t } from './i18n.js';
 export async function render({ preserveScroll = false, navigation = false } = {}) {
   const scrollX = preserveScroll && typeof window !== 'undefined' ? (window.scrollX || 0) : 0;
@@ -522,10 +522,6 @@ document.addEventListener('click', async event => {
         const products = instance.canEditClaim ? await api('/admin/products') : [];
         if (el.isConnected) adminInstanceEditModal(instance, path, { userScoped: true, products });
       });
-      return;
-    }
-    if (el.matches('[data-user-vm-transfer]')) {
-      await runAction(el, () => adminUserVmTransferModal(el.dataset.userVmTransfer, el));
       return;
     }
     if (el.matches('[data-user-vm-unclaim]')) {
