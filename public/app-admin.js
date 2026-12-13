@@ -42,6 +42,49 @@ function readExplicitLimit(values, name) {
   const value = values[`${name}Value`];
   return value == null || value === '' ? NaN : Number(value);
 }
+function instanceManageMenu(id, actions) {
+  return `<button type="button" class="btn text-btn instance-manage-trigger" data-instance-manage popovertarget="${e(id)}" aria-expanded="false">${e(t('管理'))}${icon('next')}</button><div id="${e(id)}" class="z-more-dropdown instance-manage-dropdown" popover="auto">${actions}</div>`;
+}
+function bindInstanceManageMenus(root) {
+  let anchorPosition;
+  root.addEventListener('beforetoggle', event => {
+    if (!event.target.matches('.instance-manage-dropdown')) return;
+    root.querySelector(`[popovertarget="${event.target.id}"]`)?.setAttribute('aria-expanded', String(event.newState === 'open'));
+  }, true);
+  root.addEventListener('scroll', event => {
+    if (event.target.closest?.('.instance-manage-dropdown')) return;
+    const menu = root.querySelector('.instance-manage-dropdown:popover-open');
+    if (!menu || !anchorPosition) return;
+    const bounds = anchorPosition.trigger.getBoundingClientRect();
+    // Ignore queued scroll events from bringing the trigger into view before opening.
+    if (bounds.left !== anchorPosition.left || bounds.top !== anchorPosition.top) menu.hidePopover();
+  }, true);
+  root.addEventListener('click', event => {
+    const manage = event.target.closest('[data-instance-manage]');
+    if (!manage) {
+      event.target.closest('.instance-manage-dropdown :is(button:not(:disabled), a[href])')
+        ?.closest('.instance-manage-dropdown').hidePopover();
+      return;
+    }
+    event.preventDefault();
+    const menu = manage.popoverTargetElement;
+    if (menu.matches(':popover-open')) {
+      menu.hidePopover();
+      return;
+    }
+    menu.showPopover({ source: manage });
+    const anchor = manage.getBoundingClientRect();
+    anchorPosition = { trigger: manage, left: anchor.left, top: anchor.top };
+    const bounds = menu.getBoundingClientRect();
+    const width = document.documentElement.clientWidth;
+    const height = document.documentElement.clientHeight;
+    const below = anchor.bottom + 6;
+    const top = below + bounds.height <= height - 8 ? below : anchor.top - bounds.height - 6;
+    menu.style.left = `${Math.max(8, Math.min(anchor.right - bounds.width, width - bounds.width - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(top, height - bounds.height - 8))}px`;
+    menu.querySelector('button:not(:disabled), a[href]')?.focus({ preventScroll: true });
+  });
+}
 export async function adminUserVmsPage(userId) {
   const { owner, instances } = await api(userVmsPath(userId));
   const base = userVmsPath(owner.id);
@@ -49,6 +92,7 @@ export async function adminUserVmsPage(userId) {
     title: `虚拟机 · ${vmAccountLabel(owner)}`,
     action: link('/admin/users', '返回用户列表', 'secondary', 'back'),
     actionInHead: true,
+    afterMount: bindInstanceManageMenus,
     placeholder: '搜索实例 ID、VMID、名称、节点或 IP',
     columns: ['实例', '节点 / VMID', '规格', 'IP 地址', '状态', '到期时间', '操作'],
     orderBy: { 0: r => r.id, 5: r => Date.parse(r.expiresAt) },
@@ -62,11 +106,11 @@ export async function adminUserVmsPage(userId) {
         [row.ip, row.ipv6].filter(Boolean).map(e).join('<br>') || '—',
         statusBadge(serviceState(row)),
         expiryDate(row.expiresAt),
-        link(detail, '查看详情', 'text-btn')
+        instanceManageMenu(`user-vm-manage-${row.id}`, link(detail, '查看详情', 'text-btn')
           + btn(row.canEditClaim ? '编辑认领资料' : '修改', 'text-btn', `data-user-vm-edit="${e(path)}"`)
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
           + btn('转移虚拟机', 'text-btn', `data-user-vm-transfer="${e(path)}"`)
-          + (row.canRevokeOwnership ? btn('撤销归属', 'text-btn danger', `data-user-vm-unclaim="${e(path)}"`) : ''),
+          + (row.canRevokeOwnership ? btn('撤销归属', 'text-btn danger', `data-user-vm-unclaim="${e(path)}"`) : '')),
       ]);
     }),
     emptyMarkup: empty('该用户名下暂无虚拟机', '', '', 'server'),
@@ -118,6 +162,7 @@ export async function adminPage(section = 'overview') {
       action: link('/admin/vms', '刷新列表', 'secondary', 'pulse')
         + (nodes.some(node => node.canCreate) ? `<details class="z-more-menu"><summary class="btn primary">${icon('plus')}<span>创建虚拟机</span>${icon('next', 'admin-create-chevron')}</summary><div class="z-more-dropdown">${link('/admin/vm-purchase', '按购买流程创建', 'text-btn', 'cart')}${btn('高级创建', 'text-btn', 'data-create-admin-vm', 'cog')}</div></details>` : ''),
       afterMount: root => {
+        bindInstanceManageMenus(root);
         root.addEventListener('click', event => {
           const advanced = event.target.closest('[data-create-admin-vm]');
           if (!advanced) return;
@@ -134,7 +179,7 @@ export async function adminPage(section = 'overview') {
       ],
       columns: ['节点', 'VMID', '名称', '状态', '规格 (CPU / 内存 / 磁盘)', '运行时长', '网络 / IP', '归属用户 / 实例', '操作'],
       orderBy: { 0: r => r.nodeName, 1: r => Number(r.vmid), 2: r => r.name, 3: r => r.status, 5: r => Number(r.uptime || 0) },
-      rows: vms.map(vm => {
+      rows: vms.map((vm, index) => {
         const claimed = Boolean(vm.instanceId || vm.infraId);
         const up = vm.uptime ? `${Math.floor(vm.uptime / 3600)}h ${Math.floor((vm.uptime % 3600) / 60)}m` : '—';
         const addresses = [...new Set([...(vm.ip || '').split(/\s+/), vm.ipv6].filter(Boolean))];
@@ -164,13 +209,13 @@ export async function adminPage(section = 'overview') {
         return record({ ...vm, id: `${vm.nodeId}:${vm.vmid}` }, [
           e(vm.nodeName),
           '#' + e(vm.vmid),
-          btn(vm.name, 'text-btn', `data-vm-detail="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-instance="${e(vm.instanceId || '')}"`),
+          e(vm.name),
           pvePowerBadge(vm.status) + (vm.deletionLocked || vm.infraProtected ? ' ' + statusBadge('', '已开启销毁保护') : ''),
           `${vm.cpus} vCPU / ${pveGiB(vm.maxmem)} GiB / ${pveGiB(vm.maxdisk)} GiB`,
           e(up),
           networkCell,
           ownerCell,
-          actions,
+          instanceManageMenu(`pve-vm-manage-${index}`, actions),
         ], {
           claimStatus: claimed ? 'claimed' : 'unclaimed',
           status: vm.status === 'running' ? 'running' : 'stopped',
@@ -241,12 +286,10 @@ export async function adminPage(section = 'overview') {
       const bwLabel = `${row.product?.bandwidth ?? '—'} Mbps · ${natLabel}`;
       const actions = row.status === 'deleted'
         ? (row.canRemoveRecord ? btn('删除记录', 'text-btn danger', `data-remove-instance-record="${row.id}"`) : '—')
-        : `<button type="button" class="btn text-btn instance-manage-trigger" data-instance-manage popovertarget="instance-manage-${row.id}" aria-expanded="false">${e(t('管理'))}${icon('next')}</button>
-          <div id="instance-manage-${row.id}" class="z-more-dropdown instance-manage-dropdown" popover="auto">
-            ${btn(row.canEditClaim ? '编辑认领资料' : '实例设置', 'text-btn', `data-register-ip="${row.id}"`)}
-            ${row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '') : ''}
-            ${row.canRemoveIpv6 ? btn('移除 IPv6 并退款', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''}
-          </div>`;
+        : instanceManageMenu(`instance-manage-${row.id}`,
+          btn(row.canEditClaim ? '编辑认领资料' : '实例设置', 'text-btn', `data-register-ip="${row.id}"`)
+          + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
+          + (row.canRemoveIpv6 ? btn('移除 IPv6 并退款', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''));
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
@@ -257,36 +300,8 @@ export async function adminPage(section = 'overview') {
       rows,
       emptyMarkup:empty('暂无实例','','','server'),
       afterMount: (root, replaceRows) => {
-        root.addEventListener('beforetoggle', event => {
-          if (!event.target.matches('.instance-manage-dropdown')) return;
-          root.querySelector(`[popovertarget="${event.target.id}"]`)?.setAttribute('aria-expanded', String(event.newState === 'open'));
-        }, true);
-        root.addEventListener('scroll', event => {
-          if (event.target.closest?.('.instance-manage-dropdown')) return;
-          root.querySelector('.instance-manage-dropdown:popover-open')?.hidePopover();
-        }, true);
+        bindInstanceManageMenus(root);
         root.addEventListener('click', event => {
-          const manage = event.target.closest('[data-instance-manage]');
-          if (manage) {
-            event.preventDefault();
-            const menu = root.querySelector(`#${manage.getAttribute('popovertarget')}`);
-            if (menu.matches(':popover-open')) {
-              menu.hidePopover();
-              return;
-            }
-            menu.showPopover({ source: manage });
-            const anchor = manage.getBoundingClientRect();
-            const bounds = menu.getBoundingClientRect();
-            const width = document.documentElement.clientWidth;
-            const height = document.documentElement.clientHeight;
-            const below = anchor.bottom + 6;
-            const top = below + bounds.height <= height - 8 ? below : anchor.top - bounds.height - 6;
-            menu.style.left = `${Math.max(8, Math.min(anchor.right - bounds.width, width - bounds.width - 8))}px`;
-            menu.style.top = `${Math.max(8, Math.min(top, height - bounds.height - 8))}px`;
-            menu.querySelector('button')?.focus();
-            return;
-          }
-          event.target.closest('.instance-manage-dropdown')?.hidePopover();
           const removeIpv6 = event.target.closest('[data-admin-remove-ipv6]');
           if (removeIpv6) {
             const row = rows.find(item => item.id === Number(removeIpv6.dataset.adminRemoveIpv6));

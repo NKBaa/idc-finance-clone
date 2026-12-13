@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { appSource, i18nStubs } from './app-source.mjs';
 
 const source = appSource;
+const instanceManageSource = source.slice(source.indexOf('function instanceManageMenu('), source.indexOf('async function adminUserVmsPage('));
 const guest = { user: null, csrf: null };
 const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin', role: 'admin', mustChangePassword: true }, csrf: 'initial-csrf' };
 const admin = { user: { ...restricted.user, mustChangePassword: false }, csrf: 'changed-csrf' };
@@ -19,7 +20,7 @@ test('the instance ledger removes an archived record only after confirmation', a
   assert.ok(start >= 0 && end > start);
   const calls = [];
   let onClick, submit, displayed;
-  const ledger = await vm.runInNewContext(`(async () => { const section = 'instances'; ${source.slice(start, end)} })()`, {
+  const ledger = await vm.runInNewContext(`${instanceManageSource}\n(async () => { const section = 'instances'; ${source.slice(start, end)} })()`, {
     api(path, method) {
       if (method === 'DELETE') { calls.push(path); return { id: 2 }; }
       return [
@@ -1023,8 +1024,8 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
     '/api/v1/admin/pve/inventory': {
       nodes: [{ nodeName: '测试节点', ok: true }, { nodeName: '离线节点', ok: false, error: '连接超时' }],
       vms: [
-        { ...vmRow, vmid: 100, name: '客户主机', instanceId: 1 },
-        { ...vmRow, vmid: 101, name: '网关主机', infraId: 2, infraRole: 'gateway', infraProtected: true },
+        { ...vmRow, vmid: 100, name: '客户主机', instanceId: 1, canEditClaim: true, status: 'running' },
+        { ...vmRow, vmid: 101, name: '网关主机', infraId: 2, infraRole: 'gateway', infraProtected: true, canSetDeletionLock: true, deletionLockTargetId: 2, deletionLocked: true },
         { ...vmRow, vmid: 102, name: '待认领主机' },
         { ...vmRow, vmid: 103, name: '模板主机', template: true },
       ],
@@ -1039,12 +1040,43 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
   assert.match(ui.tableRows, /客户主机.*网关主机.*待认领主机/);
   assert.match(ui.tableRows, /网关主机[\s\S]*已开启销毁保护/);
   assert.doesNotMatch(ui.tableRows, /模板主机/);
+  assert.equal((ui.tableRows.match(/data-instance-manage/g) || []).length, 3);
+  assert.equal((ui.tableRows.match(/class="z-more-dropdown instance-manage-dropdown" popover="auto"/g) || []).length, 3);
+  for (const row of ui.tableRows.match(/<tr>[\s\S]*?<\/tr>/g) || []) {
+    const menu = row.match(/<button[^>]*data-instance-manage[\s\S]*?<\/div>/)?.[0];
+    assert.ok(menu, 'each VM should expose a single 管理 menu');
+    assert.match(menu, /data-vm-detail=/);
+    assert.doesNotMatch(row.replace(menu, ''), /data-vm-detail|data-vm-power|data-claim-node|data-vm-delete/);
+  }
+  assert.match(ui.tableRows, /popover="auto">[\s\S]*data-register-ip="1"[\s\S]*data-vm-power="pve-main:100:stop"[\s\S]*data-unclaim-infra="2"/);
+  assert.match(ui.tableRows, /popover="auto">[\s\S]*data-claim-node="pve-main" data-claim-vmid="102"[\s\S]*data-vm-delete="pve-main:102"/);
+  assert.match(ui.tableRows, /popover="auto">[\s\S]*data-vm-deletion-lock="2" data-locked="true"/);
   ui.filterTable({ claimStatus: 'claimed' });
   assert.match(ui.tableRows, /客户主机.*网关主机/);
   assert.doesNotMatch(ui.tableRows, /待认领主机|data-claim-node/);
   ui.filterTable({ claimStatus: 'unclaimed' });
   assert.match(ui.tableRows, /data-claim-node="pve-main" data-claim-vmid="102"/);
   assert.doesNotMatch(ui.tableRows, /客户主机|网关主机|模板主机/);
+});
+
+test('the per-user VM list also puts row actions inside 管理', async () => {
+  const ui = await boot('/admin/users/7/instances', admin, { fixtures: {
+    '/api/v1/admin/users/7/instances': {
+      owner: { id: 7, name: '测试用户' },
+      instances: [{ id: 31, kind: 'cloud', name: '用户主机', nodeName: 'PVE', vmid: 1031, cpu: 2, memory: 4, disk: 40,
+        ip: '192.0.2.31', status: 'active', expiresAt: '2099-01-01T00:00:00.000Z', canEditClaim: true,
+        resourceLimitsTarget: 'pve-main', canRevokeOwnership: true }],
+    },
+  } });
+  assert.match(ui.html, /虚拟机 · 测试用户 \(#7\)/);
+  assert.equal((ui.tableRows.match(/data-instance-manage/g) || []).length, 1);
+  const menu = ui.tableRows.match(/<button[^>]*data-instance-manage[\s\S]*?<\/div>/)?.[0];
+  assert.ok(menu);
+  assert.match(menu, /href="\/cloud-servers\/server\?/);
+  assert.match(menu, /data-user-vm-edit="\/admin\/users\/7\/instances\/31"/);
+  assert.match(menu, /data-resource-limits="pve-main:1031"/);
+  assert.match(menu, /data-user-vm-transfer=/);
+  assert.match(menu, /data-user-vm-unclaim=/);
 });
 
 test('administrator uses the same detail tabs and controls for unclaimed and infrastructure VMs', async () => {
