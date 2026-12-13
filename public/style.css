@@ -179,7 +179,7 @@ button[data-theme-toggle].is-switching .icon{animation:theme-icon .36s cubic-bez
 .user-menu[open] .menu-panel{animation:menu-in .15s cubic-bezier(.4,0,.2,1)}
 ::view-transition-old(root){animation:view-fade-out .22s cubic-bezier(.4,0,.2,1) both}
 ::view-transition-new(root){animation:view-fade-in .22s cubic-bezier(.4,0,.2,1) both}
-#route-loading{position:fixed;z-index:25;inset:64px 0 auto;width:max-content;margin-inline:auto;pointer-events:none}
+#route-loading{position:fixed;z-index:25;inset:84px 0 auto;width:max-content;margin-inline:auto;pointer-events:none}
 #route-loading:not(:empty){padding:5px 12px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--text);box-shadow:0 2px 8px #0002;font-size:12px;white-space:nowrap}
 #route-loading:not(:empty)::before{content:"";position:fixed;inset:0 0 auto;height:3px;background:linear-gradient(90deg,transparent,var(--blue) 24%,var(--blue) 76%,transparent) -35vw 0/35vw 100% no-repeat,var(--tint);animation:route-loading-slide 1s ease-in-out infinite}
 @keyframes route-loading-slide{to{background-position:100vw 0,0 0}}
