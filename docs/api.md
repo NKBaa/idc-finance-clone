@@ -155,11 +155,11 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/coupons` | `CouponInput` | 优惠码 |
 | PATCH | `/admin/coupons/:id` | `Partial<CouponInput>` | 优惠码 |
 | DELETE | `/admin/coupons/:id` | 路径 ID | `{ id }` |
-| GET | `/admin/products` | 无 | 含下架商品 |
+| GET | `/admin/products` | 无 | 含普通下架商品，不含强制删除后归档的商品 |
 | GET | `/admin/product-template-options` | `?nodeId=` | `{ templates, managed }`（读取节点已绑定的云端模板选项，商品编辑使用的逻辑模板列表） |
 | POST | `/admin/products` | `ProductInput` | 商品 |
-| PATCH | `/admin/products/:id` | `ProductInput` 的部分字段及 `expectedRevision?` | 商品。仅提交 `active: false`（可带 `expectedRevision`）可直接下架，保留已有订单和实例 |
-| DELETE | `/admin/products/:id` | 路径 ID | `{ id }`，有订单或实例记录时返回 `409 PRODUCT_IN_USE` |
+| PATCH | `/admin/products/:id` | `ProductInput` 的部分字段及 `expectedRevision?` | 商品。仅提交 `active: false` 可下架，提交 `active: true` 可重新上架（会重新校验节点、资源与镜像配置）；均可带 `expectedRevision`，已有订单和实例会保留。历史上游商品不能重新上架 |
+| DELETE | `/admin/products/:id` | 路径 ID，`?force=1` 可强制删除已下架商品 | `{ id }`。无关联记录时直接删除。有订单、实例或仍在执行的管理员创建任务时，普通删除返回 `409 PRODUCT_IN_USE`。强制删除仅允许已下架商品，会从商品目录移除商品并保留已有订单、实例和账务记录 |
 | POST | `/admin/products/import` | `{ products: ProductInput[], mode?: create\|upsert }` | `{ created, updated, count, products }`，JSON 批量导入商品 |
 | GET | `/admin/orders` | 无 | 全平台服务订单 |
 | GET | `/admin/orders/:id` | 路径 ID | 管理员开通订单、模板准备进度和已交付实例 |

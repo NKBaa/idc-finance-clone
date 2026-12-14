@@ -20,7 +20,8 @@ const vmidPattern = /^[1-9]\d{2,8}$/;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 export const assignableOwner = (actor, user) => actor?.role === 'admin'
   && !user.disabled && ['customer', 'admin'].includes(user.role);
-const assignableProduct = (nodeId, product) => product.kind === 'cloud' && !isLegacyUpstreamProduct(product)
+const assignableProduct = (nodeId, product, { includeDeleted = false } = {}) => product.kind === 'cloud'
+  && (includeDeleted || !product.catalogDeletedAt) && !isLegacyUpstreamProduct(product)
   && (!product.nodeId || product.nodeId === nodeId);
 
 function vmCreationTarget(db, vault, directPve, nodeId) {
@@ -289,7 +290,8 @@ export function createAdminVmJobHandlers({ store, vault, directPve }) {
       const assignmentFor = db => {
         const actor = db.users.find(row => row.id === spec.assignment.actorId && !row.disabled && row.role === 'admin');
         const owner = actor && db.users.find(row => row.id === spec.assignment.userId && assignableOwner(actor, row));
-        const product = db.products.find(row => row.id === spec.assignment.productId && assignableProduct(nodeId, row));
+        const product = db.products.find(row => row.id === spec.assignment.productId
+          && assignableProduct(nodeId, row, { includeDeleted: true }));
         if (!owner || !product) throw reject('VM_CREATE_ASSIGNMENT_CHANGED', '实例归属用户或商品已不可用');
         const group = spec.securityGroupId && db.groups.find(row => row.id === spec.securityGroupId && row.userId === owner.id);
         if (spec.securityGroupId && !group) throw reject('VM_CREATE_GROUP_UNAVAILABLE', '请选择归属用户的安全组');

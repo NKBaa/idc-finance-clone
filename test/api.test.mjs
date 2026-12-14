@@ -95,7 +95,10 @@ try {
   await call(env.base, `/instances/${instanceId}`, { expect:404 }, secondCustomer);
   const renewal = await call(env.base,`/instances/${instanceId}/renew`,{ method:'POST', expect:200, body:{months:1,requestId:'renew-request-1236'} },customer);
   assert.ok(Date.parse(renewal.data.data.instance.expiresAt) > Date.parse(instances.data.data[0].expiresAt));
-  await call(env.base, productPath, { method: 'PATCH', body: { active: true }, expect: 200 }, admin);
+  await call(env.base, productPath, { method: 'PATCH', body: { active: true }, expect: 403 }, customer);
+  const relisted = (await call(env.base, productPath, { method: 'PATCH', body: { active: true }, expect: 200 }, admin)).data.data;
+  assert.deepEqual(relisted, { ...unlisted.data.data, active: true, revision: unlisted.data.data.revision + 1 });
+  assert.ok((await call(env.base, '/products')).data.data.some(row => row.id === relisted.id));
   await call(env.base,'/orders',{method:'POST',expect:409,body:{productId:product.data.data.id,months:1,quantity:1,image:'Debian-13',requestId:'order-out-of-stock'}},customer);
   await call(env.base,`/admin/products/${product.data.data.id}`,{method:'PATCH',expect:200,body:{stock:1}},admin);
   const pending = await call(env.base,'/orders',{method:'POST',expect:200,body:{productId:product.data.data.id,months:1,quantity:1,image:'Debian-13',requestId:'order-for-refund'}},customer);
@@ -421,6 +424,17 @@ try {
     Object.assign(db.orders.find(row => row.id === delivery.orderId), { status: 'fulfilled' });
   });
   assert.deepEqual(await request('/orders?deliveryKind=cloud', customer), []);
+
+  await request(productPath, admin, 'PATCH', { active: false });
+  const forceDelete = await call(env.base, `${productPath}?force=1`, { method: 'DELETE', expect: 200 }, admin);
+  assert.deepEqual(forceDelete.data.data, { id: product.data.data.id });
+  assert.ok(!(await call(env.base, '/admin/products', {}, admin)).data.data.some(row => row.id === product.data.data.id));
+  assert.ok(!(await call(env.base, '/products')).data.data.some(row => row.id === product.data.data.id));
+  const archivedProduct = env.store.read().products.find(row => row.id === product.data.data.id);
+  assert.equal(archivedProduct.catalogDeletedAt !== undefined, true);
+  assert.equal((await call(env.base, `/orders/${bought.data.data.id}`, {}, customer)).data.data.id, bought.data.data.id);
+  assert.equal((await call(env.base, `/instances/${instanceId}`, {}, customer)).data.data.id, instanceId);
+  await call(env.base, productPath, { method: 'PATCH', body: { active: true }, expect: 404 }, admin);
   console.log('API smoke passed');
 } finally { env.server.close(); await rm(env.root, { recursive:true, force:true }); }
 

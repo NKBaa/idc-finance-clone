@@ -64,7 +64,7 @@ function summarizeContext(db, inventory = []) {
     templateVmid: n.pve?.templateVmid || '',
     bridge: n.pve?.bridge || '',
   }));
-  const products = (db.products || []).slice(0, 30).map((p) => ({
+  const products = (db.products || []).filter((p) => !p.catalogDeletedAt).slice(0, 30).map((p) => ({
     id: p.id, name: p.name, kind: p.kind, region: p.region, family: p.family,
     monthlyPriceYuan: Number(((p.monthlyPrice || 0) / 100).toFixed(2)),
     cpu: p.cpu, memory: p.memory, disk: p.disk, bandwidth: p.bandwidth, traffic: p.traffic,
@@ -395,7 +395,7 @@ export async function executeAssistantActions({
       const updatedIds = [];
       store.write((db) => {
         for (const rawItem of Array.isArray(act.items) ? act.items : []) {
-          const row = (db.products || []).find((p) => p.id === Number(rawItem.id));
+          const row = (db.products || []).find((p) => p.id === Number(rawItem.id) && !p.catalogDeletedAt);
           if (!row) continue;
           const patch = { ...rawItem };
           if (rawItem.monthlyPriceYuan !== undefined) patch.monthlyPrice = Math.max(100, Math.round(Number(rawItem.monthlyPriceYuan) * 100));

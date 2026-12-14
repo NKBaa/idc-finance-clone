@@ -3327,7 +3327,7 @@ addRoute('GET', '/admin/product-template-options', 'admin', '?nodeId= → { temp
   if (id && !node) notFound();
   return { templates: nodeProductTemplates(node), managed: Boolean(node?.pve?.cloudTemplateBindings) };
 });
-addRoute('GET', '/admin/products', 'admin', '无 → Product[]（含下架）', c => c.db.products);
+addRoute('GET', '/admin/products', 'admin', '无 → Product[]（含下架）', c => c.db.products.filter(row => !row.catalogDeletedAt));
 addRoute('POST', '/admin/products', 'admin', 'ProductInput → Product', c => c.write(db => {
   const input = productInput(c.body);
   if (input.nodeId && !(db.computeNodes || []).some((node) => node.id === input.nodeId)) conflict('商品绑定的计算节点不存在', 'nodeId');
@@ -3340,6 +3340,7 @@ addRoute('POST', '/admin/products', 'admin', 'ProductInput → Product', c => c.
 }));
 addRoute('PATCH', '/admin/products/:id', 'admin', 'Partial<ProductInput> & { expectedRevision? } → Product', c => c.write(db => {
   const row = get(db, 'products', c.params.id), revision = row.revision ?? 0;
+  if (row.catalogDeletedAt) notFound();
   if (c.body.expectedRevision !== undefined && integer(c.body.expectedRevision, 'expectedRevision', 0, Number.MAX_SAFE_INTEGER) !== revision) {
     conflict('商品或可用库存已有变化，请重新打开编辑表单');
   }
@@ -3361,17 +3362,26 @@ addRoute('PATCH', '/admin/products/:id', 'admin', 'Partial<ProductInput> & { exp
   log(db, c.user, `更新商品 #${row.id}`);
   return row;
 }));
-addRoute('DELETE', '/admin/products/:id', 'admin', '路径 id → { id }', c => c.write(db => {
+addRoute('DELETE', '/admin/products/:id', 'admin', '路径 id，?force=1 可强制删除已下架商品 → { id }', c => c.write(db => {
   const index = db.products.findIndex(row => row.id === c.params.id);
-  if (index < 0) notFound();
-  const id = db.products[index].id;
+  const product = db.products[index];
+  if (!product || product.catalogDeletedAt) notFound();
+  const { id } = product;
+  const force = c.url.searchParams.get('force') === '1';
+  if (force && product.active) conflict('请先下架商品，再强制删除');
   const referencesProduct = row => Number(row.productId ?? row.product?.id) === id;
-  if (db.orders.some(referencesProduct) || db.instances.some(referencesProduct)) {
-    throw fail(409, 'PRODUCT_IN_USE', db.products[index].active
-      ? '商品已有订单或实例记录，请下架商品' : '商品已下架，关联的订单或实例记录需要保留');
+  const hasReferences = db.orders.some(referencesProduct) || db.instances.some(referencesProduct)
+    || db.asyncJobs.some(job => job.type === VM_CREATE_JOB && Number(job.payload?.assignment?.productId) === id
+      && (['pending', 'running'].includes(job.status) || job.status === 'failed' && job.submissionStarted));
+  if (hasReferences) {
+    if (!force) throw fail(409, 'PRODUCT_IN_USE', product.active
+      ? '商品已有订单、实例或创建任务，请下架商品' : '商品仍有关联订单、实例或创建任务');
+    // Keep the product configuration for existing services and outstanding orders.
+    Object.assign(product, { catalogDeletedAt: now(), revision: (product.revision ?? 0) + 1 });
+  } else {
+    db.products.splice(index, 1);
   }
-  db.products.splice(index, 1);
-  log(db, c.user, `删除商品 #${id}`);
+  log(db, c.user, force ? `强制删除商品 #${id}` : `删除商品 #${id}`);
   return { id };
 }));
 addRoute('POST', '/admin/products/import', 'admin', '{ products: ProductInput[], mode?: create|upsert } → { created, updated, count, products }', c => c.write(db => {
@@ -3384,8 +3394,8 @@ addRoute('POST', '/admin/products/import', 'admin', '{ products: ProductInput[],
     const item = rawList[i];
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw fail(400, 'INVALID_PRODUCT_ITEM', `第 ${i + 1} 项不是有效的商品对象`);
     const existing = mode === 'upsert'
-      ? (item.id != null ? (db.products || []).find(p => p.id === Number(item.id)) : null)
-        || (item.name ? (db.products || []).find(p => p.name === String(item.name).trim() && p.region === String(item.region || '').trim()) : null)
+      ? (item.id != null ? db.products.find(p => !p.catalogDeletedAt && p.id === Number(item.id)) : null)
+        || (item.name ? db.products.find(p => !p.catalogDeletedAt && p.name === String(item.name).trim() && p.region === String(item.region || '').trim()) : null)
       : null;
     if (existing) {
       const patch = productInput(item, existing);
@@ -4955,6 +4965,7 @@ async function claimAdminVm(c, vmid) {
   const productId = c.body.productId == null ? 0 : integer(c.body.productId, 'productId', 0);
   const product = productId ? get(c.db, 'products', productId) : { id: 0, name: '独立管理虚拟机',
     kind: 'cloud', region: '', family: 'KVM', cpu: 1, memory: 1, disk: 10, bandwidth: 0, traffic: 0, monthlyPrice: 0, images: [] };
+  if (product.catalogDeletedAt) notFound();
   if (product.kind !== 'cloud') conflict('仅云服务器商品可认领 PVE 虚拟机');
   const currentPassword = c.body.currentPassword ?? '';
   if (typeof currentPassword !== 'string' || currentPassword.length > 1024) invalid('currentPassword');
@@ -5093,6 +5104,7 @@ async function claimAdminVm(c, vmid) {
     await driver.configure(vmid, { ...vmPatch, digest: vmConfig.digest || undefined });
   }
   const recordClaim = db => {
+    if (productId && get(db, 'products', productId).catalogDeletedAt) notFound();
     if (db.instances.some(row => row.status !== 'deleted' && row.status !== 'unclaimed' && row.pve?.nodeId === nodeId && String(row.pve?.vmid) === vmid)
         || db.infraVms.some(row => row.nodeId === nodeId && String(row.vmid) === vmid)) conflict('该虚拟机已关联其他记录');
     checkExistingNatBindings(db);
@@ -5855,6 +5867,7 @@ function parseVmClaimEdit(c, instance) {
   for (const key of Object.keys(body)) if (!allowed.has(key)) invalid(key);
   const productId = body.productId === undefined ? instance.productId : integer(body.productId, 'productId', 0);
   const selected = productId ? get(c.db, 'products', productId) : null;
+  if (selected?.catalogDeletedAt && productId !== instance.productId) notFound();
   if (selected && (selected.kind !== 'cloud' || isLegacyUpstreamProduct(selected))) invalid('productId');
   const mode = choose(body.expiryMode ?? (instance.expiresAt === '' ? 'unlimited' : 'fixed'), 'expiryMode', ['fixed', 'unlimited']);
   let expiresAt = '';

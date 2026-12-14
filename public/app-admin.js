@@ -483,19 +483,23 @@ export async function adminPage(section = 'overview') {
   }
   if (section === 'products') {
     const products = await api('/admin/products');
-    const productRow = row => record({ ...row, billingMode: row.billingMode || 'fixed' }, [
-      `#${row.id}`,
-      e(row.name),
-      row.kind === 'cloud' ? '云服务器' : '物理服务器',
-      e(row.region),
-      row.billingMode === 'dynamic' ? '自选规格' : '固定规格',
-      formatMoney(row.monthlyPrice) + (row.billingMode === 'dynamic' ? ' 起算' : ''),
-      row.stock,
-      legacyUpstreamProduct(row) ? statusBadge('pending', '历史商品') : row.active ? statusBadge('active', '已上架') : statusBadge('pending', '已下架'),
-      (legacyUpstreamProduct(row) ? '' : btn('编辑', 'text-btn', `data-edit-product="${row.id}"`))
-        + (row.active ? btn('下架', 'text-btn', `data-unlist-product="${row.id}"`) : '')
-        + btn('删除', 'text-btn danger', `data-delete-product="${row.id}"`),
-    ]);
+    const productRow = row => {
+      const legacy = legacyUpstreamProduct(row);
+      const listingAction = row.active ? btn('下架', 'text-btn', `data-unlist-product="${row.id}"`)
+        : legacy ? '' : btn('重新上架', 'text-btn', `data-relist-product="${row.id}"`);
+      return record({ ...row, billingMode: row.billingMode || 'fixed' }, [
+        `#${row.id}`,
+        e(row.name),
+        row.kind === 'cloud' ? '云服务器' : '物理服务器',
+        e(row.region),
+        row.billingMode === 'dynamic' ? '自选规格' : '固定规格',
+        formatMoney(row.monthlyPrice) + (row.billingMode === 'dynamic' ? ' 起算' : ''),
+        row.stock,
+        legacy ? statusBadge('pending', '历史商品') : row.active ? statusBadge('active', '已上架') : statusBadge('pending', '已下架'),
+        (legacy ? '' : btn('编辑', 'text-btn', `data-edit-product="${row.id}"`))
+          + listingAction + btn(row.active ? '删除' : '强制删除', 'text-btn danger', `data-delete-product="${row.id}"`),
+      ]);
+    };
     let rows = products.map(productRow);
     return adminTab(section, {
       title: '商品管理',
@@ -516,42 +520,55 @@ export async function adminPage(section = 'overview') {
           rows = [...[...byId.values()].sort((a, b) => b.id - a.id), ...rows];
           replaceRows(rows);
         };
-        const unlistProduct = (product, reason) => {
-          modal(reason ? '强制下架商品' : '下架商品',
+        const deleteProduct = product => {
+          const force = !product.active;
+          const message = force
+            ? '强制删除「{name}」后，商品将从列表移除。已有订单、实例和账务记录会保留。'
+            : '确定永久删除商品「{name}」吗？';
+          modal(force ? '强制删除商品' : '删除商品',
+            `<p>${e(t(message, { name: product.name }))}</p>`,
+            force ? '确认强制删除' : '确认删除', async () => {
+              let deleted;
+              try {
+                deleted = await api(`/admin/products/${product.id}${force ? '?force=1' : ''}`, 'DELETE');
+              } catch (error) {
+                if (!force && error.code === 'PRODUCT_IN_USE' && root.isConnected) {
+                  changeProductListing(product, false, error.message);
+                  return false;
+                }
+                throw error;
+              }
+              dialog.close();
+              if (root.isConnected) {
+                rows = rows.filter(row => row.id !== deleted.id);
+                replaceRows(rows);
+              }
+              flash(force ? '商品已强制删除' : '商品已删除');
+            }, { draft: false });
+          if (force) dialog.querySelector('[type=submit]')?.classList.replace('primary', 'danger-solid');
+        };
+        const changeProductListing = (product, active, reason) => {
+          const message = active ? '重新上架「{name}」后，商品将恢复在用户端展示。'
+            : '下架「{name}」后将停止接受新订单，已有订单和实例仍可正常管理。';
+          modal(active ? '重新上架商品' : reason ? '强制下架商品' : '下架商品',
             (reason ? alertBox(e(t(reason)), 'warning') : '')
-              + `<p>${e(t('下架「{name}」后将停止接受新订单，已有订单和实例仍可正常管理。', { name: product.name }))}</p>`,
-            reason ? '确认强制下架' : '确认下架', async () => {
-              const updated = await api(`/admin/products/${product.id}`, 'PATCH', { active: false });
+              + `<p>${e(t(message, { name: product.name }))}</p>`,
+            active ? '确认重新上架' : reason ? '确认强制下架' : '确认下架', async () => {
+              const updated = await api(`/admin/products/${product.id}`, 'PATCH', { active });
               dialog.close();
               saveRows([updated]);
-              flash('商品已下架');
+              flash(active ? '商品已重新上架' : '商品已下架');
             }, { draft: false });
         };
         root.addEventListener('click', event => {
-          const action = event.target.closest('[data-unlist-product], [data-delete-product]');
+          const action = event.target.closest('[data-unlist-product], [data-relist-product], [data-delete-product]');
           if (action) {
             event.stopPropagation();
-            const { unlistProduct: unlistId, deleteProduct: deleteId } = action.dataset;
-            const product = rows.find(row => row.id === Number(unlistId ?? deleteId));
+            const { unlistProduct: unlistId, relistProduct: relistId, deleteProduct: deleteId } = action.dataset;
+            const product = rows.find(row => row.id === Number(unlistId ?? relistId ?? deleteId));
             if (!product) return;
-            if (unlistId) return unlistProduct(product);
-            modal('删除商品', `<p>${e(t('确定永久删除商品「{name}」吗？', { name: product.name }))}</p>`,
-              '确认删除', async () => {
-                let deleted;
-                try {
-                  deleted = await api(`/admin/products/${product.id}`, 'DELETE');
-                } catch (error) {
-                  if (error.code !== 'PRODUCT_IN_USE' || !product.active || !root.isConnected) throw error;
-                  unlistProduct(product, error.message);
-                  return false;
-                }
-                dialog.close();
-                if (root.isConnected) {
-                  rows = rows.filter(row => row.id !== deleted.id);
-                  replaceRows(rows);
-                }
-                flash('商品已删除');
-              }, { draft: false });
+            if (unlistId || relistId) return changeProductListing(product, Boolean(relistId));
+            deleteProduct(product);
             return;
           }
           if (event.target.closest('[data-import-products-json]')) productJsonImportModal(saveRows);

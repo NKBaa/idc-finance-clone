@@ -7,18 +7,71 @@ const start = appSource.indexOf('async function productModal(');
 const end = appSource.indexOf('\nfunction noticesAdminModal', start);
 const productEditor = appSource.slice(start, end);
 
-test('a product with order history offers unlisting after deletion is rejected', async () => {
+test('a product with order history can be unlisted and relisted from the list', async () => {
   const productsSection = appSource.slice(appSource.indexOf("  if (section === 'products') {"), appSource.indexOf("  if (section === 'coupons') {"));
   const product = { id: 1, name: '测试商品', active: true };
+  const legacy = { id: 2, name: '旧上游商品', active: false, providerId: 3 };
   const mutations = [];
+  let relistError;
   let click, prompt, rows;
   const page = await runInNewContext(`(async () => { const section = 'products'; ${productsSection} })()`, {
     async api(path, method, body) {
+      if (!method) return [product, legacy];
+      mutations.push([path, method, body?.active]);
+      if (method === 'DELETE') throw Object.assign(new Error('商品已有订单或实例记录，请下架商品'), { code: 'PRODUCT_IN_USE' });
+      if (body.active && relistError) throw relistError;
+      return { ...product, active: body.active };
+    },
+    adminTab: (_section, spec) => spec,
+    record: (row, cells) => ({ ...row, cells }),
+    btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
+    e: String, statusBadge: (_state, text) => text, empty: String, filters() {}, formatMoney() {},
+    legacyUpstreamProduct: row => Boolean(row.providerId), t: (message, { name } = {}) => message.replace('{name}', name), alertBox: String,
+    modal(title, message, label, submit) { prompt = { title, message, label, submit }; },
+    dialog: { close() {} }, flash() {},
+  });
+  page.afterMount({ isConnected: true, addEventListener(_type, handler) { click = handler; } }, updated => { rows = updated; });
+  assert.match(page.rows[0].cells.at(-1), /data-unlist-product="1"/);
+  assert.doesNotMatch(page.rows[0].cells.at(-1), /data-relist-product/);
+  assert.doesNotMatch(page.rows[1].cells.at(-1), /data-relist-product/);
+  click({ target: { closest: () => ({ dataset: { deleteProduct: '1' } }) }, stopPropagation() {} });
+  assert.equal(prompt.title, '删除商品');
+  await prompt.submit();
+  assert.equal(prompt.title, '强制下架商品');
+  assert.equal(prompt.label, '确认强制下架');
+  assert.deepEqual(mutations, [['/admin/products/1', 'DELETE', undefined]]);
+  await prompt.submit();
+  assert.deepEqual(mutations.at(-1), ['/admin/products/1', 'PATCH', false]);
+  assert.equal(rows[0].active, false);
+  assert.doesNotMatch(rows[0].cells.at(-1), /data-unlist-product/);
+  assert.match(rows[0].cells.at(-1), /data-relist-product="1">重新上架/);
+
+  click({ target: { closest: () => ({ dataset: { relistProduct: '1' } }) }, stopPropagation() {} });
+  assert.equal(prompt.title, '重新上架商品');
+  assert.equal(prompt.label, '确认重新上架');
+  assert.match(prompt.message, /测试商品/);
+  assert.equal(mutations.length, 2);
+  relistError = new Error('商品上架前请在商品或计算节点中设置快照上限');
+  await assert.rejects(prompt.submit(), relistError);
+  assert.equal(rows[0].active, false);
+  relistError = null;
+  await prompt.submit();
+  assert.deepEqual(mutations.at(-1), ['/admin/products/1', 'PATCH', true]);
+  assert.equal(rows[0].cells.at(-2), '已上架');
+  assert.match(rows[0].cells.at(-1), /data-unlist-product="1"/);
+  assert.doesNotMatch(rows[0].cells.at(-1), /data-relist-product/);
+});
+
+test('an unlisted product with references offers force deletion', async () => {
+  const productsSection = appSource.slice(appSource.indexOf("  if (section === 'products') {"), appSource.indexOf("  if (section === 'coupons') {"));
+  const product = { id: 7, name: '已下架商品', active: false };
+  const mutations = [];
+  let click, prompt, rows, submitCalls = 0;
+  const page = await runInNewContext(`(async () => { const section = 'products'; ${productsSection} })()`, {
+    async api(path, method) {
       if (!method) return [product];
       mutations.push([path, method]);
-      if (method === 'DELETE') throw Object.assign(new Error('商品已有订单或实例记录，请下架商品'), { code: 'PRODUCT_IN_USE' });
-      assert.equal(body.active, false);
-      return { ...product, active: false };
+      return { id: product.id };
     },
     adminTab: (_section, spec) => spec,
     record: (row, cells) => ({ ...row, cells }),
@@ -26,20 +79,21 @@ test('a product with order history offers unlisting after deletion is rejected',
     e: String, statusBadge: (_state, text) => text, empty: String, filters() {}, formatMoney() {},
     legacyUpstreamProduct: () => false, t: (message, { name } = {}) => message.replace('{name}', name), alertBox: String,
     modal(title, message, label, submit) { prompt = { title, message, label, submit }; },
-    dialog: { close() {} }, flash() {},
+    dialog: { close() {}, querySelector() { return { classList: { replace() { submitCalls += 1; } } }; } }, flash() {},
   });
   page.afterMount({ isConnected: true, addEventListener(_type, handler) { click = handler; } }, updated => { rows = updated; });
-  assert.match(page.rows[0].cells.at(-1), /data-unlist-product="1"/);
-  click({ target: { closest: () => ({ dataset: { deleteProduct: '1' } }) }, stopPropagation() {} });
-  assert.equal(prompt.title, '删除商品');
+
+  click({ target: { closest: () => ({ dataset: { deleteProduct: String(product.id) } }) }, stopPropagation() {} });
+  assert.equal(prompt.title, '强制删除商品');
+  assert.equal(prompt.label, '确认强制删除');
+  assert.match(prompt.message, /已有订单、实例和账务记录会保留/);
+  assert.equal(submitCalls, 1);
+  assert.deepEqual(mutations, []);
   await prompt.submit();
-  assert.equal(prompt.title, '强制下架商品');
-  assert.equal(prompt.label, '确认强制下架');
-  assert.deepEqual(mutations, [['/admin/products/1', 'DELETE']]);
-  await prompt.submit();
-  assert.deepEqual(mutations, [['/admin/products/1', 'DELETE'], ['/admin/products/1', 'PATCH']]);
-  assert.equal(rows[0].active, false);
-  assert.doesNotMatch(rows[0].cells.at(-1), /data-unlist-product/);
+  assert.deepEqual(mutations, [
+    ['/admin/products/7?force=1', 'DELETE'],
+  ]);
+  assert.deepEqual(rows, []);
 });
 
 test('product editor separates fixed and dynamic configuration panels', () => {
