@@ -227,7 +227,8 @@ export async function adminPage(section = 'overview') {
   if (section === 'nodes') {
     const [data, capacities] = await Promise.all([api('/admin/compute-nodes'), api('/admin/capacity')]);
     const capacityMap = new Map((capacities || []).map(row => [row.nodeId, row]));
-    const rows = (data.nodes || []).map(node => {
+    const rows = (data.nodes || []).map((node, index) => {
+      const nodeId = e(node.id);
       const cap = capacityMap.get(node.id);
       return record(node, [
         e(node.id), e(node.name), e(node.driverType), e(node.pve?.endpoint || '—'),
@@ -235,7 +236,14 @@ export async function adminPage(section = 'overview') {
         cap ? (cap.available.cpu + '/' + cap.capacity.cpu + ' vCPU · ' + Math.floor(cap.available.memoryMB / 1024) + '/' + Math.floor(cap.capacity.memoryMB / 1024) + ' GB') : '未配置',
         `<div class="node-tpl-summary"><small>模板: <code>${e(node.pve?.templateVmid ? '#' + node.pve.templateVmid : '未设')}</code> · 映射 ${Object.keys(node.pve?.imageSources || {}).length} 项</small><small>救援: ${node.pve?.rescueIso ? `<code>${e(String(node.pve.rescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'} / ${node.pve?.winRescueIso ? `<code>${e(String(node.pve.winRescueIso).replace(/^[^:]+:iso\//, ''))}</code>` : '未设'}</small></div>`,
         `<div class="node-monitor-cell">${statusBadge(node.enabled ? 'active' : 'pending', node.enabled ? '已启用' : '已停用')}${monitorBadge(node)}</div>`,
-        btn('编辑', 'text-btn', `data-edit-node="${node.id}"`) + btn('网卡绑定', 'text-btn', `data-binding-node="${node.id}"`) + btn('节点控制', 'text-btn', `data-control-node="${node.id}"`) + btn('模板与组件', 'text-btn', `data-components-node="${node.id}"`) + btn('节点综合测试', 'text-btn', `data-test-all="${e(node.id)}"`) + (['pbs','nfs','cifs'].includes(node.backup?.cloudProtocol) ? btn('同步存储', 'text-btn', `data-sync-storage="${node.id}"`) : '') + btn('删除', 'text-btn danger', `data-delete-node="${node.id}"`)
+        instanceManageMenu(`compute-node-manage-${index}`,
+          btn('编辑', 'text-btn', `data-edit-node="${nodeId}"`)
+          + btn('网卡绑定', 'text-btn', `data-binding-node="${nodeId}"`)
+          + btn('节点控制', 'text-btn', `data-control-node="${nodeId}"`)
+          + btn('模板与组件', 'text-btn', `data-components-node="${nodeId}"`)
+          + btn('节点综合测试', 'text-btn', `data-test-all="${nodeId}"`)
+          + (['pbs', 'nfs', 'cifs'].includes(node.backup?.cloudProtocol) ? btn('同步存储', 'text-btn', `data-sync-storage="${nodeId}"`) : '')
+          + btn('删除', 'text-btn danger', `data-delete-node="${nodeId}"`)),
       ]);
     });
     return adminTab(section, {
@@ -243,7 +251,8 @@ export async function adminPage(section = 'overview') {
       action: btn('添加节点', 'primary', 'data-new-node', 'plus'),
       columns: ['节点 ID', '名称', '驱动', 'PVE 地址', 'PVE 节点名', '公网入口', '剩余容量', '模板与救援摘要', '状态', '操作'],
       rows,
-      emptyMarkup: empty('暂无计算节点', '', '', 'server')
+      emptyMarkup: empty('暂无计算节点', '', '', 'server'),
+      afterMount: bindInstanceManageMenus,
     });
   }
   if (section === 'ipam') return adminIpPoolPage(section);
