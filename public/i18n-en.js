@@ -81,7 +81,6 @@ export const en = {
   '协议无效': 'Invalid protocol',
   '在爱快新建端口映射': 'Create a port mapping in iKuai',
   '管理': 'Manage',
-  '正在加载页面…': 'Loading page…',
   '请先启用节点 SSH': 'Enable SSH on the node first.',
   "商品未配置对应的升降级单价，请联系管理员": "The product has no price for this change. Contact an administrator.",
   '创建升降级订单': 'Create configuration order',
