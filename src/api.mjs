@@ -312,7 +312,7 @@ const canAdjustSuspendedTraffic = instance => instance.suspendReason === 'traffi
   && (!instance.lifecycleAction || instance.lifecycleAction === 'suspend_traffic')
   && ['active', 'running', 'stopped', 'suspended'].includes(instance.status)
   && Date.parse(instance.expiresAt) > Date.now();
-const instanceConfigRoute = /^\/instances\/:id(?:$|\/(?:resize-disk|data-disk|nat-rules|ipv4|ipv6|network-bandwidth|network-mode|upgrade|security-group|firewall)(?:\/|$))/;
+const instanceConfigRoute = /^\/instances\/:id(?:$|\/(?:resize-disk|data-disk|nat-rules|ipv4|ipv6|network-bandwidth|network-mode|upgrade)(?:\/|$))/;
 const backupAndSnapshotRoute = /^\/instances\/:id\/(?:snapshots|backups|tasks)(?:\/|$)/;
 const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|reinstall|security-group|firewall)(?:\/|$)/;
 const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, natSyncError, ipv6Addon, ipv6RefundOffsets, stockOriginInstanceId, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
@@ -394,6 +394,7 @@ const visibleInstance = async (c, instance) => {
       serial: canOperate && Boolean(c.vncBroker) && typeof driver?.serial === 'function'
         && hasPveSerialConsole(live) && instance.guestOsFamily !== 'windows' && guestFamily(live) !== 'windows',
       nodeControls: canOperate && Boolean(driver),
+      securityGroup: canOperate && Boolean(driver) && (owner || canManageInstanceAsOperator(instance, user)),
       config,
       natRules: instance.networkMode === 'nat' && canOperate && Boolean(driver) && canManageInstanceNatRules(instance, user),
       resize: config && canOperate && typeof driver?.resizeSystemDisk === 'function',
@@ -3066,13 +3067,9 @@ addRoute('GET', '/security/groups/:id', 'customer', '路径 id → Group', c => 
 addRoute('PATCH', '/security/groups/:id', 'customer', '{ name?, description?, rules? } → Group', async c => {
   const row = c.write(db => {
     const target = get(db, 'groups', c.params.id, c.user.id);
-    if (Object.hasOwn(c.body, 'rules')) {
-      if (db.instances.some(instance => instance.securityGroupId === target.id && instance.lifecycleAction === TRANSFER_LIFECYCLE)) {
-        conflict('实例转移正在处理或待核对');
-      }
-      const locked = db.instances.find(instance => instance.securityGroupId === target.id
-        && instance.status !== 'deleted' && !canEditInstanceConfig(instance, c.user));
-      if (locked) requireInstanceConfigAccess(locked, c.user);
+    if (Object.hasOwn(c.body, 'rules') && db.instances.some(instance => instance.securityGroupId === target.id
+      && instance.lifecycleAction === TRANSFER_LIFECYCLE)) {
+      conflict('实例转移正在处理或待核对');
     }
     if (Object.hasOwn(c.body, 'name')) target.name = text(c.body.name, 'name');
     if (Object.hasOwn(c.body, 'description')) target.description = text(c.body.description, 'description', 0, 300);

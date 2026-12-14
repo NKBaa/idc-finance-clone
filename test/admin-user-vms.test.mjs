@@ -185,6 +185,7 @@ test('administrators manage their own VM in instance detail with the same permis
     const email = role + '@self-vm.test';
     const user = addUser(db, { email, name: role, role, password: 'self-vm-test-password' });
     const group = addRow(db, 'groups', { userId: user.id, name: 'Own firewall', rules: [] });
+    const replacement = addRow(db, 'groups', { userId: user.id, name: 'Replacement firewall', rules: [] });
     const instance = addRow(db, 'instances', {
       userId: user.id, kind: 'cloud', status: 'active', name: 'Plan VM', networkMode: 'nat',
       productId: 20, product: { bandwidth: 100, allowDedicatedSwitch: false },
@@ -192,7 +193,7 @@ test('administrators manage their own VM in instance detail with the same permis
     });
     const claimed = addRow(db, 'instances', {
       userId: user.id, kind: 'cloud', status: 'active', name: 'Claimed VM', productId: 0,
-      product: { bandwidth: 100 }, securityGroupId: group.id,
+      product: { bandwidth: 100 },
       pve: { nodeId: 'direct', vmid: String(200 + index) },
     });
     for (const [userId, label] of [[user.id, 'owner'], [null, 'system']]) {
@@ -200,12 +201,22 @@ test('administrators manage their own VM in instance detail with the same permis
       db.natRules.push({ id: label, userId, instanceId: instance.id, publicPort: label === 'owner' ? 22001 : 22002 });
       addRow(db, 'instanceBackups', { userId, instanceId: instance.id, name: label, status: 'completed' });
     }
-    return { role, email, userId: user.id, instanceId: instance.id, claimedId: claimed.id, groupId: group.id,
+    return { role, email, userId: user.id, instanceId: instance.id, claimedId: claimed.id, vmid: claimed.pve.vmid,
+      groupId: group.id, replacementId: replacement.id,
       systemBackupId: db.instanceBackups[0].id };
   }));
+  const firewall = new Map();
   const directPve = {
     nodeName: 'pve',
     config: async () => ({ net0: 'virtio,bridge=vmbr0,rate=6.25', net1: 'virtio,bridge=vmbr1,rate=6.25' }),
+    firewallRules: async vmid => firewall.get(vmid) || [],
+    deleteFirewallRule: async (vmid, position) => {
+      firewall.set(vmid, firewall.get(vmid).filter(rule => rule.pos !== position));
+    },
+    addFirewallRule: async (vmid, rule) => {
+      firewall.set(vmid, [...(firewall.get(vmid) || []), rule]);
+    },
+    setFirewallOptions: async () => {},
     configure: async () => {},
     setResourceLimits: async () => {},
     setDiskIoLimits: async () => {},
@@ -217,7 +228,7 @@ test('administrators manage their own VM in instance detail with the same permis
   await once(server, 'listening');
   const base = 'http://127.0.0.1:' + server.address().port;
 
-  for (const { role, email, userId, instanceId, claimedId, groupId, systemBackupId } of fixtures) {
+  for (const { role, email, userId, instanceId, claimedId, vmid, groupId, replacementId, systemBackupId } of fixtures) {
     const session = {};
     await request(base, '/login', session, 'POST', { email, password: 'self-vm-test-password' });
     const path = '/instances/' + instanceId;
@@ -235,9 +246,41 @@ test('administrators manage their own VM in instance detail with the same permis
     await assert.rejects(request(base, path + '/network-mode', session, 'POST', {}), /403 .*DEDICATED_SWITCH_DISABLED/);
     await assert.rejects(request(base, path + '/network-bandwidth', session, 'PATCH', { allocation: { net0: 60, net1: 50 } }), /400 .*NIC_BANDWIDTH_EXCEEDS_PLAN/);
     assert.equal((await request(base, path + '/network-bandwidth', session)).totalMbps, 100);
-    assert.equal((await request(base, claimedPath, session)).capabilities.config, false, role);
+    const claimed = await request(base, claimedPath, session);
+    assert.equal(claimed.capabilities.config, false, role);
+    assert.equal(claimed.capabilities.securityGroup, true, role);
+    assert.equal(claimed.securityGroupId ?? null, null, role);
+    assert.deepEqual(await request(base, claimedPath + '/security-groups', session), [
+      { id: replacementId, name: 'Replacement firewall' }, { id: groupId, name: 'Own firewall' },
+    ], role);
+    const groupPath = claimedPath + '/security-group';
+    const otherAccount = fixtures.find(fixture => fixture.userId !== userId);
+    await request(base, groupPath, session, 'POST', { groupId: otherAccount.groupId }, 404);
+    await request(base, '/security/groups/' + otherAccount.groupId, session, 'PATCH', { rules: [] }, 404);
+    if (role === 'customer') await request(base, '/instances/' + otherAccount.claimedId + '/security-group', session, 'POST', { groupId }, 404);
+
+    const bound = await request(base, groupPath, session, 'POST', { groupId });
+    assert.equal(bound.securityGroupId, groupId);
+    assert.equal(bound.firewallSyncStatus, 'synced');
     await assert.rejects(request(base, claimedPath, session, 'PATCH', { name: 'New name' }), /403 .*INSTANCE_CONFIG_ADMIN_ONLY/);
-    await assert.rejects(request(base, '/security/groups/' + groupId, session, 'PATCH', { rules: [] }), /403 .*INSTANCE_CONFIG_ADMIN_ONLY/);
+    const sshRule = { direction: 'in', protocol: 'tcp', port: '22', source: 'any', action: 'allow' };
+    const edited = await request(base, '/security/groups/' + groupId, session, 'PATCH', { rules: [sshRule] });
+    assert.deepEqual(edited.rules, [sshRule]);
+    assert.deepEqual(edited.firewallSync, { synced: 1, failed: 0 });
+    assert.deepEqual(firewall.get(vmid).map(rule => rule.dport), ['22']);
+
+    const httpsRule = { ...sshRule, port: '443' };
+    await request(base, '/security/groups/' + replacementId, session, 'PATCH', { rules: [httpsRule] });
+    const switched = await request(base, groupPath, session, 'POST', { groupId: replacementId });
+    assert.equal(switched.securityGroupId, replacementId);
+    assert.equal(switched.firewallSyncStatus, 'synced');
+    assert.deepEqual(firewall.get(vmid).map(rule => rule.dport), ['443']);
+    const synced = await request(base, claimedPath + '/firewall/sync', session, 'POST', {});
+    assert.equal(synced.firewallSyncStatus, 'synced');
+    const unbound = await request(base, groupPath, session, 'POST', { groupId: null });
+    assert.equal(unbound.securityGroupId, null);
+    assert.equal(unbound.firewallSyncStatus, 'disabled');
+    assert.deepEqual(firewall.get(vmid), []);
 
     if (role === 'customer') continue;
     const scopedPath = '/admin/users/' + userId + path;

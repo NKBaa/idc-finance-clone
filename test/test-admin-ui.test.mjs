@@ -1262,7 +1262,6 @@ test('an owned NAT VM can manage port mappings without general configuration acc
     '/api/v1/instances/1002/nat-rules': () => natReadFailed
       ? { ok: false, status: 503, json: async () => ({ error: { message: '暂时无法读取端口映射' } }) }
       : { ok: true, json: async () => ({ data: nat }) },
-    '/api/v1/instances/1002/security-groups': [],
   } });
   assert.match(ui.html, /data-nat-add/);
   assert.match(ui.html, /新增端口映射/);
@@ -1284,6 +1283,57 @@ test('an owned NAT VM can manage port mappings without general configuration acc
   await ui.visit(path);
   assert.equal(addButton.disabled, true);
   assert.match(addButton.innerHTML, /已达上限/);
+});
+
+test('a claimed VM exposes security group choices and recovers from list errors', async () => {
+  const customer = { user: { id: 7, name: '客户', role: 'customer' }, csrf: 'customer' };
+  const instance = {
+    id: 1002, userId: customer.user.id, name: '已认领主机', kind: 'cloud', status: 'active', productless: true,
+    product: { cpu: 2, memory: 4, disk: 40, bandwidth: 100 },
+    capabilities: { nodeControls: true, config: false, securityGroup: true },
+  };
+  const path = '/cloud-servers/server?id=1002&tab=network';
+  const groupPath = '/api/v1/instances/1002/security-groups';
+  const refresh = { dataset: {}, addEventListener(_type, handler) { this.click = handler; } };
+  let groups = [];
+  let readFailed = false;
+  const ui = await boot(path, customer, { elements: { '[data-sg-refresh]': refresh }, fixtures: {
+    '/api/v1/instances/1002': instance,
+    '/api/v1/instances/1002/metrics?timeframe=hour': { source: 'none', points: [] },
+    [groupPath]: () => readFailed
+      ? { ok: false, status: 503, json: async () => ({ error: { message: '暂时无法读取安全组' } }) }
+      : { ok: true, json: async () => ({ data: groups }) },
+  } });
+  assert.match(ui.html, /暂无可用安全组[\s\S]*href="\/security\/groups"[^>]*>[\s\S]*去创建安全组/);
+  assert.doesNotMatch(ui.html, /name="sgSelectId"/);
+
+  readFailed = true;
+  await ui.visit(path);
+  assert.match(ui.html, /暂时无法读取安全组[\s\S]*data-sg-refresh[^>]*>[\s\S]*重试/);
+  assert.doesNotMatch(ui.html, /name="sgSelectId"/);
+
+  readFailed = false;
+  groups = [{ id: 12, name: '默认安全组' }, { id: 13, name: '另一安全组' }];
+  await refresh.click({ currentTarget: refresh });
+  assert.match(ui.html, /name="sgSelectId"[\s\S]*默认安全组[\s\S]*另一安全组/);
+  assert.match(ui.html, /data-sg-join/);
+  assert.doesNotMatch(ui.html, /暂时无法读取安全组/);
+
+  Object.assign(instance, { securityGroupId: 12, firewallSyncStatus: 'synced' });
+  await ui.visit(path);
+  assert.match(ui.html, /<option value="12" selected>默认安全组<\/option>/);
+  assert.match(ui.html, /data-firewall-sync[\s\S]*data-sg-unbind/);
+
+  instance.capabilities.securityGroup = false;
+  await ui.visit(path);
+  assert.match(ui.html, /默认安全组[\s\S]*当前实例不支持安全组同步/);
+  assert.doesNotMatch(ui.html, /data-sg-join|data-sg-unbind|data-firewall-sync/);
+
+  delete instance.securityGroupId;
+  const listRequests = ui.requests.filter(url => url === groupPath).length;
+  await ui.visit(path);
+  assert.equal(ui.requests.filter(url => url === groupPath).length, listRequests);
+  assert.doesNotMatch(ui.html, /<h2>安全组<\/h2>/);
 });
 
 test('VM details separate administrator actions from the customer menu', async () => {

@@ -1427,12 +1427,15 @@ export async function serviceDetail(id) {
   };
   const isOwner = Number(item.userId) === Number(session.user.id);
   const canEditConfig = cap.config !== false;
+  const canManageSecurityGroup = cap.securityGroup ?? (cap.nodeControls && canEditConfig);
+  const showSecurityGroup = canManageSecurityGroup || Boolean(item.securityGroupId);
   const canManageNatRules = cap.natRules ?? canEditConfig;
   const unlimitedTerm = item.expiresAt === '';
   const fixedBilling = !item.productless && !unlimitedTerm;
   const [metricsData, securityGroupsList, helpData] = await Promise.all([
     api(`/instances/${id}/metrics?timeframe=${encodeURIComponent(timeframe)}`).catch(error => ({ source: 'none', points: [], error: error.message })),
-    search.get('tab') === 'network' && cap.nodeControls ? api(`/instances/${id}/security-groups`).catch(error => ({ error: error.message })) : [],
+    search.get('tab') === 'network' && showSecurityGroup
+      ? api(`/instances/${id}/security-groups`).catch(error => ({ error: error.message })) : [],
     api('/help-docs').catch(() => ({ enabled: false, docs: [] })),
   ]);
   const sgList = Array.isArray(securityGroupsList) ? securityGroupsList : [];
@@ -1564,6 +1567,49 @@ export async function serviceDetail(id) {
     <div class="z-setting-label"><strong>${e(label)}</strong>${desc ? zTipIcon(t(desc)) : ''}</div>
     <div class="z-setting-content">${rightHtml}</div>
   </div>`;
+  let securityGroupPane = '';
+  if (active === 'network' && showSecurityGroup) {
+    const rows = [];
+    if (item.securityGroupId) {
+      const synced = item.firewallSyncStatus === 'synced';
+      const syncLabel = synced ? '已同步' : item.firewallSyncStatus === 'failed' ? '同步失败' : '待同步';
+      rows.push(zSettingRow('安全组', `
+        <div class="z-sg-current">
+          <strong>${e(currentSg?.name || `安全组 #${item.securityGroupId}`)}</strong>
+          ${statusBadge(synced ? 'active' : 'pending', syncLabel)}
+        </div>
+        ${canManageSecurityGroup ? `<div class="action-row">
+          ${btn('同步安全组', 'secondary', 'data-firewall-sync', 'refresh')}
+          ${isOwner && currentSg ? link(`/security/groups/group?id=${currentSg.id}`, '管理此安全组', 'secondary', 'external') : ''}
+          ${btn('解除关联', 'danger-solid', 'data-sg-unbind', 'close')}
+        </div>` : ''}
+      `));
+    }
+    if (!canManageSecurityGroup) {
+      rows.push(zSettingRow('绑定状态', '<span class="muted">当前实例不支持安全组同步</span>'));
+    } else if (groupLoadError) {
+      rows.push(zSettingRow('可选安全组', `${alertBox(e(groupLoadError), 'warning')}
+        <div class="action-row">${btn('重试', 'secondary', 'data-sg-refresh', 'refresh')}</div>`));
+    } else if (!sgList.length) {
+      rows.push(zSettingRow('可选安全组', `<div class="z-sg-join-row">
+        <span class="muted">暂无可用安全组</span>
+        ${isOwner ? link('/security/groups', '去创建安全组', 'secondary', 'plus') : ''}
+      </div>`));
+    } else {
+      rows.push(zSettingRow(item.securityGroupId ? '修改安全组' : '加入安全组', `
+        <div class="z-sg-join-row">
+          ${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ?? '', '选择安全组')}
+          ${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}
+          ${btn('确认', 'primary', 'data-sg-join', 'check')}
+        </div>
+        <p class="muted z-setting-desc" style="margin-top:4px">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>
+      `));
+    }
+    securityGroupPane = `<section class="z-section-block">
+      <div class="z-section-head"><h2>安全组</h2></div>
+      <div class="z-setting-panel">${rows.join('')}</div>
+    </section>`;
+  }
 
   const pane = {
     overview: overviewBento,
@@ -1620,16 +1666,7 @@ export async function serviceDetail(id) {
           ${zSettingRow('访问控制', `<div id="nat-load-status" aria-live="polite">加载端口映射…</div><div id="instance-nat" hidden></div>${canManageNatRules && !item.networkChangePending ? `<div class="action-row">${btn('新增端口映射', 'primary', 'data-nat-add disabled', 'plus')}</div>` : ''}`)}
         </div>
       </section>`}
-      <section class="z-section-block">
-        <div class="z-section-head">
-          <h2>安全组</h2>
-          
-        </div>
-        <div class="z-setting-panel">
-          ${activeInstance && item.securityGroupId ? zSettingRow('安全组', `<div class="z-sg-current"><strong>${e(currentSg?.name || `安全组 #${item.securityGroupId}`)}</strong> ${statusBadge(item.firewallSyncStatus === 'synced' ? 'active' : 'pending', item.firewallSyncStatus === 'synced' ? '已同步' : (item.firewallSyncStatus === 'failed' ? '同步失败' : '待同步'))}</div>${canEditConfig ? `<div class="action-row" style="margin-top:6px">${btn('解除关联', 'danger-solid', 'data-sg-unbind', 'close')}${isOwner ? link(`/security/groups/group?id=${item.securityGroupId}`, '管理此安全组', 'primary', 'external') : ''}${btn('同步安全组', 'secondary', 'data-firewall-sync', 'refresh')}</div>` : ''}`) : ''}
-          ${!canEditConfig ? '' : !activeInstance ? zSettingRow('绑定状态', '<span class="muted">当前实例不支持安全组同步</span>') : (groupLoadError ? zSettingRow('可选安全组', alertBox(e(groupLoadError), 'warning')) : zSettingRow(item.securityGroupId ? '修改安全组' : '加入安全组', `<div class="z-sg-join-row">${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ? String(item.securityGroupId) : '', '选择安全组')}${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}${btn('确认', 'primary', 'data-sg-join', 'check')}</div><p class="muted z-setting-desc" style="margin-top:4px">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>`))}
-        </div>
-      </section>
+      ${securityGroupPane}
       <section class="z-section-block">
         <div class="z-section-head"><h2>网络流量</h2><p class="muted">当前周期已用流量 <strong>${usedTrafficGB.toFixed(2)} GB</strong> / 总配额 <strong>${totalTrafficGB} GB</strong>（剩余 ${remainTrafficGB.toFixed(0)} GB）。</p></div>
         <div class="z-setting-panel">
@@ -2084,10 +2121,8 @@ export async function serviceDetail(id) {
         if (sshWrap) sshWrap.hidden = !isSsh;
       }));
     }));
-    document.querySelector('[data-sg-refresh]')?.addEventListener('click', () => runAction(document.querySelector('[data-sg-refresh]'), async () => {
-      await rerender({ preserveScroll: true });
-      flash('安全组列表已刷新');
-    }));
+    document.querySelector('[data-sg-refresh]')?.addEventListener('click', event =>
+      runAction(event.currentTarget, () => rerender({ preserveScroll: true })));
     document.querySelector('[data-sg-join]')?.addEventListener('click', async () => {
       const sel = document.querySelector('[name="sgSelectId"]');
       const gid = Number(sel?.value || 0);
