@@ -48,7 +48,7 @@ export const adminGroups = [
   ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
-export const adminEntryMeta = {
+const adminEntryMeta = {
   'config:epay': ['config:epay', '易支付参数', '/admin/system-config?group=epay'],
   'config:identity': ['config:identity', '实名渠道参数', '/admin/system-config?group=identity'],
   'config:security': ['config:security', '安全与反代', '/admin/system-config?group=security'],
@@ -60,9 +60,9 @@ export const adminEntryMeta = {
   'config:reconcile': ['config:reconcile', '资金对账设置', '/admin/system-config?group=reconcile'],
   'config:templates': ['config:templates', '模板下载设置', '/admin/system-config?group=templates'],
 };
-export const adminSectionMap = new Map(adminSections.map(item => [item[0], item]));
+const adminSectionMap = new Map(adminSections.map(item => [item[0], item]));
 export const resolveAdminEntry = key => adminEntryMeta[key] || adminSectionMap.get(key);
-export const activeAdminEntry = section => {
+const activeAdminEntry = section => {
   if (section !== 'config') return section;
   const group = new URLSearchParams(location.search).get('group') || 'runtime';
   return adminEntryMeta[`config:${group}`] ? `config:${group}` : 'config:runtime';

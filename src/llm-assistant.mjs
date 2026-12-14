@@ -1,4 +1,5 @@
 import { requireLiveInstance, verifyVmBinding } from './instance-guard.mjs';
+import { transferReservesVm } from './instance-transfer.mjs';
 import { withInstanceLock } from './snapshot-backup.mjs';
 import { createNodeDriver } from './node-management.mjs';
 import { addRow, log, now } from './store.mjs';
@@ -86,7 +87,7 @@ function buildSystemPrompt(ctx) {
   return [
     '你是 IDC 云平台智能运维配置助手（内置于管理中心），专职通过问答帮管理员完成三类操作：',
     '1) 创建或更新商品（create_products / update_products）',
-    '2) 批量管理用户（batch_users：支持启用/禁用 disabled、或批量赠送/调整余额 creditYuan）',
+    '2) 批量管理普通用户（batch_users：支持启用/禁用 disabled、批量赠送余额 creditYuan）',
     '3) 批量操作 PVE 虚拟机（batch_vms_power：支持 start / stop / shutdown / reboot）',
     '',
     '请用简洁中文回答；当参数齐全可以供管理员确认执行时，在末尾附加 ' + fence + 'json ... ' + fence + ' 动作块：',
@@ -106,7 +107,7 @@ function buildSystemPrompt(ctx) {
     '支持动作规格：',
     '- create_products: items 为商品对象数组（name, kind, region, family, nodeId, networkMode, monthlyPriceYuan, stock, cpu, memory, disk, bandwidth, traffic, images, active, description）',
     '- update_products: items 为 { id, ...待更新字段 } 数组',
-    '- batch_users: { userIds: number[], match?: { role?, disabled? }, set?: { disabled?, role? }, creditYuan?: number, note?: string }',
+    '- batch_users: { userIds: number[], set?: { disabled?: boolean }, creditYuan?: number, note?: string }',
     '- batch_vms_power: { action: "start"|"stop"|"shutdown"|"reboot", targets: [{ nodeId, vmid, name? }] }',
     '',
     '如果信息还不完整，请继续礼貌追问。所有动作都必须等待管理员点击页面上的「确认执行」按钮才会真正生效。',
@@ -259,7 +260,7 @@ function localRuleAssistant(messages = [], ctx = {}) {
     reply: [
       '我是平台智能配置助手，您可以直接用自然语言告诉我需求（配置大模型 API Key 后可使用完整对话推理，未配置时也支持引导式快捷指令）：',
       '1. 设置商品：例如「在当前节点新增一个 香港 2核4G 20G盘 100M带宽 月付39元 NAT 商品」',
-      '2. 批量管理用户：例如「把所有客户分组改为 vip 并赠送 10 元」',
+      '2. 批量管理用户：例如「给所有客户赠送 10 元余额」',
       '3. 批量操作虚拟机：例如「重启 #100 和 #101」或「把所有已停止的虚拟机开机」',
     ].join('\n'),
     actions: [],
@@ -351,6 +352,8 @@ export async function executeAssistantActions({
   actions = [],
   productInputFn,
   driverFactory = createNodeDriver,
+  revokeSessions,
+  includeAdministrators = false,
 } = {}) {
   const results = [];
   for (const act of Array.isArray(actions) ? actions : []) {
@@ -407,6 +410,7 @@ export async function executeAssistantActions({
       results.push({ type: 'update_products', ok: true, count: updatedIds.length, ids: updatedIds });
     } else if (act.type === 'batch_users') {
       const affected = [];
+      const disabledIds = [];
       const creditCents = act.creditYuan === undefined ? 0 : Math.round(Number(act.creditYuan) * 100);
       if (!Number.isSafeInteger(creditCents) || creditCents < 0 || creditCents > 100_000_000) {
         throw Object.assign(new Error('批量调整金额无效'), { status: 400, code: 'INVALID_CREDIT' });
@@ -414,16 +418,15 @@ export async function executeAssistantActions({
       const note = String(act.note || 'AI 助手批量调整').slice(0, 200);
       store.write((db) => {
         const idSet = new Set(Array.isArray(act.userIds) ? act.userIds.map(Number) : []);
-        const targets = (db.users || []).filter((u) => {
-          if (idSet.size > 0) return idSet.has(u.id);
-          if (act.match?.role && u.role !== act.match.role) return false;
-          if (act.match?.disabled !== undefined && Boolean(u.disabled) !== Boolean(act.match.disabled)) return false;
-          return idSet.size === 0 && Boolean(act.match);
-        });
+        const targets = db.users.filter(u => idSet.has(u.id) && (u.role === 'customer' || includeAdministrators));
         for (const u of targets) {
-          if (u.role !== 'customer' && actor.role !== 'super_admin') continue;
-          if (act.set?.disabled !== undefined && u.id !== actor.id) u.disabled = Boolean(act.set.disabled);
-          if (actor.role === 'super_admin' && act.set?.role && ['customer', 'admin'].includes(act.set.role) && u.id !== actor.id && u.role !== 'super_admin') u.role = act.set.role;
+          const changeStatus = typeof act.set?.disabled === 'boolean' && u.id !== actor.id
+            && Boolean(u.disabled) !== act.set.disabled;
+          if (!changeStatus && !creditCents) continue;
+          if (changeStatus) {
+            u.disabled = act.set.disabled;
+            if (u.disabled) disabledIds.push(u.id);
+          }
           if (creditCents > 0) {
             const balance = Number(u.balance || 0) + creditCents;
             if (!Number.isSafeInteger(balance)) throw Object.assign(new Error('钱包余额超出支持范围'), { status: 409, code: 'WALLET_LIMIT' });
@@ -433,8 +436,12 @@ export async function executeAssistantActions({
           u.updatedAt = now();
           affected.push(u.id);
         }
-        log(db, actor, `AI 助手批量管理用户（${affected.length} 人）`);
+        if (affected.length) log(db, actor, `批量管理用户（${affected.length} 人）`);
       });
+      if (revokeSessions && disabledIds.length) {
+        await store.persist?.();
+        for (const id of disabledIds) await revokeSessions(id);
+      }
       results.push({ type: 'batch_users', ok: true, count: affected.length, ids: affected });
     } else if (act.type === 'batch_vms_power') {
       const powerAction = ['start', 'stop', 'shutdown', 'reboot'].includes(act.action) ? act.action : 'start';
@@ -462,6 +469,7 @@ export async function executeAssistantActions({
             } else if ((await driver.config?.(vmid))?.template) {
               throw new Error('模板虚拟机不支持电源操作');
             }
+            if (transferReservesVm(store.read(), nodeId, vmid)) throw new Error('实例转移正在处理或待核对');
             const status = await driver[powerAction](vmid);
             if (linked && ['running', 'stopped'].includes(status?.status)) store.write(db => {
               Object.assign(db.instances.find(row => row.id === linked.id), { status: status.status, updatedAt: now() });

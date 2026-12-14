@@ -23,40 +23,66 @@ async function call(base, path, options = {}, state = {}) {
   return { response, data };
 }
 
-test('super admin can enable TOTP and complete a TOTP login challenge', async () => {
+test('each account role can opt in to TOTP and turn it off again', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-totp-'));
   const store = await createTestStore();
-  store.write(db => addUser(db, { email: 'super@example.test', name: 'Super', password: 'super-password-123', role: 'super_admin' }));
+  const roles = ['customer', 'admin'];
+  const password = 'account-password-123';
+  store.write(db => {
+    for (const role of roles) addUser(db, { email: `${role}@example.test`, name: role, password, role });
+  });
   const app = createApp({ store, vault: new SecretVault('test-vault-key-32-bytes-long-value'), pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    const session = {};
-    await call(base, '/login', { method: 'POST', body: { email: 'super@example.test', password: 'super-password-123' } }, session);
-    const setup = await call(base, '/account/totp/setup', { method: 'POST', body: {} }, session);
-    const secret = setup.data.data.secret;
-    assert.ok(secret);
-    await call(base, '/account/totp/enable', { method: 'POST', body: { code: totpCode(secret) } }, session);
-    const challenge = await call(base, '/login', { method: 'POST', body: { email: 'super@example.test', password: 'super-password-123' } }, {});
-    assert.equal(challenge.data.data.requiresTotp, true);
-    const confirmed = await call(base, '/login/totp/confirm', { method: 'POST', body: { challengeId: challenge.data.data.challengeId, code: totpCode(secret) } }, {});
-    assert.equal(confirmed.response.status, 200);
-    assert.equal(confirmed.data.data.user.role, 'super_admin');
-    assert.equal(confirmed.data.data.user.totpSecretEnc, undefined);
+    for (const role of roles) {
+      const credentials = { method: 'POST', body: { email: `${role}@example.test`, password } };
+      const session = {};
+      const initial = await call(base, '/login', credentials, session);
+      assert.equal(initial.data.data.user.role, role);
+      assert.ok(session.cookie);
+      const setup = await call(base, '/account/totp/setup', { method: 'POST', body: {} }, session);
+      const secret = setup.data.data.secret;
+      assert.ok(secret);
+      const enabled = await call(base, '/account/totp/enable', { method: 'POST', body: { code: totpCode(secret) } }, session);
+      assert.equal(enabled.data.data.totpEnabled, true);
+
+      const challenge = await call(base, '/login', credentials);
+      assert.equal(challenge.data.data.requiresTotp, true);
+      assert.equal(challenge.response.headers.get('set-cookie'), null);
+      if (role === 'customer') {
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          const wrong = await call(base, '/login/totp/confirm', { method: 'POST', body: { challengeId: challenge.data.data.challengeId, code: 'invalid' } });
+          assert.equal(wrong.data.error.code, attempt === 5 ? 'TOTP_CHALLENGE_EXPIRED' : 'TOTP_INVALID');
+        }
+      }
+      const valid = role === 'customer' ? await call(base, '/login', credentials) : challenge;
+      const verifiedSession = {};
+      const confirmed = await call(base, '/login/totp/confirm', { method: 'POST', body: { challengeId: valid.data.data.challengeId, code: totpCode(secret) } }, verifiedSession);
+      assert.equal(confirmed.response.status, 200);
+      assert.equal(confirmed.data.data.user.role, role);
+      assert.equal(confirmed.data.data.user.totpSecretEnc, undefined);
+
+      const disabled = await call(base, '/account/totp/disable', { method: 'POST', body: { code: totpCode(secret) } }, verifiedSession);
+      assert.equal(disabled.data.data.totpEnabled, false);
+      const next = await call(base, '/login', credentials);
+      assert.equal(next.data.data.user.role, role);
+      assert.ok(next.response.headers.get('set-cookie'));
+    }
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('a linked OAuth login still requires configured super-admin TOTP', async (t) => {
+test('a linked OAuth login requires TOTP when enabled on a customer account', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'idc-oauth-totp-'));
   const store = await createTestStore();
   const vault = new SecretVault('test-vault-key-32-bytes-long-value');
   const botToken = '123456:telegram-test-token';
   const secret = 'JBSWY3DPEHPK3PXP';
   store.write((db) => {
-    const user = addUser(db, { email: 'super@example.test', name: 'Super', password: 'super-password-123', role: 'super_admin' });
+    const user = addUser(db, { email: 'buyer@example.test', name: 'Buyer', password: 'account-password-123' });
     user.oauthBindings = { telegram: { id: '777001' } };
     user.totpEnabled = true;
     user.totpSecretEnc = vault.encrypt(secret);
@@ -87,5 +113,5 @@ test('a linked OAuth login still requires configured super-admin TOTP', async (t
   const verified = await call(base, '/login/totp/confirm', { method: 'POST', body: { challengeId: challenge.data.data.challengeId, code: totpCode(secret) } });
   assert.equal(verified.response.status, 200);
   assert.ok(verified.response.headers.get('set-cookie'));
-  assert.equal(verified.data.data.user.role, 'super_admin');
+  assert.equal(verified.data.data.user.role, 'customer');
 });

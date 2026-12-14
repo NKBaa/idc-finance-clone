@@ -67,8 +67,20 @@ try {
   await call(env.base, '/orders', { method:'POST', expect:403, body:{} }, { cookie:customer.cookie });
   const bought = await call(env.base, '/orders', { method:'POST', body:{ productId:product.data.data.id, months:1, quantity:1, image:'Debian-13', requestId:'order-request-1235' } }, customer);
   if (bought.data.data.status !== 'pending') throw new Error('订单未进入待处理');
-  const deletion = await call(env.base, '/admin/products/' + product.data.data.id, { method: 'DELETE', expect: 409 }, admin);
+  const productPath = '/admin/products/' + product.data.data.id;
+  const deletion = await call(env.base, productPath, { method: 'DELETE', expect: 409 }, admin);
   assert.equal(deletion.data.error.code, 'PRODUCT_IN_USE');
+  const productBeforeUnlisting = env.store.read().products.find(row => row.id === product.data.data.id);
+  await call(env.base, productPath, { method: 'PATCH', body: { active: false }, expect: 403 }, customer);
+  const unlisted = await call(env.base, productPath, { method: 'PATCH', body: { active: false }, expect: 200 }, admin);
+  assert.deepEqual(unlisted.data.data, { ...productBeforeUnlisting, active: false, revision: productBeforeUnlisting.revision + 1 });
+  const retried = await call(env.base, productPath, { method: 'PATCH', body: { active: false }, expect: 200 }, admin);
+  assert.deepEqual(retried.data.data, unlisted.data.data);
+  assert.ok(!(await call(env.base, '/products')).data.data.some(row => row.id === productBeforeUnlisting.id));
+  await call(env.base, '/orders', { method: 'POST', expect: 404, body: {
+    productId: productBeforeUnlisting.id, months: 1, quantity: 1, image: 'Debian-13', requestId: 'order-unlisted-product',
+  } }, customer);
+  await call(env.base, productPath, { method: 'DELETE', expect: 409 }, admin);
   const fulfilled = await call(env.base, `/admin/orders/${bought.data.data.id}/decision`, { method:'POST', body:{ action:'fulfill' } }, admin);
   if (fulfilled.data.data.status !== 'fulfilled') throw new Error('订单未交付');
   const instances = await call(env.base, '/instances', {}, customer);
@@ -83,6 +95,7 @@ try {
   await call(env.base, `/instances/${instanceId}`, { expect:404 }, secondCustomer);
   const renewal = await call(env.base,`/instances/${instanceId}/renew`,{ method:'POST', expect:200, body:{months:1,requestId:'renew-request-1236'} },customer);
   assert.ok(Date.parse(renewal.data.data.instance.expiresAt) > Date.parse(instances.data.data[0].expiresAt));
+  await call(env.base, productPath, { method: 'PATCH', body: { active: true }, expect: 200 }, admin);
   await call(env.base,'/orders',{method:'POST',expect:409,body:{productId:product.data.data.id,months:1,quantity:1,image:'Debian-13',requestId:'order-out-of-stock'}},customer);
   await call(env.base,`/admin/products/${product.data.data.id}`,{method:'PATCH',expect:200,body:{stock:1}},admin);
   const pending = await call(env.base,'/orders',{method:'POST',expect:200,body:{productId:product.data.data.id,months:1,quantity:1,image:'Debian-13',requestId:'order-for-refund'}},customer);
@@ -235,20 +248,11 @@ try {
   assert.equal((await request(`/instances/${deliveredId}`, customer)).ip, '192.0.2.7');
   assert.ok((await request('/admin/audit', admin)).some(row => row.orderId === placed.id));
   assert.ok((await request('/admin/instances', admin)).some(row => row.id === deliveredId && row.userId === customerId));
-  const pendingTransferIpChange = await request('/ip-changes', customer, 'POST', { instanceId:deliveredId, requestId:'ip-change-transfer-1234' });
   const transferCode = (await request('/transfers', secondCustomer)).code;
-  const transfer = await request('/transfers', customer, 'POST', { instanceId:deliveredId, code:transferCode });
-  await request(`/transfers/${transfer.id}/decision`, secondCustomer, 'POST', { action:'accept' });
-  assert.equal((await request('/ip-changes', customer)).find(row => row.id === pendingTransferIpChange.id).status, 'cancelled');
-  await request(`/instances/${deliveredId}`, customer, 'GET', undefined, 404);
-  const transferred = await request(`/instances/${deliveredId}`, secondCustomer);
-  assert.equal(transferred.orderAccessible, false);
-  assert.equal(transferred.activity.length, 1);
-  await request('/admin/ip-changes/'+pendingTransferIpChange.id+'/decision', admin, 'POST', { action:'approve', ip:'192.0.2.51' }, 409);
-  const newOwnerIpChange = await request('/ip-changes', secondCustomer, 'POST', { instanceId:deliveredId, requestId:'ip-change-newowner-1234' });
-  assert.equal(newOwnerIpChange.status, 'pending');
-  assert.deepEqual((await request('/ip-changes', secondCustomer)).map(row => [row.id, row.orderAccessible]), [[newOwnerIpChange.id, false]]);
-  assert.deepEqual((await request(`/orders/${placed.id}`, customer)).visibleInstanceIds, delivered.instanceIds.slice(1));
+  await request('/transfers', customer, 'POST', { instanceId:deliveredId, code:transferCode }, 409);
+  assert.equal((await request(`/instances/${deliveredId}`, customer)).orderAccessible, true);
+  await request(`/instances/${deliveredId}`, secondCustomer, 'GET', undefined, 404);
+  assert.deepEqual((await request(`/orders/${placed.id}`, customer)).visibleInstanceIds, delivered.instanceIds);
 
   const refundInput = { ...quoteInput, quantity:1, config:{ cpu:1 } };
   const pendingQuote = await request('/quote', {}, 'POST', refundInput);

@@ -8,6 +8,14 @@ function normalizeState(value) {
   const base = createEmptyState();
   const state = value && typeof value === 'object' ? { ...base, ...value } : base;
   for (const key of Object.keys(base)) if (Array.isArray(base[key])) state[key] = Array.isArray(state[key]) ? state[key] : [];
+  for (const user of state.users) {
+    if (user.role === 'super_admin') user.role = 'admin';
+  }
+  for (const ticket of state.tickets) {
+    for (const message of ticket.messages || []) {
+      if (message.author === 'super_admin') message.author = 'admin';
+    }
+  }
   state.settings = state.settings && typeof state.settings === 'object' ? state.settings : {};
   state.branding = normalizeBranding(state.branding);
   if (!Array.isArray(value?.helpDocs)) state.helpDocs = base.helpDocs;

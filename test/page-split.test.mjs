@@ -22,7 +22,7 @@ test('the front end is split into page modules behind a thin entry point', async
   assert.match(await readFile(new URL('context.js', root), 'utf8'), /export const registerRouter/);
   // 不允许再给导入的可变状态直接赋值（ES 模块的导入绑定是只读的）。
   const router = parts[4];
-  assert.doesNotMatch(router, /^\s*(?:loginStep|routeVersion|activeModalIsDirty)\s*=/m, 'mutable module state must be changed through a property, not by assigning the binding');
+  assert.doesNotMatch(router, /^\s*(?:loginStep|routeVersion)\s*=/m, 'mutable module state must be changed through a property, not by assigning the binding');
 });
 
 test('the test source concatenation matches the page modules', async () => {

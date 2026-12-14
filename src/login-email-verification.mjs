@@ -11,9 +11,9 @@ const expired = () => error(400, 'LOGIN_EMAIL_CODE_EXPIRED', '验证码已失效
 export const loginEmailEnabled = db => db.loginEmailVerification === true;
 
 function matchingUser(db, challenge) {
-  if (!loginEmailEnabled(db)) return;
+  if (challenge.cancelled || !loginEmailEnabled(db)) return;
   const user = db.users.find(row => row.id === challenge.userId);
-  if (user?.passwordHash === challenge.passwordHash && user.email === challenge.email &&
+  if (user && !user.disabled && user.role === challenge.role && user.passwordHash === challenge.passwordHash && user.email === challenge.email &&
       user.username === challenge.username && user.emailVerifiedAt === challenge.emailVerifiedAt) return user;
 }
 
@@ -45,7 +45,7 @@ export function createLoginEmailVerifier(service) {
       const code = String(randomInt(1_000_000)).padStart(6, '0');
       const challenge = {
         id: secret(), userId: user.id, email: user.email, username: user.username,
-        passwordHash: user.passwordHash, emailVerifiedAt: user.emailVerifiedAt, ip,
+        passwordHash: user.passwordHash, role: user.role, emailVerifiedAt: user.emailVerifiedAt, ip,
         digest: digest(code), attempts: 0, expiresAt: 0, resendAt: time + COOLDOWN, sending: true
       };
       challenges.set(user.id, challenge);
@@ -82,6 +82,10 @@ export function createLoginEmailVerifier(service) {
         throw expired();
       }
       throw error(400, 'LOGIN_EMAIL_CODE_INVALID', '验证码错误，请核对后重试');
+    },
+    clearForUser(id) {
+      const challenge = challenges.get(id);
+      if (challenge) Object.assign(challenge, { cancelled: true, expiresAt: 0 });
     },
     clear() { challenges.clear(); }
   };

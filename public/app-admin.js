@@ -1,5 +1,5 @@
 import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
-import { adminIpPoolPage, adminTab, canManageUserVms, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, userVmsPath, vmAccountLabel } from './app-customer.js';
+import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods } from './admin-nav.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
@@ -390,14 +390,21 @@ export async function adminPage(section = 'overview') {
       const legacy = job.type === 'provision_upstream_order';
       const refund = job.targetType === 'order_refund';
       const vmCreation = job.type === 'admin_vm_create';
+      const transfer = job.type === 'instance_transfer_reprovision';
       const label = legacy ? '历史供应商任务' : refund ? '订单退款' : vmCreation ? '创建虚拟机'
+        : transfer ? '实例转移'
         : job.type === 'instance_nat_sync' ? '同步实例 NAT 映射'
         : job.payload?.archiveKind === 'multipart' ? job.payload.alias : job.type;
       let action = '—';
-      if (!legacy && job.status === 'failed' && (!vmCreation || !job.submissionStarted || job.remoteUpid)) {
+      if (!legacy && !transfer && job.status === 'failed' && (!vmCreation || !job.submissionStarted || job.remoteUpid)) {
         action = btn('重试', 'text-btn', 'data-retry-job="' + job.id + '"');
       }
-      if (!legacy && !refund && job.status === 'pending' && (!vmCreation || !job.submissionStarted)) {
+      if (transfer && job.transfer?.canConfirm && job.status === 'failed') {
+        const reviewLabels = { check_destroy: '复核销毁结果', resume_cleanup: '继续清理', check_clone: '复核新机' };
+        action = btn(reviewLabels[job.transfer.reviewAction], 'text-btn',
+          `data-retry-job="${job.id}" data-transfer-review="${e(job.transfer.reviewAction)}"`);
+      }
+      if (!legacy && !refund && !transfer && job.status === 'pending' && (!vmCreation || !job.submissionStarted)) {
         action = btn('取消', 'text-btn danger', 'data-cancel-admin-job="' + job.id + '"');
       }
       if (vmCreation && job.status === 'completed' && job.result?.nodeId && job.result?.vmid) {
@@ -408,9 +415,11 @@ export async function adminPage(section = 'overview') {
       const templateName = job.payload?.template?.bindingAlias;
       const destination = job.payload?.vmid ? ' / #' + e(job.payload.vmid) : '';
       const progress = job.templatePreparation ? jobProgressHtml(job.templatePreparation)
-        : waitingForPve ? e(job.result.message) : vmCreation ? (job.status === 'running' ? e('创建中') : '—') : jobProgressHtml(job) || '—';
-      return record(job, ['#' + job.id, e(label) + (vmCreation ? `<small>${e(job.targetId)}${destination} · ${e(job.payload?.name)}${templateName ? ' · ' + e(templateName) : ''}</small>` : ''),
-        statusBadge(job.status === 'completed' ? 'active' : job.status === 'failed' ? 'pending' : job.status === 'cancelled' ? 'cancelled' : 'warning', jobStateLabel(job.status)),
+        : transfer ? e(transferPhaseLabel(job.transfer?.phase)) : waitingForPve ? e(job.result.message)
+        : vmCreation ? (job.status === 'running' ? e('创建中') : '—') : jobProgressHtml(job) || '—';
+      const vmIds = transfer && job.transfer?.oldVmid ? `<small>${e(job.transfer.nodeId)} / #${e(job.transfer.oldVmid)}${job.transfer.newVmid ? ` → #${e(job.transfer.newVmid)}` : ''}</small>` : '';
+      return record(job, ['#' + job.id, e(label) + (vmCreation ? `<small>${e(job.targetId)}${destination} · ${e(job.payload?.name)}${templateName ? ' · ' + e(templateName) : ''}</small>` : vmIds),
+        statusBadge(job.status === 'completed' ? 'active' : job.status === 'failed' ? 'pending' : job.status === 'cancelled' ? 'cancelled' : 'warning', job.transfer?.status === 'review' ? '待核对' : jobStateLabel(job.status)),
         progress, job.attempts || 0, e(waitingForPve ? '—' : job.error || '—'), date(job.createdAt), action]);
     };
     return adminTab(section, {
@@ -484,6 +493,7 @@ export async function adminPage(section = 'overview') {
       row.stock,
       legacyUpstreamProduct(row) ? statusBadge('pending', '历史商品') : row.active ? statusBadge('active', '已上架') : statusBadge('pending', '已下架'),
       (legacyUpstreamProduct(row) ? '' : btn('编辑', 'text-btn', `data-edit-product="${row.id}"`))
+        + (row.active ? btn('下架', 'text-btn', `data-unlist-product="${row.id}"`) : '')
         + btn('删除', 'text-btn danger', `data-delete-product="${row.id}"`),
     ]);
     let rows = products.map(productRow);
@@ -506,18 +516,38 @@ export async function adminPage(section = 'overview') {
           rows = [...[...byId.values()].sort((a, b) => b.id - a.id), ...rows];
           replaceRows(rows);
         };
+        const unlistProduct = (product, reason) => {
+          modal(reason ? '强制下架商品' : '下架商品',
+            (reason ? alertBox(e(t(reason)), 'warning') : '')
+              + `<p>${e(t('下架「{name}」后将停止接受新订单，已有订单和实例仍可正常管理。', { name: product.name }))}</p>`,
+            reason ? '确认强制下架' : '确认下架', async () => {
+              const updated = await api(`/admin/products/${product.id}`, 'PATCH', { active: false });
+              dialog.close();
+              saveRows([updated]);
+              flash('商品已下架');
+            }, { draft: false });
+        };
         root.addEventListener('click', event => {
-          const remove = event.target.closest('[data-delete-product]');
-          if (remove) {
+          const action = event.target.closest('[data-unlist-product], [data-delete-product]');
+          if (action) {
             event.stopPropagation();
-            const product = rows.find(row => row.id === Number(remove.dataset.deleteProduct));
+            const { unlistProduct: unlistId, deleteProduct: deleteId } = action.dataset;
+            const product = rows.find(row => row.id === Number(unlistId ?? deleteId));
             if (!product) return;
+            if (unlistId) return unlistProduct(product);
             modal('删除商品', `<p>${e(t('确定永久删除商品「{name}」吗？', { name: product.name }))}</p>`,
               '确认删除', async () => {
-                const { id } = await api(`/admin/products/${product.id}`, 'DELETE');
+                let deleted;
+                try {
+                  deleted = await api(`/admin/products/${product.id}`, 'DELETE');
+                } catch (error) {
+                  if (error.code !== 'PRODUCT_IN_USE' || !product.active || !root.isConnected) throw error;
+                  unlistProduct(product, error.message);
+                  return false;
+                }
                 dialog.close();
                 if (root.isConnected) {
-                  rows = rows.filter(row => row.id !== id);
+                  rows = rows.filter(row => row.id !== deleted.id);
                   replaceRows(rows);
                 }
                 flash('商品已删除');
@@ -614,7 +644,7 @@ export async function adminPage(section = 'overview') {
   }
   if (section === 'users') {
     const users = await api('/admin/users');
-    const roleLabel = role => role === 'super_admin' ? '超级管理员' : role === 'admin' ? '管理员' : '普通用户';
+    const roleLabel = role => role === 'admin' ? '管理员' : '普通用户';
     return adminTab(section, {
       title: '用户管理',
       selectable: true,
@@ -643,7 +673,7 @@ export async function adminPage(section = 'overview') {
       placeholder: '按用户名、姓名或邮箱筛选...',
       filters: [
         filters('accountState', '状态', [['enabled', '已启用'], ['disabled', '已禁用']]),
-        filters('role', '角色', [['customer', '普通用户'], ['admin', '管理员'], ['super_admin', '超级管理员']]),
+        filters('role', '角色', [['customer', '普通用户'], ['admin', '管理员']]),
       ],
       columns: ['ID', '用户名 / 姓名', '邮箱', '状态', '可用余额', '角色', '虚拟机', '时间', '操作'],
       orderBy: { 0: r => r.id, 1: r => r.username || r.name, 4: r => r.balance, 6: r => r.vmCount || 0, 7: r => Date.parse(r.createdAt || 0) },
@@ -661,7 +691,7 @@ export async function adminPage(section = 'overview') {
           statusBadge(row.disabled ? 'cancelled' : 'active', row.disabled ? '已禁用' : '已启用'),
           formatMoney(row.balance),
           e(roleLabel(row.role)),
-          canManageUserVms(row) ? link(userVmsPath(row.id), `${row.vmCount || 0} 台`, 'text-btn') : e(`${row.vmCount || 0} 台`),
+          link(userVmsPath(row.id), `${row.vmCount || 0} 台`, 'text-btn'),
           date(row.createdAt),
           actions,
         ], {
@@ -819,7 +849,7 @@ export async function adminLogCleanupPage(section) {
 export const emailStates = { queued: '排队中', sending: '发送中', sent: 'SMTP 已接收', failed: '发送失败', uncertain: '需确认投递', skipped: '已跳过' };
 export const emailErrors = { SMTP_REJECTED: 'SMTP 已拒绝', SMTP_CONNECTION_FAILED: 'SMTP 连接或认证失败', SMTP_DELIVERY_UNKNOWN: '投递结果未知', RECIPIENT_CHANGED: '收件人或通知偏好已变更', ORDER_RESOLVED: '订单已处理或服务已转移', EVENT_MISSING: '关联事件已不存在' };
 export function emailRelations(row) { return [row.orderId && `订单 #${row.orderId}`, row.ticketId && `工单 #${row.ticketId}`, row.transactionId && `流水 #${row.transactionId}`].filter(Boolean).join(' · ') || '—'; }
-export async function adminEmailSettingsPage(section) {
+async function adminEmailSettingsPage(section) {
   const [smtp, loginEmail, config] = await Promise.all([
     api('/admin/smtp/status'),
     api('/admin/login-email-verification'),
@@ -866,7 +896,7 @@ export async function adminEmailSettingsPage(section) {
     });
   });
 }
-export async function adminEmailLogsPage(section) {
+async function adminEmailLogsPage(section) {
   const [smtp, rows] = await Promise.all([api('/admin/smtp/status'), api('/admin/email-logs')]);
   return adminTab(section, { title: '邮件投递日志', action: btn('刷新记录', 'secondary', 'data-email-refresh', 'refresh'), placeholder: '搜索邮件 ID、收件人或业务编号', columns: ['邮件 ID','事件','收件人','关联记录','状态','尝试次数','更新时间','操作'], filters: [filters('status', '选择状态', Object.entries(emailStates))], rows: rows.map(row => record(row, [`#${row.id}`, e(emailTypes[row.type] ?? row.type), e(row.to), e(emailRelations(row)), statusBadge(row.status === 'sent' ? 'active' : row.status === 'skipped' ? 'cancelled' : 'pending', emailStates[row.status] ?? row.status) + (row.errorCode ? `<div class="muted">${e(emailErrors[row.errorCode] ?? row.errorCode)}</div>` : ''), e(row.attempts), date(row.updatedAt), smtp.configured && ['failed','uncertain'].includes(row.status) ? btn('重试', 'text-btn', `data-retry-email="${row.id}" data-email-state="${row.status}"`) : '—'])), emptyMarkup: empty('暂无邮件记录', '', '', 'bell') });
 }
@@ -1213,11 +1243,11 @@ export async function pveClaimModal(nodeId, vmid, name) {
     api('/admin/compute-nodes').catch(() => ({ nodes: [] })),
     api(`/admin/pve/claim-options?nodeId=${encodeURIComponent(nodeId || '')}&vmid=${encodeURIComponent(vmid || '')}`).catch(() => ({ addresses: [], dnatRules: [], detectedSpecs: null })),
   ]);
-  const eligibleUsers = users.filter(user => !user.disabled && ['customer', 'admin', 'super_admin'].includes(user.role));
+  const eligibleUsers = users.filter(user => !user.disabled && ['customer', 'admin'].includes(user.role));
   const cloudProducts = products.filter(product => product.kind === 'cloud');
   const allNodes = nodesData.nodes || [];
   const d = ikuaiOpts.detectedSpecs || {};
-  const roleTag = role => role === 'super_admin' ? '超管' : role === 'admin' ? '管理员' : '客户';
+  const roleTag = role => role === 'admin' ? '管理员' : '客户';
   const ipChoices = [['', '手动输入或留空'], ...(ikuaiOpts.addresses || []).map(a => [a.ip, `${a.ip}（${a.label}${a.mac ? ' · ' + a.mac : ''}）`])];
   const dnatRules = (ikuaiOpts.dnatRules || []).filter(rule => Number.isSafeInteger(rule.id) && rule.id > 0 && rule.lanAddr);
   const ruleChoices = dnatRules.map(rule => `<label><input type="checkbox" name="ikuaiRuleIds" value="${e(rule.id)}" data-lan-addr="${e(rule.lanAddr)}">
@@ -1851,7 +1881,7 @@ export function nodeModal(existing, modernPreset) {
   const idField = existing ? '' : field('节点编号', input('id', { value: '', required: true, pattern: '[a-z0-9][a-z0-9-]{0,63}', placeholder: 'hk-1' }));
 
   modal(existing ? '编辑计算节点 · ' + existing.id : '添加计算节点（向导）', `
-    <div class="wizard-steps" role="tablist">${steps.map(([key, label], idx) => `<button type="button" class="wizard-step${idx === 0 ? ' is-active' : ''}" data-wizard-step="${idx}" role="tab" aria-selected="${idx === 0}">${e(label)}</button>`).join('')}</div>
+    <div class="wizard-steps" role="tablist">${steps.map(([, label], idx) => `<button type="button" class="wizard-step${idx === 0 ? ' is-active' : ''}" data-wizard-step="${idx}" role="tab" aria-selected="${idx === 0}">${e(label)}</button>`).join('')}</div>
 
     <section class="wizard-pane" data-wizard-pane="0">
       <div class="modal-grid">${idField}
@@ -2544,9 +2574,7 @@ export async function natRuleModal(trigger, onSaved, refresh) {
 
 export function userAdminModal(existing) {
   const u = existing || { name: '', username: '', email: '', role: 'customer', balance: 0, disabled: false, mustChangePassword: false };
-  const roleOptions = session.user?.role === 'super_admin'
-    ? [['customer', '普通用户'], ['admin', '管理员'], ['super_admin', '超级管理员']]
-    : [['customer', '普通用户'], ['admin', '管理员']];
+  const roleOptions = [['customer', '普通用户'], ['admin', '管理员']];
   modal(existing ? `编辑用户 · #${u.id}` : '添加用户', `<div class="modal-grid">
     ${field('姓名', input('name', { value: u.name, required: true, maxlength: 60, placeholder: '张三' }))}
     ${field('用户名', input('username', { value: u.username || '', minlength: 3, maxlength: 32, placeholder: '3-32位字母数字或._-' }))}
@@ -2631,7 +2659,7 @@ export async function userDetailModal(userId) {
     if (b?.id) return b.username ? `${b.id} (${b.username})` : String(b.id);
     return fallback || '-';
   };
-  const roleLabel = r => r === 'super_admin' ? '超级管理员' : r === 'admin' ? '管理员' : '普通用户';
+  const roleLabel = role => role === 'admin' ? '管理员' : '普通用户';
   const body = `
     <div class="z-user-detail-head">
       <div>
@@ -2639,7 +2667,7 @@ export async function userDetailModal(userId) {
         <div class="muted" style="margin-top:2px">${e(roleLabel(u.role))} · ${u.disabled ? '已禁用' : '已启用'} · 实例 ${u.stats?.instances ?? 0} · 订单 ${u.stats?.orders ?? 0}</div>
       </div>
       <div class="action-row" style="margin-top:0">
-        ${canManageUserVms(u) ? btn('名下虚拟机', 'secondary', 'data-ud-vms', 'server') : ''}
+        ${btn('名下虚拟机', 'secondary', 'data-ud-vms', 'server')}
         ${btn('调整额度', 'primary', 'data-ud-adjust')}
         ${btn('编辑资料', 'secondary', 'data-ud-edit')}
       </div>
@@ -4604,7 +4632,7 @@ export async function adminBrandingPage(section) {
   });
 }
 export const assistantHistory = [];
-export async function adminAssistantPage(section) {
+async function adminAssistantPage(section) {
   const llm = await api('/admin/llm-settings');
   if (!assistantHistory.length) {
     assistantHistory.push({
@@ -4645,7 +4673,7 @@ export async function adminAssistantPage(section) {
   const actionSummary = (act) => {
     if (act.type === 'create_products') {
       const items = act.items || [];
-      return items.map(it => `创建商品「${e(it.name)}」 · ${it.cpu}C${it.memory}G/${it.disk}G · ￥${e(it.monthlyPriceYuan)}/月 · 库存 ${e(it.stock)} · ${it.networkMode === 'dedicated' ? '独立IP' : 'NAT'}`).join('<br>');
+      return items.map(it => `创建商品「${e(it.name)}」 · ${e(it.cpu)}C${e(it.memory)}G/${e(it.disk)}G · ￥${e(it.monthlyPriceYuan)}/月 · 库存 ${e(it.stock)} · ${it.networkMode === 'dedicated' ? '独立IP' : 'NAT'}`).join('<br>');
     }
     if (act.type === 'update_products') {
       return (act.items || []).map(it => `更新商品 #${e(it.id)}：${e(JSON.stringify(it))}`).join('<br>');
@@ -4773,7 +4801,7 @@ export async function adminAssistantPage(section) {
     });
   });
 }
-export async function adminBillingSettingsPage(section) {
+async function adminBillingSettingsPage(section) {
   const data = await api('/admin/billing-settings');
   let payMethods = (data.payMethods || []).map(m => ({ ...m }));
   let presetAmounts = [...(data.presetAmounts || [10, 50, 100, 200, 500])];
@@ -5092,7 +5120,7 @@ export function reconcileSummaryText(report) {
 }
 
 // 每日资金对账报告列表；可手动对账昨天或指定日期。
-export async function adminReconcilePage(section) {
+async function adminReconcilePage(section) {
   const run = async (day) => {
     await api('/admin/reconcile-reports/run', 'POST', day ? { day } : {});
     flash(`已完成 ${day || '昨天'} 的资金对账`);
@@ -5129,7 +5157,7 @@ export async function adminReconcilePage(section) {
   });
 }
 
-export async function adminAuthSettingsPage(section) {
+async function adminAuthSettingsPage(section) {
   const data = await api('/admin/auth-settings');
   const providers = data.providers || [
     { id: 'github', name: 'GitHub', callbackPath: '/oauth/github' },

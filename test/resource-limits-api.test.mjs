@@ -55,7 +55,7 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
   store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
   store.write(db => {
-    const owner = addUser(db, { email: 'super@example.test', name: 'Super Admin', password: 'super-password-123', role: 'super_admin' });
+    const owner = addUser(db, { email: 'peer@example.test', name: 'Peer admin', password: 'peer-password-123', role: 'admin' });
     db.instances.push({ id: 900, userId: owner.id, kind: 'cloud', status: 'active', node: 'direct', pve: { nodeId: 'direct', vmid: '103' } });
     db.instances.push({ id: 901, userId: owner.id, kind: 'cloud', status: 'active', node: 'pve-a', pve: { node: 'pve-a', vmid: '104' } });
   });
@@ -74,15 +74,14 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
     metricPeriods.push(timeframe);
     return [{ time: 1700000000 }, { time: 1700000060, cpu: 0.43, mem: 2 * 1024 ** 3 }];
   };
-  pve.driver.listVms = async () => [{ vmid: '101', name: 'web' }, { vmid: '103', name: 'super-admin-vm' }, { vmid: '104', name: 'legacy-super-admin-vm' }];
+  pve.driver.listVms = async () => [{ vmid: '101', name: 'web' }, { vmid: '103', name: 'peer-vm' }, { vmid: '104', name: 'legacy-peer-vm' }];
   const app = createApp({ store, directPve: pve.driver, secureCookie: false, bootstrapAdmin: false, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    const admin = {}, customer = {}, superAdmin = {};
+    const admin = {}, customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
     await call(base, '/login', { method: 'POST', body: { email: 'user@example.test', password: 'user-password-123' } }, customer);
-    await call(base, '/login', { method: 'POST', body: { email: 'super@example.test', password: 'super-password-123' } }, superAdmin);
     const inventory = await call(base, '/admin/pve/inventory', {}, admin);
     assert.equal(inventory.data.data.vms.find(vm => vm.vmid === '101').resourceLimitsAvailable, true, 'direct PVE VMs expose resource limits');
     const vmDetail = await call(base, '/admin/pve/vms/direct/101', {}, admin);
@@ -97,18 +96,13 @@ test('an administrator reads and sets the bandwidth limit and CPU weight of a VM
     const history = await call(base, '/admin/pve/vms/direct/101?timeframe=day', {}, admin);
     assert.deepEqual(metricPeriods, ['day']);
     assert.deepEqual(history.data.data.metrics.map(point => [point.time, point.cpu, point.memUsedGB]), [[1700000060000, 43, 2]]);
-    const superInventory = await call(base, '/admin/pve/inventory', {}, superAdmin);
     const path = '/admin/pve/vms/direct/101/resource-limits';
     // Only an administrator may read or change the limits.
     await call(base, path, { expect: 403 }, customer);
     await call(base, path, { method: 'PATCH', body: { bandwidthMbps: 1, cpuUnits: 1 }, expect: 403 }, customer);
     for (const vmid of ['103', '104']) {
-      const restricted = `/admin/pve/vms/direct/${vmid}/resource-limits`;
-      assert.equal(inventory.data.data.vms.find(vm => vm.vmid === vmid).resourceLimitsAvailable, false);
-      assert.equal(superInventory.data.data.vms.find(vm => vm.vmid === vmid).resourceLimitsAvailable, true);
-      await call(base, restricted, { expect: 403 }, admin);
-      await call(base, restricted, { method: 'PATCH', body: { bandwidthMbps: 1 }, expect: 403 }, admin);
-      await call(base, restricted, {}, superAdmin);
+      assert.equal(inventory.data.data.vms.find(vm => vm.vmid === vmid).resourceLimitsAvailable, true);
+      await call(base, `/admin/pve/vms/direct/${vmid}/resource-limits`, {}, admin);
     }
     // 12.5 MB/s is read back as 100 Mbps.
     const before = await call(base, path, {}, admin);

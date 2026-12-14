@@ -71,7 +71,7 @@ export function runLifecycle(store, opts = {}) {
       expiredOrders += 1;
     }
     for (const instance of db.instances) {
-      if (instanceBusy(store, instance.id, { includePending: false })) continue;
+      if (instance.lifecycleAction === 'transfer_reprovision' || instanceBusy(store, instance.id, { includePending: false })) continue;
       const expires = dateValue(instance.expiresAt);
       const trafficAction = ['suspend_traffic', 'start_traffic', 'throttle_traffic', 'restore_traffic'].includes(instance.lifecycleAction);
       if (['active', 'running', 'stopped', 'suspended'].includes(instance.status) && expires !== null && expires <= currentTime && (!instance.lifecycleAction || trafficAction)) {
@@ -277,7 +277,7 @@ async function ensureRefundTargetStopped({ driver, vmid, exists }) {
 
 export async function processLifecycleActions(store, { driverFor, ikuaiFor = null, cleanupBackups = null, revokeConsole = null } = {}) {
   const state = store.read();
-  const actions = state.instances.filter(instance => instance.lifecycleAction)
+  const actions = state.instances.filter(instance => instance.lifecycleAction && instance.lifecycleAction !== 'transfer_reprovision')
     .sort((a, b) => Number(b.lifecycleAction === 'refund_destroy') - Number(a.lifecycleAction === 'refund_destroy')
       || (a.lifecycleAction === 'refund_destroy' ? a.id - b.id : 0));
   const results = [];

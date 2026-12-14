@@ -43,6 +43,7 @@ import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instan
 import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint, returnInstanceStock, returnUnpaidOrderStock } from './refunds.mjs';
 import { createLoginGuard, loginPolicy } from './login-guard.mjs';
 import { buildReconcileReport, beijingDay, beijingDayStart, saveReconcileReport } from './daily-reconcile.mjs';
+import { INSTANCE_TRANSFER_JOB, TRANSFER_LIFECYCLE, assertTransferEligible, canConfirmTransfer, publicTransfer, queueInstanceTransfer, transferBlocker, transferBlocksNode, transferReservesVm } from './instance-transfer.mjs';
 
 const DAY = 86400000;
 const MONTH = BILLING_MONTH;
@@ -285,9 +286,9 @@ function quote(db, body) {
 const noticeAudience = (row, user) => row.userId === null || row.userId === user.id;
 const serviceActivity = (db, instance, user) => (canManageInstanceAsOperator(instance, user) ? db.logs : ownerRows(db, 'logs', user)).filter(row => row.instanceId === instance.id).slice(0, 50)
   .map(({ id, createdAt, description }) => ({ id, createdAt, description }));
-const isOperator = user => ['admin', 'super_admin'].includes(user?.role);
+const isOperator = user => user?.role === 'admin';
 const canManageInstanceAsOperator = (instance, actor) => isOperator(actor) && instance.userId !== actor.id;
-const canManageUserVmOwner = (actor, owner) => owner.role !== 'super_admin' || actor.role === 'super_admin';
+const canManageUserVmOwner = (actor, owner) => isOperator(actor) && Boolean(owner);
 const instanceForActor = (db, id, user) => {
   const instance = get(db, 'instances', id, isOperator(user) ? undefined : user.id);
   if (instance.status === 'unclaimed') notFound();
@@ -296,12 +297,14 @@ const instanceForActor = (db, id, user) => {
 const isProductlessVm = instance => instance.productId === 0 && Boolean(instance.pve?.vmid);
 const isClaimedVm = (db, instance) => instance.provisionMode === 'pve'
   && (!instance.orderId || db.orders.some(order => order.id === instance.orderId && order.type === '人工订单'));
-const canEditVmClaim = (db, instance, actor, owner) => Boolean(isOperator(actor) && owner && canManageUserVmOwner(actor, owner)
+const canEditVmClaim = (db, instance, actor, owner) => Boolean(canManageUserVmOwner(actor, owner)
   && instance.pve?.vmid && instance.status !== 'deleted' && instance.status !== 'unclaimed' && !instance.recordRemovedAt && isClaimedVm(db, instance));
 const hasUnlimitedTerm = instance => instance.expiresAt === '';
 const ipv6RemovalOperation = 'ipv6-remove';
 const unlimitedTermBilling = () => conflict('无限期实例无需续费，按剩余有效期计费的配置变更请联系管理员');
 const canEditInstanceConfig = (instance, actor) => !isProductlessVm(instance) || canManageInstanceAsOperator(instance, actor);
+const canManageInstanceNatRules = (instance, actor) => canEditInstanceConfig(instance, actor)
+  || (instance.userId === actor.id && instance.networkMode === 'nat');
 const requireInstanceConfigAccess = (instance, actor) => {
   if (!canEditInstanceConfig(instance, actor)) throw fail(403, 'INSTANCE_CONFIG_ADMIN_ONLY', '未关联商品的虚拟机仅管理员可更改配置');
 };
@@ -392,6 +395,7 @@ const visibleInstance = async (c, instance) => {
         && hasPveSerialConsole(live) && instance.guestOsFamily !== 'windows' && guestFamily(live) !== 'windows',
       nodeControls: canOperate && Boolean(driver),
       config,
+      natRules: instance.networkMode === 'nat' && canOperate && Boolean(driver) && canManageInstanceNatRules(instance, user),
       resize: config && canOperate && typeof driver?.resizeSystemDisk === 'function',
       dataDisk: canOperate && owner && instance.kind === 'cloud' && typeof driver?.resizeOrAttachDataDisk === 'function',
       nicBandwidth: canOperate && owner && !instance.pendingBillingChange && !instance.pendingNetworkChange
@@ -514,10 +518,11 @@ addRoute('POST', '/admin/assistant/execute', 'admin', '{ actions } → { results
     actor: c.user,
     actions,
     productInputFn: productInput,
+    revokeSessions: c.revoke,
   });
   return { results };
 });
-addRoute('POST', '/admin/users/batch', 'admin', '{ userIds, disabled?, creditYuan?, note? } → { count, ids }', c => {
+addRoute('POST', '/admin/users/batch', 'admin', '{ userIds, disabled?, creditYuan?, note? } → { count, ids }', async c => {
   const userIds = Array.isArray(c.body.userIds) ? c.body.userIds.map((id) => integer(Number(id), 'userIds', 1)) : [];
   if (!userIds.length) invalid('userIds');
   const act = {
@@ -528,7 +533,9 @@ addRoute('POST', '/admin/users/batch', 'admin', '{ userIds, disabled?, creditYua
     },
     ...(c.body.creditYuan ? { creditYuan: Number(c.body.creditYuan), note: text(c.body.note ?? '批量调整余额', 'note', 1, 200) } : {}),
   };
-  return executeAssistantActions({ store: c.store, vault: c.vault, actor: c.user, actions: [act] }).then((res) => res[0]);
+  const [result] = await executeAssistantActions({ store: c.store, actor: c.user, actions: [act],
+    includeAdministrators: true, revokeSessions: c.revoke });
+  return result;
 });
 addRoute('POST', '/admin/pve/vms/batch-power', 'admin', '{ action, targets } → { action, count, results }', async c => {
   const action = choose(c.body.action, 'action', ['start', 'stop', 'shutdown', 'reboot']);
@@ -590,7 +597,7 @@ addRoute('GET', '/oauth/:provider/start', 'public', '?returnTo= → { url, provi
   }
   return { provider, url: target };
 });
-addRoute('POST', '/oauth/:provider/callback', 'guest', '{ code?, state?, ... } → Session', async c => {
+addRoute('POST', '/oauth/:provider/callback', 'guest', '{ code?, state?, ... } → Session|TotpChallenge', async c => {
   const provider = choose(c.params.provider, 'provider', OAUTH_PROVIDERS.map(p => p.id));
   const { state, ...query } = c.body || {};
   const stateToken = text(state || '', 'state', 8, 256);
@@ -635,7 +642,7 @@ async function probeAvailability(c, b) {
         const driver = createNodeDriver(node, c.vault);
         const status = await driver.testConnection();
         nodeResults.push({ id: node.id, name: node.name, driverType: node.driverType, ok: Boolean(status?.ok), latencyMs: Date.now() - started });
-      } catch (err) {
+      } catch {
         nodeResults.push({ id: node.id, name: node.name, driverType: node.driverType, ok: false, latencyMs: Date.now() - started, message: '节点不可达' });
       }
     }
@@ -676,7 +683,7 @@ addRoute('POST', '/register', 'guest', '{ email, name, password, username?, turn
   });
   return (loginEmailEnabled(c.db) || authCfg.requireEmailVerificationOnRegister) ? { requiresLogin: true } : c.login(user);
 });
-addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 { email, password, turnstileToken? } → Session|LoginEmailChallenge', async c => {
+addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 { email, password, turnstileToken? } → Session|LoginEmailChallenge|TotpChallenge', async c => {
   await verifyTurnstileToken({ settings: c.db.authSettings, token: c.body.turnstileToken, ip: c.ip, vault: c.vault });
   const authCfg = normalizeAuthSettings(c.db.authSettings);
   const field = Object.hasOwn(c.body, 'account') ? 'account' : 'email';
@@ -699,7 +706,7 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
   if (!usingInitialPassword && !validPasswordLength(pass)) throw fail(400, 'INVALID_INPUT', '密码错误');
   const verified = verifyPassword(pass, candidate?.passwordHash || c.dummyHash);
   if (candidate?.disabled) throw fail(403, 'ACCOUNT_DISABLED', '该账户已被禁用，请联系管理员');
-  if (!authCfg.passwordLoginEnabled && !['admin', 'super_admin'].includes(candidate?.role)) {
+  if (!authCfg.passwordLoginEnabled && candidate?.role !== 'admin') {
     throw fail(403, 'PASSWORD_LOGIN_DISABLED', '平台已关闭密码登录，请使用 OAuth 第三方登录');
   }
   if (!verified || !candidate || (usingInitialPassword && (candidate.role !== 'admin' || !candidate.mustChangePassword))) {
@@ -712,14 +719,16 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
     throw fail(401, 'INVALID_CREDENTIALS', '密码错误');
   }
   c.loginGuard.reset(loginKey, c.ip);
+  if (loginEmailEnabled(c.db)) return c.loginEmailVerifier.issue(candidate, c.ip, c.read);
   const totpChallenge = c.issueTotpChallenge(candidate);
   if (totpChallenge) return totpChallenge;
-  if (loginEmailEnabled(c.db)) return c.loginEmailVerifier.issue(candidate, c.ip, c.read);
   c.write(db => log(db, candidate, '登录系统'));
   return c.login(candidate);
 });
-addRoute('POST', '/login/verification/confirm', 'guest', '{ challengeId, code } → Session', c => {
+addRoute('POST', '/login/verification/confirm', 'guest', '{ challengeId, code } → Session|TotpChallenge', c => {
   const user = c.loginEmailVerifier.confirm(c.body.challengeId, c.body.code, c.ip, c.db);
+  const totpChallenge = c.issueTotpChallenge(user);
+  if (totpChallenge) return totpChallenge;
   c.write(db => log(db, user, '登录系统'));
   return c.login(user);
 });
@@ -728,9 +737,20 @@ addRoute('POST', '/login/totp/confirm', 'guest', '{ challengeId, code } → Sess
   if (!challenge || challenge.expiresAt <= Date.now() || challenge.attempts >= 5) throw fail(400, 'TOTP_CHALLENGE_EXPIRED', 'TOTP 验证已失效');
   challenge.attempts += 1;
   const user = c.db.users.find((row) => row.id === challenge.userId);
-  if (user?.disabled || !user?.totpEnabled || !user.totpSecretEnc || !c.vault) throw fail(400, 'TOTP_INVALID', 'TOTP 未配置或账号不可用');
+  if (!user || user.disabled || !user.totpEnabled || user.passwordHash !== challenge.passwordHash
+    || user.role !== challenge.role || user.totpSecretEnc !== challenge.secretEnc) {
+    c.totpChallenges.delete(c.body.challengeId);
+    throw fail(400, 'TOTP_CHALLENGE_EXPIRED', 'TOTP 验证已失效');
+  }
+  if (!c.vault) throw fail(400, 'TOTP_INVALID', 'TOTP 未配置或账号不可用');
   const secretValue = c.vault.decrypt(user.totpSecretEnc);
-  if (!verifyTotp(secretValue, c.body.code)) throw fail(400, 'TOTP_INVALID', 'TOTP 验证码错误');
+  if (!verifyTotp(secretValue, c.body.code)) {
+    if (challenge.attempts >= 5) {
+      c.totpChallenges.delete(c.body.challengeId);
+      throw fail(400, 'TOTP_CHALLENGE_EXPIRED', 'TOTP 验证已失效');
+    }
+    throw fail(400, 'TOTP_INVALID', 'TOTP 验证码错误');
+  }
   c.totpChallenges.delete(c.body.challengeId);
   c.write(db => log(db, user, 'TOTP 登录验证通过'));
   return c.login(user);
@@ -775,7 +795,7 @@ addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => 
     return asUser(row);
   });
 });
-registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, integer, get, now, log });
+registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, get, now, log });
 registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner });
 registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer, decimal });
 addRoute('POST', '/logout', 'customer', '{} → { ok: true }', async c => { await c.logout(); return { ok: true }; });
@@ -904,7 +924,7 @@ addRoute('DELETE', '/admin/help-docs/:id', 'admin', '路径 id → { id }', c =>
 
 // 侧边栏角标：各入口的待处理数量。客户只统计自己的记录，管理员统计全平台。
 addRoute('GET', '/nav-counts', 'customer', '无 → { orders?, tickets, withdrawals?, ipChanges?, realnames? }', c => {
-  const admin = ['admin', 'super_admin'].includes(c.user.role);
+  const admin = c.user.role === 'admin';
   const mine = table => (c.db[table] || []).filter(row => row.userId === c.user.id);
   const all = table => c.db[table] || [];
   const count = (rows, test) => rows.filter(test).length;
@@ -1926,7 +1946,7 @@ async function withRawVmLock(store, nodeId, vmid, operation) {
   let locks = rawVmLocks.get(store);
   if (!locks) rawVmLocks.set(store, locks = new Set());
   const key = `${nodeId}:${vmid}`;
-  if (locks.has(key)) throw fail(409, 'PVE_VM_BUSY', '该虚拟机正在执行其他管理操作，请稍后重试');
+  if (locks.has(key) || transferReservesVm(store.read(), nodeId, vmid)) throw fail(409, 'PVE_VM_BUSY', '该虚拟机正在执行其他管理操作，请稍后重试');
   locks.add(key);
   try { return await operation(); }
   finally { locks.delete(key); }
@@ -3026,7 +3046,7 @@ function reply(db, id, owner, actor, content, email, internal = false) {
   ticket.messages.push({ author: actor.role, content: text(content, 'content', 1, 10000), internal: internal === true, createdAt: now() });
   ticket.updatedAt = now();
   let emailJob;
-  if (!internal && owner === undefined && ['admin', 'super_admin'].includes(actor.role) && actor.id !== ticket.userId) {
+  if (!internal && owner === undefined && actor.role === 'admin' && actor.id !== ticket.userId) {
     emailJob = enqueueEmail(db, email, { type: 'ticket_reply', eventId: `${id}:${ticket.messages.length}`, userId: ticket.userId, ticketId: id });
   }
   log(db, actor, `回复工单 #${id}`, { ticketId: id, ...(emailJob ? { emailJobId: emailJob.id } : {}) });
@@ -3047,6 +3067,9 @@ addRoute('PATCH', '/security/groups/:id', 'customer', '{ name?, description?, ru
   const row = c.write(db => {
     const target = get(db, 'groups', c.params.id, c.user.id);
     if (Object.hasOwn(c.body, 'rules')) {
+      if (db.instances.some(instance => instance.securityGroupId === target.id && instance.lifecycleAction === TRANSFER_LIFECYCLE)) {
+        conflict('实例转移正在处理或待核对');
+      }
       const locked = db.instances.find(instance => instance.securityGroupId === target.id
         && instance.status !== 'deleted' && !canEditInstanceConfig(instance, c.user));
       if (locked) requireInstanceConfigAccess(locked, c.user);
@@ -3115,68 +3138,59 @@ addRoute('POST', '/security/ssh-keys', 'customer', '{ name, publicKey } → SshK
   return addRow(db, 'keys', { userId: c.user.id, name: text(c.body.name, 'name'), publicKey, fingerprint });
 }));
 addRoute('DELETE', '/security/ssh-keys/:id', 'customer', '路径 id → { id }', c => c.write(db => remove(db, 'keys', c.params.id, c.user.id)));
-addRoute('GET', '/transfers', 'customer', '无 → { code: string, transfers: Transfer[] }', c => ({ code: c.user.transferCode, transfers: c.db.transfers.filter(t => t.userId === c.user.id || t.recipientId === c.user.id) }));
-addRoute('POST', '/transfers', 'customer', '{ instanceId, code } → Transfer', c => c.write(db => {
+addRoute('GET', '/transfers', 'customer', '无 → { code, transfers, availableInstances }', c => {
+  const transfers = c.db.transfers.filter(row => row.userId === c.user.id || row.recipientId === c.user.id);
+  const reserved = new Set(transfers.filter(row => ['pending', 'processing', 'review'].includes(row.status)).map(row => row.instanceId));
+  return {
+    code: c.user.transferCode,
+    transfers: transfers.map(publicTransfer),
+    availableInstances: c.db.instances.filter(row => c.vault && row.userId === c.user.id && !reserved.has(row.id)
+      && !transferBlocker(c.db, row) && !instanceBusy(c.store, row.id))
+      .map(({ id, name, ip, monthlyPrice, expiresAt }) => ({ id, name, ip, monthlyPrice, expiresAt })),
+  };
+});
+addRoute('POST', '/transfers', 'customer', '{ instanceId, code, confirmRebuild: true } → Transfer', c => c.write(db => {
   const instance = get(db, 'instances', integer(c.body.instanceId, 'instanceId', 1), c.user.id);
-  if (instance.status === 'deleted' || instance.lifecycleAction === 'refund_destroy') conflict('实例已删除或正在退款');
+  assertTransferEligible(c.store, db, instance);
+  if (!c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '无法安全保存新登录凭据');
   const rawCode = String(c.body.code ?? '').trim().toUpperCase();
   if (rawCode.length !== 24) throw fail(400, 'TRANSFER_CODE_INVALID', '接收方转移码格式不正确，请输入 24 位有效转移码');
   const recipient = db.users.find(user => user.transferCode === rawCode);
   if (!recipient) throw fail(400, 'TRANSFER_CODE_NOT_FOUND', '接收方转移码不存在，请核对后重试');
   if (recipient.id === c.user.id) throw fail(400, 'TRANSFER_SELF_FORBIDDEN', '不能将实例转移给自己');
-  if (db.transfers.some(t => t.instanceId === instance.id && t.status === 'pending')) conflict('实例已有待处理转移');
-  const row = addRow(db, 'transfers', { userId: c.user.id, recipientId: recipient.id, instanceId: instance.id, name: instance.name, status: 'pending' });
+  if (recipient.disabled) conflict('接收账户不可用');
+  if (db.transfers.some(t => t.instanceId === instance.id && ['pending', 'processing'].includes(t.status))) conflict('实例已有待处理转移');
+  if (c.body.confirmRebuild !== true) conflict('请确认实例转移会重建系统并永久删除旧数据、快照及备份');
+  const row = addRow(db, 'transfers', { userId: c.user.id, recipientId: recipient.id, instanceId: instance.id, name: instance.name, mode: 'rebuild', status: 'pending' });
   log(db, c.user, `申请转移实例 #${instance.id}`, { instanceId: instance.id });
-  return row;
+  return publicTransfer(row);
 }));
-function changeInstanceOwner(c, db, instance, recipient) {
-  if (instance.status === 'deleted') conflict('已删除实例不能转移');
-  if (instance.userId === recipient.id) conflict('目标账户与当前归属相同');
-  if (recipient.disabled) conflict('目标账户已禁用，不能接收实例');
-  if (instance.lifecycleAction || instance.pendingBillingChange || instance.pendingNetworkChange || instanceBusy(c.store, instance.id)) {
-    conflict('实例还有操作正在处理，请等待完成后再转移');
-  }
-
-  const previousOwnerId = instance.userId;
-  const timestamp = now();
-  for (const change of db.ipChanges) {
-    if (change.instanceId !== instance.id || change.status !== 'pending') continue;
-    change.status = 'cancelled';
-    change.processedAt = timestamp;
-    log(db, { id: change.userId }, `实例转移后取消 IP 更换申请 #${change.id}`, {
-      instanceId: instance.id, ipChangeId: change.id, orderId: change.orderId, actorId: c.user.id,
-    });
-  }
-
-  const group = db.groups.find(row => row.id === instance.securityGroupId);
-  if (instance.securityGroupId && group?.userId !== recipient.id) {
-    const replacement = group && addRow(db, 'groups', {
-      userId: recipient.id, name: group.name, description: group.description || '', rules: structuredClone(group.rules || []),
-    });
-    instance.securityGroupId = replacement?.id ?? null;
-    if (instance.options?.securityGroupId) {
-      instance.options = { ...instance.options, securityGroupId: instance.securityGroupId };
-    }
-  }
-  for (const rows of [db.natRules, db.instanceSnapshots, db.instanceBackups]) {
-    for (const row of rows || []) if (row.instanceId === instance.id) row.userId = recipient.id;
-  }
-  Object.assign(instance, { userId: recipient.id, autoRenew: false, autoTrafficPurchase: false, updatedAt: timestamp });
-  return previousOwnerId;
-}
-
-addRoute('POST', '/transfers/:id/decision', 'customer', '{ action: accept|reject|cancel } → Transfer', c => {
+addRoute('POST', '/transfers/:id/decision', 'customer', '{ action: accept|reject|cancel, confirmRebuild? } → Transfer', async c => {
   const accepted = c.write(db => {
     const row = get(db, 'transfers', c.params.id), action = choose(c.body.action, 'action', ['accept', 'reject', 'cancel']);
     if ((action === 'cancel' ? row.userId : row.recipientId) !== c.user.id) notFound();
+    if (action === 'accept' && ['processing', 'accepted', 'review'].includes(row.status)) return row;
     if (row.status !== 'pending') conflict('转移已处理');
-    if (action === 'accept') changeInstanceOwner(c, db, get(db, 'instances', row.instanceId, row.userId), get(db, 'users', row.recipientId));
-    row.status = { accept: 'accepted', reject: 'rejected', cancel: 'cancelled' }[action];
+    if (action === 'accept') {
+      if (row.mode !== 'rebuild') conflict('该转移申请来自旧版本，请取消后重新发起，以确认重建和清理规则');
+      if (c.body.confirmRebuild !== true) conflict('请确认实例转移会重建系统并永久删除旧数据、快照及备份');
+      const instance = get(db, 'instances', row.instanceId, row.userId);
+      const recipient = get(db, 'users', row.recipientId);
+      if (recipient.disabled || recipient.id === instance.userId) conflict('接收账户不可用');
+      assertTransferEligible(c.store, db, instance);
+      if (!c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '无法安全保存新登录凭据');
+      queueInstanceTransfer(db, instance, recipient, c.user.id, row);
+      log(db, c.user, `开始重建并转移实例 #${instance.id}`, { instanceId: instance.id, transferId: row.id });
+    } else Object.assign(row, { status: action === 'reject' ? 'rejected' : 'cancelled', processedAt: now() });
     log(db, c.user, `处理实例转移 #${row.id}：${action}`, { instanceId: row.instanceId });
     return row;
   });
-  if (accepted.status === 'accepted') c.vncBroker?.revokeInstance?.(accepted.instanceId, accepted.userId);
-  return accepted;
+  if (accepted.status === 'processing') {
+    await c.store.persist?.();
+    c.vncBroker?.revokeInstance(accepted.instanceId);
+    wakeJobWorkers(c.store);
+  }
+  return publicTransfer(accepted);
 });
 addRoute('GET', '/ip-changes', 'customer', '无 → IpChange[] 含 orderAccessible', c => {
   const orderIds = new Set(ownerRows(c.db, 'orders', c.user).map(row => row.id));
@@ -3192,6 +3206,7 @@ addRoute('POST', '/ip-changes', 'customer', '{ instanceId, requestId } → IpCha
     return prior;
   }
   if (instance.kind !== 'cloud') conflict('仅云服务器可申请更换 IP');
+  if (instance.lifecycleAction === TRANSFER_LIFECYCLE) conflict('实例转移正在处理或待核对');
   if (instance.status === 'deleted' || instance.lifecycleAction === 'refund_destroy') conflict('实例已删除或正在退款');
   if (db.ipChanges.some(row => row.instanceId === instance.id && row.userId === user.id && row.status === 'pending')) conflict('该实例已有待处理的 IP 更换申请');
   const row = addRow(db, 'ipChanges', { userId: user.id, requestId, instanceId: instance.id, instanceName: instance.name, orderId: instance.orderId, status: 'pending', refundProgress: '—', amount: 0 });
@@ -3213,7 +3228,8 @@ function ipChangeNetwork(instance) {
 
 addRoute('GET', '/admin/ip-changes', 'admin', '无 → AdminIpChange[]', c => {
   const users = new Map(c.db.users.map(user => [user.id, user.name]));
-  const cloudOwners = new Map(c.db.instances.filter(instance => instance.kind === 'cloud' && instance.status !== 'deleted').map(instance => [instance.id, instance.userId]));
+  const cloudOwners = new Map(c.db.instances.filter(instance => instance.kind === 'cloud' && instance.status !== 'deleted'
+    && instance.lifecycleAction !== TRANSFER_LIFECYCLE).map(instance => [instance.id, instance.userId]));
   return c.db.ipChanges.map(row => ({ ...row, ownerName: users.get(row.userId) ?? '',
     canApprove: row.status === 'pending' && cloudOwners.get(row.instanceId) === row.userId }));
 });
@@ -3222,6 +3238,7 @@ addRoute('GET', '/admin/ip-changes/:id/addresses', 'admin', '无 → { addresses
   if (row.status !== 'pending') conflict('IP 更换申请已处理');
   const instance = ipChangeInstance(c.db, row);
   if (!instance) conflict('实例归属、状态或类型已不符合条件，请拒绝此申请');
+  if (instance.lifecycleAction === TRANSFER_LIFECYCLE) conflict('实例转移正在处理或待核对');
   const node = instanceNodeFor(c.db, instance);
   if (!node) return { addresses: [] };
   const { poolTypes, current } = ipChangeNetwork(instance);
@@ -3251,6 +3268,7 @@ addRoute('POST', '/admin/ip-changes/:id/decision', 'admin', '{ action: approve|r
   if (row.status === target && (action === 'reject' || (ipEntryId ? row.ipEntryId === ipEntryId : row.ip === ip))) return row;
   if (row.status !== 'pending') conflict('IP 更换申请已处理');
   if (action === 'approve') {
+    if (instance?.lifecycleAction === TRANSFER_LIFECYCLE) conflict('实例转移正在处理或待核对');
     if (!instance || instance.lifecycleAction === 'refund_destroy') conflict('实例归属、状态或类型已不符合条件，请拒绝此申请');
     if (ipEntryId && (!selectedEntry || selectedEntry.nodeId !== node?.id)) conflict('所选地址已不可用，请重新打开登记窗口');
     const network = ipChangeNetwork(instance);
@@ -3325,6 +3343,13 @@ addRoute('PATCH', '/admin/products/:id', 'admin', 'Partial<ProductInput> & { exp
   if (c.body.expectedRevision !== undefined && integer(c.body.expectedRevision, 'expectedRevision', 0, Number.MAX_SAFE_INTEGER) !== revision) {
     conflict('商品或可用库存已有变化，请重新打开编辑表单');
   }
+  if (c.body.active === false && Object.keys(c.body).every(key => key === 'active' || key === 'expectedRevision')) {
+    if (row.active !== false) {
+      Object.assign(row, { active: false, revision: revision + 1 });
+      log(db, c.user, `下架商品 #${row.id}`);
+    }
+    return row;
+  }
   const update = productInput(c.body, row);
   if (update.nodeId && !(db.computeNodes || []).some((node) => node.id === update.nodeId)) conflict('商品绑定的计算节点不存在', 'nodeId');
   assertProductNodeBandwidth(db, update, row);
@@ -3342,7 +3367,8 @@ addRoute('DELETE', '/admin/products/:id', 'admin', '路径 id → { id }', c => 
   const id = db.products[index].id;
   const referencesProduct = row => Number(row.productId ?? row.product?.id) === id;
   if (db.orders.some(referencesProduct) || db.instances.some(referencesProduct)) {
-    throw fail(409, 'PRODUCT_IN_USE', '商品已有订单或实例记录，请下架商品');
+    throw fail(409, 'PRODUCT_IN_USE', db.products[index].active
+      ? '商品已有订单或实例记录，请下架商品' : '商品已下架，关联的订单或实例记录需要保留');
   }
   db.products.splice(index, 1);
   log(db, c.user, `删除商品 #${id}`);
@@ -3479,6 +3505,15 @@ addRoute('DELETE', '/admin/compute-nodes/:id/jobs', 'admin', '无 → { deleted 
 addRoute('GET', '/admin/jobs', 'admin', '无 → AsyncJob[]', c => {
   const byId = new Map(c.db.asyncJobs.map(job => [job.id, job]));
   const jobs = c.db.asyncJobs.slice().sort((a, b) => b.id - a.id).slice(0, 200).map(row => {
+    if (row.type === INSTANCE_TRANSFER_JOB) {
+      const transfer = c.db.transfers.find(item => item.id === row.payload?.transferId);
+      return { ...row, transfer: transfer && { phase: transfer.phase, status: transfer.status,
+        canConfirm: canConfirmTransfer(transfer),
+        reviewAction: transfer.work?.destroySubmitted ? 'check_destroy'
+          : transfer.work?.cleanupStarted ? 'resume_cleanup' : 'check_clone',
+        oldVmid: transfer.source?.vmid, newVmid: transfer.work?.newVmid || transfer.result?.newVmid,
+        nodeId: transfer.nodeId } };
+    }
     if (row.type !== VM_CREATE_JOB) return row;
     const job = publicAdminVmJob(row);
     if (job.submissionStarted || !['pending', 'running'].includes(job.status)) return job;
@@ -3500,6 +3535,16 @@ addRoute('POST', '/admin/jobs/:id/retry', 'admin', '{} → AsyncJob', async c =>
     const row = db.asyncJobs.find(item => item.id === c.params.id);
     if (!row) notFound();
     if (row.type === 'provision_upstream_order') conflict('历史上游任务已停用');
+    if (row.type === INSTANCE_TRANSFER_JOB) {
+      const transfer = db.transfers.find(item => item.id === row.payload?.transferId && item.jobId === row.id);
+      if (row.status !== 'failed' || !canConfirmTransfer(transfer)) conflict('转移任务不能从任务列表重试');
+      const instance = get(db, 'instances', transfer.instanceId);
+      assertUserVmRole(c.user, get(db, 'users', instance.userId));
+      assertUserVmRole(c.user, get(db, 'users', transfer.recipientId));
+      Object.assign(transfer, { status: 'processing', recheckRequested: true, error: '', updatedAt: now() });
+      Object.assign(row, { status: 'pending', attempts: 0, nextRunAt: now(), error: '', lockedBy: '', lockedAt: '', updatedAt: now() });
+      return row;
+    }
     if (row.type === VM_CREATE_JOB && row.submissionStarted && !row.remoteUpid) {
       conflict('创建结果待核对，请在 PVE 检查该 VMID');
     }
@@ -3753,6 +3798,7 @@ addRoute('POST', '/admin/compute-nodes', 'admin', 'ComputeNodeInput → ComputeN
   return publicComputeNode(node, c.vault);
 }));
 addRoute('PATCH', '/admin/compute-nodes/:id', 'admin', 'Partial<ComputeNodeInput> → ComputeNode', c => c.write(db => {
+  if (transferBlocksNode(db, c.params.id)) conflict('节点有实例转移正在处理或待核对');
   const index = db.computeNodes.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
   const node = normalizeComputeNode(c.body, db.computeNodes[index], { vault: c.vault });
@@ -3761,6 +3807,7 @@ addRoute('PATCH', '/admin/compute-nodes/:id', 'admin', 'Partial<ComputeNodeInput
   return publicComputeNode(node, c.vault);
 }));
 addRoute('DELETE', '/admin/compute-nodes/:id', 'admin', '路径 id → { id }', c => c.write(db => {
+  if (transferBlocksNode(db, c.params.id)) conflict('节点有实例转移正在处理或待核对');
   const index = db.computeNodes.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
   if (db.instances.some((row) => (row.node === c.params.id || row.pve?.nodeId === c.params.id) && row.status !== 'deleted'
@@ -4201,7 +4248,7 @@ addRoute('POST', '/admin/compute-nodes/:id/control', 'admin', '{ action: reboot|
     c.write(db => log(db, c.user, `节点 ${node.id} PVE 升级任务已入队`));
     return { job };
   }
-  const result = await runNodeMaintenance({ store: c.store, node, vault: c.vault, action });
+  const result = await runNodeMaintenance({ node, vault: c.vault, action });
   c.write(db => log(db, c.user, `节点 ${node.id} 执行控制操作：${action}`));
   return { result };
 });
@@ -4290,7 +4337,7 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
         userId: instance?.userId || null,
         ownerName: owner?.name || '',
         canEditClaim: Boolean(instance && !infra && !vm.template && !templateAliases.length && canEditVmClaim(c.db, instance, c.user, owner)),
-        canReassignUser: Boolean(instance && owner && isUserVm(instance) && !infra && !vm.template
+        canReassignUser: Boolean(instance && owner && c.vault && !transferBlocker(c.db, instance) && !infra && !vm.template
           && !templateAliases.length && canManageUserVmOwner(c.user, owner)),
         canRevokeOwnership: Boolean(instance && owner && isUserVm(instance) && !infra && !vm.template
           && !templateAliases.length && canManageUserVmOwner(c.user, owner)),
@@ -4316,6 +4363,7 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
   const nodeId = text(c.params.nodeId, 'nodeId', 1, 64);
   const vmid = String(c.params.vmid || '');
   if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
+  if (transferReservesVm(c.db, nodeId, vmid)) conflict('实例转移正在处理或待核对');
   const node = nodeId !== 'direct' ? (c.db.computeNodes || []).find((row) => row.id === nodeId) : null;
   if (nodeId !== 'direct' && !node) notFound();
   const driver = node ? createNodeDriver(node, c.vault) : c.directPve;
@@ -4560,6 +4608,7 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
     if (linkedInst) {
       const current = get(c.store.read(), 'instances', linkedInst.id);
       if (current.status === 'deleted') return { nodeId, vmid, deleted: true, instanceId: linkedInst.id };
+      if (current.lifecycleAction === TRANSFER_LIFECYCLE) conflict('实例转移正在处理或待核对');
       if (current.deletionLocked === true) throw fail(409, 'VM_DELETION_LOCKED', '虚拟机已锁定，请先解除销毁保护');
       if (current.pendingBillingChange || current.pendingNetworkChange) throw fail(409, 'INSTANCE_BUSY', '仍有需要核对的配置变更，暂不能销毁');
       await verifyVmBinding(c.store.read(), current, driver);
@@ -4902,7 +4951,7 @@ async function claimAdminVm(c, vmid) {
   }
 
   const user = get(c.db, 'users', integer(c.body.userId, 'userId', 1));
-  if (!['customer', 'admin', 'super_admin'].includes(user.role)) invalid('userId');
+  if (!['customer', 'admin'].includes(user.role)) invalid('userId');
   const productId = c.body.productId == null ? 0 : integer(c.body.productId, 'productId', 0);
   const product = productId ? get(c.db, 'products', productId) : { id: 0, name: '独立管理虚拟机',
     kind: 'cloud', region: '', family: 'KVM', cpu: 1, memory: 1, disk: 10, bandwidth: 0, traffic: 0, monthlyPrice: 0, images: [] };
@@ -5958,28 +6007,26 @@ addRoute('POST', '/admin/users/:userId/instances/:id/unclaim', 'admin', '{} → 
   c.vncBroker?.revokeInstance?.(released.instanceId, released.previousOwnerId);
   return released;
 });
-addRoute('POST', '/admin/users/:userId/instances/:id/transfer', 'admin', '{ recipientId } → Transfer', c => {
+addRoute('POST', '/admin/users/:userId/instances/:id/transfer', 'admin', '{ recipientId, confirmRebuild: true } → Transfer', async c => {
   const transfer = c.write(db => {
     const instance = adminUserVm(db, c.params.userId, c.params.id, c.user);
     const recipient = get(db, 'users', integer(c.body.recipientId, 'recipientId', 1));
     assertUserVmRole(c.user, recipient);
-    if (db.transfers.some(row => row.instanceId === instance.id && row.status === 'pending')) {
+    if (recipient.disabled || recipient.id === instance.userId) conflict('接收账户不可用');
+    assertTransferEligible(c.store, db, instance);
+    if (!c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '无法安全保存新登录凭据');
+    if (db.transfers.some(row => row.instanceId === instance.id && ['pending', 'processing'].includes(row.status))) {
       conflict('实例已有待处理转移，请先处理该申请');
     }
-    const previousOwnerId = changeInstanceOwner(c, db, instance, recipient);
-    const row = addRow(db, 'transfers', {
-      userId: previousOwnerId, recipientId: recipient.id, instanceId: instance.id,
-      name: instance.name, status: 'accepted', actorId: c.user.id,
-    });
-    const related = { instanceId: instance.id, transferId: row.id, previousOwnerId, recipientId: recipient.id };
-    log(db, c.user, `将实例 #${instance.id} 从用户 #${previousOwnerId} 转移给用户 #${recipient.id}`, related);
-    if (c.user.id !== recipient.id) {
-      log(db, recipient, `管理员已将实例 #${instance.id} 转入您的账户`, { instanceId: instance.id, customerCopy: true });
-    }
+    if (c.body.confirmRebuild !== true) conflict('请确认实例转移会重建系统并永久删除旧数据、快照及备份');
+    const row = queueInstanceTransfer(db, instance, recipient, c.user.id);
+    log(db, c.user, `管理员开始重建并转移实例 #${instance.id}，接收账户 #${recipient.id}`, { instanceId: instance.id, transferId: row.id, recipientId: recipient.id });
     return row;
   });
-  c.vncBroker?.revokeInstance?.(transfer.instanceId, transfer.userId);
-  return transfer;
+  await c.store.persist?.();
+  c.vncBroker?.revokeInstance(transfer.instanceId);
+  wakeJobWorkers(c.store);
+  return publicTransfer(transfer);
 });
 addRoute('GET', '/admin/users/:id', 'admin', '路径 id → AdminUserDetail', c => {
   const user = get(c.db, 'users', c.params.id);
@@ -5995,9 +6042,9 @@ addRoute('POST', '/admin/users', 'admin', '{ name, email?, username?, password, 
   const email = c.body.email ? address(c.body.email) : '';
   const username = c.body.username ? assignableUsername(db, c.body.username) : '';
   if (!email && !username) throw fail(400, 'ACCOUNT_IDENTIFIER_REQUIRED', '邮箱与用户名至少填写一项');
+  if (!email && loginEmailEnabled(db)) throw fail(409, 'LOGIN_EMAIL_REQUIRED', '全站登录邮箱验证已开启，账户必须保留邮箱');
   if (email && db.users.some(row => row.email === email)) conflict('邮箱已注册');
-  const role = choose(c.body.role || 'customer', 'role', ['customer', 'admin', 'super_admin']);
-  if (role === 'super_admin' && c.user.role !== 'super_admin') forbidden();
+  const role = choose(c.body.role || 'customer', 'role', ['customer', 'admin']);
   const pass = password(c.body.password);
   const initialBalance = c.body.balance !== undefined && c.body.balance !== '' && c.body.balance !== null
     ? integer(Number(c.body.balance), 'balance', 0)
@@ -6015,21 +6062,25 @@ addRoute('PATCH', '/admin/users/:id', 'admin', '{ name?, email?, username?, pass
   let revoked = false;
   const updated = c.write(db => {
     const user = get(db, 'users', targetId);
-    if (user.role === 'super_admin' && c.user.role !== 'super_admin') forbidden();
     if (c.body.name !== undefined) user.name = text(c.body.name, 'name', 1, 60);
     if (c.body.email !== undefined) {
       const nextEmail = c.body.email ? address(c.body.email) : '';
       if (nextEmail && db.users.some(row => row.id !== user.id && row.email === nextEmail)) conflict('邮箱已被使用');
-      user.email = nextEmail;
+      if (nextEmail !== user.email) {
+        if (!nextEmail && loginEmailEnabled(db)) throw fail(409, 'LOGIN_EMAIL_REQUIRED', '全站登录邮箱验证已开启，账户必须保留邮箱');
+        user.email = nextEmail;
+        user.emailVerifiedAt = null;
+        revoked = true;
+      }
     }
     if (c.body.username !== undefined) {
       user.username = c.body.username ? assignableUsername(db, c.body.username, user.id) : '';
     }
     if (!user.email && !user.username) throw fail(400, 'ACCOUNT_IDENTIFIER_REQUIRED', '邮箱与用户名至少保留一项');
     if (c.body.role !== undefined) {
-      const nextRole = choose(c.body.role, 'role', ['customer', 'admin', 'super_admin']);
-      if (nextRole === 'super_admin' && c.user.role !== 'super_admin') forbidden();
+      const nextRole = choose(c.body.role, 'role', ['customer', 'admin']);
       if (user.id === c.user.id && nextRole !== user.role) conflict('不能修改当前登录账号自己的角色');
+      if (nextRole !== user.role) revoked = true;
       user.role = nextRole;
     }
     if (c.body.balance !== undefined && c.body.balance !== '' && c.body.balance !== null) {
@@ -6060,7 +6111,6 @@ addRoute('PATCH', '/admin/users/:id', 'admin', '{ name?, email?, username?, pass
 });
 addRoute('POST', '/admin/users/:id/adjust-balance', 'admin', '{ mode: add|subtract|set, amount, note? } → { user, transaction }', c => c.write(db => {
   const user = get(db, 'users', c.params.id);
-  if (user.role === 'super_admin' && c.user.role !== 'super_admin') forbidden();
   const mode = choose(c.body.mode, 'mode', ['add', 'subtract', 'set']);
   const amount = integer(c.body.amount, 'amount', mode === 'set' ? 0 : 1, 1000000000);
   const cur = Number(user.balance || 0);
@@ -6175,7 +6225,7 @@ addRoute('PATCH', '/admin/tickets/:id', 'admin', '{ priority?, assignedTo? } →
     if (c.body.assignedTo == null) ticket.assignedTo = null;
     else {
       const assignee = get(db, 'users', integer(c.body.assignedTo, 'assignedTo', 1));
-      if (!['admin', 'super_admin'].includes(assignee.role)) invalid('assignedTo');
+      if (assignee.role !== 'admin') invalid('assignedTo');
       ticket.assignedTo = assignee.id;
     }
   }
@@ -6370,7 +6420,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
       }
       if (['customer', 'admin'].includes(item.access)) {
         if (!user) throw fail(401, 'AUTH_REQUIRED', '请先登录');
-        if (item.access === 'admin' && !['admin', 'super_admin'].includes(user.role)) forbidden();
+        if (item.access === 'admin' && user.role !== 'admin') forbidden();
         if (writing && req.headers['x-csrf-token'] !== session.csrf) throw fail(403, 'CSRF_REQUIRED', '请求令牌无效');
       }
       const ctx = {
@@ -6379,11 +6429,12 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
           res.setHeader('Set-Cookie', 'idc_oauth=' + token + '; Path=/api/v1/oauth; HttpOnly; SameSite=Lax; Max-Age=600' + (secureCookie ? '; Secure' : ''));
         },
         issueTotpChallenge(target) {
-          if (target.role !== 'super_admin' || !target.totpEnabled || !target.totpSecretEnc) return null;
+          if (!target.totpEnabled || !target.totpSecretEnc) return null;
           const time = Date.now();
           pruneExpiringMap(totpChallenges, time, 5000);
           const challengeId = secret();
-          totpChallenges.set(challengeId, { userId: target.id, attempts: 0, expiresAt: time + 5 * 60_000 });
+          totpChallenges.set(challengeId, { userId: target.id, passwordHash: target.passwordHash,
+            role: target.role, secretEnc: target.totpSecretEnc, attempts: 0, expiresAt: time + 5 * 60_000 });
           return { requiresTotp: true, challengeId, expiresIn: 300 };
         },
         async login(target) {
@@ -6407,6 +6458,8 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
           res.setHeader('Set-Cookie', cookie('', 0));
         },
         async revoke(id) {
+          loginEmailVerifier.clearForUser(id);
+          for (const [key, value] of totpChallenges) if (value.userId === id) totpChallenges.delete(key);
           if (sessionStore) await sessionStore.deleteForUser(id);
           else for (const [key, value] of sessions) if (value.userId === id) sessions.delete(key);
         }
@@ -6425,7 +6478,9 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         ctx.db = store.read();
         if ((writing && instanceConfigRoute.test(item.path)) || item.path === '/instances/:id/upgrade-options') {
           const instance = instanceForActor(ctx.db, params.id, user);
-          if (!['/instances/:id/data-disk', '/instances/:id/network-bandwidth'].includes(item.path)) requireInstanceConfigAccess(instance, user);
+          const natRulesPath = item.path.startsWith('/instances/:id/nat-rules');
+          if (!['/instances/:id/data-disk', '/instances/:id/network-bandwidth'].includes(item.path)
+            && !(natRulesPath && canManageInstanceNatRules(instance, user))) requireInstanceConfigAccess(instance, user);
           if (/^\/instances\/:id\/upgrade/.test(item.path)) {
             if (isProductlessVm(instance)) conflict('未关联商品的虚拟机不参与在线计费');
             if (hasUnlimitedTerm(instance)) unlimitedTermBilling();

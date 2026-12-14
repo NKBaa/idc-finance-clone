@@ -4,6 +4,8 @@ import { createServer } from 'node:http';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
 import { addUser } from '../src/store.mjs';
+import { totpCode } from '../src/totp.mjs';
+import { SecretVault } from '../src/vault.mjs';
 import { createTestStore, persistedPayload } from './test-store.mjs';
 
 const password = 'testing-password-2026';
@@ -26,7 +28,8 @@ async function fixture(t) {
     customer.emailNotifications = false;
     delete db.loginEmailVerification;
   });
-  const server = createServer(createApp({ store, email, secureCookie: false, bootstrapAdmin: false }));
+  const vault = new SecretVault('test-vault-key-32-bytes-long-value');
+  const server = createServer(createApp({ store, email, vault, secureCookie: false, bootstrapAdmin: false }));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -94,6 +97,66 @@ test('global login verification is opt-in and issues exactly one session after v
   const disk = await persistedPayload(env.store);
   assert.doesNotMatch(disk, new RegExp(challengeId));
   assert.equal(JSON.parse(disk).emailOutbox.length, 0);
+});
+
+test('an account that opts in to TOTP completes both enabled login checks', async t => {
+  const env = await fixture(t);
+  const admin = await env.login('operator');
+  const customer = await env.login('buyer');
+  const { data: { secret } } = await env.request('/account/totp/setup', { method: 'POST', session: customer, body: {} });
+  await env.request('/account/totp/enable', { method: 'POST', session: customer, body: { code: totpCode(secret) } });
+  await env.toggle(admin, true);
+
+  const emailChallenge = await env.login('buyer');
+  assert.equal(emailChallenge.data.requiresEmailVerification, true);
+  assert.equal(emailChallenge.cookie, undefined);
+  const totpChallenge = await env.verify(emailChallenge.data.challengeId, codeFrom(env.sent.at(-1)));
+  assert.equal(totpChallenge.data.requiresTotp, true);
+  assert.equal(totpChallenge.cookie, undefined);
+  const verified = await env.request('/login/totp/confirm', {
+    method: 'POST', body: { challengeId: totpChallenge.data.challengeId, code: totpCode(secret) },
+  });
+  assert.ok(verified.cookie);
+  assert.equal(verified.data.user.id, customer.data.user.id);
+});
+
+test('account changes invalidate pending sign-ins and re-enabling does not restore old sessions', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-04T00:00:00Z') });
+  const env = await fixture(t);
+  const admin = await env.login('operator');
+  const customer = await env.login('buyer');
+  const id = customer.data.user.id;
+  const { data: { secret } } = await env.request('/account/totp/setup', { method: 'POST', session: customer, body: {} });
+  await env.request('/account/totp/enable', { method: 'POST', session: customer, body: { code: totpCode(secret) } });
+  await env.toggle(admin, true);
+  await env.request('/admin/users', { method: 'POST', session: admin,
+    body: { name: '新用户', username: 'newuser', password }, expected: 409 });
+
+  const pendingEmail = await env.login('buyer');
+  const emailCode = codeFrom(env.sent.at(-1));
+  const setDisabled = disabled => env.request('/admin/users/batch', { method: 'POST', session: admin, body: { userIds: [id], disabled } });
+  assert.equal((await setDisabled(true)).data.count, 1);
+  await env.verify(pendingEmail.data.challengeId, emailCode, 400);
+  await setDisabled(false);
+  await env.verify(pendingEmail.data.challengeId, emailCode, 400);
+  await env.request('/account', { session: customer, expected: 401 });
+
+  t.mock.timers.tick(60_000);
+  const email = await env.login('buyer');
+  const totp = await env.verify(email.data.challengeId, codeFrom(env.sent.at(-1)));
+  assert.equal(totp.data.requiresTotp, true);
+  await env.request(`/admin/users/${id}`, { method: 'PATCH', session: admin, body: { role: 'admin' } });
+  const rejected = await env.request('/login/totp/confirm', {
+    method: 'POST', body: { challengeId: totp.data.challengeId, code: totpCode(secret) }, expected: 400,
+  });
+  assert.equal(rejected.error.code, 'TOTP_CHALLENGE_EXPIRED');
+  assert.equal(rejected.cookie, undefined);
+
+  await env.request(`/admin/users/${id}`, { method: 'PATCH', session: admin, body: { email: '' }, expected: 409 });
+  const updated = await env.request(`/admin/users/${admin.data.user.id}`, {
+    method: 'PATCH', session: admin, body: { email: 'new-ops@example.test' },
+  });
+  assert.equal(updated.data.emailVerifiedAt, null);
 });
 
 test('missing bound mail, SMTP failure, expiry, password change, and exhausted attempts allow recovery', async t => {

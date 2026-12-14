@@ -20,7 +20,7 @@ async function request(base, path, state, method = 'GET', body, expected = 200) 
   return payload.data;
 }
 
-test('admin can inspect, edit and transfer a user VM with associated resources intact', async () => {
+test('admin can inspect and edit a user VM and cannot directly transfer an unverified binding', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-admin-user-vms-'));
   const store = await createTestStore();
   let ids;
@@ -30,7 +30,7 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     const recipient = addUser(db, { email: 'new@vm.test', name: '新账户', password: 'new-owner-password-123' });
     const disabled = addUser(db, { email: 'disabled@vm.test', name: '禁用账户', password: 'disabled-owner-password-123' });
     disabled.disabled = true;
-    const superAdmin = addUser(db, { email: 'super@vm.test', name: '超级管理员', password: 'super-admin-password-123', role: 'super_admin' });
+    const peerAdmin = addUser(db, { email: 'peer@vm.test', name: '另一位管理员', password: 'peer-admin-password-123', role: 'admin' });
     const group = addRow(db, 'groups', { userId: oldOwner.id, name: '来源防火墙', rules: [{ direction: 'in', protocol: 'tcp', port: '22', source: 'any', action: 'allow' }] });
     const otherGroup = addRow(db, 'groups', { userId: disabled.id, name: '其他账户防火墙', rules: [] });
     const instance = addRow(db, 'instances', {
@@ -51,22 +51,22 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     });
     const archivedTicket = addRow(db, 'tickets', { userId: oldOwner.id, instanceId: archived.id, title: '历史工单' });
     addRow(db, 'instances', { userId: oldOwner.id, name: '物理服务器', kind: 'dedicated', status: 'active' });
-    addRow(db, 'instances', { userId: superAdmin.id, name: '超级管理员实例', kind: 'cloud', status: 'active', pve: { nodeId: 'direct', vmid: '121' } });
-    const protectedArchive = addRow(db, 'instances', { userId: superAdmin.id, name: '超级管理员的已删除实例', kind: 'cloud', status: 'deleted' });
+    const peerInstance = addRow(db, 'instances', { userId: peerAdmin.id, name: '管理员实例', kind: 'cloud', status: 'active', pve: { nodeId: 'direct', vmid: '121' } });
+    const peerArchive = addRow(db, 'instances', { userId: peerAdmin.id, name: '管理员的已删除实例', kind: 'cloud', status: 'deleted' });
     db.infraVms.push({ id: 'router', nodeId: 'direct', vmid: '123', name: '基础设施', role: 'router', protected: true });
     db.natRules.push({ id: 'nat-1', instanceId: instance.id, userId: oldOwner.id, nodeId: 'direct', publicPort: 22001 });
     db.instanceSnapshots.push({ id: 901, instanceId: instance.id, userId: oldOwner.id, snapName: 'before-transfer' });
     db.instanceBackups.push({ id: 902, instanceId: instance.id, userId: oldOwner.id, name: 'backup-before-transfer', status: 'completed', storageMode: 'cloud' });
     const ipChange = addRow(db, 'ipChanges', { userId: oldOwner.id, instanceId: instance.id, orderId: 800, status: 'pending', requestId: 'transfer-ip-request-1' });
-    ids = { oldOwner: oldOwner.id, recipient: recipient.id, disabled: disabled.id, superAdmin: superAdmin.id, group: group.id, otherGroup: otherGroup.id, instance: instance.id, otherInstance: otherInstance.id, ipChange: ipChange.id,
-      archived: archived.id, archivedTicket: archivedTicket.id, protectedArchive: protectedArchive.id };
+    ids = { oldOwner: oldOwner.id, recipient: recipient.id, disabled: disabled.id, peerAdmin: peerAdmin.id, group: group.id, otherGroup: otherGroup.id, instance: instance.id, otherInstance: otherInstance.id, ipChange: ipChange.id,
+      archived: archived.id, archivedTicket: archivedTicket.id, peerInstance: peerInstance.id, peerArchive: peerArchive.id };
   });
   let firewallFailure = true;
   const directPve = { nodeName: 'pve-a', firewallRules: async () => [], setFirewallOptions: async () => {},
     destroy: async () => assert.fail('removing an archived record must never destroy a PVE VM'),
     addFirewallRule: async () => { if (firewallFailure) throw new Error('node offline'); }, listVms: async () => [
     { vmid: '120', name: '待转移实例' },
-    { vmid: '121', name: '超级管理员实例' },
+    { vmid: '121', name: '管理员实例' },
     { vmid: '122', name: '未认领虚拟机' },
     { vmid: '123', name: '基础设施' },
     { vmid: '124', name: '系统模板', template: true },
@@ -84,7 +84,7 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
 
     const ledger = await request(base, '/admin/instances', admin);
     assert.equal(ledger.find(row => row.id === ids.archived).canRemoveRecord, true);
-    assert.equal(ledger.find(row => row.id === ids.protectedArchive).canRemoveRecord, false);
+    assert.equal(ledger.find(row => row.id === ids.peerArchive).canRemoveRecord, true);
     assert.equal(ledger.find(row => row.id === ids.instance).canRemoveRecord, false);
     assert.ok((await request(base, '/instances', oldOwner)).some(row => row.id === ids.archived));
     const customerArchivePath = `/instances/${ids.archived}`;
@@ -92,7 +92,7 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     const archivePath = `/admin/instances/${ids.archived}`;
     await request(base, archivePath, oldOwner, 'DELETE', undefined, 403);
     await request(base, archivePath, { cookie: admin.cookie }, 'DELETE', undefined, 403);
-    await request(base, `/admin/instances/${ids.protectedArchive}`, admin, 'DELETE', undefined, 403);
+    assert.deepEqual(await request(base, `/admin/instances/${ids.peerArchive}`, admin, 'DELETE'), { id: ids.peerArchive });
     await request(base, `/admin/instances/${ids.instance}`, admin, 'DELETE', undefined, 409);
     for (let attempt = 0; attempt < 2; attempt++) {
       assert.deepEqual(await request(base, archivePath, admin, 'DELETE'), { id: ids.archived });
@@ -152,7 +152,7 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
 
     const { vms } = await request(base, '/admin/pve/inventory', admin);
     const vm = vms.find(row => row.vmid === '120');
-    assert.equal(vm.canReassignUser, true);
+    assert.equal(vm.canReassignUser, false);
     assert.equal(vm.userId, ids.oldOwner);
     assert.equal(vm.instanceId, ids.instance);
     assert.ok(vms.filter(row => row.vmid !== '120').every(row => row.canReassignUser === false));
@@ -161,44 +161,17 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
     await request(base, transferPath, { cookie: admin.cookie }, 'POST', { recipientId: ids.recipient }, 403);
     await request(base, transferPath, admin, 'POST', { recipientId: ids.disabled }, 409);
     await request(base, transferPath, admin, 'POST', { recipientId: ids.oldOwner }, 409);
-    await request(base, '/admin/users/' + ids.superAdmin + '/instances', admin, 'GET', undefined, 403);
-    await request(base, transferPath, admin, 'POST', { recipientId: ids.superAdmin }, 403);
-    store.write(db => db.asyncJobs.push({ id: 999, type: 'snapshot_create', targetType: 'instance', targetId: String(ids.instance), payload: { instanceId: ids.instance }, status: 'pending' }));
+    const peerVms = `/admin/users/${ids.peerAdmin}/instances`;
+    assert.equal((await request(base, peerVms, admin)).instances[0].id, ids.peerInstance);
+    const updatedPeer = await request(base, `${peerVms}/${ids.peerInstance}`, admin, 'PATCH', { remark: '管理员备注' });
+    assert.equal(updatedPeer.remark, '管理员备注');
+    await request(base, transferPath, admin, 'POST', { recipientId: ids.peerAdmin }, 409);
     await request(base, transferPath, admin, 'POST', { recipientId: ids.recipient }, 409);
-    store.write(db => { db.asyncJobs = []; });
-    const recipientCode = (await request(base, '/transfers', recipient)).code;
-    const pending = await request(base, '/transfers', oldOwner, 'POST', { instanceId: ids.instance, code: recipientCode });
-    await request(base, transferPath, admin, 'POST', { recipientId: ids.recipient }, 409);
-    await request(base, '/transfers/' + pending.id + '/decision', oldOwner, 'POST', { action: 'cancel' });
-
-    const transfer = await request(base, transferPath, admin, 'POST', { recipientId: ids.recipient });
-    assert.equal(transfer.status, 'accepted');
-    assert.equal(transfer.userId, ids.oldOwner);
-    assert.equal(transfer.recipientId, ids.recipient);
-    const refreshedInventory = await request(base, '/admin/pve/inventory', admin);
-    const reassigned = refreshedInventory.vms.find(row => row.vmid === vm.vmid && row.nodeId === vm.nodeId);
-    assert.equal(reassigned.userId, ids.recipient);
-    assert.equal(reassigned.instanceId, vm.instanceId);
-    await request(base, '/admin/users/' + ids.oldOwner + '/instances/' + ids.instance, admin, 'GET', undefined, 409);
-    await request(base, transferPath, admin, 'POST', { recipientId: ids.recipient }, 409);
-    await request(base, '/instances/' + ids.instance, oldOwner, 'GET', undefined, 404);
-    assert.equal((await request(base, '/instances', oldOwner)).some(row => row.id === ids.instance), false);
-    const owned = await request(base, '/instances', recipient);
-    const transferred = owned.find(row => row.id === ids.instance);
-    assert.ok(transferred);
-    assert.equal(transferred.autoRenew, false);
-    assert.equal(transferred.autoTrafficPurchase, false);
-    assert.equal((await request(base, '/instances/' + ids.instance, recipient)).orderAccessible, false);
-    assert.equal((await request(base, '/ip-changes', oldOwner)).find(row => row.id === ids.ipChange).status, 'cancelled');
-    assert.equal((await request(base, '/instances/' + ids.instance + '/nat-rules', recipient)).rules[0].userId, ids.recipient);
-    assert.equal((await request(base, '/instances/' + ids.instance + '/backups', recipient)).backups[0].userId, ids.recipient);
-    assert.notEqual((await request(base, '/security/groups', recipient))[0].id, ids.group);
-    assert.equal((await request(base, '/security/groups', recipient))[0].rules[0].port, '22');
-    assert.equal((await request(base, '/security/groups', oldOwner))[0].id, ids.group);
-    assert.ok((await request(base, '/admin/audit', admin)).some(row => row.description.includes('转移给用户')));
-    assert.ok((await request(base, '/admin/users/' + ids.recipient + '/instances', admin)).instances.some(row => row.id === ids.instance));
+    assert.equal((await request(base, '/ip-changes', oldOwner)).find(row => row.id === ids.ipChange).status, 'pending');
+    assert.equal((await request(base, '/instances', oldOwner)).some(row => row.id === ids.instance), true);
+    await request(base, '/instances/' + ids.instance, recipient, 'GET', undefined, 404);
     assert.equal(store.read().orders.find(row => row.id === 800).userId, ids.oldOwner);
-    assert.equal(store.read().instanceSnapshots[0].userId, ids.recipient);
+    assert.equal(store.read().instanceSnapshots[0].userId, ids.oldOwner);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });
@@ -207,7 +180,7 @@ test('admin can inspect, edit and transfer a user VM with associated resources i
 
 test('administrators manage their own VM in instance detail with the same permissions as customers', async t => {
   const store = await createTestStore();
-  const roles = ['customer', 'admin', 'super_admin'];
+  const roles = ['customer', 'admin'];
   const fixtures = store.write(db => roles.map((role, index) => {
     const email = role + '@self-vm.test';
     const user = addUser(db, { email, name: role, role, password: 'self-vm-test-password' });

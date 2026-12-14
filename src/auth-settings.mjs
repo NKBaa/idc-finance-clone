@@ -436,7 +436,7 @@ export function findOrCreateOAuthUser(db, profile, { ip = '' } = {}) {
   const verifiedEmail = profile.emailVerified === true ? cleanStr(profile.email, 254).toLowerCase() : '';
   if (!user && verifiedEmail) {
     user = db.users.find((u) => u.email?.toLowerCase() === verifiedEmail);
-    if (user && ['admin', 'super_admin'].includes(user.role)) {
+    if (user?.role === 'admin') {
       throw Object.assign(new Error('管理员账号不支持通过邮箱自动关联 OAuth'), { status: 403, code: 'OAUTH_ADMIN_LINK_REQUIRED' });
     }
   }

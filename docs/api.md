@@ -38,8 +38,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/branding` | 无 | `Branding`（公开站点与品牌配置；含充值展示配置 `billingConfig` 与自动续费策略 `autoRenew: { enabled, daysBefore }`） |
 | GET | `/availability-status` | 无 | `AvailabilityStatus`（可用性监控实时状态与开关结果） |
 | POST | `/register` | `{ email, name, password, username? }` | 关闭登录邮箱验证时返回 `Session`，开启时返回 `{ requiresLogin: true }` |
-| POST | `/login` | `{ account, password }`，`account` 为用户名或邮箱，也可使用兼容字段 `email` | `Session` 或 `LoginEmailChallenge` |
-| POST | `/login/verification/confirm` | `{ challengeId, code }`，`code` 为六位数字字符串 | `Session` |
+| POST | `/login` | `{ account, password }`，`account` 为用户名或邮箱，也可使用兼容字段 `email` | `Session`、`LoginEmailChallenge` 或 `TotpChallenge` |
+| POST | `/login/verification/confirm` | `{ challengeId, code }`，`code` 为六位数字字符串 | `Session` 或 `TotpChallenge` |
 | POST | `/login/totp/confirm` | `{ challengeId, code }` | `Session` |
 | POST | `/account/totp/setup` | `{}` | `{ secret, otpauth }` |
 | POST | `/account/totp/enable` | `{ code }` | 用户 |
@@ -137,9 +137,9 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/security/ssh-keys` | 无 | SSH 密钥数组 |
 | POST | `/security/ssh-keys` | `{ name, publicKey }` | SSH 密钥 |
 | DELETE | `/security/ssh-keys/:id` | 路径 ID | `{ id }` |
-| GET | `/transfers` | 无 | 转移码和转移记录 |
-| POST | `/transfers` | `{ instanceId, code }` | 待处理转移 |
-| POST | `/transfers/:id/decision` | `{ action: accept\|reject\|cancel }` | 转移记录 |
+| GET | `/transfers` | 无 | `{ code, transfers, availableInstances }` |
+| POST | `/transfers` | `{ instanceId, code, confirmRebuild: true }` | 待处理的重建转移 |
+| POST | `/transfers/:id/decision` | `{ action: accept\|reject\|cancel, confirmRebuild? }`，接收时须传 `confirmRebuild: true` | 接收后返回 `processing`，可通过 `/transfers` 查询阶段与最终结果 |
 | GET | `/ip-changes` | 无 | 当前用户 `IpChange[]`，附 `orderAccessible` |
 | POST | `/ip-changes` | `{ instanceId, requestId }` | 待处理 IP 更换申请 |
 | GET | `/operations-notices?state=all\|pending\|acknowledged` | 可选筛选，默认 `all` | 当前会话可见且未撤回的 `OperationsNotice[]` |
@@ -158,7 +158,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/products` | 无 | 含下架商品 |
 | GET | `/admin/product-template-options` | `?nodeId=` | `{ templates, managed }`（读取节点已绑定的云端模板选项，商品编辑使用的逻辑模板列表） |
 | POST | `/admin/products` | `ProductInput` | 商品 |
-| PATCH | `/admin/products/:id` | `ProductInput` 的部分字段及 `expectedRevision?` | 商品 |
+| PATCH | `/admin/products/:id` | `ProductInput` 的部分字段及 `expectedRevision?` | 商品。仅提交 `active: false`（可带 `expectedRevision`）可直接下架，保留已有订单和实例 |
 | DELETE | `/admin/products/:id` | 路径 ID | `{ id }`，有订单或实例记录时返回 `409 PRODUCT_IN_USE` |
 | POST | `/admin/products/import` | `{ products: ProductInput[], mode?: create\|upsert }` | `{ created, updated, count, products }`，JSON 批量导入商品 |
 | GET | `/admin/orders` | 无 | 全平台服务订单 |
@@ -272,14 +272,14 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/auth-settings` | 无 | `AuthSettingsView`（基本身份验证、密码登录防爆破策略、6 家 OAuth 与 Turnstile 配置，密钥脱敏） |
 | PUT | `/admin/auth-settings` | `AuthSettingsInput` | `AuthSettingsView`（保存并加密存储 OAuth / Turnstile 密钥） |
 | GET | `/oauth/:provider/start` | `?returnTo=` | `{ provider, url }` 或 Telegram Widget 参数（发起第三方登录） |
-| POST | `/oauth/:provider/callback` | `{ code?, state?, ... }` | `Session`（校验 OAuth 回调并签发登录会话） |
+| POST | `/oauth/:provider/callback` | `{ code?, state?, ... }` | `Session` 或 `TotpChallenge` |
 | GET | `/wallet/billing-config` | 无 | `PublicBillingConfig`（货币展示模式、预设充值金额、阶梯折扣与付款方式） |
 | GET | `/admin/billing-settings` | 无 | `BillingSettingsView`（货币展示、合规状态、付款方式、金额选项、折扣与 5 家网关配置） |
 | PUT | `/admin/billing-settings` | `BillingSettingsInput` | `BillingSettingsView`（保存并同步更新易支付配置与密钥） |
 | GET | `/admin/llm-settings` | 无 | `LlmSettingsView`（读取大模型配置助手设置，API Key 脱敏） |
 | PUT | `/admin/llm-settings` | `LlmSettingsInput` | `LlmSettingsView`（加密保存大模型 API Key 与模型参数） |
 | POST | `/admin/assistant/chat` | `{ messages }` | `{ reply, actions, mode, model }`（通过大模型或本地引导生成商品/用户/虚拟机方案） |
-| POST | `/admin/assistant/execute` | `{ actions }` | `{ results }`（确认执行配置助手生成的商品、批量用户或批量虚拟机动作） |
+| POST | `/admin/assistant/execute` | `{ actions }` | `{ results }`（确认执行商品、明确选中的普通用户或虚拟机操作。批量用户操作支持启停和赠送余额） |
 | POST | `/admin/users/batch` | `{ userIds, disabled?, creditYuan?, note? }` | `{ count, ids }`（批量启停、赠送余额） |
 | POST | `/admin/pve/vms/batch-power` | `{ action, targets }` | `{ action, count, results }`（批量启停/重启 PVE 虚拟机） |
 | GET | `/admin/config-center` | 无 | `ConfigCenter` |
@@ -295,11 +295,11 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/users/:userId/instances` | 路径 userId | `{ owner, instances }`，当前归属该账户的未删除云虚拟机 |
 | GET | `/admin/users/:userId/instances/:id` | 路径 userId、id | 实例及活动记录 |
 | PATCH | `/admin/users/:userId/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim? }` | 更新后的实例 |
-| POST | `/admin/users/:userId/instances/:id/transfer` | `{ recipientId }` | 已完成的 `Transfer`，记录操作管理员 `actorId` |
+| POST | `/admin/users/:userId/instances/:id/transfer` | `{ recipientId, confirmRebuild: true }` | 为符合条件的套餐实例排队重建并转移，流程和用户接收一致 |
 | POST | `/admin/users/:userId/instances/:id/unclaim` | `{}` | `{ instanceId, previousOwnerId }`。手工认领和正常购买的 PVE 业务实例均可撤销归属。仅解除账户绑定、回到未认领列表，关闭自动续费/购流、取消待处理的 IP 变更/转移、断开原账户远程控制。虚拟机电源、磁盘、网络、带宽、IP 分配及 NAT 映射保持不变；不退款、不改变历史订单或库存。退款由管理员另行处理。存在未完成操作、关联未完成订单或退款时拒绝；旧系统密码/SSH 密钥需管理员另行更换。 |
 | POST | `/admin/users/:id/adjust-balance` | `{ mode: add\|subtract\|set, amount, note? }` | `{ user, transaction }`，支持增加/减少/覆盖调整额度 |
-| POST | `/admin/users` | `{ name, email?, username?, password, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`（管理员创建账户） |
-| PATCH | `/admin/users/:id` | `{ name?, email?, username?, password?, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`（管理员编辑账户/角色/余额/状态） |
+| POST | `/admin/users` | `{ name, email?, username?, password, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`，`role` 支持 `customer` 或 `admin`，默认 `customer` |
+| PATCH | `/admin/users/:id` | `{ name?, email?, username?, password?, role?, balance?, disabled?, mustChangePassword? }` | `AdminUser`，`role` 支持 `customer` 或 `admin` |
 | POST | `/admin/users/:id/credit` | `{ amount, note, requestId }` | 钱包流水 |
 | GET | `/admin/recharges` | 无 | 全平台 `RechargeOrder[]`，每条附 `userName` |
 | GET | `/admin/login-email-verification` | 无 | `LoginEmailSettings` |
@@ -477,8 +477,9 @@ type Dashboard = { user: User, instances: Instance[], tickets: Ticket[], notices
 - 工单类型 `TicketCategory` 为 `售前咨询`、`技术支持`、`订单财务` 或 `服务投诉`。标题为 1–120 字符，正文或回复为 1–10000 字符。关联实例 ID 必须属于当前账户。
 - 安全组名称和 SSH 密钥名称为 1–120 字符，安全组描述最多 300 字符。`rules` 一次替换整组规则，最多 50 条。`port` 最多 24 字符，可传空字符串。`source` 为 1–80 字符。本地记录安全组规则，未连接防火墙。
 - `publicKey` 为 16–12000 字符的单行 OpenSSH 公钥，支持 Ed25519、RSA 和 ECDSA NIST P-256、P-384、P-521。返回 `SHA256:` 指纹，同账户重复指纹返回 `409`。
-- 转移码是 24 字符的十六进制字符串。发起人可以取消，接收人可以接收或拒绝。管理员也可从用户列表直接转移，源和目标涉及超级管理员时须由超级管理员操作。源账户与实例当前归属必须一致，目标账户须处于启用状态。同一实例有待确认转移或正在处理实例任务时，管理员直接转移返回 `409 CONFLICT`。
-- 转移完成后，端口映射、快照和备份跟随实例，关联安全组规则复制到接收账户，旧账户的实例控制台会话关闭。自动续费和自动购流关闭，原订单和流水归原账户。虚拟机及磁盘留在原节点，操作系统凭据由用户在系统内更换。
+- 转移码是 24 字符的十六进制字符串。待接收时，发起人可以取消，接收人可以接收或拒绝。发起和接收均需确认重建及永久清理旧数据。升级前的待接收申请必须取消或拒绝，再重新发起。管理员可通过接口直接发起，且须确认重建。源账户须为实例当前归属，目标账户须处于启用状态。同一实例有待确认转移或操作进行中时，管理员直接转移返回 `409`。
+- 转移保留套餐、到期时间、已用流量和端口映射，并将安全组规则复制到接收账户。接收账户获得重建后的虚拟机及新密码。原虚拟机及其系统盘、快照和平台管理的本地及云端备份会被永久删除。旧账户的控制台会话关闭，自动续费和自动购流关闭，历史订单和付款仍归原账户。节点外部创建且未录入平台台账的备份由管理员管理。
+- 转移处理中和待复核时暂停实例操作及换 IP 审批。旧机清理中断后，管理员通过异步任务的「继续清理」从未完成的步骤续跑。若克隆结果不明，管理员先在 PVE 核对任务已结束且临时新机已移除，再用「复核新机」解除锁定。旧机销毁结果不明时，「复核销毁结果」仅核对旧机是否已不存在。
 - 实例编辑中的 IP 字段用于台账登记，带宽同步至虚拟网卡。端口映射、快照和备份上限传 `null` 表示继承，`0` 表示不限。
 - IP 更换申请要求实例属于当前账户，且只能用于云服务器。`requestId` 为 12–100 字符。同一实例只能有一个待处理申请。同一账户重复使用请求编号时，只有对应同一实例的请求返回首次结果，改用其他实例会返回 `409 CONFLICT`。管理员可读取实例所属节点当前可用的 IP 地址库选项。通过时可提交地址库 `ipEntryId`，系统会将新地址标为已分配并按节点冷却策略释放原地址；也可填写未录入地址库的 IPv4 或 IPv6 地址。登记只更新资产台账，不直接修改机器网络。实例转移会将待处理申请标记为 `cancelled`。历史上已经转移的实例只允许拒绝旧归属申请。`orderAccessible` 表示申请人仍可查看原始购买订单。重复提交相同处理决定返回原记录，已处理申请改为其他决定或地址时返回 `409 CONFLICT`。
 - 账户资料中的 `telegram` 最多 64 字符，空字符串表示取消关联；本地只记录关联标识，不调用 Telegram 外部接口。
@@ -486,9 +487,11 @@ type Dashboard = { user: User, instances: Instance[], tickets: Ticket[], notices
 
 ## 登录邮箱验证
 
-管理员在「平台管理 → 邮件通知」配置全站开关，默认关闭。`PATCH /admin/login-email-verification` 要求管理员会话、CSRF 和当前密码。开启需要 SMTP 配置可用、当前管理员的绑定邮箱已验证，并且所有账号都绑定了有效邮箱。`missingEmailCount` 为缺少有效邮箱的账户数量。开关变更立即影响新登录并使待确认的验证码失效。现有会话一直有效到退出、改密或过期。
+管理员在「平台管理 → 邮件通知」配置全站开关，默认关闭。`PATCH /admin/login-email-verification` 要求管理员会话、CSRF 和当前密码。开启需要 SMTP 配置可用、当前管理员的绑定邮箱已验证，并且所有账号都绑定了有效邮箱。`missingEmailCount` 为缺少有效邮箱的账户数量。开关变更立即影响新登录并使待确认的邮箱验证码失效，现有会话继续有效。
 
-开启后，`POST /login` 先校验密码。成功时将六位验证码发送至账户绑定邮箱，HTTP 200 响应的 `data` 是 `LoginEmailChallenge`，此时没有 `Set-Cookie` 或 `csrf`。客户端在同一连接来源下向 `POST /login/verification/confirm` 提交挑战 ID 和验证码。通过后服务端返回 `Session`，设置会话 Cookie 并记录登录。新注册在开启时只创建账户，客户端收到 `requiresLogin: true` 后引导用户通过上述登录流程。
+开启后，`POST /login` 先校验密码。成功时将六位验证码发送至账户绑定邮箱，HTTP 200 响应的 `data` 是 `LoginEmailChallenge`，此时没有 `Set-Cookie` 或 `csrf`。客户端在同一连接来源下向 `POST /login/verification/confirm` 提交挑战 ID 和验证码。通过后服务端返回 `Session`，或在账户启用了两步验证时返回 `TotpChallenge`。新注册在开启时只创建账户，客户端收到 `requiresLogin: true` 后引导用户通过上述登录流程。
+
+所有账户均可自行启用或关闭身份验证器两步验证。启用后，密码登录和 OAuth 登录须提交动态验证码。`TotpChallenge` 包含 `{ requiresTotp: true, challengeId, expiresIn }`，客户端向 `POST /login/totp/confirm` 提交挑战 ID 与验证码，通过后获得会话。连续输错五次后需重新登录。修改密码、管理员更换邮箱或角色、禁用账户后，当前会话和待完成的登录验证失效。启用全站登录邮箱验证期间，后台创建用户时也必须填写邮箱。
 
 验证码 10 分钟有效，单次可用。同一账号发码间隔至少 60 秒，全站每分钟最多 20 次发码。重新输入密码发码后，旧挑战失效。挑战与直接连接来源 IP、账号和发码时的凭据绑定，修改密码、用户名或邮箱后须重新获取。服务重启后请重新输入密码。登录验证码直接经 SMTP 发送，与业务通知偏好和邮件队列独立。验证码、挑战 ID 和 SMTP 原始错误不会写入业务记录。
 
@@ -538,6 +541,8 @@ SMTP 使用 `SMTP_ENABLED=1` 启用。连接配置、发件人、运营收件人
 - `local_staging_cloud`：仅允许 `s3 / webdav / sftp / ftp`。PVE 先写本地暂存，控制面通过 SSH 在当前 PVE 节点注入一次性 Python 传输器，由节点直接连接云端；默认上传完成后删除本地暂存。
 
 管理员可在节点向导中测试未保存配置：暂存上传模式会从节点实际连接所选云存储（S3 ListObjects、WebDAV 探测、SFTP `pwd` 或 FTP `pwd`）；PBS/NFS/CIFS 会核对 PVE 上已挂载的存储 ID、协议和 `backup` 内容，不会改动配置。已保存备份存储测试也会查询 PVE 节点实时状态。PBS/NFS/CIFS 同步使用该计算节点专属的存储 ID；不允许覆写已分配到其他节点的存储或将其改指向另一目标。通用协议的断点信息保存在 `instance_backups.transferStateJson`：S3 使用 Multipart Upload 的 `uploadId` 与分片 ETag；WebDAV 使用分片清单；SFTP/FTP 使用远端 `.part` 与 offset。任务失败后调用 retry 会复用断点，不会重新执行 vzdump。客户删除单条备份会同步清理本地卷与云端对象；实例销毁时按节点 `deleteCloudBackupsOnDestroy`（默认 `true`）清理或保留。
+
+套餐转移要求源实例具有已核验的 PVE 身份，网络配置能在新机复现，并且节点有支持 Cloud-Init 和 QEMU Guest Agent 的干净模板。独立管理虚拟机由管理员撤销归属后重新认领。接收后，平台核对新机网卡和地址配置，停止旧机，再启动新机。来宾代理确认新密码后进入旧机清理，平台确认旧机销毁后交付。状态为 `review` 时，后台异步任务可查看两个 VMID 和可用的复核操作。
 
 订单交付队列取消仅支持尚未运行的任务。若取消后仍有已运行的同单任务，状态由剩余工作更新；所有任务取消且尚无资源时，订单恢复为待处理，管理员可继续排队或退款。已创建但未确认完成的 VMID / IPAM 会阻止重新创建；请先在原节点核对结果。已收取 DDoS 附加费的历史订单由管理员核对并退款。
 

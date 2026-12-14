@@ -33,9 +33,9 @@ export async function clearManagedFirewallRules(driver, vmid) {
   return current.length - positions.length;
 }
 
-export async function applyPveSecurityGroup(driver, vmid, group) {
+export async function applyPveSecurityGroup(driver, vmid, group, { preserveNicSettings = false } = {}) {
   const rules = mapSecurityRules(group.rules || []);
-  if (typeof driver.ensureNicFirewall === 'function') await driver.ensureNicFirewall(vmid);
+  if (!preserveNicSettings && typeof driver.ensureNicFirewall === 'function') await driver.ensureNicFirewall(vmid);
   const first = await clearManagedFirewallRules(driver, vmid);
   for (const [pos, rule] of rules.entries()) await driver.addFirewallRule(vmid, { ...rule, pos: first + pos });
   await driver.setFirewallOptions(vmid, { enable: 1 });

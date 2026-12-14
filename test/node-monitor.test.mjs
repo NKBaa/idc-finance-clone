@@ -63,7 +63,6 @@ test('node monitor flags a node offline after consecutive failures and announces
   assert.deepEqual([...new Set(store.read().emailOutbox.map(row => row.to))].sort(), ['admin@example.test', 'ops@example.test']);
   await createEmailWorker(store, service).drain();
   assert.equal(sent.length, 4);
-  const offline = sent.find(message => message.subject.includes('计算节点掉线'));
   const recovery = sent.find(message => message.subject.includes('计算节点已恢复'));
   assert.match(recovery.text, /计算节点「节点一」.*已恢复在线/);
 

@@ -7,6 +7,41 @@ const start = appSource.indexOf('async function productModal(');
 const end = appSource.indexOf('\nfunction noticesAdminModal', start);
 const productEditor = appSource.slice(start, end);
 
+test('a product with order history offers unlisting after deletion is rejected', async () => {
+  const productsSection = appSource.slice(appSource.indexOf("  if (section === 'products') {"), appSource.indexOf("  if (section === 'coupons') {"));
+  const product = { id: 1, name: '测试商品', active: true };
+  const mutations = [];
+  let click, prompt, rows;
+  const page = await runInNewContext(`(async () => { const section = 'products'; ${productsSection} })()`, {
+    async api(path, method, body) {
+      if (!method) return [product];
+      mutations.push([path, method]);
+      if (method === 'DELETE') throw Object.assign(new Error('商品已有订单或实例记录，请下架商品'), { code: 'PRODUCT_IN_USE' });
+      assert.equal(body.active, false);
+      return { ...product, active: false };
+    },
+    adminTab: (_section, spec) => spec,
+    record: (row, cells) => ({ ...row, cells }),
+    btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
+    e: String, statusBadge: (_state, text) => text, empty: String, filters() {}, formatMoney() {},
+    legacyUpstreamProduct: () => false, t: (message, { name } = {}) => message.replace('{name}', name), alertBox: String,
+    modal(title, message, label, submit) { prompt = { title, message, label, submit }; },
+    dialog: { close() {} }, flash() {},
+  });
+  page.afterMount({ isConnected: true, addEventListener(_type, handler) { click = handler; } }, updated => { rows = updated; });
+  assert.match(page.rows[0].cells.at(-1), /data-unlist-product="1"/);
+  click({ target: { closest: () => ({ dataset: { deleteProduct: '1' } }) }, stopPropagation() {} });
+  assert.equal(prompt.title, '删除商品');
+  await prompt.submit();
+  assert.equal(prompt.title, '强制下架商品');
+  assert.equal(prompt.label, '确认强制下架');
+  assert.deepEqual(mutations, [['/admin/products/1', 'DELETE']]);
+  await prompt.submit();
+  assert.deepEqual(mutations, [['/admin/products/1', 'DELETE'], ['/admin/products/1', 'PATCH']]);
+  assert.equal(rows[0].active, false);
+  assert.doesNotMatch(rows[0].cells.at(-1), /data-unlist-product/);
+});
+
 test('product editor separates fixed and dynamic configuration panels', () => {
   assert.notEqual(start, -1);
   assert.match(productEditor, /\['details', '商品资料'\], \['pricing', '规格与价格'\], \['advanced', '高级设置'\]/);

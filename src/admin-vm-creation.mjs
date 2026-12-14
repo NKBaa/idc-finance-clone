@@ -18,8 +18,8 @@ const activeJob = job => job.type === VM_CREATE_JOB && ['pending', 'running'].in
 const error = (status, code, message) => Object.assign(new Error(message), { status, code });
 const vmidPattern = /^[1-9]\d{2,8}$/;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-export const assignableOwner = (actor, user) => !user.disabled && ['customer', 'admin', 'super_admin'].includes(user.role)
-  && (user.role !== 'super_admin' || actor?.role === 'super_admin');
+export const assignableOwner = (actor, user) => actor?.role === 'admin'
+  && !user.disabled && ['customer', 'admin'].includes(user.role);
 const assignableProduct = (nodeId, product) => product.kind === 'cloud' && !isLegacyUpstreamProduct(product)
   && (!product.nodeId || product.nodeId === nodeId);
 
@@ -287,7 +287,7 @@ export function createAdminVmJobHandlers({ store, vault, directPve }) {
       if (scope !== spec.scope) throw reject('VM_CREATE_NODE_CHANGED', '计算节点连接已变更');
       const initialPassword = job.adminVmPasswordEnc ? vault.decrypt(job.adminVmPasswordEnc) : '';
       const assignmentFor = db => {
-        const actor = db.users.find(row => row.id === spec.assignment.actorId && !row.disabled && ['admin', 'super_admin'].includes(row.role));
+        const actor = db.users.find(row => row.id === spec.assignment.actorId && !row.disabled && row.role === 'admin');
         const owner = actor && db.users.find(row => row.id === spec.assignment.userId && assignableOwner(actor, row));
         const product = db.products.find(row => row.id === spec.assignment.productId && assignableProduct(nodeId, row));
         if (!owner || !product) throw reject('VM_CREATE_ASSIGNMENT_CHANGED', '实例归属用户或商品已不可用');

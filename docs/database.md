@@ -43,16 +43,20 @@ PRAGMA foreign_keys = ON;
 - `src/db/migrations/sqlite/004_snapshots_backups.sql`
 - `src/db/migrations/sqlite/005_nullable_instance_product.sql`
 - `src/db/migrations/sqlite/006_network_uuid_ids.sql`
+- `src/db/migrations/sqlite/009_merge_admin_roles.sql`
 - `src/db/migrations/mysql/001_initial.sql`
 - `src/db/migrations/mysql/002_state_documents.sql`
 - `src/db/migrations/mysql/003_providers.sql`
 - `src/db/migrations/mysql/004_snapshots_backups.sql`
 - `src/db/migrations/mysql/005_nullable_instance_product.sql`
 - `src/db/migrations/mysql/006_network_uuid_ids.sql`
+- `src/db/migrations/mysql/009_merge_admin_roles.sql`
 
 迁移 `005` 允许手动认领的实例不关联商品；迁移 `006` 将 IPv4/IPv6 地址池和 NAT 规则主键统一为 UUID 文本，以支持节点隔离下的稳定标识。SQLite 与 MySQL 的迁移序号及业务效果保持一致。
 
 覆盖用户、会话、钱包、支付单、计算节点、节点网桥、商品、订单、实例、IPAM、NAT、安全组、异步任务、工单、公告、邮件、审计、上游供应商和系统配置。
+
+迁移 `009` 将旧 `super_admin` 账户及其工单发言转换为 `admin`，保留账户 ID、登录凭据和关联数据。应用启动时也会转换权威状态快照。升级后账户只使用 `admin` 和 `customer` 两种角色，现有管理员统一拥有平台管理权限。
 
 ## 配置加密
 

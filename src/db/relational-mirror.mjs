@@ -35,7 +35,7 @@ async function upsertUser(tx, row, driver) {
 }
 
 function userRole(role) {
-  return role === 'super_admin' || role === 'admin' ? role : 'customer';
+  return role === 'admin' ? 'admin' : 'customer';
 }
 
 function announcementContent(row) {

@@ -53,12 +53,4 @@ export class SecretVault {
   fingerprint(value) {
     return crypto.createHmac('sha256', this.key).update(JSON.stringify(['idc-checkout-idempotency-v1', value])).digest('hex');
   }
-
-  redact(payload) {
-    return payload ? '••••••••' : '';
-  }
-}
-
-export function createVault(key) {
-  return new SecretVault(key);
 }

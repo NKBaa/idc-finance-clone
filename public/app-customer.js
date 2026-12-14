@@ -176,16 +176,44 @@ export async function noticesPage() {
   return view('公告', `${pageHead('公告')}${tabs([['security','安全公告','/notices?category=security'],['service','服务公告','/notices?category=service']], active)}<div class="notice-feed">${rows.length ? rows.map(row => feedLink(`/notices/notice?id=${row.id}`, row.title, date(row.createdAt))).join('') : empty('暂无公告')}</div>`);
 }
 export async function transferPage() {
-  const [data,instances] = await Promise.all([api('/transfers'),api('/instances')]);
+  const data = await api('/transfers');
   const active = new URLSearchParams(location.search).get('tab') || 'available';
   const available = active === 'available';
   const incoming = row => row.recipientId === session.user.id && row.status === 'pending';
-  const rows = available ? instances.map(row => record(row, [`#${row.id}`,e(row.name),e(row.ip || '待分配'),formatMoney(row.monthlyPrice),expiryDate(row.expiresAt),'—',btn('转移','text-btn',`data-start-transfer="${row.id}" data-transfer-name="${e(row.name)}"`)])) : data.transfers.filter(row=>active !== 'incoming' || incoming(row)).map(row=>record(row,[`#${row.instanceId}`,e(row.name),statusBadge(row.status),date(row.createdAt),incoming(row) ? btn('接收','text-btn',`data-transfer-id="${row.id}" data-decision="accept"`) + btn('拒绝','text-btn',`data-transfer-id="${row.id}" data-decision="reject"`) : row.status === 'pending' ? btn('取消','text-btn',`data-transfer-id="${row.id}" data-decision="cancel"`) : '—']));
+  const rows = result => available ? result.availableInstances.map(row => record(row, [
+    `#${row.id}`, e(row.name), e(row.ip || '待分配'), formatMoney(row.monthlyPrice), expiryDate(row.expiresAt),
+    btn('转移', 'text-btn', `data-start-transfer="${row.id}" data-transfer-name="${e(row.name)}"`),
+  ])) : result.transfers.filter(row => active !== 'incoming' || incoming(row)).map(row => {
+    const decision = action => `data-transfer-id="${row.id}" data-decision="${action}"`;
+    const label = row.status === 'processing' ? transferPhaseLabel(row.phase)
+      : ({ review: '待核对', failed: '转移失败' })[row.status];
+    const note = row.status === 'pending' && row.mode === 'legacy' ? '旧版申请，请取消或拒绝后重新发起' : row.error;
+    return record(row, [
+      `#${row.instanceId}`, e(row.name), statusBadge(row.status, label) + (note ? `<small>${e(note)}</small>` : ''), date(row.createdAt),
+      incoming(row) ? (row.mode === 'rebuild' ? btn('接收', 'text-btn', decision('accept')) : '') + btn('拒绝', 'text-btn', decision('reject'))
+        : row.status === 'pending' ? btn('取消', 'text-btn', decision('cancel')) : '—',
+    ]);
+  });
   const codeBanner = `<div class="transfer-code-bar"><div class="transfer-code-left">${icon('info')}<span class="muted">您的转移码</span><code class="transfer-code-pill">${e(data.code)}</code></div><div class="transfer-code-actions">${btn('复制转移码', 'secondary', 'data-copy-code', 'copy')}</div></div>`;
   return view('实例转移', `${pageHead('实例转移')}${tabs([['available','可转移实例','/transfer'],['incoming','待接收实例','/transfer?tab=incoming'],['history','转移记录','/transfer?tab=history']], active)}${codeBanner}<div id="transfer-list"></div>`, () => {
-    attachTable(document.querySelector('#transfer-list'), { columns: available ? ['ID','实例名称','IP地址','续费价格','到期时间','转移手续费','操作'] : ['ID','实例名称','状态','提交时间','操作'], rows, emptyMarkup:empty(available?'暂无可转移实例':'暂无转移记录') });
+    const root = document.querySelector('#transfer-list');
+    const replaceRows = attachTable(root, { columns: available ? ['ID','实例名称','IP地址','续费价格','到期时间','操作'] : ['ID','实例名称','状态','提交时间','操作'], rows: rows(data), emptyMarkup:empty(available?'暂无可转移实例':'暂无转移记录') });
+    const processing = result => result.transfers.some(row => row.status === 'processing');
+    if (active !== 'incoming' && processing(data)) {
+      const refresh = createPollingRefresh(root, async () => {
+        const next = await api('/transfers');
+        if (root.isConnected) replaceRows(rows(next));
+        return processing(next);
+      }, 3000, true);
+      void refresh().catch(() => {});
+    }
     document.querySelector('[data-copy-code]').addEventListener('click', async () => {await copyTextSafe(data.code, '转移码已复制');});
   });
+}
+export function transferPhaseLabel(phase) {
+  return ({ queued: '等待重建', preparing_template: '准备系统模板', creating: '创建新虚拟机', switching: '切换到新虚拟机',
+    cleaning: '清理旧快照和备份', deleting: '确认旧虚拟机销毁', rolling_back: '恢复源虚拟机',
+    completed: '已完成', failed: '转移失败' })[phase] || '转移中';
 }
 export function usernameField(value, optional = false) {
   return field(optional ? '用户名（选填）' : '用户名', input('username', {
@@ -353,7 +381,7 @@ export function authPage(register = false) {
         try {
           result = await api(totp ? '/login/totp/confirm' : '/login/verification/confirm', 'POST', { challengeId: step.challengeId, code: values.code.trim() });
         } catch (error) {
-          if (!['LOGIN_EMAIL_CODE_EXPIRED', 'TOTP_CHALLENGE_EXPIRED', 'TOTP_INVALID'].includes(error.code)) throw error;
+          if (!['LOGIN_EMAIL_CODE_EXPIRED', 'TOTP_CHALLENGE_EXPIRED'].includes(error.code)) throw error;
           if (version !== routeVersion) return;
           loginStep.current = { account: previousAccount, message: error.message };
           return rerender();
@@ -367,11 +395,6 @@ export function authPage(register = false) {
           loginStep.current = { challenge: result, account: values.account };
           return rerender();
         }
-        if (result.requiresTotp) {
-          if (version !== routeVersion) return;
-          loginStep.current = { totp: result, account: values.account };
-          return rerender();
-        }
         if (result.requiresLogin) {
           if (version !== routeVersion) return;
           loginStep.current = { account: values.email };
@@ -379,6 +402,11 @@ export function authPage(register = false) {
           flash('账户已创建，请登录并完成邮箱验证');
           return;
         }
+      }
+      if (result.requiresTotp) {
+        if (version !== routeVersion) return;
+        loginStep.current = { totp: result, account: step ? previousAccount : values.account };
+        return rerender();
       }
       loginStep.current = {};
       setSession(result);
@@ -417,11 +445,11 @@ export async function accountPage() {
   const user = await api('/account');
   const active = new URLSearchParams(location.search).get('tab') || 'profile';
   if (active === 'email') return accountEmailPage(user);
-  if (active === 'realname') return accountRealnamePage(user);
+  if (active === 'realname') return accountRealnamePage();
   if (active === 'totp') return accountTotpPage(user);
   const isPass = active === 'password';
   const title = isPass ? '密码' : '资料';
-  const roleLabel = ['admin','super_admin'].includes(user.role) ? '管理员' : '普通账户';
+  const roleLabel = user.role === 'admin' ? '管理员' : '普通账户';
   const countries = [...new Set([user.country, '中国香港', '中国大陆', '中国台湾', '日本', '新加坡', '美国', '德国', '英国', '澳大利亚', '加拿大', '其他'].filter(Boolean))];
   const socialEnabled = user.features?.telegramLinking === true;
   const socialSection = socialEnabled || user.telegram
@@ -461,7 +489,7 @@ export async function accountPage() {
   });
 }
 export const emailPasswordField = () => field('当前密码', input('currentPassword', { type: 'password', autocomplete: 'current-password', required: true, maxlength: 128 }));
-export async function accountRealnamePage(user) {
+async function accountRealnamePage() {
   const record = await api('/account/realname');
   const status = record.status === 'approved' ? statusBadge('active', '已通过') : record.status === 'pending' ? statusBadge('pending', '审核中') : record.status === 'rejected' ? statusBadge('failed', '未通过') : statusBadge('', '未提交');
   const detailsRows = record.status === 'none' ? [] : [
@@ -480,10 +508,10 @@ export async function accountRealnamePage(user) {
     document.querySelector('[data-realname-query]')?.addEventListener('click', async () => { const result = await api('/account/realname/verify/query','POST',{}); flash(result.message || `认证状态：${result.status}`); await rerender(); });
   });
 }
-export async function accountTotpPage(user) {
+async function accountTotpPage(user) {
   const enabled = user.totpEnabled === true;
   const action = enabled ? btn('关闭两步验证', 'secondary danger', 'data-totp-disable') : btn('设置两步验证', 'primary', 'data-totp-setup');
-  return view('账户管理', `<div class="z-account-container">${tabs(accountTabs, 'totp')}<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>两步验证</h2></div>${zPanel([['当前状态', statusBadge(enabled ? 'active' : 'pending', enabled ? '已启用' : '未启用')], ['适用账户', '超级管理员登录时必须验证'], ['操作', `<div class="action-row" style="margin-top:0">${action}</div>`]])}</section></div></div>`, () => {
+  return view('账户管理', `<div class="z-account-container">${tabs(accountTabs, 'totp')}<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>两步验证</h2></div>${zPanel([['当前状态', statusBadge(enabled ? 'active' : 'pending', enabled ? '已启用' : '未启用')], ['操作', `<div class="action-row" style="margin-top:0">${action}</div>`]])}</section></div></div>`, () => {
     document.querySelector('[data-totp-setup]')?.addEventListener('click', async () => {
       const setup = await api('/account/totp/setup', 'POST', {});
       modal('设置两步验证', info([['密钥', `<code>${e(setup.secret)}</code>`],['配置地址', `<code class="break-all">${e(setup.otpauth)}</code>`]]) + alertBox('请将密钥或配置地址添加到身份验证器，然后输入当前 6 位验证码。') + field('验证码', input('code', { inputmode: 'numeric', pattern: '[0-9]{6}', maxlength: 6, required: true })), '启用', async values => {
@@ -495,7 +523,7 @@ export async function accountTotpPage(user) {
     }));
   });
 }
-export async function accountEmailPage(user) {
+async function accountEmailPage(user) {
   const smtp = await api('/account/email');
   const state = user.emailVerifiedAt ? statusBadge('active', '已验证') : statusBadge(user.email ? 'pending' : '', user.email ? '待验证' : '未绑定');
   const verificationRequired = smtp.enabled || smtp.loginEmailVerification;
@@ -516,7 +544,7 @@ export async function accountEmailPage(user) {
     }));
   });
 }
-export function accountEmailModal(user, smtp) {
+function accountEmailModal(user, smtp) {
   const addressField = field('邮箱地址', input('email', { type: 'email', value: user.email || '', placeholder: 'name@example.com', required: true, maxlength: 254, autocomplete: 'email' }));
   modal(user.email ? '验证或更换邮箱' : '绑定邮箱', addressField + (smtp.enabled ? emailPasswordField() : ''), smtp.enabled ? '发送验证码' : '保存邮箱', async values => {
     if (!smtp.enabled) {
@@ -1399,6 +1427,7 @@ export async function serviceDetail(id) {
   };
   const isOwner = Number(item.userId) === Number(session.user.id);
   const canEditConfig = cap.config !== false;
+  const canManageNatRules = cap.natRules ?? canEditConfig;
   const unlimitedTerm = item.expiresAt === '';
   const fixedBilling = !item.productless && !unlimitedTerm;
   const [metricsData, securityGroupsList, helpData] = await Promise.all([
@@ -1588,7 +1617,7 @@ export async function serviceDetail(id) {
         </div>
         <div class="z-setting-panel">
           ${zSettingRow('计数 / 上限', '<strong id="nat-quota-text">—</strong>')}
-          ${zSettingRow('访问控制', `<div id="instance-nat"></div>${canEditConfig && activeInstance ? `<div class="action-row" style="margin-top:10px">${btn('新增端口映射', 'primary', 'data-nat-add', 'plus')}</div>` : ''}`)}
+          ${zSettingRow('访问控制', `<div id="nat-load-status" aria-live="polite">加载端口映射…</div><div id="instance-nat" hidden></div>${canManageNatRules && !item.networkChangePending ? `<div class="action-row">${btn('新增端口映射', 'primary', 'data-nat-add disabled', 'plus')}</div>` : ''}`)}
         </div>
       </section>`}
       <section class="z-section-block">
@@ -2196,27 +2225,50 @@ export async function serviceDetail(id) {
     const natRoot = document.querySelector('#instance-nat');
     if (natRoot) {
       const updateNatTable = refreshableTable(natRoot);
+      const natStatus = document.querySelector('#nat-load-status');
+      const natQuotaEl = document.querySelector('#nat-quota-text');
+      const natAddBtn = document.querySelector('[data-nat-add]');
       const renderNatTable = async () => {
-        const nat = await api(`/instances/${id}/nat-rules`);
+        if (natAddBtn) natAddBtn.disabled = true;
+        let nat;
+        try {
+          nat = await api(`/instances/${id}/nat-rules`);
+        } catch (error) {
+          if (error.status === 401) throw error;
+          if (!natRoot.isConnected) return;
+          natRoot.hidden = true;
+          if (natQuotaEl) natQuotaEl.textContent = '—';
+          natStatus.hidden = false;
+          natStatus.innerHTML = alertBox(e('端口映射加载失败'), 'error') + btn('重试', 'secondary', 'data-nat-retry', 'refresh');
+          return;
+        }
         if (!natRoot.isConnected) return;
+        if (natStatus) natStatus.hidden = true;
+        natRoot.hidden = false;
         const natRules = nat.rules || [];
         const maxNatRules = nat.maxRules ?? null;
-        const natQuotaEl = document.querySelector('#nat-quota-text');
         if (natQuotaEl) natQuotaEl.textContent = `${natRules.length} / ${maxNatRules === 0 ? t('不限') : maxNatRules ?? t('未配置')}`;
-        const natAddBtn = document.querySelector('[data-nat-add]');
         if (natAddBtn) {
           const full = maxNatRules > 0 && natRules.length >= maxNatRules;
           natAddBtn.disabled = full || maxNatRules === null;
-          natAddBtn.innerHTML = full ? '已达上限' : `${icon('plus')}新增端口映射`;
+          natAddBtn.innerHTML = full ? e('已达上限') : `${icon('plus')}${e('新增端口映射')}`;
         }
         updateNatTable({
           simple: true,
-          columns: ['公网地址', '私网地址', '协议', '状态', ...(canEditConfig ? ['操作'] : [])],
-          rows: natRules.map(rule => record(rule, [e(natEndpoint(rule.publicIp, rule.publicPort, rule.publicPortEnd)), e(natEndpoint(rule.privateIp, rule.privatePort, rule.privatePortEnd)), e(rule.protocol.toUpperCase()), statusBadge(rule.status, rule.status === 'disabled' ? '已停用' : undefined), ...(canEditConfig ? [btn('删除', 'text-btn danger', `data-nat-delete="${rule.id}"`)] : [])])),
+          columns: ['公网地址', '私网地址', '协议', '状态', ...(canManageNatRules ? ['操作'] : [])],
+          rows: natRules.map(rule => record(rule, [e(natEndpoint(rule.publicIp, rule.publicPort, rule.publicPortEnd)), e(natEndpoint(rule.privateIp, rule.privatePort, rule.privatePortEnd)), e(rule.protocol.toUpperCase()), statusBadge(rule.status, rule.status === 'disabled' ? '已停用' : undefined), ...(canManageNatRules ? [btn('删除', 'text-btn danger', `data-nat-delete="${e(rule.id)}"`)] : [])])),
           emptyMarkup: '<span class="muted">暂无数据</span>',
         });
       };
-      await renderNatTable();
+      natStatus?.addEventListener('click', async event => {
+        const retry = event.target.closest('[data-nat-retry]');
+        if (!retry || retry.disabled) return;
+        retry.disabled = true;
+        await renderNatTable();
+        if (!natRoot.isConnected) return;
+        if (natRoot.hidden) natStatus.querySelector('[data-nat-retry]')?.focus();
+        else natRoot.querySelector('.table-wrap')?.focus();
+      });
       natRoot.addEventListener('click', event => {
         const delBtn = event.target.closest?.('[data-nat-delete]');
         if (!delBtn) return;
@@ -2227,12 +2279,13 @@ export async function serviceDetail(id) {
           await renderNatTable();
         });
       });
-      document.querySelector('[data-nat-add]')?.addEventListener('click', () => modal('新增端口映射', field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '留空自动分配' })) + field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true })) + field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP+UDP']], 'tcp')), '保存', async values => {
+      natAddBtn?.addEventListener('click', () => modal('新增端口映射', field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '留空自动分配' })) + field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true })) + field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP+UDP']], 'tcp')), '保存', async values => {
         await api(`/instances/${id}/nat-rules`, 'POST', { publicPort: values.publicPort ? Number(values.publicPort) : null, privatePort: Number(values.privatePort), protocol: values.protocol });
         dialog.close();
         flash('端口映射已创建');
         await renderNatTable();
       }));
+      await renderNatTable();
     }
     const taskRoot = document.querySelector('#instance-task-list');
     const backupRoot = document.querySelector('#backup-list');
@@ -2623,5 +2676,4 @@ export async function adminIpPoolPage(section) {
   });
 }
 export const userVmsPath = userId => `/admin/users/${userId}/instances`;
-export const canManageUserVms = user => user.role !== 'super_admin' || session.user?.role === 'super_admin';
 export const vmAccountLabel = user => `${user.username || user.name} (#${user.id})`;

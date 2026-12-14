@@ -292,6 +292,22 @@ test('per-instance maxNatRules overrides product and global limit and blocks exc
     assert.equal(listRes.data.data.maxRules, 3);
     const r3ok = await call(base, `/instances/${instId}/nat-rules`, { method: 'POST', body: { privatePort: 443, protocol: 'tcp' } }, customer);
     assert.equal(r3ok.response.status, 200);
+
+    store.write(db => { db.instances.find(row => row.id === instId).productId = 0; });
+    const instancePath = `/instances/${instId}`;
+    const detail = (await call(base, instancePath, {}, customer)).data.data;
+    assert.equal(detail.capabilities.config, false);
+    assert.equal(detail.capabilities.natRules, true);
+    const rename = await call(base, instancePath, { method: 'PATCH', body: { name: 'restricted' } }, customer);
+    assert.equal(rename.response.status, 403);
+    const full = await call(base, `${instancePath}/nat-rules`, { method: 'POST', body: { privatePort: 8080 } }, customer);
+    assert.equal(full.response.status, 409);
+    assert.equal(full.data.error.code, 'NAT_LIMIT_REACHED');
+    const removed = await call(base, `${instancePath}/nat-rules/${r3ok.data.data.id}`, { method: 'DELETE' }, customer);
+    assert.equal(removed.response.status, 200, JSON.stringify(removed.data));
+    const created = await call(base, `${instancePath}/nat-rules`, { method: 'POST', body: { privatePort: 8080, protocol: 'tcp+udp' } }, customer);
+    assert.equal(created.response.status, 200, JSON.stringify(created.data));
+    assert.equal(created.data.data.privatePort, 8080);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

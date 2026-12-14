@@ -13,7 +13,6 @@ test('requestId always yields a value long enough for the API and unique within 
 });
 
 test('the withdrawal dialog keeps the idempotency key out of the customer form', async () => {
-  const { readFile } = await import('node:fs/promises');
   const app = (await import('./page-source.mjs')).pageSource;
   assert.match(app, /input\('requestId', \{ type: 'hidden'/, 'the request id is a hidden field, not something the customer types');
   // 提现与更换 IP 都是客户自己发起的操作，请求编号不应该让客户填写；管理员人工入账保留可见字段。

@@ -85,6 +85,19 @@ test('LLM assistant guided mode & API execute create products, batch manage user
     const usersAfter = (await (await fetch(base + '/admin/users', { headers: { cookie } })).json()).data;
     const customers = usersAfter.filter((u) => u.role === 'customer');
     assert.equal(customers.every((u) => u.balance === 1500), true);
+    const operator = usersAfter.find(user => user.role === 'admin');
+    const restrictedBatch = await fetch(base + '/admin/assistant/execute', {
+      method: 'POST',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ actions: [
+        { type: 'batch_users', userIds: [operator.id], creditYuan: 100 },
+        { type: 'batch_users', userIds: [customers[0].id], set: { role: 'admin' } },
+        { type: 'batch_users', match: { role: 'customer' }, set: { disabled: true } },
+      ] }),
+    });
+    assert.equal(restrictedBatch.status, 200);
+    assert.deepEqual((await restrictedBatch.json()).data.results.map(result => result.count), [0, 0, 0]);
+    assert.ok(store.read().users.every(user => !user.disabled && (user.id === operator.id ? user.balance === 0 : user.role === 'customer')));
 
     // 4) Batch VM power endpoint on mock node
     const batchVmRes = await fetch(base + '/admin/pve/vms/batch-power', {

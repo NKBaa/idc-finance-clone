@@ -519,8 +519,12 @@ export class PveDriver {
     }
     const netModel = (templateConfig?.net0 ? templateConfig.net0.split('=')[0] : prefs.netModel) || 'virtio';
     const queues = prefs.netQueues === 0 ? Math.min(cores, 8) : Math.min(prefs.netQueues ?? 1, cores);
-    const network = nicConfig({ bridge, vlanTag: options.vlanTag, model: netModel, mac: options.mac, queues });
-    const network1 = options.bridge1 ? nicConfig({ bridge: options.bridge1, vlanTag: options.vlanTag1, model: netModel, mac: options.mac1, queues }) : undefined;
+    // A transfer is built from a verified source VM. Reuse its complete NIC
+    // definition so flags such as link_down, trunks and firewall survive the
+    // replacement; ordinary creation still uses the normalized options.
+    const network = (options.cleanTemplateClone && options.networkConfig) || nicConfig({ bridge, vlanTag: options.vlanTag, model: netModel, mac: options.mac, queues });
+    const network1 = (options.cleanTemplateClone && options.networkConfig1)
+      || (options.bridge1 ? nicConfig({ bridge: options.bridge1, vlanTag: options.vlanTag1, model: netModel, mac: options.mac1, queues }) : undefined);
     if (options.templateVmid) {
       const task = await this.client.cloneVm(this.nodeName, options.templateVmid, {
         vmid, name, full: options.full !== false, storage, target: this.nodeName, description,
@@ -652,18 +656,25 @@ export class PveDriver {
       agent: 'enabled=1,fstrim_cloned_disks=1',
       onboot: prefs.onboot ? 1 : 0,
     };
-    if (options.bandwidthMbps !== undefined && options.bandwidthMbps !== null) {
+    if (options.cleanTemplateClone) {
+      const stale = Object.keys(config).filter(key => ['sshkeys', 'cicustom', 'nameserver', 'searchdomain'].includes(key)
+        || /^(?:net|ipconfig)\d+$/.test(key)).filter(key => body[key] === undefined || key === 'sshkeys' || key === 'cicustom');
+      Object.assign(body, { onboot: 0, sockets: options.sockets, cpuunits: options.cpuUnits, cpulimit: options.cpuLimit });
+      if (stale.length) body.delete = stale.join(',');
+    }
+    const hasBandwidthLimit = options.bandwidthMbps !== undefined && options.bandwidthMbps !== null;
+    if (hasBandwidthLimit) {
       const effectiveConfig = { ...config, ...Object.fromEntries(Object.entries(body).filter(([, value]) => value !== undefined)) };
+      if (options.cleanTemplateClone) for (const key of (body.delete || '').split(',').filter(Boolean)) delete effectiveConfig[key];
       Object.assign(body, pvePlanBandwidthPatch(effectiveConfig, options.bandwidthMbps, options.nicBandwidthAllocation));
-      if (config.digest) body.digest = config.digest;
     }
     if (options.diskIoLimits) {
       for (const [slot, value] of pveDataDisks(config)) {
         if (body[slot] || !matchesPveDiskIo(value, options.diskIoLimits)) body[slot] = replacePveDiskIo(body[slot] || value, options.diskIoLimits);
       }
       for (const [slot, value] of Object.entries(dataDisk)) body[slot] = replacePveDiskIo(value, options.diskIoLimits);
-      if (config.digest) body.digest = config.digest;
     }
+    if (config.digest && (options.cleanTemplateClone || hasBandwidthLimit || options.diskIoLimits)) body.digest = config.digest;
     const configureTask = await this.client.configureVm(this.nodeName, vmid, body);
     if (typeof configureTask === 'string' && configureTask.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, configureTask);
     const sizeGB = pveDiskSizeGB(disk.value);

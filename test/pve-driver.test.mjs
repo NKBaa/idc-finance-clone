@@ -205,6 +205,41 @@ test('Windows clone keeps ConfigDrive2 and template hardware and grows the boot 
   assert.deepEqual(calls.find(([op]) => op === 'resize'), ['resize', 'virtio1', '50G']);
 });
 
+test('a replacement clone strips inherited credentials and network settings and keeps autostart off', async () => {
+  const client = new PveClient();
+  const identity = '856a47c2-673b-421c-9a02-8c3423306750';
+  client.cloneVm = async (_node, vmid, options) => {
+    assert.equal(String(vmid), '38500');
+    assert.equal(String(options.vmid), '38501');
+    assert.equal(options.full, true);
+    return 'UPID:new-clone';
+  };
+  client.waitForTask = async () => {};
+  client.vmConfig = async () => ({
+    description: 'idc-instance:' + identity, scsi0: 'local-lvm:vm-38501-disk-0,size=32G',
+    sshkeys: 'inherited', cicustom: 'user=local:snippets/fixture.yml', nameserver: '10.10.2.3',
+    net0: 'virtio,bridge=vmbr2,rate=10', net1: 'virtio,bridge=vmbr3,rate=10',
+    ipconfig0: 'ip=dhcp', ipconfig1: 'ip6=auto', onboot: 1, digest: 'fixture-digest',
+  });
+  let body;
+  client.configureVm = async (_node, _vmid, patch) => { body = patch; };
+  const driver = new PveDriver({ client });
+  await driver.create({ vmid: '38501', vmIdentity: identity, templateVmid: '38500', cleanTemplateClone: true,
+    diskGB: 32, ipconfig0: 'ip=192.0.2.44/24',
+    networkConfig: 'virtio=02:00:00:00:00:44,bridge=vmbr-public,link_down=1,trunks=200;201,firewall=0,mtu=1450,rate=5',
+    password: 'test-only-password', bandwidthMbps: 80,
+    nicBandwidthAllocation: { net0: 80 }, sockets: 1, cpuUnits: 100, cpuLimit: 2 });
+  assert.deepEqual(body.delete.split(',').sort(), ['cicustom', 'ipconfig1', 'nameserver', 'net1', 'sshkeys']);
+  assert.equal(body.net1, undefined);
+  assert.equal(body.net0, 'virtio=02:00:00:00:00:44,bridge=vmbr-public,link_down=1,trunks=200;201,firewall=0,mtu=1450,rate=10');
+  assert.equal(body.ipconfig0, 'ip=192.0.2.44/24');
+  assert.equal(body.cipassword, 'test-only-password');
+  assert.equal(body.digest, 'fixture-digest');
+  assert.equal(body.onboot, 0);
+  assert.equal(body.cpuunits, 100);
+  assert.equal(body.cpulimit, 2);
+});
+
 test('PVE driver attaches new data disk on free slot and resizes existing data disk', async () => {
   const env = await mockPve();
   try {

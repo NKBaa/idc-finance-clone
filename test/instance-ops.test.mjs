@@ -476,12 +476,10 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     assert.equal(orderView.data.data.hardwareVerification, undefined);
     const review = '/admin/orders/' + row.id + '/reconcile-hardware';
     assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, customer)).response.status, 403);
-    store.write(db => { db.users.find(user => user.id === customerId).role = 'super_admin'; });
-    assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).response.status, 403);
-    assert.equal((await call(base, '/admin/orders', {}, admin)).data.data.find(order => order.id === row.id).canReconcileHardware, false);
+    store.write(db => { db.users.find(user => user.id === customerId).role = 'admin'; });
+    assert.equal((await call(base, '/admin/orders', {}, admin)).data.data.find(order => order.id === row.id).canReconcileHardware, true);
     assert.equal(calls.length, attempts + 1);
     assert.equal(power, 'stopped');
-    store.write(db => { db.users.find(user => user.id === customerId).role = 'customer'; });
     liveConfig.cores = 3;
     assert.equal((await call(base, review, { method: 'POST', body: { confirmed: true } }, admin)).response.status, 409);
     assert.equal(calls.length, attempts + 1, 'an unrelated change is not overwritten during recovery');
@@ -576,7 +574,7 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
 test('customer can attach and upgrade data disk with prorated wallet billing and node capacity check', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-data-disk-'));
   const store = await createTestStore();
-  const adminUser = store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
+  store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
   const custUser = store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
   const calls = [];
   const vmConfig = { scsi0: 'local-lvm:vm-501-disk-0,size=20G' };

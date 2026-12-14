@@ -140,7 +140,6 @@ test('notification emails follow the language saved on the recipient account', a
     enqueueEmail(db, email, { type: 'daily_reconcile', eventId: '2026-12-08', userId: enUser.id, operatorCopy: false });
   });
   await createEmailWorker(store, email).drain();
-  const byKey = Object.fromEntries(sent.map(message => [message.to + '|' + message.subject, message]));
   const enTopUp = sent.find(message => message.to === 'en@example.test' && message.subject.includes('Wallet top-up'));
   const zhTopUp = sent.find(message => message.to === 'zh@example.test' && message.subject.includes('钱包充值'));
   assert.ok(enTopUp && zhTopUp, 'each recipient gets the mail in their own language');

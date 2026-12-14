@@ -1,4 +1,4 @@
-import { activeModalDraftKey, activeModalIsDirty, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, isAdmin, registerRouter, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
 import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
@@ -144,6 +144,7 @@ function dialogEvents() {
     event.preventDefault();
     const form = event.target, submit = form.querySelector('[type="submit"]'), errorBox = form.querySelector('.form-error');
     if (!handler || !submit || submit.disabled) return;
+    const draftKey = activeModalDraftKey;
     clearConfigError(form);
     if (errorBox) errorBox.textContent = '';
     const cancelBtn = form.querySelector('[data-close-dialog]:not(.bare)');
@@ -160,8 +161,7 @@ function dialogEvents() {
     }, 180) : null;
     try {
       if (await handler(Object.fromEntries(new FormData(form)), form) === false) return;
-      clearModalDraft(activeModalDraftKey);
-      activeModalIsDirty.value = false;
+      clearModalDraft(draftKey);
     }
     catch (error) { if (form.isConnected && dialog.open) showFormError(form, error); }
     finally {
@@ -274,18 +274,29 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-start-transfer]')) modal(
       '转移实例',
       `<div class="z-modal-field"><span class="z-modal-label">待转移实例</span><div class="transfer-target-pill">#${e(el.dataset.startTransfer)} · ${e(el.dataset.transferName || '')}</div></div>`
+      + alertBox('接收方确认后，系统会重建虚拟机并永久删除原系统、快照和平台管理的备份。', 'warning')
       + `<div class="z-modal-field"><span class="z-modal-label">接收方转移码</span>${input('code',{required:true,minlength:24,maxlength:24,placeholder:'请输入接收方的 24 位转移码',autocomplete:'off'})}</div>`,
-      '发起转移',
-      async v=>{await api('/transfers','POST',{instanceId:Number(el.dataset.startTransfer),code:String(v.code || '').trim()});dialog.close();flash('转移申请已发起，等待对方确认接收');await navigate('/transfer?tab=history');},
+      '确认并发起转移',
+      async v=>{await api('/transfers','POST',{instanceId:Number(el.dataset.startTransfer),code:String(v.code || '').trim(),confirmRebuild:true});dialog.close();flash('转移申请已发起，等待对方确认接收');await navigate('/transfer?tab=history');},
       { draft: false }
     );
-    if (el.matches('[data-decision]')) localAction('处理转移','确认提交当前转移操作。',async()=>{await api(`/transfers/${el.dataset.transferId}/decision`,'POST',{action:el.dataset.decision});dialog.close();await render();});
+    if (el.matches('[data-decision]')) {
+      const action = el.dataset.decision;
+      localAction(action === 'accept' ? '接收实例套餐' : '处理转移', action === 'accept'
+        ? '接收后会重建系统并生成新密码。原系统、快照和平台管理的备份会永久删除，套餐规格、有效期和已用流量随实例转移。'
+        : '确认提交当前转移操作。', async () => {
+        await api(`/transfers/${el.dataset.transferId}/decision`, 'POST', { action, ...(action === 'accept' && { confirmRebuild: true }) });
+        dialog.close();
+        if (action === 'accept') await navigate('/transfer?tab=history');
+        else await render();
+      });
+    }
     if (el.matches('[data-realname-approve]')) localAction('通过实名认证','确认该用户提交的实名资料真实有效？',async()=>{await api(`/admin/realnames/${el.dataset.realnameApprove}`,'PATCH',{action:'approve'});dialog.close();flash('实名认证已通过');await render();});
     if (el.matches('[data-realname-reject]')) modal('拒绝实名认证',field('拒绝原因',area('reason','说明需要重新提交的原因')),'确认拒绝',async values=>{await api(`/admin/realnames/${el.dataset.realnameReject}`,'PATCH',{action:'reject',reason:values.reason});dialog.close();flash('实名认证已拒绝');await render();});
     if (el.matches('[data-notifications]')) await notifications();
     if (el.matches('[data-admin-ticket]')) {
       const [ticket, users] = await Promise.all([api('/admin/tickets/' + el.dataset.adminTicket), api('/admin/users')]);
-      const admins = users.filter(user => ['admin', 'super_admin'].includes(user.role)).map(user => [String(user.id), `${user.name} #${user.id}`]);
+      const admins = users.filter(user => user.role === 'admin').map(user => [String(user.id), `${user.name} #${user.id}`]);
       const thread = `<div class="thread">${ticket.messages.map(message=>`<article><strong>${message.author==='admin'?'平台运营':'客户'}${message.internal ? ' · 内部备注' : ''}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>`;
       const controls = info([['优先级', e(ticketPriorityLabel(ticket.priority))],['SLA 截止', date(ticket.slaDueAt)],['指派', ticket.assignedTo ? `#${ticket.assignedTo}` : '未指派']]) + field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], ticket.priority || 'normal')) + field('指派给', select('assignedTo', [['','未指派'], ...admins], ticket.assignedTo ? String(ticket.assignedTo) : '')) + (ticket.status==='open' ? field('回复 / 内部备注', area('content','输入回复内容')) + `<label class="check switch-check"><input type="checkbox" name="internal"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>仅管理员可见的内部备注</span></label>` : '');
       modal(ticket.title, thread + controls, '保存', async values => {
@@ -439,7 +450,21 @@ document.addEventListener('click', async event => {
         if (!dialog?.open) await render();
       } finally { if (el.isConnected) el.disabled = false; }
     }
-    if (el.matches('[data-retry-job]')) { await api('/admin/jobs/' + el.dataset.retryJob + '/retry', 'POST', {}); flash('任务已重新入队'); await render(); }
+    if (el.matches('[data-retry-job]')) {
+      const retry = async () => {
+        await api('/admin/jobs/' + el.dataset.retryJob + '/retry', 'POST', {});
+        if (el.dataset.transferReview) dialog.close();
+        flash('任务已重新入队');
+        await render();
+      };
+      const reviewMessage = {
+        check_clone: '请先在 PVE 确认克隆任务已结束且临时新机已移除。平台会再次核对后解除锁定，不会自动删除新机。',
+        resume_cleanup: '继续清理旧机的快照和平台管理的备份，清理完成后销毁旧机并交付新机。',
+        check_destroy: '只核对旧机是否已经销毁，不会再次发送销毁请求。',
+      }[el.dataset.transferReview];
+      if (reviewMessage) localAction('复核实例转移', reviewMessage, retry);
+      else await retry();
+    }
     if (el.matches('[data-cancel-admin-job]')) localAction('取消排队任务', `确定取消尚未执行的任务 #${el.dataset.cancelAdminJob} 吗？`, async () => { await api('/admin/jobs/' + el.dataset.cancelAdminJob + '/cancel', 'POST', {}); dialog.close(); flash('任务已取消'); await render(); });
     if (el.matches('[data-export-products-json]')) {
       const products = (await api('/admin/products')).filter(row => !legacyUpstreamProduct(row));

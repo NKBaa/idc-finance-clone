@@ -73,11 +73,14 @@ test('claim without a product preserves customer access and enforces deletion pr
   assert.equal(detail.capabilities.nodeControls, true);
   assert.equal(detail.capabilities.renew, false);
   assert.equal((await call(base, `${path}/backups`, {}, customer)).response.status, 200);
-  for (const [method, suffix, body] of [['PATCH', '', { name: 'New name', deletionLocked: false }], ['POST', '/nat-rules', {}], ['POST', '/ipv6', {}]]) {
+  for (const [method, suffix, body] of [['PATCH', '', { name: 'New name', deletionLocked: false }], ['POST', '/ipv6', {}]]) {
     const response = await call(base, path + suffix, { method, body }, customer);
     assert.equal(response.response.status, 403);
     assert.equal(response.data.error.code, 'INSTANCE_CONFIG_ADMIN_ONLY');
   }
+  const natRules = await call(base, path + '/nat-rules', { method: 'POST', body: {} }, customer);
+  assert.equal(natRules.response.status, 503);
+  assert.equal(natRules.data.error.code, 'COMPUTE_NODE_NOT_FOUND');
   const adminPath = `/admin${path}`;
   assert.equal((await call(base, adminPath, { method: 'PATCH', body: { deletionLocked: false } }, customer)).response.status, 403);
   assert.equal((await call(base, adminPath, { method: 'PATCH', body: { name: 'Admin rename' } }, admin)).response.status, 200);
@@ -424,7 +427,7 @@ test('claim detects single-stack, dual-stack, NAT with IPv6 and isolated NICs on
   }
 });
 
-test('admin can claim PVE VM to admin/super_admin account and link iKuai DNAT rules', async () => {
+test('admin can claim a PVE VM for an admin account and link iKuai DNAT rules', async () => {
   const root = await mkdtemp(join(tmpdir(), 'idc-pve-claim-ikuai-'));
   const store = await createTestStore();
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));

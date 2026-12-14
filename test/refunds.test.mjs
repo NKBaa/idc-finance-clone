@@ -413,21 +413,21 @@ test('historical defense refunds are authorized, bounded by net fees, and idempo
   const root = await mkdtemp(join(tmpdir(), 'idc-ddos-refund-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = await createTestStore();
-  const { buyer, staff, order, uncertain, protectedOrder } = store.write(db => {
+  const { buyer, staff, order, uncertain, adminOrder } = store.write(db => {
     const buyer = addUser(db, { email: 'buyer@example.test', password: 'buyer-password-123' });
     const staff = addUser(db, { email: 'staff@example.test', password: 'staff-password-123', role: 'admin' });
-    const privileged = addUser(db, { email: 'owner@example.test', password: 'owner-password-123', role: 'super_admin' });
+    const adminOwner = addUser(db, { email: 'owner@example.test', password: 'owner-password-123', role: 'admin' });
     const { order, renewal, instances } = seedPeriods(db, Date.now(), buyer.id);
     const product = { ...order.product, addonPrices: { ddos: 20 } };
     Object.assign(order, { product, options: { ddos: 20 }, monthlyPrice: 2150, optionMonthlyPrice: 200, discount: 50, total: 4300 });
     db.transactions.find(row => row.orderId === order.id).amount = -order.total;
     Object.assign(renewal, { product, options: { ddos: 20 } });
     const { id: originalId, ...snapshot } = order;
-    const protectedOrder = addRow(db, 'orders', { ...snapshot, userId: privileged.id, instanceIds: [] });
-    assert.notEqual(protectedOrder.id, originalId);
-    addRow(db, 'transactions', { orderId: protectedOrder.id, userId: privileged.id, type: order.type, amount: -order.total });
+    const adminOrder = addRow(db, 'orders', { ...snapshot, userId: adminOwner.id, instanceIds: [] });
+    assert.notEqual(adminOrder.id, originalId);
+    addRow(db, 'transactions', { orderId: adminOrder.id, userId: adminOwner.id, type: order.type, amount: -order.total });
     assert.equal(instances[0].status, 'active');
-    return { buyer, staff, order, uncertain: renewal, protectedOrder };
+    return { buyer, staff, order, uncertain: renewal, adminOrder };
   });
   const { request } = await web(t, store);
   const client = {}, operator = {};
@@ -440,7 +440,8 @@ test('historical defense refunds are authorized, bounded by net fees, and idempo
   assert.equal(adminOrders.find(row => row.id === uncertain.id).canRefundLegacyDdos, false);
   assert.equal((await request('/orders/' + uncertain.id + '/refund', client, 'POST', {}, 409)).code, 'LEGACY_DDOS_REFUND_REQUIRED');
   await request(path(order.id), client, 'POST', payload, 403);
-  await request(path(protectedOrder.id), operator, 'POST', payload, 403);
+  assert.equal(adminOrders.find(row => row.id === adminOrder.id).canRefundLegacyDdos, true);
+  await request(path(adminOrder.id), operator, 'POST', { ...payload, requestId: 'admin-order-refund-1' });
   await request(path(uncertain.id), operator, 'POST', payload, 409);
   await request(path(order.id), operator, 'POST', { ...payload, amount: 391 }, 409);
   const first = await request(path(order.id), operator, 'POST', payload);
@@ -450,7 +451,8 @@ test('historical defense refunds are authorized, bounded by net fees, and idempo
   await request(path(order.id), operator, 'POST', { ...payload, amount: 240, requestId: 'historical-refund-2' });
   const db = store.read();
   assert.equal(db.users.find(row => row.id === buyer.id).balance, 390);
-  assert.equal(db.transactions.filter(row => row.type === '退款').length, 2);
+  assert.equal(db.users.find(row => row.id === adminOrder.userId).balance, 150);
+  assert.equal(db.transactions.filter(row => row.type === '退款').length, 3);
   assert.equal(db.orders.find(row => row.id === order.id).status, 'fulfilled');
   assert.equal(db.orders.find(row => row.id === order.id).total, order.total);
   assert.ok(db.instances.every(row => row.status === 'active'));

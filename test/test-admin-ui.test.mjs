@@ -261,7 +261,7 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
         assert.equal(options.headers['X-CSRF-Token'], undefined);
         const { challengeId, code } = JSON.parse(options.body);
         assert.equal(challengeId, 'challenge');
-        if (code === '123456') data = admin;
+        if (code === '123456') data = fixtures[path] ?? admin;
         else return { ok: false, status: 400, json: async () => ({ error: code === '000000' ? { code: 'LOGIN_EMAIL_CODE_EXPIRED', message: '验证码已失效' } : { code: 'LOGIN_EMAIL_CODE_INVALID', message: '验证码错误' } }) };
       } else if (path === '/api/v1/account/password') {
         assert.equal(options.headers['X-CSRF-Token'], restricted.csrf);
@@ -270,7 +270,11 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
       } else if (path === '/api/v1/logout') {
         assert.equal(options.headers['X-CSRF-Token'], restricted.csrf);
         data = { ok: true };
-      } else if (Object.hasOwn(fixtures, path)) data = fixtures[path];
+      } else if (Object.hasOwn(fixtures, path)) {
+        const fixture = fixtures[path];
+        if (typeof fixture === 'function') return fixture(options);
+        data = fixture;
+      }
       else if (path.startsWith('/api/v1/admin/')) {
         assert.equal(options.headers['X-CSRF-Token'], admin.csrf);
         data = [];
@@ -1006,6 +1010,26 @@ test('login email prompts for a code, recovers from errors, and resumes the orig
   assert.match(ui.html, /<h1>平台管理<\/h1>/);
 });
 
+test('login continues from email verification to the opted-in authenticator prompt', async () => {
+  const ui = await boot('/admin', guest, { emailVerification: true, fixtures: {
+    '/api/v1/login/verification/confirm': { requiresTotp: true, challengeId: 'totp-challenge', expiresIn: 300 },
+    '/api/v1/login/totp/confirm': options => JSON.parse(options.body).code === '654321'
+      ? { ok: true, json: async () => ({ data: admin }) }
+      : { ok: false, status: 400, json: async () => ({ error: { code: 'TOTP_INVALID', message: 'TOTP 验证码错误' } }) },
+  } });
+  await ui.submit({ account: 'admin', password: 'admin' });
+  await ui.submit({ code: '123456' });
+  assert.equal(ui.location.pathname, '/login');
+  assert.match(ui.html, /<h1>两步验证<\/h1>/);
+  assert.doesNotMatch(ui.html, /a\*\*\*@example\.test/);
+  await ui.submit({ code: '000000' });
+  assert.match(ui.html, /<h1>两步验证<\/h1>/);
+  assert.equal(ui.error, 'TOTP 验证码错误');
+  await ui.submit({ code: '654321' });
+  assert.ok(ui.requests.includes('/api/v1/login/totp/confirm'));
+  assert.equal(ui.location.pathname, '/admin');
+});
+
 test('the old VM claim page redirects to the inventory and the claim filter separates bindings', async () => {
   const vmRow = { nodeId: 'pve-main', nodeName: '测试节点', status: 'stopped', cpus: 1, maxmem: 2 ** 30, maxdisk: 20 * 2 ** 30 };
   const ui = await boot('/admin/pve-direct', admin, { fixtures: {
@@ -1208,6 +1232,58 @@ test('an administrator sees the customer bandwidth controls from every own VM de
     assert.match(ui.html, /data-nic-bandwidth/);
     assert.doesNotMatch(ui.html, /data-admin-options|data-resource-limits=|加载失败/);
   }
+});
+
+test('an owned NAT VM can manage port mappings without general configuration access', async () => {
+  const customer = { user: { id: 7, name: '客户', role: 'customer' }, csrf: 'customer' };
+  const instance = {
+    id: 1002, userId: customer.user.id, name: '已认领 NAT 主机', kind: 'cloud', status: 'active', networkMode: 'nat', productless: true,
+    product: { cpu: 2, memory: 4, disk: 40, bandwidth: 100 },
+    capabilities: { nodeControls: true, config: false, natRules: true },
+  };
+  const path = '/cloud-servers/server?id=1002&tab=network';
+  const natBody = {};
+  const natPager = {};
+  const natTable = { focus() { this.focused = true; } };
+  const natRoot = {
+    isConnected: true,
+    querySelector: selector => ({ tbody: natBody, '.pager': natPager, '.table-wrap': natTable })[selector] ?? null,
+    addEventListener() {},
+  };
+  const natStatus = { addEventListener(_type, handler) { this.click = handler; } };
+  const addButton = { addEventListener() {} };
+  const nat = { maxRules: 20, rules: [
+    { id: 'ssh-rule', publicIp: '203.0.113.1', publicPort: 20000, privateIp: '192.168.9.200', privatePort: 22, protocol: 'tcp+udp', status: 'active' },
+  ] };
+  let natReadFailed = true;
+  const ui = await boot(path, customer, { elements: { '#instance-nat': natRoot, '#nat-load-status': natStatus, '[data-nat-add]': addButton }, fixtures: {
+    '/api/v1/instances/1002': instance,
+    '/api/v1/instances/1002/metrics?timeframe=hour': { source: 'none', points: [] },
+    '/api/v1/instances/1002/nat-rules': () => natReadFailed
+      ? { ok: false, status: 503, json: async () => ({ error: { message: '暂时无法读取端口映射' } }) }
+      : { ok: true, json: async () => ({ data: nat }) },
+    '/api/v1/instances/1002/security-groups': [],
+  } });
+  assert.match(ui.html, /data-nat-add/);
+  assert.match(ui.html, /新增端口映射/);
+  assert.equal(addButton.disabled, true);
+  assert.equal(natRoot.hidden, true);
+  assert.match(natStatus.innerHTML, /端口映射加载失败.*data-nat-retry/);
+  assert.doesNotMatch(ui.html, /<h1>加载失败<\/h1>/);
+  natReadFailed = false;
+  await natStatus.click({ target: { closest: () => ({ disabled: false }) } });
+  assert.equal(natStatus.hidden, true);
+  assert.equal(natTable.focused, true);
+  assert.equal(natRoot.hidden, false);
+  assert.equal(addButton.disabled, false);
+  assert.match(natRoot.innerHTML, /<th scope="col">操作<\/th>/);
+  assert.match(natBody.innerHTML, /data-nat-delete="ssh-rule"/);
+  assert.doesNotMatch(ui.html, /data-instance-edit|data-add-ipv4|data-add-ipv6|加载失败/);
+
+  nat.maxRules = 1;
+  await ui.visit(path);
+  assert.equal(addButton.disabled, true);
+  assert.match(addButton.innerHTML, /已达上限/);
 });
 
 test('VM details separate administrator actions from the customer menu', async () => {

@@ -20,7 +20,7 @@ export function realnameView(user, vault) {
   };
 }
 
-export function registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, integer, get, now, log }) {
+export function registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, get, now, log }) {
   addRoute('GET', '/account/realname', 'customer', '无 → RealnameStatus', c => ({ ...realnameView(c.user, c.vault), identity: c.identity?.safeInfo?.() || { enabled: false, configured: false } }));
   addRoute('POST', '/account/realname', 'customer', '{ name, idNumber, type } → RealnameStatus', c => c.write(db => {
     if (!c.vault) throw fail(503, 'VAULT_NOT_CONFIGURED', '实名认证加密未配置');

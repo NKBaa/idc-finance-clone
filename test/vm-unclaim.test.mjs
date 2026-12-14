@@ -34,7 +34,7 @@ test('revoking purchased VM ownership preserves the VM and billing, removes acce
     const owner = addUser(db, { email: 'owner@unclaim.test', name: 'Owner', password: 'unclaim-password-123', balance: 5000 });
     owner.balance = 5000;
     const recipient = addUser(db, { email: 'new@unclaim.test', name: 'New', password: 'unclaim-password-123' });
-    const superAdmin = addUser(db, { email: 'super@unclaim.test', name: 'Super', password: 'unclaim-password-123', role: 'super_admin' });
+    const peerAdmin = addUser(db, { email: 'peer@unclaim.test', name: 'Peer admin', password: 'unclaim-password-123', role: 'admin' });
     db.computeNodes.push({ id: 'direct', name: 'Direct', driverType: 'mock', capacity: { cpuBase: 20, memMbBase: 20000, diskGbBase: 500 } });
     const product = addRow(db, 'products', { name: 'Plan', kind: 'cloud', cpu: 2, memory: 2, disk: 20, bandwidth: 100, traffic: 100, monthlyPrice: 1000, stock: 4 });
     const order = addRow(db, 'orders', { userId: owner.id, productId: product.id, product, type: '新订单', status: 'fulfilled',
@@ -49,7 +49,7 @@ test('revoking purchased VM ownership preserves the VM and billing, removes acce
     const group = addRow(db, 'groups', { userId: owner.id, name: 'Firewall', rules: [{ direction: 'in', action: 'ACCEPT', protocol: 'tcp', port: '22' }] });
     instance.securityGroupId = group.id;
     order.instanceIds = [instance.id];
-    const protectedInstance = addRow(db, 'instances', { userId: superAdmin.id, name: 'Protected', kind: 'cloud', status: 'active', pve: { nodeId: 'direct', vmid: '121' } });
+    const peerInstance = addRow(db, 'instances', { userId: peerAdmin.id, name: 'Peer VM', kind: 'cloud', status: 'active', pve: { nodeId: 'direct', vmid: '121' } });
     const transfer = addRow(db, 'transfers', { userId: owner.id, recipientId: recipient.id, instanceId: instance.id, status: 'pending' });
     const ipChange = addRow(db, 'ipChanges', { userId: owner.id, instanceId: instance.id, orderId: order.id, status: 'pending' });
     db.ipAddresses.push({ id: 'nat-address', nodeId: 'direct', poolType: 'nat', ip: instance.ip, status: 'allocated', instanceId: instance.id, orderId: order.id },
@@ -58,8 +58,8 @@ test('revoking purchased VM ownership preserves the VM and billing, removes acce
       publicIp: '203.0.113.10', publicPort: 22001, privateIp: instance.ip, privatePort: 22, protocol: 'tcp', wanInterface: 'wan1', automaticSsh: true, status: 'active' });
     addRow(db, 'instanceBackups', { instanceId: instance.id, userId: owner.id, name: 'backup', status: 'completed', vmIdentity: instance.pve.identity });
     addRow(db, 'instanceSnapshots', { instanceId: instance.id, userId: owner.id, snapName: 'snapshot' });
-    return { admin: admin.id, owner: owner.id, recipient: recipient.id, superAdmin: superAdmin.id, instance: instance.id, order: order.id, product: product.id,
-      transfer: transfer.id, ipChange: ipChange.id, protected: protectedInstance.id };
+    return { admin: admin.id, owner: owner.id, recipient: recipient.id, peerAdmin: peerAdmin.id, instance: instance.id, order: order.id, product: product.id,
+      transfer: transfer.id, ipChange: ipChange.id, peerInstance: peerInstance.id };
   });
   const config = { description: 'idc-instance:original-vm-identity', cores: 2, memory: 2048, scsi0: 'local:vm-120-disk-0,size=20G',
     scsi1: 'local:vm-120-disk-1,size=100G',
@@ -82,7 +82,8 @@ test('revoking purchased VM ownership preserves the VM and billing, removes acce
   const path = `/admin/users/${ids.owner}/instances/${ids.instance}/unclaim`;
   await request(base, path, owner, 'POST', {}, 403);
   await request(base, path, { cookie: admin.cookie }, 'POST', {}, 403);
-  await request(base, `/admin/users/${ids.superAdmin}/instances/${ids.protected}/unclaim`, admin, 'POST', {}, 403);
+  const peerPath = `/admin/users/${ids.peerAdmin}/instances/${ids.peerInstance}/unclaim`;
+  assert.deepEqual(await request(base, peerPath, admin, 'POST', {}), { instanceId: ids.peerInstance, previousOwnerId: ids.peerAdmin });
   for (const [field, value] of [['pendingBillingChange', {}], ['pendingNetworkChange', {}], ['lifecycleAction', 'stop'], ['rescuePlan', {}]]) {
     store.write(db => { db.instances.find(row => row.id === ids.instance)[field] = value; });
     await request(base, path, admin, 'POST', {}, 409);

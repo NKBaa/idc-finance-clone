@@ -28,6 +28,7 @@ import { createNodeComponentJobHandlers, refreshDeliveryTemplateCatalog } from '
 import { createAdminVmJobHandlers } from './src/admin-vm-creation.mjs';
 import { NODE_DOWNLOAD_TYPES } from './src/node-images.mjs';
 import { createStaticAssets } from './src/static-assets.mjs';
+import { createInstanceTransferJobHandlers } from './src/instance-transfer.mjs';
 
 const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const assets = new Map([
@@ -77,6 +78,7 @@ export function createApp({
     ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }),
     ...createNodeComponentJobHandlers({ store, vault }),
     ...createAdminVmJobHandlers({ store, vault, directPve: resolveDirectPve }),
+    ...createInstanceTransferJobHandlers({ store, vault, directPve: resolveDirectPve, revokeConsole: id => vncBroker.revokeInstance(id) }),
   };
   const mail = createEmailWorker(store, email);
   mail.recover();

@@ -465,8 +465,8 @@ main.console{padding:16px}
 @media(max-width:1100px){.z-bento-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.z-bento-grid{grid-template-columns:1fr;grid-auto-rows:auto}}
 .z-card{display:flex;flex-direction:column;overflow:hidden;padding:15px}
-.z-span-5{grid-row:span 5}.z-span-7{grid-row:span 7}.z-span-8{grid-row:span 8}.z-span-9{grid-row:span 9}.z-span-11{grid-row:span 11}.z-span-12{grid-row:span 12}
-@media(max-width:720px){.z-span-5,.z-span-7,.z-span-8,.z-span-9,.z-span-11,.z-span-12{grid-row:auto}}
+.z-span-5{grid-row:span 5}.z-span-7{grid-row:span 7}.z-span-8{grid-row:span 8}.z-span-11{grid-row:span 11}.z-span-12{grid-row:span 12}
+@media(max-width:720px){.z-span-5,.z-span-7,.z-span-8,.z-span-11,.z-span-12{grid-row:auto}}
 .z-card-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;font-weight:700;flex-shrink:0}
 .z-card-jump{color:var(--muted);display:inline-flex;align-items:center;padding:2px}
 .z-card-jump:hover{color:var(--text)}
@@ -492,10 +492,6 @@ main.console{padding:16px}
 .z-spark-wrap{flex:1;min-width:0;display:grid;gap:4px}
 .z-spark-svg{width:100%;height:82px;display:block}
 .z-spark-meta{text-align:right;font-size:12px;color:var(--muted)}
-.z-ddos-body{align-items:center;justify-content:center;text-align:center;gap:16px}
-.z-ddos-shield{width:76px;height:76px;border-radius:18px;display:grid;place-items:center;background:color-mix(in srgb,#22c55e 14%,transparent);color:#22c55e;border:1px solid color-mix(in srgb,#22c55e 35%,var(--line))}
-.z-ddos-shield .icon{width:40px;height:40px}
-.z-ddos-title{font-size:20px;letter-spacing:.025em}
 .z-help-links{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
 .z-help-links a{display:inline-flex;align-items:center;gap:6px;color:var(--blue)}
 .z-help-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
@@ -558,8 +554,6 @@ main.console{padding:16px}
 .z-box-head{display:flex;min-height:48px;align-items:center;justify-content:space-between;padding:0 16px;border-bottom:1px solid var(--line);font-weight:700}
 .z-box-body{overflow-x:auto}
 .z-box-body .table-wrap{border:0;border-radius:0;box-shadow:none;margin:0}
-.z-box-foot{padding:12px 16px;border-top:1px solid var(--line)}
-.z-page-title{font-size:18px;font-weight:700;margin-bottom:16px}
 .z-auth-split{min-height:calc(100dvh - 104px);display:flex;align-items:center;justify-content:center}
 .z-auth-shell{width:100%;max-width:1280px;display:flex;align-items:stretch;overflow:hidden;border-radius:16px;border:1px solid var(--line);background:var(--card);box-shadow:0 12px 32px rgba(15,23,42,.08)}
 .z-auth-visual{display:none;width:50%;background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 55%,#0ea5e9 100%);color:#fff;padding:40px;flex-direction:column;justify-content:space-between;position:relative;overflow:hidden}
@@ -636,8 +630,6 @@ main.console{padding:16px}
 }
 .z-account-container{max-width:1024px;margin:0 auto;width:100%}
 .z-kv-inline{display:flex;align-items:center;gap:12px;min-height:28px}
-.z-eye-btn{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:2px 6px;border-radius:4px;display:inline-flex;align-items:center}
-.z-eye-btn:hover{color:var(--text);background:var(--panel)}
 
 /* Node Control & Wizard Modal Layout Polish */
 dialog.wizard-dialog{padding:20px}
@@ -1241,7 +1233,7 @@ dialog .form-error:not(:empty){margin:10px 0 0}
 .transfer-code-left .icon{color:var(--blue);flex:none}
 .transfer-code-pill{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;letter-spacing:.04em;padding:3px 9px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--text);user-select:all}
 .transfer-code-actions .btn{min-height:32px;padding:4px 12px}
-.transfer-target-pill{padding:8px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:13px;font-weight:500}
+.transfer-target-pill{padding:8px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:13px;font-weight:500;overflow-wrap:anywhere}
 .comp-actions .action-row{flex-wrap:nowrap;justify-content:flex-end}
 .comp-actions .btn,.tpl-row-actions .btn{min-width:88px;height:36px;padding:0 14px}
 .nc-summary-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding-top:8px;border-top:1px solid var(--line)}

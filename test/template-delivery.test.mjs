@@ -435,22 +435,21 @@ test('turning off payment-triggered provisioning still lets administrators start
 
 test('admin checkout uses the purchase catalog, provisions for the owner and releases stock on cancellation', async t => {
   const { store, products, drivers, user, admin, fetchApi, orderInput, business, runDownloads, failDownload } = await setup(t);
-  const { ownerId, superId, groupId, adminGroupId } = store.write(db => {
+  const { ownerId, adminId, groupId, adminGroupId } = store.write(db => {
     const owner = db.users.find(row => row.email === 'user@example.test');
     const actor = db.users.find(row => row.email === 'admin@example.test');
-    const superAdmin = addUser(db, { email: 'super@example.test', name: 'Super admin', role: 'super_admin', password: 'super-password' });
     const group = addRow(db, 'groups', { userId: owner.id, name: 'Customer group', rules: [] });
     const adminGroup = addRow(db, 'groups', { userId: actor.id, name: 'Admin group', rules: [] });
     db.computeNodes.forEach(node => { node.autoProvision = false; });
     db.computeNodes.find(node => node.id === 'b').pve.imageSources = { Alpine: 'template:9002' };
-    return { ownerId: owner.id, superId: superAdmin.id, groupId: group.id, adminGroupId: adminGroup.id };
+    return { ownerId: owner.id, adminId: actor.id, groupId: group.id, adminGroupId: adminGroup.id };
   });
   drivers.get('b').machines.set('9002', { vmid: '9002', template: true, ostype: 'l26' });
   const optionsPath = '/admin/pve/checkout-options';
   assert.equal((await fetchApi(optionsPath, undefined, user)).status, 403);
   const options = await fetchApi(optionsPath, undefined, admin);
   assert.ok(options.data.users.some(row => row.id === ownerId));
-  assert.ok(options.data.users.every(row => row.id !== superId));
+  assert.ok(options.data.users.some(row => row.id === adminId));
   const checkout = product => options.data.products.find(row => row.id === product.id).checkout;
   assert.deepEqual(checkout(products[0]).onDemandImages, ['Debian 13']);
   assert.ok(checkout(products[1]).passwordImages.includes('Alpine'));
@@ -467,7 +466,7 @@ test('admin checkout uses the purchase catalog, provisions for the owner and rel
   const cloud = { ...await quoted(products[0], 'admin-cloud', { options: { securityGroup: true, securityGroupId: groupId, dataDisk: 100 } }),
     initialPassword: 'test-password-123!', expiryMode: 'permanent' };
   assert.equal((await submit(cloud, user)).status, 403);
-  assert.equal((await submit({ ...cloud, userId: superId })).status, 404);
+  assert.equal((await submit({ ...cloud, userId: adminId })).error.code, 'SECURITY_GROUP_NOT_FOUND');
   assert.equal((await submit({ ...cloud, quoteKey: undefined })).error.code, 'QUOTE_CHANGED');
   const wrongGroup = await quoted(products[0], 'admin-wrong-group', { options: { securityGroup: true, securityGroupId: adminGroupId } });
   assert.equal((await submit(wrongGroup)).error.code, 'SECURITY_GROUP_NOT_FOUND');
@@ -483,11 +482,6 @@ test('admin checkout uses the purchase catalog, provisions for the owner and rel
   assert.equal(store.read().products.find(row => row.id === products[0].id).stock, 9);
   assert.equal(store.read().users.find(row => row.id === ownerId).balance, 20000);
   assert.equal(store.read().transactions.length, 0);
-  const queuedJob = store.read().asyncJobs.find(row => row.type === 'provision_instance' && Number(row.targetId) === id);
-  store.write(db => { db.users.find(row => row.id === ownerId).role = 'super_admin'; });
-  assert.equal((await fetchApi(`/admin/jobs/${queuedJob.id}/cancel`, {}, admin)).error.code, 'USER_NOT_FOUND');
-  assert.equal(store.read().asyncJobs.find(row => row.id === queuedJob.id).status, 'pending');
-  store.write(db => { db.users.find(row => row.id === ownerId).role = 'customer'; });
   await business();
   const progress = await fetchApi(detailPath, undefined, admin);
   assert.equal(progress.data.deliveryActive, true);
@@ -522,10 +516,10 @@ test('admin checkout uses the purchase catalog, provisions for the owner and rel
   assert.equal(failed.canRetryProvision, true);
   assert.equal(failed.canCancelProvision, true);
   const failedJob = store.read().asyncJobs.find(row => row.type === 'provision_instance' && Number(row.targetId) === failure.data.id && row.status === 'failed');
-  store.write(db => { db.users.find(row => row.id === ownerId).role = 'super_admin'; });
+  store.write(db => { db.users.find(row => row.id === ownerId).disabled = true; });
   const genericRetry = await fetchApi(`/admin/jobs/${failedJob.id}/retry`, {}, admin);
   assert.equal(genericRetry.error.code, 'USER_NOT_FOUND');
-  store.write(db => { db.users.find(row => row.id === ownerId).role = 'customer'; });
+  store.write(db => { db.users.find(row => row.id === ownerId).disabled = false; });
   assert.equal((await fetchApi(failedPath + '/pve-provision', { nodeId: 'a' }, admin)).status, 409);
   const requeued = await fetchApi(failedPath + '/pve-provision', {}, admin);
   assert.equal(requeued.data.order.status, 'provisioning');

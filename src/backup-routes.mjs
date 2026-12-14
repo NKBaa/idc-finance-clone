@@ -1,5 +1,6 @@
 import { templateJobInUse, templateNodeScope } from './template-delivery.mjs';
 import { VM_CREATE_JOB } from './admin-vm-creation.mjs';
+import { INSTANCE_TRANSFER_JOB, TRANSFER_LIFECYCLE } from './instance-transfer.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
 import { createNodeTransfer, readSshHostFingerprint, testSshConnection } from './node-ssh.mjs';
 import { createIkuaiClient, createNodeDriver, nodeBackupCredentials, normalizeComputeNode, normalizeIkuaiEndpoint } from './node-management.mjs';
@@ -27,7 +28,9 @@ export function registerBackupRoutes(addRoute, helpers) {
     };
   };
   const backupFor = (c) => {
-    const row = instanceBackups(c, instanceFor(c)).find(item => item.id === c.params.backupId);
+    const instance = instanceFor(c);
+    if (c.req.method !== 'GET') requireTransferIdle(instance);
+    const row = instanceBackups(c, instance).find(item => item.id === c.params.backupId);
     if (!row) notFound();
     return row;
   };
@@ -35,7 +38,11 @@ export function registerBackupRoutes(addRoute, helpers) {
   const backupAdmin = (c) => {
     const row = (c.db.instanceBackups || []).find((item) => item.id === c.params.id);
     if (!row) notFound();
+    if (c.req.method !== 'GET') requireTransferIdle(c.db.instances.find(instance => instance.id === row.instanceId));
     return row;
+  };
+  const requireTransferIdle = instance => {
+    if (instance?.lifecycleAction === TRANSFER_LIFECYCLE) throw fail(409, 'INSTANCE_BUSY', '实例转移正在处理或待核对');
   };
   const retryBackup = (c, backup) => {
     if (!['failed', 'paused'].includes(backup.status)) throw fail(409, 'BACKUP_NOT_RETRYABLE', '仅失败或已暂停的备份可以重试');
@@ -53,6 +60,7 @@ export function registerBackupRoutes(addRoute, helpers) {
   });
   addRoute('POST', '/instances/:id/snapshots', 'customer', '{ name, description?, vmstate? } → Snapshot|{ queued, job }', async (c) => {
     const instance = instanceFor(c);
+    requireTransferIdle(instance);
     const payload = {
       name: text(c.body.name, 'name', 1, 40),
       description: text(c.body.description ?? '', 'description', 0, 300),
@@ -67,6 +75,7 @@ export function registerBackupRoutes(addRoute, helpers) {
   });
   addRoute('POST', '/instances/:id/snapshots/:snapName/rollback', 'customer', '{} → { rolledBack }|{ queued, job }', async (c) => {
     const instance = instanceFor(c);
+    requireTransferIdle(instance);
     if (instanceBusy(c.store, instance.id)) {
       const job = enqueueSnapshotOperation(c.store, { type: 'snapshot_rollback', instance, user: c.user, payload: { snapName: c.params.snapName } });
       c.write(db => log(db, c.user, `实例 #${instance.id} 快照回滚已自动加入队列 (任务 #${job.id})`, { instanceId: instance.id }));
@@ -76,6 +85,7 @@ export function registerBackupRoutes(addRoute, helpers) {
   });
   addRoute('DELETE', '/instances/:id/snapshots/:snapName', 'customer', '路径 snapName → { deleted }|{ queued, job }', async (c) => {
     const instance = instanceFor(c);
+    requireTransferIdle(instance);
     if (instanceBusy(c.store, instance.id)) {
       const job = enqueueSnapshotOperation(c.store, { type: 'snapshot_delete', instance, user: c.user, payload: { snapName: c.params.snapName } });
       c.write(db => log(db, c.user, `实例 #${instance.id} 快照删除已自动加入队列 (任务 #${job.id})`, { instanceId: instance.id }));
@@ -138,6 +148,7 @@ export function registerBackupRoutes(addRoute, helpers) {
   });
   addRoute('POST', '/admin/jobs/:id/cancel', 'admin', '{} → AsyncJob', async (c) => {
     const current = c.db.asyncJobs.find(row => row.id === c.params.id);
+    if (current?.type === INSTANCE_TRANSFER_JOB) throw fail(409, 'JOB_NOT_CANCELLABLE', '转移任务不能从任务列表取消');
     if (current?.type === VM_CREATE_JOB && current.submissionStarted) {
       throw fail(409, 'JOB_NOT_CANCELLABLE', 'PVE 已接收创建请求，请在 PVE 中管理任务');
     }

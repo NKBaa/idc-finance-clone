@@ -470,7 +470,7 @@ export function unbindNodeTemplate({ store, nodeId, vmid, alias = '' } = {}) {
   return updatedNode;
 }
 
-export async function runNodeMaintenance({ store, node, vault, action, sshRunner = runSshCommand, driverFactory = createNodeDriver } = {}) {
+export async function runNodeMaintenance({ node, vault, action, sshRunner = runSshCommand, driverFactory = createNodeDriver } = {}) {
   const allowed = new Set(['reboot', 'shutdown', 'apt_refresh', 'pve_upgrade', 'restart_pve_services']);
   if (!allowed.has(action)) throw Object.assign(new Error('不支持的节点维护动作'), { status: 400, code: 'NODE_ACTION_INVALID' });
 
@@ -888,7 +888,7 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
     node_maintenance: async (job) => {
       const node = (store.read().computeNodes || []).find((row) => row.id === job.targetId || row.id === job.payload?.nodeId);
       if (!node) throw Object.assign(new Error('计算节点不存在'), { status: 404, code: 'NODE_NOT_FOUND' });
-      const result = await runNodeMaintenance({ store, node, vault, action: job.payload?.action, sshRunner, driverFactory });
+      const result = await runNodeMaintenance({ node, vault, action: job.payload?.action, sshRunner, driverFactory });
       store.write((db) => { const actor = (db.users || []).find((u) => u.id === Number(job.payload?.actorId)); if (actor) addRow(db, 'logs', { userId: actor.id, description: `节点 ${node.id} 维护完成：${job.payload?.action}` }); });
       return result;
     },

@@ -101,9 +101,10 @@ export function instanceBusy(store, instanceId, { ignoreJobId = null, includePen
   if (!Number.isFinite(id)) return false;
   if (locksFor(store).has(id)) return true;
   const db = store.read();
+  if (db.transfers?.some(row => row.instanceId === id && row.status === 'review')) return true;
   return (db.asyncJobs || []).some((job) => {
     const matchStatus = includePending ? ACTIVE_JOB.has(job.status) : job.status === 'running';
-    if (!matchStatus || !INSTANCE_QUEUE_JOB_TYPES.has(job.type) || job.id === ignoreJobId) return false;
+    if (!matchStatus || (!INSTANCE_QUEUE_JOB_TYPES.has(job.type) && job.type !== 'instance_transfer_reprovision') || job.id === ignoreJobId) return false;
     return jobMatchesInstance(db, job, id);
   });
 }
@@ -762,7 +763,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
     const instance = (db.instances || []).find((row) => row.id === Number(job.payload?.instanceId || job.targetId));
     if (!instance || instance.status === 'deleted') throw fail(404, 'INSTANCE_NOT_FOUND', '实例不存在或已删除');
     const actor = (db.users || []).find(user => user.id === Number(job.payload?.userId) && !user.disabled);
-    if (!actor || (actor.id !== instance.userId && !['admin', 'super_admin'].includes(actor.role))
+    if (!actor || (actor.id !== instance.userId && actor.role !== 'admin')
         || (job.payload.ownerId && (job.payload.ownerId !== instance.userId || String(job.payload.vmid) !== String(instance.pve?.vmid) || job.payload.vmIdentity !== (instance.pve?.identity || '')))) {
       throw fail(409, 'SNAPSHOT_BINDING_CHANGED', '快照任务的实例归属或虚拟机身份已变化');
     }
@@ -778,7 +779,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
     const instance = (db.instances || []).find((row) => row.id === Number(job.payload?.instanceId || job.targetId));
     if (!instance || instance.status === 'deleted') throw fail(404, 'INSTANCE_NOT_FOUND', '实例不存在或已删除');
     const actor = (db.users || []).find(user => user.id === Number(job.payload?.userId) && !user.disabled);
-    if (!actor || (actor.id !== instance.userId && !['admin', 'super_admin'].includes(actor.role))
+    if (!actor || (actor.id !== instance.userId && actor.role !== 'admin')
         || (job.payload.ownerId && (job.payload.ownerId !== instance.userId || String(job.payload.vmid) !== String(instance.pve?.vmid) || job.payload.vmIdentity !== (instance.pve?.identity || '')))) {
       throw fail(409, 'SNAPSHOT_BINDING_CHANGED', '快照任务的实例归属或虚拟机身份已变化');
     }
@@ -790,7 +791,7 @@ export function createSnapshotBackupJobHandlers({ store, vault = null, directPve
     const instance = (db.instances || []).find((row) => row.id === Number(job.payload?.instanceId || job.targetId));
     if (!instance || instance.status === 'deleted') return { deleted: true };
     const actor = (db.users || []).find(user => user.id === Number(job.payload?.userId) && !user.disabled);
-    if (!actor || (actor.id !== instance.userId && !['admin', 'super_admin'].includes(actor.role))
+    if (!actor || (actor.id !== instance.userId && actor.role !== 'admin')
         || (job.payload.ownerId && (job.payload.ownerId !== instance.userId || String(job.payload.vmid) !== String(instance.pve?.vmid) || job.payload.vmIdentity !== (instance.pve?.identity || '')))) {
       throw fail(409, 'SNAPSHOT_BINDING_CHANGED', '快照任务的实例归属或虚拟机身份已变化');
     }
@@ -893,13 +894,13 @@ export function recordInstanceTaskCancellation(db, job, user, instanceId) {
   if (user && id) log(db, user, `取消实例 #${id} 任务 #${job.id} (${job.type})`, { instanceId: id });
 }
 
-export async function cleanupInstanceBackups({ store, vault = null, directPve = null, driverFactory = createNodeDriver, transferFactory = createNodeTransfer, removeLocalFile = removeNodeFile }, instanceId, { reason = 'destroy', lockHeld = false } = {}) {
+export async function cleanupInstanceBackups({ store, vault = null, directPve = null, driverFactory = createNodeDriver, transferFactory = createNodeTransfer, removeLocalFile = removeNodeFile }, instanceId, { reason = 'destroy', lockHeld = false, forceDelete = false } = {}) {
   const cleanup = async () => {
     const db = store.read();
     const instance = db.instances.find((row) => row.id === instanceId);
     if (!instance) return { retained: 0, deleted: 0, errors: [{ message: '实例不存在' }] };
     const node = resolveInstanceNode(db, instance);
-    const shouldDelete = node?.backup?.deleteCloudBackupsOnDestroy ?? (process.env.DELETE_BACKUPS_ON_DESTROY !== '0');
+    const shouldDelete = forceDelete || (node?.backup?.deleteCloudBackupsOnDestroy ?? (process.env.DELETE_BACKUPS_ON_DESTROY !== '0'));
     const rows = (db.instanceBackups || []).filter((row) => row.instanceId === instanceId && row.status !== 'deleted');
     if (!shouldDelete) {
       const errors = [];
@@ -936,7 +937,7 @@ export async function cleanupInstanceBackups({ store, vault = null, directPve = 
         errors.push({ backupId: row.id, message });
         store.write((next) => {
           const target = (next.instanceBackups || []).find((item) => item.id === row.id);
-          if (target) Object.assign(target, { status: 'failed', errorMessage: `销毁清理失败：${message}`, updatedAt: now() });
+          if (target) Object.assign(target, { status: 'failed', errorMessage: `${forceDelete ? '转移清理失败' : '销毁清理失败'}：${message}`, updatedAt: now() });
         });
       }
     }

@@ -12,7 +12,7 @@ export function createDatabaseSessionStore(db, { readState = null } = {}) {
     if (!user) return;
     await db.run(userUpsert, [
       user.id, user.username || null, user.email || null, user.name || user.username || `用户 ${user.id}`, user.passwordHash || '',
-      user.role === 'super_admin' || user.role === 'admin' ? user.role : 'customer', Math.round(Number(user.balance || 0) * 100),
+      user.role === 'admin' ? 'admin' : 'customer', Math.round(Number(user.balance || 0) * 100),
       user.mustChangePassword ? 1 : 0, user.emailVerifiedAt || null, user.emailNotifications === false ? 0 : 1, user.transferCode || null,
       user.organization || '', user.country || '', user.address || '', user.telegram || '', user.enabled === false ? 0 : 1,
       user.createdAt || new Date().toISOString(), user.updatedAt || new Date().toISOString(),

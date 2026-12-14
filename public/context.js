@@ -5,7 +5,7 @@ export const defaultBranding = { siteName: 'IDC 控制台', serverUrl: '', async
 export let session = { user: null, csrf: null, branding: null, authOptions: null };
 export const brand = () => ({ ...defaultBranding, ...(session.branding || {}) });
 export const brandName = () => brand().siteName || 'IDC 控制台';
-export const isAdmin = user => ['admin', 'super_admin'].includes(user?.role);
+export const isAdmin = user => user?.role === 'admin';
 
 // 替换整个会话（登录、OAuth 回调、改密后）。服务端返回的 branding / authOptions 优先，否则沿用已有值。
 export function setSession(result) {
@@ -17,9 +17,6 @@ export function clearSession() {
   session = { user: null, csrf: null, branding: session.branding, authOptions: session.authOptions };
   return session;
 }
-// 接口请求需要带上会话里的 CSRF 令牌。
-export const csrfToken = () => session.csrf;
-
 // 页面模块不直接依赖路由器：render / navigate 定义在 app-router.js，而它又需要调用所有页面，
 // 直接 import 会形成循环。路由器启动时把真正的实现注册到这里，页面只调用下面的函数。
 let renderer = () => {};

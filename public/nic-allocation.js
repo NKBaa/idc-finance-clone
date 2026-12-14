@@ -2,7 +2,7 @@
 // 套餐带宽是整台实例的总额，PVE 只能逐块网卡限速，所以各网卡限额之和不得超过套餐值。
 // 比较前统一按千分之一 Mbps 取整，避免浮点误差让「刚好等于套餐」的分配被拒绝。
 export const NIC_BANDWIDTH_MAX_MBPS = 1000000;
-export const NIC_BANDWIDTH_DIGITS = 3;
+const NIC_BANDWIDTH_DIGITS = 3;
 
 export function nicBandwidthTotal(allocation) {
   return Object.values(allocation || {}).reduce((sum, value) => sum + Math.round(Number(value) * 1000), 0);

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { createTestStore } from './test-store.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { normalizeComputeNode } from '../src/node-management.mjs';
-import { inspectNodeComponents, installNodeComponent, createNodeComponentJobHandlers } from '../src/node-components.mjs';
+import { inspectNodeComponents, createNodeComponentJobHandlers } from '../src/node-components.mjs';
 import { enqueueJob, runJobs } from '../src/jobs.mjs';
 
 test('inspectNodeComponents checks PVE/SSH tools, file presence and snippet status', async () => {
@@ -127,11 +127,11 @@ test('runNodeMaintenance supports node reboot, apt_refresh and pve_upgrade with 
     return { stdout: 'pve-manager/9.2.12 (running kernel: 7.0.14)\n', stderr: '', exitCode: 0 };
   };
 
-  const rebootRes = await runNodeMaintenance({ store, node, vault, action: 'reboot', sshRunner: fakeSsh });
+  const rebootRes = await runNodeMaintenance({ node, vault, action: 'reboot', sshRunner: fakeSsh });
   assert.equal(rebootRes.ok, true);
   assert.equal(rebootRes.via, 'pve-api');
 
-  const refreshRes = await runNodeMaintenance({ store, node, vault, action: 'apt_refresh', sshRunner: fakeSsh });
+  const refreshRes = await runNodeMaintenance({ node, vault, action: 'apt_refresh', sshRunner: fakeSsh });
   assert.equal(refreshRes.ok, true);
   assert.equal(refreshRes.updateCount, 0);
 

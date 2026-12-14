@@ -62,7 +62,7 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
     addUser(db, { name: 'Customer', email: 'customer@example.test', password: 'customer-password-123' });
     addRow(db, 'products', { name: 'Basic cloud', kind: 'cloud', stock: 7, cpu: 2, memory: 4, disk: 40, bandwidth: 100, traffic: 0, monthlyPrice: 20, images: ['Debian 12'] });
     addRow(db, 'instances', { status: 'deleted', pve: { nodeId: 'direct', vmid: '103' } });
-    addUser(db, { name: 'Super admin', email: 'super@example.test', role: 'super_admin', password: 'super-password-123' });
+    addUser(db, { name: 'Peer admin', email: 'peer@example.test', role: 'admin', password: 'peer-password-123' });
   });
   const directPve = new PveDriver({ endpoint: remote, nodeName: 'pve', apiToken: 'root@pam!test=token', bridge: 'vmbr1' });
   const app = createApp({ store, directPve, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } });
@@ -93,7 +93,8 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
     defaultBridge: 'vmbr1', defaultStorage: 'local-lvm', vmid: '100', canSetTemplatePassword: false,
   });
   assert.equal(assignableUsers.some(row => row.email === 'customer@example.test'), true);
-  assert.equal(assignableUsers.some(row => row.email === 'super@example.test'), false);
+  const peerAdmin = assignableUsers.find(row => row.email === 'peer@example.test');
+  assert.ok(peerAdmin);
   assert.equal(assignableProducts[0].name, 'Basic cloud');
   const custom = { nodeId: 'direct', mode: 'custom', vmid: '100', name: 'vm-custom', cores: 4, memoryMB: 4096,
     diskGB: 32, storage: 'local-lvm', bridge: 'vmbr1', iso: 'local:iso/debian.iso' };
@@ -105,8 +106,7 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   const duplicate = await call(path, custom, admin);
   assert.equal(duplicate.error?.code, 'VM_CREATE_VMID_TAKEN');
   const cloned = await call(path, { nodeId: 'direct', mode: 'template', vmid: '101', name: 'vm-clone', templateVmid: '900' }, admin);
-  const assigned = await call(path, { ...custom, vmid: '103', name: 'vm-assigned', userId: 1002, productId: 1003, expiresAt: '2027-01-15' }, admin);
-  assert.equal((await call(path, { ...custom, vmid: '104', userId: 1005, productId: 1003, expiresAt: '' }, admin)).error?.code, 'USER_NOT_FOUND');
+  const assigned = await call(path, { ...custom, vmid: '103', name: 'vm-assigned', userId: peerAdmin.id, productId: 1003, expiresAt: '2027-01-15' }, admin);
   const invalidTemplate = await call(path, { nodeId: 'direct', mode: 'template', vmid: '102', name: 'bad-source', templateVmid: '901' }, admin);
   assert.equal(writes.length, 0);
   await runJobs(store, app.jobHandlers);
@@ -137,7 +137,7 @@ test('administrators can queue a custom VM or clone a real PVE template and resu
   assert.equal(getJob(customJob).status, 'completed');
   assert.equal(store.read().orders.length, 0);
   const instance = store.read().instances.find(row => row.pve?.vmid === '103');
-  assert.equal(instance.userId, 1002);
+  assert.equal(instance.userId, peerAdmin.id);
   assert.equal(instance.orderId, null);
   assert.equal(instance.expiresAt, '2027-01-15T15:59:59.999Z');
   assert.deepEqual(instance.spec, { cpu: 4, memory: 4, disk: 32, bandwidth: 100 });

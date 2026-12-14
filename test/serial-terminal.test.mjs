@@ -23,7 +23,7 @@ async function call(base, path, options = {}, state = {}) {
   return { response, data };
 }
 
-async function provision(server, store, app, directPve) {
+async function provision(server, store, app) {
   const base = `http://127.0.0.1:${server.address().port}`;
   const admin = {}, customer = {};
   await call(base, '/login', { method: 'POST', body: { email: 'admin@example.test', password: 'admin-password-123' } }, admin);
@@ -127,7 +127,7 @@ test('customers get a one-time serial terminal ticket for their own instance', a
   const app = createApp({ store, directPve, vncBroker: broker, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   try {
-    const { base, admin, customer, instance } = await provision(server, store, app, directPve);
+    const { base, admin, customer, instance } = await provision(server, store, app);
     const detail = await call(base, `/instances/${instance.id}`, {}, customer);
     assert.equal(detail.response.status, 200);
     assert.equal(detail.data.data.capabilities.serial, true);

@@ -8,6 +8,7 @@ import { openDatabase } from '../src/db/index.mjs';
 import { mysqlConnectionOptions } from '../src/db/mysql.mjs';
 import { migrate } from '../src/db/migrate.mjs';
 import { syncRelationalState } from '../src/db/relational-mirror.mjs';
+import { createDatabaseSessionStore } from '../src/db/session-store.mjs';
 import { createDatabaseStateStore } from '../src/db/state-store.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { initializeAdmin } from '../src/store.mjs';
@@ -219,6 +220,60 @@ test('SQLite upgrade from 004 preserves existing instance, network and backup re
   assert.deepEqual(await db.get('SELECT id, instance_id FROM instance_backups'), { id: 6, instance_id: 3 });
   assert.deepEqual(await db.all('PRAGMA foreign_key_check'), []);
   assert.equal((await db.get('PRAGMA foreign_keys')).foreign_keys, 1);
+});
+
+test('SQLite upgrades legacy administrator accounts, sessions and ticket replies in place', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'idc-admin-role-upgrade-'));
+  const legacyMigrations = join(root, 'legacy');
+  await mkdir(legacyMigrations);
+  for (const name of (await readdir(migrationDir)).filter(name => /^00[1-8]_/.test(name))) {
+    await copyFile(join(migrationDir, name), join(legacyMigrations, name));
+  }
+  const db = await openDatabase({ driver: 'sqlite', file: join(root, 'upgrade.sqlite') });
+  t.after(async () => { await db.close(); await rm(root, { recursive: true, force: true }); });
+  await migrate(db, { directory: legacyMigrations });
+
+  const createdAt = '2026-12-01T00:00:00.000Z';
+  const legacyAdmin = { id: 7, username: 'legacy-admin', name: 'Legacy admin', passwordHash: 'original-hash',
+    role: 'super_admin', balance: 1200, totpEnabled: true, totpSecretEnc: 'saved-totp', createdAt, updatedAt: createdAt };
+  const customer = { ...legacyAdmin, id: 8, username: 'customer', role: 'customer' };
+  const ticket = { id: 1, userId: customer.id, title: 'Support', category: '技术支持', createdAt, updatedAt: createdAt,
+    messages: [{ authorId: legacyAdmin.id, author: 'super_admin', content: 'Original reply', createdAt }] };
+  await db.run('INSERT INTO users (id, username, name, password_hash, role, created_at, updated_at) VALUES (7, ?, ?, ?, ?, ?, ?)',
+    [legacyAdmin.username, legacyAdmin.name, legacyAdmin.passwordHash, legacyAdmin.role, createdAt, createdAt]);
+  await db.run('INSERT INTO users (id, name, password_hash, created_at, updated_at) VALUES (42, ?, ?, ?, ?)', ['Deleted user', 'hash', createdAt, createdAt]);
+  await db.run('DELETE FROM users WHERE id = 42');
+  await db.run('INSERT INTO users (id, username, name, password_hash, created_at, updated_at) VALUES (8, ?, ?, ?, ?, ?)',
+    [customer.username, customer.name, customer.passwordHash, createdAt, createdAt]);
+  await db.run('INSERT INTO tickets (id, user_id, title, category, created_at, updated_at) VALUES (1, 8, ?, ?, ?, ?)',
+    [ticket.title, ticket.category, createdAt, createdAt]);
+  await db.run('INSERT INTO ticket_messages (ticket_id, author_id, author_role, content, created_at) VALUES (1, 7, ?, ?, ?)',
+    ['super_admin', 'Original reply', createdAt]);
+  const session = { userId: legacyAdmin.id, csrf: 'legacy-csrf', until: Date.now() + 60000 };
+  const sessions = createDatabaseSessionStore(db);
+  await sessions.set('existing-session', session);
+  await db.run('INSERT INTO state_documents (id, payload, updated_at) VALUES (1, ?, ?)',
+    [JSON.stringify({ users: [legacyAdmin, customer], tickets: [ticket] }), createdAt]);
+
+  assert.deepEqual((await migrate(db, { directory: migrationDir })).applied, ['009_merge_admin_roles.sql']);
+  assert.deepEqual((await migrate(db, { directory: migrationDir })).applied, []);
+  assert.deepEqual(await db.all('SELECT id, role FROM users ORDER BY id'), [{ id: 7, role: 'admin' }, { id: 8, role: 'customer' }]);
+  assert.deepEqual(await db.get('SELECT author_id, author_role, content FROM ticket_messages'),
+    { author_id: 7, author_role: 'admin', content: 'Original reply' });
+  assert.deepEqual(await sessions.get('existing-session'), session);
+  assert.deepEqual(await db.all('PRAGMA foreign_key_check'), []);
+  await assert.rejects(db.run("UPDATE users SET role = 'super_admin' WHERE id = 7"), /CHECK constraint failed/);
+  const next = await db.run('INSERT INTO users (name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)', ['New user', 'hash', createdAt, createdAt]);
+  assert.equal(next.lastInsertId, 43);
+
+  const store = await createDatabaseStateStore({ db, mirror: true });
+  await store.flush();
+  const persisted = JSON.parse((await db.get('SELECT payload FROM state_documents WHERE id = 1')).payload);
+  assert.deepEqual(persisted.users, [{ ...legacyAdmin, role: 'admin' }, customer]);
+  assert.deepEqual(persisted.tickets[0].messages[0], { ...ticket.messages[0], author: 'admin' });
+  assert.deepEqual(await db.get('SELECT role, balance_milli, password_hash FROM users WHERE id = 7'),
+    { role: 'admin', balance_milli: 120000, password_hash: 'original-hash' });
+  assert.deepEqual(await createDatabaseSessionStore(db, { readState: store.read }).get('existing-session'), session);
 });
 
 test('relational mirror handles idempotency entries without numeric id', async () => withDb(async (db) => {

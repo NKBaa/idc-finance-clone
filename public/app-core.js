@@ -347,9 +347,9 @@ export function switchTheme(button) {
   try { localStorage.setItem('idc-theme', next); } catch { /* The choice still applies to this page. */ }
   transitionView(() => applyTheme(next));
 }
-export const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-export let viewTransitionBusy = false;
-export async function transitionView(update) {
+const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+let viewTransitionBusy = false;
+async function transitionView(update) {
   if (!document.startViewTransition || reducedMotion() || viewTransitionBusy) { await update(); return; }
   viewTransitionBusy = true;
   try { await document.startViewTransition(update).finished; }
@@ -365,7 +365,7 @@ const adminSidebarItems = [
   return { title, glyph, countKey, paths: keys.map(key => resolveAdminEntry(key)[2]) };
 });
 
-export const navMatches = url => {
+const navMatches = url => {
   const current = location.pathname + location.search;
   if (url.includes('?')) return current === url;
   const matchesPath = path => location.pathname === path || location.pathname.startsWith(path + '/');
@@ -377,7 +377,7 @@ export const navMatches = url => {
 };
 let navCounts;
 // 侧边栏角标：待处理数量。每次渲染时若数据超过 60 秒就在后台刷新，不阻塞页面。
-export async function refreshNavCounts() {
+async function refreshNavCounts() {
   if (!session.user || session.user.mustChangePassword) return;
   if (navCounts?.user !== session.user) navCounts = { user: session.user, value: null, at: 0, loading: null };
   const cache = navCounts;
@@ -388,7 +388,7 @@ export async function refreshNavCounts() {
   return cache.loading;
 }
 // 只更新角标文字，不重建导航，避免打断正在展开的分组。
-export function paintNavCounts() {
+function paintNavCounts() {
   const counts = navCounts?.user === session.user ? navCounts?.value : null;
   for (const badge of document.querySelectorAll?.('[data-nav-count]') || []) {
     const key = badge.dataset.navCount;
@@ -401,12 +401,12 @@ export function paintNavCounts() {
     badge.hidden = !count;
   }
 }
-export const navBadge = key => `<span class="nav-badge" data-nav-count="${key}" hidden></span>`;
+const navBadge = key => `<span class="nav-badge" data-nav-count="${key}" hidden></span>`;
 export function menuLink(url, title, glyph, child = false, countKey = '') {
   const active = navMatches(url);
   return `<a href="${e(url)}" class="nav-item${child ? ' nav-child' : ''}${active ? ' current' : ''}" ${active ? 'aria-current="page"' : ''}>${glyph ? `<span class="nav-icon">${icon(glyph)}</span>` : ''}<span class="nav-text">${e(title)}</span>${countKey ? navBadge(countKey) : ''}</a>`;
 }
-export function navGroup(title, glyph, children, activePaths = children.map(([url]) => url)) {
+function navGroup(title, glyph, children, activePaths = children.map(([url]) => url)) {
   const open = activePaths.some(navMatches);
   return `<div class="nav-group${open ? ' open' : ''}" data-nav-group><button type="button" class="nav-item nav-group-toggle" data-nav-group-toggle aria-expanded="${open}"><span class="nav-icon">${icon(glyph)}</span><span class="nav-text">${e(title)}</span>${icon('next', 'chevron')}</button><div class="nav-children" data-nav-children style="max-height:${open ? 'none' : '0px'}"><div class="nav-children-inner">${children.map(([url, label]) => menuLink(url, label, '', true)).join('')}</div></div></div>`;
 }
@@ -428,7 +428,7 @@ export function brandMarkHtml(b) {
   const ch = (b.siteName || 'I').trim().slice(0, 1).toUpperCase() || 'I';
   return '<span class="brand-mark">' + e(ch) + '</span>';
 }
-export function siteFooterHtml(b) {
+function siteFooterHtml(b) {
   const legal = [
     b.aboutHtml ? link('/about', '关于我们', 'text-btn') : '',
     b.userAgreement ? link('/agreement', '用户协议', 'text-btn') : '',
@@ -475,8 +475,6 @@ export function shell(content, title, mode = 'console') {
 }
 export const MODAL_SECRET_NAMES = new Set(['password','currentPassword','newPassword','code','pveToken','pvePassword','sshPassword','sshPrivateKey','sshPassphrase','backupAccessKey','backupSecretKey','backupUsername','backupPassword','backupPrivateKey','backupPassphrase','ikuaiToken','ikuaiUsername','ikuaiPassword','defaultPassword']);
 export let activeModalDraftKey = '';
-// 弹窗是否有未保存的修改。同样用对象包装以便跨模块修改。
-export const activeModalIsDirty = { value: false };
 export function modalHasFormFields() {
   return Boolean(dialog?.querySelector?.('.modal-content input, .modal-content select, .modal-content textarea'));
 }
@@ -484,7 +482,7 @@ export function loadModalDraft(key) {
   if (!key) return null;
   try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; } catch { return null; }
 }
-export function saveModalDraft(key, data) {
+function saveModalDraft(key, data) {
   if (!key) return;
   try { localStorage.setItem(key, JSON.stringify(data)); } catch {}
 }
@@ -495,13 +493,14 @@ export function clearModalDraft(key) {
 
 export function modal(title, fields, submitTitle, onSubmit, options = {}) {
   formHandler = onSubmit;
-  activeModalIsDirty.value = false;
+  const replacing = dialog.open;
   dialog.classList.remove('notifications-dialog', 'wizard-dialog');
   dialog.setAttribute('aria-labelledby', 'dialog-title');
-  dialog.innerHTML = `<form><div class="modal-head"><h2 id="dialog-title">${e(title)}</h2>${btn('', 'bare', 'data-close-dialog aria-label="关闭"', 'close')}</div><div class="modal-content">${fields}</div><div class="modal-footer">${btn('取消', 'secondary', 'data-close-dialog')}<button class="btn primary" type="submit">${e(submitTitle)}</button></div><p class="form-error" role="alert"></p></form>`;
+  dialog.innerHTML = `<form><div class="modal-head"><h2 id="dialog-title" tabindex="-1">${e(title)}</h2>${btn('', 'bare', 'data-close-dialog aria-label="关闭"', 'close')}</div><div class="modal-content">${fields}</div><div class="modal-footer">${btn('取消', 'secondary', 'data-close-dialog')}<button class="btn primary" type="submit">${e(submitTitle)}</button></div><p class="form-error" role="alert"></p></form>`;
   const form = dialog.querySelector('form');
   bindConfigErrors(form);
-  if (!dialog.open) dialog.showModal();
+  if (replacing) dialog.querySelector('#dialog-title')?.focus();
+  else dialog.showModal();
 
   const isFormModal = modalHasFormFields();
   const skipDraft = options.draft === false || Boolean(dialog.classList?.contains?.('wizard-dialog'));
@@ -545,14 +544,12 @@ export function modal(title, fields, submitTitle, onSubmit, options = {}) {
       values[el.name] = el.type === 'checkbox' ? el.checked : el.value;
     }
     saveModalDraft(draftKey, { values, updatedAt: Date.now() });
-    activeModalIsDirty.value = true;
     clearBtn.hidden = false;
   };
   form.addEventListener('input', persist);
   form.addEventListener('change', persist);
   clearBtn.addEventListener('click', () => {
     clearModalDraft(draftKey);
-    activeModalIsDirty.value = false;
     dialog.close();
     flash('已清空未保存草稿');
   });
@@ -671,7 +668,7 @@ export function setupForm(selector, handler) {
     }
   });
 }
-export const tableListenerControllers = new WeakMap();
+const tableListenerControllers = new WeakMap();
 export function attachTable(root, spec) {
   tableListenerControllers.get(root)?.abort();
   const listenerController = new AbortController();

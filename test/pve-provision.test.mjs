@@ -1,4 +1,3 @@
-import { createNodeDriver } from '../src/node-management.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,7 +10,7 @@ import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
 import { enqueueJob, runJobs } from '../src/jobs.mjs';
 import { SecretVault } from '../src/vault.mjs';
-import { normalizeComputeNode } from '../src/node-management.mjs';
+import { createNodeDriver, normalizeComputeNode } from '../src/node-management.mjs';
 import { normalizeIpEntry } from '../src/ipam.mjs';
 import { createProvisionJobHandlers } from '../src/provisioning.mjs';
 import { nodeCapacity } from '../src/capacity.mjs';

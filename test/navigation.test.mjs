@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { appSource } from './app-source.mjs';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
@@ -30,8 +29,9 @@ test('sidebar uses the reference accordion, dimensions and transition timing', (
 });
 
 
-test('super admin navigation and TOTP login challenge are available in the UI', () => {
-  assert.match(app, /const isAdmin = user => \['admin', 'super_admin'\]\.includes\(user\?\.role\)/);
+test('admin navigation and TOTP login challenge are available in the UI', () => {
+  assert.match(app, /const isAdmin = user => user\?\.role === 'admin'/);
+  assert.doesNotMatch(app, /super_admin/);
   assert.match(app, /isAdmin\(session\.user\) \? navSection/);
   assert.match(app, /result\.requiresTotp/);
   assert.match(app, /\/login\/totp\/confirm/);
@@ -108,7 +108,7 @@ test('admin center exposes the major admin areas as peer sidebar links and retai
   const location = new URL('http://example.test/admin/overview');
   const sidebar = vm.runInNewContext(app.slice(app.indexOf('const adminSidebarItems ='), app.indexOf('function brandMarkHtml')) + '\nsidebar', {
     session, location, adminGroups, resolveAdminEntry: key => adminSections.find(([id]) => id === key),
-    brand: () => ({}), e: value => value, icon: () => '', isAdmin: user => ['admin', 'super_admin'].includes(user.role),
+    brand: () => ({}), e: value => value, icon: () => '', isAdmin: user => user.role === 'admin',
   });
   const markup = sidebar();
   const operations = markup.slice(markup.indexOf('<div class="nav-label">运营</div>'));
@@ -197,13 +197,21 @@ test('admin can create, update, disable and filter users with role enforcement',
     assert.equal(created.balance, 5000);
     assert.equal(created.disabled, false);
 
-    // Non-super-admin cannot create super_admin
+    // The removed role fails validation on both account routes.
     const forbidRes = await fetch(base + '/admin/users', {
       method: 'POST',
       headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
       body: JSON.stringify({ name: 'Bad', email: 'bad@example.test', password: 'bad-password-123', role: 'super_admin' }),
     });
-    assert.equal(forbidRes.status, 403);
+    assert.equal(forbidRes.status, 400);
+    const patchRole = role => fetch(base + `/admin/users/${created.id}`, {
+      method: 'PATCH',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ role }),
+    });
+    assert.equal((await patchRole('super_admin')).status, 400);
+    assert.equal((await (await patchRole('admin')).json()).data.role, 'admin');
+    assert.equal((await (await patchRole('customer')).json()).data.role, 'customer');
 
     // Disable created user and verify login is rejected
     const patchRes = await fetch(base + `/admin/users/${created.id}`, {
