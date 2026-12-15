@@ -943,12 +943,10 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
         fieldGroup('IPv6 地址数量', `<div class="option-row">${ipv6Options}</div>`) +
         fieldGroup('启用安全组', `<div class="cvm-sg-box">
           <label class="check switch-check" style="margin:0"><input type="checkbox" role="switch" aria-label="启用安全组" name="securityGroup" ${options.securityGroup ? 'checked' : ''} ${session.user && !sgList.length ? 'disabled' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span class="switch-text">${options.securityGroup ? '开启（开通时自动绑定所选安全组）' : '关闭'}</span></label>
-          <div class="cvm-sg-picker" data-sg-picker ${options.securityGroup ? '' : 'hidden'}>
+          <div class="cvm-sg-picker" data-sg-picker ${options.securityGroup || (session.user && !sgList.length) ? '' : 'hidden'}>
             ${!session.user
               ? '<small class="muted">请先 <a href="/login">登录</a> 后选择已有安全组，或在开通后于控制台绑定。</small>'
-              : sgList.length
-                ? `<div class="cvm-sg-select-row">${select('securityGroupId', sgList.map(g => [String(g.id), `${g.name} (${g.ruleCount ?? g.rules?.length ?? 0} 条规则)`]), String(options.securityGroupId || sgList[0].id))}${adminCheckout ? '' : link('/security/groups', '管理安全组', 'secondary', 'external')}</div>`
-                : adminCheckout ? '' : `<div class="cvm-sg-select-row"><span class="muted">暂无可用安全组</span>${link('/security/groups', '去创建安全组', 'secondary', 'plus')}</div>`}
+              : `<div class="cvm-sg-select-row">${select('securityGroupId', sgList.map(g => [String(g.id), `${g.name} (${g.ruleCount ?? g.rules?.length ?? 0} 条规则)`]), String(options.securityGroupId || sgList[0]?.id || ''), '', { ariaLabel: t('选择安全组') })}${adminCheckout || !sgList.length ? '' : link('/security/groups', '管理安全组', 'secondary', 'external')}</div>`}
           </div>
         </div>`);
       const passwordAvailable = chosen?.checkout?.passwordImages?.includes(image);
@@ -1101,6 +1099,10 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
         }
       }
       for (const key of Object.keys(options)) if (Object.hasOwn(restored.options, key)) options[key] = restored.options[key];
+      if (!sgList.some(g => Number(g.id) === Number(options.securityGroupId))) {
+        options.securityGroup = false;
+        options.securityGroupId = sgList[0]?.id ?? null;
+      }
       image = initialProduct.images.includes(restored.image) ? restored.image : image;
       group = checkoutImageGroup(image);
       couponOpen = cloud || Boolean(couponDraft);
@@ -1197,7 +1199,7 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
           options.securityGroup = checked;
           if (checked && !options.securityGroupId && sgList[0]?.id) options.securityGroupId = sgList[0].id;
           const picker = root.querySelector('[data-sg-picker]');
-          if (picker) picker.hidden = !checked;
+          if (picker) picker.hidden = !checked && (!session.user || sgList.length > 0);
           const lbl = target.closest('.switch-check')?.querySelector('.switch-text');
           if (lbl) lbl.textContent = checked ? '开启（开通时自动绑定所选安全组）' : '关闭';
         }
@@ -1590,17 +1592,12 @@ export async function serviceDetail(id) {
     } else if (groupLoadError) {
       rows.push(zSettingRow('可选安全组', `${alertBox(e(groupLoadError), 'warning')}
         <div class="action-row">${btn('重试', 'secondary', 'data-sg-refresh', 'refresh')}</div>`));
-    } else if (!sgList.length) {
-      rows.push(zSettingRow('可选安全组', `<div class="z-sg-join-row">
-        <span class="muted">暂无可用安全组</span>
-        ${isOwner ? link('/security/groups', '去创建安全组', 'secondary', 'plus') : ''}
-      </div>`));
     } else {
       rows.push(zSettingRow(item.securityGroupId ? '修改安全组' : '加入安全组', `
         <div class="z-sg-join-row">
-          ${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ?? '', '选择安全组')}
+          ${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ?? '', sgList.length ? t('选择安全组') : '', { ariaLabel: t('选择安全组') })}
           ${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}
-          ${btn('确认', 'primary', 'data-sg-join', 'check')}
+          ${btn('确认', 'primary', `data-sg-join${sgList.length ? '' : ' disabled'}`, 'check')}
         </div>
         <p class="muted z-setting-desc" style="margin-top:4px">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>
       `));

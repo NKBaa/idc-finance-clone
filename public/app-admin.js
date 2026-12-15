@@ -194,10 +194,10 @@ export async function adminPage(section = 'overview') {
           btn('查看详情', 'text-btn', `data-vm-detail="${e(vm.nodeId)}:${e(vm.vmid)}" data-vm-instance="${e(vm.instanceId || '')}"`),
           vm.canEditClaim ? btn('编辑认领资料', 'text-btn', `data-register-ip="${e(vm.instanceId)}"`) : '',
           vm.infraId ? btn('编辑认领资料', 'text-btn', `data-edit-infra="${e(vm.infraId)}"`) : '',
-          vm.resourceLimitsAvailable ? resourceLimitsButton(vm.nodeId, vm.vmid, vm.name, vm.diskIoAvailable ? vm.instanceId : '') : '',
           vm.status === 'running'
             ? btn('关机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:stop"`) + btn('重启', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:reboot"`)
             : btn('开机', 'text-btn', `data-vm-power="${e(vm.nodeId)}:${e(vm.vmid)}:start"`),
+          vm.resourceLimitsAvailable ? resourceLimitsButton(vm.nodeId, vm.vmid, vm.name, vm.diskIoAvailable ? vm.instanceId : '') : '',
           claimed ? '' : btn('认领', 'text-btn', `data-claim-node="${e(vm.nodeId)}" data-claim-vmid="${e(vm.vmid)}" data-claim-name="${e(vm.name)}"`),
           vm.canSetDeletionLock ? btn(vm.deletionLocked ? '解除销毁保护' : '开启销毁保护', 'text-btn', `data-vm-deletion-lock="${e(vm.deletionLockTargetId ?? vm.instanceId)}" data-locked="${vm.deletionLocked}"`) : '',
           vm.infraId ? btn('解除设施', 'text-btn', `data-unclaim-infra="${e(vm.infraId)}" data-infra-name="${e(vm.infraName || vm.name)}"`) : '',
@@ -961,7 +961,7 @@ function adminVmCreationModal(nodes) {
         <div data-create-vm-ipv6 hidden>${field('IPv6 地址', select('ipv6Id', [], '', '', { id: 'create-vm-ipv6' }))}</div>
         <div data-create-vm-bandwidth>${explicitLimitField('bandwidth', '带宽上限（Mbps）', null, { inherit: true, inheritLabel: '沿用商品或模板' })}</div>
         ${explicitLimitField('traffic', '流量配额（GiB）', null, { inherit: true, max: 100000000, inheritLabel: '沿用商品设置' })}
-        <div data-create-vm-security-group hidden>${field('安全组', select('securityGroupId', [['', '不绑定安全组']], ''))}</div>
+        <div data-create-vm-security-group hidden>${field('安全组', select('securityGroupId', [], '', '', { id: 'create-vm-security-group' }))}</div>
       </div>
     </fieldset>
     <fieldset class="config-field">
@@ -1182,12 +1182,12 @@ function adminVmCreationModal(nodes) {
   };
   const loadGroups = async () => {
     const request = ++groupRequest;
-    setOptions(securityGroupId, [['', t('不绑定安全组')]], '');
+    setOptions(securityGroupId, [], '');
     if (!userId.value) return;
     try {
       const result = await api('/admin/pve/checkout-options?userId=' + encodeURIComponent(userId.value));
       if (request !== groupRequest || !form.isConnected || !dialog.open) return;
-      setOptions(securityGroupId, [['', t('不绑定安全组')], ...(result.groups || []).map(row =>
+      setOptions(securityGroupId, [['', ''], ...(result.groups || []).map(row =>
         [row.id, `${row.name} · ${row.ruleCount} 条规则`])]);
     } catch {
       if (request !== groupRequest || !form.isConnected || !dialog.open) return;
@@ -1210,7 +1210,7 @@ function adminVmCreationModal(nodes) {
     const request = ++revision;
     options = undefined;
     ++groupRequest;
-    setOptions(securityGroupId, [['', t('不绑定安全组')]], '');
+    setOptions(securityGroupId, [], '');
     previousNetwork = undefined;
     networkOverride = '';
     loadError = '';

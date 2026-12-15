@@ -570,6 +570,46 @@ test('purchase page mounts with or without a DDoS grade and with an empty catalo
   }
 });
 
+test('purchase flows show a blank security-group selector when the owner has no groups', async () => {
+  const product = { id: 1, name: 'Cloud VM', kind: 'cloud', billingMode: 'fixed', region: 'HK', family: 'General',
+    cpu: 2, memory: 4, disk: 40, bandwidth: 100, traffic: 500, monthlyPrice: 1200, stock: 1, images: ['Debian-13'] };
+  const customer = { user: { id: 7, name: '客户', role: 'customer' }, csrf: 'customer' };
+  const adminSession = { user: { ...admin.user }, csrf: admin.csrf };
+  const createRoot = () => {
+    const elements = new Map();
+    const root = {
+      set innerHTML(markup) {
+        this.markup = markup;
+        elements.clear();
+        for (const [, selector] of markup.matchAll(/\s(data-summary-[\w-]+|data-mobile-total|data-coupon-feedback|data-quantity-step="-?1")(?=[\s=>])/g)) {
+          const dt = { tagName: 'DT' };
+          const dd = { previousElementSibling: dt };
+          elements.set(`[${selector}]`, { dataset: {}, closest: tag => tag === 'dd' ? dd : null });
+        }
+        elements.set('#buy-total', {});
+      },
+      querySelector: selector => elements.get(selector) ?? null,
+      addEventListener() {},
+    };
+    return root;
+  };
+  const customerRoot = createRoot();
+  await boot('/products/cvm', customer, { fixtures: {
+    '/api/v1/products?kind=cloud': [product],
+    '/api/v1/security/groups': [],
+  }, elements: { '#product-config': customerRoot } });
+  assert.match(customerRoot.markup, /<select name="securityGroupId" aria-label="选择安全组"><\/select>/);
+  assert.doesNotMatch(customerRoot.markup, /暂无可用安全组|去创建安全组|\/security\/groups/);
+  assert.match(customerRoot.markup, /name="securityGroup"[^>]*disabled/);
+
+  const adminRoot = createRoot();
+  await boot('/admin/vm-purchase', adminSession, { fixtures: {
+    '/api/v1/admin/pve/checkout-options': { users: [{ id: 7, name: '客户' }], products: [product], groups: [] },
+  }, elements: { '#product-config': adminRoot } });
+  assert.match(adminRoot.markup, /<select name="securityGroupId" aria-label="选择安全组"><\/select>/);
+  assert.doesNotMatch(adminRoot.markup, /暂无可用安全组|去创建安全组/);
+});
+
 test('claim form omits blank bandwidth, submits explicit values and only syncs limits on request', async () => {
   let submit, markup;
   const requests = [];
@@ -1061,7 +1101,7 @@ test('the old VM claim page redirects to the inventory and the claim filter sepa
     assert.match(menu, /data-vm-detail=/);
     assert.doesNotMatch(menu, /data-user-vm-transfer|转移虚拟机/);
     if (row.includes('客户主机')) {
-      assert.match(menu, /data-vm-detail=.*data-register-ip="1".*data-resource-limits=.*data-vm-power="pve-main:100:stop".*data-vm-power="pve-main:100:reboot".*data-vm-deletion-lock="1".*data-user-vm-unclaim="\/admin\/users\/7\/instances\/1".*data-vm-delete="pve-main:100"/s);
+      assert.match(menu, /data-vm-detail=.*data-register-ip="1".*data-vm-power="pve-main:100:stop".*data-vm-power="pve-main:100:reboot".*data-resource-limits=.*data-vm-deletion-lock="1".*data-user-vm-unclaim="\/admin\/users\/7\/instances\/1".*data-vm-delete="pve-main:100"/s);
     }
     assert.doesNotMatch(row.replace(menu, ''), /data-vm-detail|data-vm-power|data-claim-node|data-vm-delete/);
   }
@@ -1304,8 +1344,10 @@ test('a claimed VM exposes security group choices and recovers from list errors'
       ? { ok: false, status: 503, json: async () => ({ error: { message: '暂时无法读取安全组' } }) }
       : { ok: true, json: async () => ({ data: groups }) },
   } });
-  assert.match(ui.html, /暂无可用安全组[\s\S]*href="\/security\/groups"[^>]*>[\s\S]*去创建安全组/);
-  assert.doesNotMatch(ui.html, /name="sgSelectId"/);
+  assert.match(ui.html, /<select name="sgSelectId" aria-label="选择安全组"><\/select>/);
+  assert.match(ui.html, /data-sg-refresh/);
+  assert.match(ui.html, /data-sg-join disabled/);
+  assert.doesNotMatch(ui.html, /暂无可用安全组|去创建安全组/);
 
   readFailed = true;
   await ui.visit(path);
@@ -1317,6 +1359,7 @@ test('a claimed VM exposes security group choices and recovers from list errors'
   await refresh.click({ currentTarget: refresh });
   assert.match(ui.html, /name="sgSelectId"[\s\S]*默认安全组[\s\S]*另一安全组/);
   assert.match(ui.html, /data-sg-join/);
+  assert.doesNotMatch(ui.html, /data-sg-join disabled/);
   assert.doesNotMatch(ui.html, /暂时无法读取安全组/);
 
   Object.assign(instance, { securityGroupId: 12, firewallSyncStatus: 'synced' });

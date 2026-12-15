@@ -147,8 +147,8 @@ export const input = (name, options = {}) => {
     ? `<div class="password-input-wrap">${html}<button type="button" class="password-eye-btn" data-toggle-password aria-label="显示密码" aria-pressed="false">${icon('eye')}</button></div>`
     : html;
 };
-export const select = (name, options, value, placeholder = '', { id, selectedContent = false } = {}) => {
-  const labelAttr = id ? `id="${e(id)}"` : `aria-label="${e(placeholder || name)}"`;
+export const select = (name, options, value, placeholder = '', { id, ariaLabel, selectedContent = false } = {}) => {
+  const labelAttr = id ? `id="${e(id)}"` : `aria-label="${e(ariaLabel || placeholder || name)}"`;
   const preview = selectedContent && globalThis.CSS?.supports?.('appearance', 'base-select')
     ? '<button type="button"><selectedcontent></selectedcontent></button>' : '';
   const emptyOption = placeholder ? `<option value="">${e(placeholder)}</option>` : '';
