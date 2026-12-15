@@ -6,10 +6,12 @@ import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList
 import { adminSections } from './admin-nav.js';
 import { alertBox, area, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
 import { language, setLanguage, t } from './i18n.js';
-export async function render({ preserveScroll = false } = {}) {
+export async function render({ preserveScroll = false, navigation = false } = {}) {
   const scrollX = preserveScroll && typeof window !== 'undefined' ? (window.scrollX || 0) : 0;
   const scrollY = preserveScroll && typeof window !== 'undefined' ? (window.scrollY || 0) : 0;
   const version = ++routeVersion.value;
+  const loading = document.querySelector('#route-loading');
+  if (navigation && loading) loading.hidden = false;
   let page;
   try {
     const path = location.pathname, params = new URLSearchParams(location.search);
@@ -90,6 +92,7 @@ export async function render({ preserveScroll = false } = {}) {
     }
     if (version !== routeVersion.value) return;
     shell(page.body, page.title, page.mode || (session.user ? 'console' : 'auth'));
+    if (loading) loading.hidden = true;
     if (page.mount) await page.mount();
     if (preserveScroll && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
       requestAnimationFrame(() => { if (version === routeVersion.value) window.scrollTo(scrollX, scrollY); });
@@ -98,12 +101,14 @@ export async function render({ preserveScroll = false } = {}) {
     if (version !== routeVersion.value) return;
     if (error.status === 401 && location.pathname !== '/login') { clearSession(); return navigate('/login'); }
     shell(pageHead('加载失败') + alertBox(e(error.message),'error') + link('/','返回首页','btn primary','home'), '加载失败', session.user ? 'console' : 'auth');
+  } finally {
+    if (version === routeVersion.value && loading) loading.hidden = true;
   }
 }
 export async function navigate(url) {
   if (document.querySelector('#sidebar.open')) setDrawer(false);
   history.pushState({}, '', url);
-  await render();
+  await render({ navigation: true });
 }
 let drawerCloseTimer;
 function setDrawer(open) {
@@ -619,7 +624,7 @@ document.addEventListener('click', async event => {
     });
   } catch (error) { flash(error.status === 404 && error.endpoint ? `${error.message} (${error.endpoint})` : error.message, true); }
 });
-window.addEventListener('popstate', () => render());
+window.addEventListener('popstate', () => render({ navigation: true }));
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || dialog.open || event.defaultPrevented) return;
   const openMenu = document.querySelector('.z-more-menu[open]');
