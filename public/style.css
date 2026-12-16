@@ -731,8 +731,9 @@ dialog.wizard-dialog:has(.product-editor,.claim-editor) .modal-content{scrollbar
 .z-setting-content tbody td.empty-cell{padding:18px 14px;text-align:center}
 
 .z-sg-current{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.z-sg-join-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.z-sg-join-row select{width:280px;max-width:100%}
+.z-sg-join-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;width:100%;max-width:420px}
+.z-sg-join-row select{flex:1 1 240px;min-width:0}
+.z-sg-join-actions{display:flex;align-items:center;gap:10px}
 
 .z-upg-body{display:grid;gap:16px}
 .z-upg-group{display:grid;gap:8px}

@@ -194,8 +194,9 @@ export function setBtnLoading(button, loading, loadingText = '') {
     button.disabled = true;
     button.classList?.add('is-loading');
     button.setAttribute?.('aria-busy', 'true');
-    const label = loadingText || button.dataset.loadingText || ((button.textContent || '').trim() + '中...');
-    button.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${e(label)}</span>`;
+    const buttonText = (button.textContent || '').trim();
+    const label = loadingText || button.dataset.loadingText || (buttonText ? `${buttonText}中...` : '');
+    button.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span>${label ? `<span>${e(label)}</span>` : ''}`;
   } else {
     button.disabled = false;
     button.classList?.remove('is-loading');

@@ -179,7 +179,7 @@ test('only approved release assets enter the automatic catalog and a failure ret
   assert.equal(db.templateCatalog, saved);
 });
 
-test('cloud template bindings are node-scoped, accept custom names, and queue a download', async t => {
+test('Windows cloud bindings accept node-scoped custom names and support explicit prefetch', async t => {
   const { store, products, admin, fetchApi } = await setup(t);
   const [core] = WINDOWS_RELEASE_TEMPLATES.map(item => normalizeMultipartAsset(item));
   const result = await fetchApi(`/admin/compute-nodes/${products[0].nodeId}/templates/bind-cloud`, { key: core.key, bindingAlias: 'Windows Server Custom' }, admin);
@@ -189,11 +189,16 @@ test('cloud template bindings are node-scoped, accept custom names, and queue a 
   assert.equal(nodeA.pve.cloudTemplateBindings[imageKey(core.alias)].key, core.key);
   assert.equal(nodeA.pve.cloudTemplateBindings[imageKey(core.alias)].bindingAlias, 'Windows Server Custom');
   assert.equal(nodeB.pve.cloudTemplateBindings[imageKey(core.alias)], undefined);
-  assert.equal(result.data.job.type, 'node_template_import');
-  assert.equal(result.data.job.payload.alias, core.alias);
-  assert.equal(result.data.job.payload.cacheKey, cacheKeyFor(nodeA, core));
-  const sameJob = await fetchApi(`/admin/compute-nodes/${nodeA.id}/templates/prefetch`, { alias: 'Windows Server Custom', key: core.key }, admin);
-  assert.equal(sameJob.data?.job.id, result.data.job.id);
+  assert.equal(result.data.job, undefined);
+  assert.equal(store.read().asyncJobs.length, 0);
+  const prefetchPath = `/admin/compute-nodes/${nodeA.id}/templates/prefetch`;
+  const prefetchBody = { alias: 'Windows Server Custom', key: core.key };
+  const prefetch = await fetchApi(prefetchPath, prefetchBody, admin);
+  assert.equal(prefetch.status, 200, JSON.stringify(prefetch));
+  assert.equal(prefetch.data.job.type, 'node_template_import');
+  assert.equal(prefetch.data.job.payload.alias, core.alias);
+  assert.equal(prefetch.data.job.payload.cacheKey, cacheKeyFor(nodeA, core));
+  assert.equal((await fetchApi(prefetchPath, prefetchBody, admin)).data.job.id, prefetch.data.job.id);
   assert.equal(store.read().asyncJobs.length, 1);
   assert.deepEqual((await fetchApi(`/admin/product-template-options?nodeId=${nodeA.id}`, undefined, admin)).data.templates.map(row => row.alias).sort(),
     ['Debian 13', 'Windows Server Custom'].sort());
@@ -573,7 +578,7 @@ test('a failed shared import keeps its cause, survives cleanup while referenced,
   assert.notEqual(store.read().nodeTemplateCache[cacheKeyFor(savedNode, remote)].vmid, cache.vmid);
 });
 
-test('Windows checkout pins the selected Release variant and reuses its node-scoped prefetch', async t => {
+test('Windows checkout downloads only the selected Release variant and shares each node-scoped import', async t => {
   const { store, products, drivers, handlers, admin, user, fetchApi, orderInput, business, runDownloads,
     multipartCalls, observedDownloads, agentPasswordCalls, failAgentPassword } = await setup(t);
   const [core, desktop] = WINDOWS_RELEASE_TEMPLATES.map(item => normalizeMultipartAsset(item));
@@ -589,8 +594,9 @@ test('Windows checkout pins the selected Release variant and reuses its node-sco
   for (const product of products) for (const selected of [core, desktop]) {
     const bound = await fetchApi(`/admin/compute-nodes/${product.nodeId}/templates/bind-cloud`, { key: selected.key }, admin);
     assert.equal(bound.status, 200, JSON.stringify(bound));
+    assert.equal(bound.data.job, undefined);
   }
-  assert.equal(store.read().asyncJobs.length, 4, 'each node and Windows version is queued for automatic download');
+  assert.equal(store.read().asyncJobs.length, 0);
   const listed = (await fetchApi('/products')).data.find(row => row.id === products[0].id);
   assert.deepEqual(listed.checkout.onDemandImages, [core.alias, desktop.alias]);
   store.write(db => { db.products.find(row => row.id === products[0].id).disk = 31; });
@@ -604,7 +610,7 @@ test('Windows checkout pins the selected Release variant and reuses its node-sco
   }), user);
   assert.equal(weak.error.code, 'INVALID_WINDOWS_PASSWORD');
   const orders = [];
-  for (const [index, selected] of [core, desktop, core].entries()) {
+  for (const [index, selected] of [desktop, core, desktop].entries()) {
     const placed = await fetchApi('/orders', orderInput(products[index % 2], 'windows-' + index, {
       image: selected.alias, ...(index === 0 && { deferPayment: true }), ...(index === 1 && { initialPassword: 'Separate#22Password' }),
     }), user);
@@ -614,17 +620,26 @@ test('Windows checkout pins the selected Release variant and reuses its node-sco
     assert.equal(order.templateSelection.nodeId, products[index % 2].nodeId);
     assert.equal(placed.data.templateSelection, undefined);
     orders.push(order.id);
+    if (index === 0) {
+      assert.equal(store.read().asyncJobs.filter(isImport).length, 0);
+      store.write(db => { db.templateCatalog = { templates: [{ ...core, tag: 'replaced' }] }; });
+      const paid = await fetchApi('/orders/' + order.id + '/pay', {}, user);
+      assert.equal(paid.data.status, 'provisioning');
+      await business();
+      const downloads = store.read().asyncJobs.filter(isImport);
+      assert.deepEqual(downloads.map(job => [job.targetId, job.payload.key]), [['a', desktop.key]]);
+    }
   }
-  store.write(db => { db.templateCatalog = { templates: [{ ...core, tag: 'replaced' }] }; });
-  const paid = await fetchApi('/orders/' + orders[0] + '/pay', {}, user);
-  assert.equal(paid.data.status, 'provisioning');
   await business();
-  const dependencies = store.read().asyncJobs.filter(isImport);
-  assert.equal(dependencies.length, 4, 'each version is pre-downloaded once on each bound node');
-  assert.ok(dependencies.some(job => job.targetId === 'a' && job.payload.manifestSha256 === core.manifestSha256));
-  assert.ok(dependencies.some(job => job.targetId === 'b' && job.payload.manifestSha256 === desktop.manifestSha256));
+  const dependencies = store.read().asyncJobs.filter(isImport).sort((a, b) => a.targetId.localeCompare(b.targetId));
+  assert.deepEqual(dependencies.map(job => [job.targetId, job.payload.key]), [['a', desktop.key], ['b', core.key]]);
+  const [desktopJob, coreJob] = dependencies;
+  const dependencyFor = orderId => store.read().asyncJobs.find(job => isProvision(job) && job.targetId === String(orderId)).payload.templateJobId;
+  assert.deepEqual(orders.map(dependencyFor), [desktopJob.id, coreJob.id, desktopJob.id]);
   await runDownloads();
-  for (const [index, selected] of [core, desktop].entries()) {
+  assert.deepEqual(multipartCalls.filter(row => row.op === 'import').map(row => [row.nodeName, row.manifestSha256]).sort(),
+    [['a', desktop.manifestSha256], ['b', core.manifestSha256]]);
+  for (const [index, selected] of [desktop, core].entries()) {
     const nodeId = products[index].nodeId;
     const request = multipartCalls.find(row => row.nodeName === nodeId && row.op === 'import' && row.manifestSha256 === selected.manifestSha256);
     for (const key of ['tag', 'manifestUrl', 'manifestSha256', 'sizeBytes', 'sha256']) assert.equal(request[key], selected[key]);
@@ -633,7 +648,7 @@ test('Windows checkout pins the selected Release variant and reuses its node-sco
     assert.equal(cache.asset.manifestSha256, selected.manifestSha256);
     assert.equal(store.read().computeNodes[index].pve.imageSources[selected.alias], undefined);
     assert.ok(store.read().computeNodes[index].pve.cloudTemplateBindings[imageKey(selected.alias)]);
-    assert.ok(store.read().nodeTemplateCache[cacheKeyFor(store.read().computeNodes[1 - index], selected)]);
+    assert.equal(store.read().nodeTemplateCache[cacheKeyFor(store.read().computeNodes[1 - index], selected)], undefined);
   }
   assert.ok(observedDownloads.every(row => row.bytes === 123456789 && row.part === 1));
   failAgentPassword(true);

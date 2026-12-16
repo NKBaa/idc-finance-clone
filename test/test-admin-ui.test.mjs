@@ -1363,7 +1363,7 @@ test('a claimed VM exposes security group choices and recovers from list errors'
   };
   const path = '/cloud-servers/server?id=1002&tab=network';
   const groupPath = '/api/v1/instances/1002/security-groups';
-  const refresh = { dataset: {}, addEventListener(_type, handler) { this.click = handler; } };
+  const refresh = { disabled: false, dataset: {}, addEventListener(_type, handler) { this.click = handler; } };
   let groups = [];
   let readFailed = false;
   const ui = await boot(path, customer, { elements: { '[data-sg-refresh]': refresh }, fixtures: {
@@ -1390,6 +1390,16 @@ test('a claimed VM exposes security group choices and recovers from list errors'
   assert.match(ui.html, /data-sg-join/);
   assert.doesNotMatch(ui.html, /data-sg-join disabled/);
   assert.doesNotMatch(ui.html, /暂时无法读取安全组/);
+
+  const refreshIcon = ui.html.match(/<button[^>]*data-sg-refresh[^>]*>(<svg[^]*?<\/svg>)<\/button>/)?.[1];
+  assert.ok(refreshIcon);
+  Object.assign(refresh, { innerHTML: refreshIcon, textContent: '' });
+  const pendingRefresh = refresh.click({ currentTarget: refresh });
+  assert.equal(refresh.disabled, true);
+  assert.equal(refresh.innerHTML, '<span class="btn-spinner" aria-hidden="true"></span>');
+  await pendingRefresh;
+  assert.equal(refresh.disabled, false);
+  assert.equal(refresh.innerHTML, refreshIcon);
 
   Object.assign(instance, { securityGroupId: 12, firewallSyncStatus: 'synced' });
   await ui.visit(path);

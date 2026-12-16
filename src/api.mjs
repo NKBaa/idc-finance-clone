@@ -4084,8 +4084,8 @@ addRoute('POST', '/admin/compute-nodes/:id/templates/bind-cloud', 'admin', '{ ke
       }
     }
     node.updatedAt = now();
-    const versionChanged = previous?.key !== asset.key;
-    const job = versionChanged && node.enabled && canDownloadTemplate(node) ? queueCloudTemplateDownload(db, node, asset, c.user.id) : null;
+    const shouldPrefetch = asset.osFamily !== 'windows' && previous?.key !== asset.key && node.enabled && canDownloadTemplate(node);
+    const job = shouldPrefetch ? queueCloudTemplateDownload(db, node, asset, c.user.id) : null;
     log(db, c.user, `节点 ${node.id} 绑定云端模板 ${bindingAlias} (${asset.tag})${job ? `，自动下载任务 #${job.id}` : ''}`);
     return { binding, ...(job && { job }) };
   });

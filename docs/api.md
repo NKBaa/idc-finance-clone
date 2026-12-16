@@ -186,7 +186,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/:id/rescue-iso` | `{ osType: linux|windows, volid }` | `ComputeNode`（立即启用节点上已就绪的 Linux / Windows PE 救援 ISO） |
 | POST | `/admin/compute-nodes/:id/templates/bind` | `{ vmid, alias?, asDefault? }` | `ComputeNode`（将 PVE 已有模板绑定到节点模板映射） |
 | POST | `/admin/compute-nodes/:id/templates/unbind` | `{ vmid?, alias? }` | `ComputeNode`（解除节点的模板映射或默认模板标记） |
-| POST | `/admin/compute-nodes/:id/templates/bind-cloud` | `{ key, bindingAlias?, previousKey? }` | `{ binding, job? }`（绑定或改名。自定义名称为 1–80 字符。可传旧的 `previousKey` 校验绑定版本。首次绑定或切换版本且节点具备可信 SSH 时返回自动下载任务；同版本改名不提交下载任务） |
+| POST | `/admin/compute-nodes/:id/templates/bind-cloud` | `{ key, bindingAlias?, previousKey? }` | `{ binding, job? }`（绑定或改名。自定义名称为 1–80 字符。可传旧的 `previousKey` 校验绑定版本。同版本改名只更新名称。Linux 模板首次绑定或切换版本且节点具备可信 SSH 时返回自动下载任务。Windows 模板在开通时按所选版本下载。） |
 | POST | `/admin/compute-nodes/:id/templates/unbind-cloud` | `{ alias, key }` | `{ ok }`（解除节点级云端模板绑定；不删除节点已有缓存） |
 | POST | `/admin/compute-nodes/:id/templates/prefetch` | `{ alias, key }` | `{ job }`（使用当前绑定名称手动下载。适用于旧绑定、补配 SSH 或重试） |
 | GET | `/admin/compute-nodes/:id/github-templates?repo=&branch=` | `?repo=&branch=` | `GitHubTemplateCatalog`（读取 GitHub 仓库 `templates.json` 与 Release 模板资产） |

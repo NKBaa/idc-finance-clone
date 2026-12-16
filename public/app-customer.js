@@ -1600,10 +1600,12 @@ export async function serviceDetail(id) {
       rows.push(zSettingRow(item.securityGroupId ? '修改安全组' : '加入安全组', `
         <div class="z-sg-join-row">
           ${select('sgSelectId', sgList.map(g => [String(g.id), g.name]), item.securityGroupId ?? '', sgList.length ? t('选择安全组') : '', { ariaLabel: t('选择安全组') })}
-          ${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}
-          ${btn('确认', 'primary', `data-sg-join${sgList.length ? '' : ' disabled'}`, 'check')}
+          <div class="z-sg-join-actions">
+            ${btn('', 'secondary z-icon-square-btn', 'data-sg-refresh title="刷新安全组" aria-label="刷新安全组"', 'refresh')}
+            ${btn('确认', 'primary', `data-sg-join${sgList.length ? '' : ' disabled'}`, 'check')}
+          </div>
         </div>
-        <p class="muted z-setting-desc" style="margin-top:4px">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>
+        <p class="muted z-setting-desc">请确保所选安全组已放通 22 端口（Linux SSH 登录）或 3389 端口（Windows 远程登录），以便正常远程连接。</p>
       `));
     }
     securityGroupPane = `<section class="z-section-block">
