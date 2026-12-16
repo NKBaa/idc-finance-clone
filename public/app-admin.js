@@ -1,4 +1,4 @@
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods } from './admin-nav.js';
@@ -1984,27 +1984,79 @@ function readNodeSshConnection(values) {
   };
 }
 
-function readNodePveConnection(values) {
-  const proxyViaSsh = values.pveAccessMethod === 'ssh';
+function readNodePveSettings(values) {
   return {
     pve: {
       endpoint: values.pveEndpoint, username: values.pveUsername, nodeName: values.pveNodeName,
       storage: values.pveStorage, bridge: values.pveBridge,
       timeoutMs: Number(values.pveTimeoutMs || 30000), tlsVerify: values.pveTlsVerify === 'on',
-      proxyViaSsh,
+      proxyViaSsh: values.pveAccessMethod === 'ssh',
     },
     pveAuthMethod: values.pveAuthMethod === 'keep' ? undefined : values.pveAuthMethod,
     pveToken: nodeWizardCredential(values, 'pveToken'),
     pvePassword: nodeWizardCredential(values, 'pvePassword'),
-    ...(proxyViaSsh ? readNodeSshConnection(values) : {}),
   };
+}
+
+function readNodePveConnection(values) {
+  const settings = readNodePveSettings(values);
+  return { ...settings, ...(settings.pve.proxyViaSsh ? readNodeSshConnection(values) : {}) };
+}
+
+// 分区保存只构造该区的字段。PVE 连接和虚拟机偏好共用 pve，探测用的 SSH 凭据不随连接设置提交。
+function readNodeSettings(values, form, backupSwitches, section) {
+  const body = {};
+  const include = key => !section || section === key;
+  if (include('basic')) {
+    Object.assign(body, readNodePveSettings(values), { name: values.name, driverType: values.driverType });
+    Object.assign(body.pve, { cloudUser: values.pveCloudUser, nameserver: values.pveNameserver, cicustom: values.pveCicustom });
+  }
+  if (include('vm-prefs')) {
+    body.pve ??= {};
+    body.pve.vmPreferences = readNodeVmPreferences(form);
+    if (values.driverType === 'pve' || (section && values.diskIoMode)) {
+      body.pve.natDiskIoLimits = readDiskIoFields(values);
+      body.pve.dedicatedDiskIoLimits = readDiskIoFields(values, 'dedicatedDiskIo');
+    }
+  }
+  if (include('ssh')) Object.assign(body, readNodeSshConnection(values));
+  if (include('network')) {
+    body.bandwidth = { maxMbps: values.bandwidthMaxMbps === '' ? null : Number(values.bandwidthMaxMbps) };
+    body.maxNatRulesPerInstance = readExplicitLimit(values, 'maxNatRulesPerInstance');
+    body.ipCooldownMinutes = values.ipCooldownMinutes === '' ? null : Number(values.ipCooldownMinutes);
+    body.ikuai = {
+      endpoint: values.ikuaiEndpoint,
+      wanInterface: values.ikuaiWanInterface === '__manual__' ? (values.ikuaiWanInterfaceManual || '').trim() : values.ikuaiWanInterface,
+      srcAddr: values.ikuaiSrcAddr, tlsInsecure: values.ikuaiTlsInsecure === 'on',
+      proxyViaSsh: values.ikuaiAccessMethod === 'ssh',
+      publicHost: values.ikuaiPublicHost, portRanges: values.ikuaiPortRanges,
+    };
+    body.ikuaiAuthMethod = values.ikuaiAuthMethod;
+    for (const key of ['ikuaiToken', 'ikuaiUsername', 'ikuaiPassword']) body[key] = nodeWizardCredential(values, key);
+  }
+  if (include('backup')) {
+    body.backup = readNodeBackup(values, backupSwitches);
+    for (const key of ['backupAccessKey', 'backupSecretKey', 'backupUsername', 'backupPassword', 'backupPrivateKey', 'backupPassphrase']) {
+      body[key] = nodeWizardCredential(values, key);
+    }
+  }
+  if (include('capacity')) {
+    body.enabled = values.enabled === 'on';
+    body.availabilityProbe = optionalBoolean(values.availabilityProbe);
+    body.capacity = {
+      cpuBase: Number(values.cpuBase), cpuOvercommit: Number(values.cpuOvercommit),
+      memMbBase: Number(values.memMbBase), memOvercommit: Number(values.memOvercommit),
+      diskGbBase: Number(values.diskGbBase),
+    };
+  }
+  return body;
 }
 
 export function nodeModal(existing, modernPreset) {
   const preset = { ...MODERN_VM_PREFERENCES, ...modernPreset };
   const draft = loadNodeWizardDraft(existing?.id);
   const p = existing?.pve || {};
-  const saved = existing?.savedCredentials || {};
+  let saved = existing?.savedCredentials || {};
   const pveAuthMethod = p.authMethod || (saved.pveToken ? 'token' : saved.pvePassword ? 'password' : '');
   const keepPveAuth = existing?.hasPveAuth && !pveAuthMethod;
   const mask = name => saved[name] ? SAVED_SECRET_MASK : '';
@@ -2016,24 +2068,24 @@ export function nodeModal(existing, modernPreset) {
   // 记录各云端开关是否适用于当前选择，提交时据此决定是否沿用已保存的值。
   const backupSwitches = {};
   const k = existing?.ikuai || {};
-  const savedWanInterface = k.wanInterface || 'wan1';
+  let savedWanInterface = k.wanInterface || 'wan1';
   let explicitWan = draft?.explicitWan ?? Boolean(k.wanInterface || draft?.values?.ikuaiWanInterface);
   let autoPublicHost = draft?.autoPublicHost || '';
   const cap = existing?.capacity || {};
   const steps = [
-    ['basic', '1. 基础与 PVE'],
-    ['vm-prefs', '2. 虚拟机偏好'],
-    ['ssh', '3. 节点 SSH'],
-    ['network', '4. 爱快与网络'],
-    ['backup', '5. 备份与快照'],
-    ['capacity', '6. 容量与启用'],
+    ['basic', '基础与 PVE'],
+    ['vm-prefs', '虚拟机偏好'],
+    ['ssh', '节点 SSH'],
+    ['network', '爱快与网络'],
+    ['backup', '备份与快照'],
+    ['capacity', '容量与启用'],
   ];
   let currentStep = 0;
   let autoLoadWanInterfaces = null;
   const idField = existing ? '' : field('节点编号', input('id', { value: '', required: true, pattern: '[a-z0-9][a-z0-9-]{0,63}', placeholder: 'hk-1' }));
 
-  modal(existing ? '编辑计算节点 · ' + existing.id : '添加计算节点（向导）', `
-    <div class="wizard-steps" role="tablist">${steps.map(([, label], idx) => `<button type="button" class="wizard-step${idx === 0 ? ' is-active' : ''}" data-wizard-step="${idx}" role="tab" aria-selected="${idx === 0}">${e(label)}</button>`).join('')}</div>
+  modal(existing ? t('编辑计算节点 · {id}', { id: existing.id }) : '添加计算节点（向导）', `
+    <div class="wizard-steps" role="tablist">${steps.map(([, label], idx) => `<button type="button" class="wizard-step${idx === 0 ? ' is-active' : ''}" data-wizard-step="${idx}" role="tab" aria-selected="${idx === 0}">${e(existing ? label : (idx + 1) + '. ' + label)}</button>`).join('')}</div>
 
     <section class="wizard-pane" data-wizard-pane="0">
       <div class="modal-grid">${idField}
@@ -2048,8 +2100,8 @@ export function nodeModal(existing, modernPreset) {
         ${field('存储池', input('pveStorage', { value: p.storage || 'local-lvm', required: true }))}
         ${field('默认网桥', input('pveBridge', { value: p.bridge || 'vmbr0', required: true }))}
   <label class="field"><span>认证方式</span>${select('pveAuthMethod', pveAuthOptions, keepPveAuth ? 'keep' : pveAuthMethod || 'token')}</label>
-  <label class="field" data-auth="pve" data-auth-value="token"><span>API Token</span>${input('pveToken', { type: 'password', value: mask('pveToken'), placeholder: 'user@realm!tokenid=uuid', required: existing?.hasPveAuth && !saved.pveToken })}</label>
-  <label class="field" data-auth="pve" data-auth-value="password"><span>PVE 密码</span>${input('pvePassword', { type: 'password', value: mask('pvePassword'), required: existing?.hasPveAuth && !saved.pvePassword })}</label>
+  <label class="field" data-auth="pve" data-auth-value="token"><span>API Token</span>${input('pveToken', { type: 'password', value: mask('pveToken'), placeholder: 'user@realm!tokenid=uuid' })}</label>
+  <label class="field" data-auth="pve" data-auth-value="password"><span>PVE 密码</span>${input('pvePassword', { type: 'password', value: mask('pvePassword') })}</label>
         ${field('cloud-init 用户', input('pveCloudUser', { value: p.cloudUser || 'root', placeholder: 'root' }))}
         <label class="field"><span>默认 DNS</span>${input('pveNameserver', { value: p.nameserver || '', placeholder: '223.5.5.5 8.8.8.8' })}<small class="muted">多个地址用空格或逗号分隔，最多 3 个，会写入虚拟机的 cloud-init。</small></label>
         ${field('cloud-init snippet', input('pveCicustom', { value: p.cicustom || '', placeholder: 'user=local:snippets/user.yaml' }))}
@@ -2092,8 +2144,8 @@ export function nodeModal(existing, modernPreset) {
   ${field('爱快连接方式', select('ikuaiAccessMethod', nodeAccessMethods, k.proxyViaSsh ? 'ssh' : 'direct'))}
   ${field('认证方式', select('ikuaiAuthMethod', [['password','用户名和密码'], ['token','API Token（爱快 4.0）'], ['mock','模拟（测试用）']], k.mode === 'v4' ? 'token' : k.mode === 'legacy' ? 'password' : 'mock'))}
   <label class="field" data-auth="ikuai" data-auth-value="password"><span>登录用户名</span>${input('ikuaiUsername', { value: mask('ikuaiUsername'), placeholder: 'admin' })}</label>
-  <label class="field" data-auth="ikuai" data-auth-value="password"><span>登录密码</span>${input('ikuaiPassword', { type: 'password', value: mask('ikuaiPassword'), required: existing?.hasIkuaiAuth && !saved.ikuaiPassword })}</label>
-  <label class="field" data-auth="ikuai" data-auth-value="token"><span>API Token</span>${input('ikuaiToken', { type: 'password', value: mask('ikuaiToken'), required: existing?.hasIkuaiAuth && !saved.ikuaiToken })}</label>
+  <label class="field" data-auth="ikuai" data-auth-value="password"><span>登录密码</span>${input('ikuaiPassword', { type: 'password', value: mask('ikuaiPassword') })}</label>
+  <label class="field" data-auth="ikuai" data-auth-value="token"><span>API Token</span>${input('ikuaiToken', { type: 'password', value: mask('ikuaiToken') })}</label>
   </div>
   <div style="margin-bottom:12px">${btn('自动获取 WAN 口', 'secondary', 'data-ikuai-wan', 'refresh')}</div>
   ${fieldGroup('爱快（iKuai）联动配置', `<div class="modal-grid">
@@ -2117,7 +2169,7 @@ export function nodeModal(existing, modernPreset) {
       </div>`)}
     </section>
 
-    <section class="wizard-pane" data-wizard-pane="5" hidden>
+    <section class="wizard-pane" data-wizard-pane="4" hidden>
       <div class="modal-grid">
         ${field('备份位置', select('storageMode', [['local','仅保存在节点本地'],['local_staging_cloud','本地暂存后上传到云端'],['cloud','直接写入 PVE 已挂载的存储']], backup.storageMode || 'local'))}
         ${field('本地存储', input('localStorage', { value: backup.localStorage || 'local', placeholder: 'local' }))}
@@ -2175,7 +2227,7 @@ export function nodeModal(existing, modernPreset) {
       </div>
     </section>
 
-    <section class="wizard-pane" data-wizard-pane="4" hidden>
+    <section class="wizard-pane" data-wizard-pane="5" hidden>
       ${fieldGroup('资源容量与超开配置', `<div class="modal-grid">
         ${field('CPU 基数', input('cpuBase', { type: 'number', value: cap.cpuBase ?? 0, min: 0 }))}
         ${field('CPU 超开比', input('cpuOvercommit', { type: 'number', value: cap.cpuOvercommit ?? 1, min: 1, max: 10, step: 0.1 }))}
@@ -2188,84 +2240,53 @@ export function nodeModal(existing, modernPreset) {
       </div>`)}
       <label class="check switch-check"><input type="checkbox" name="enabled" ${existing?.enabled !== false ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>启用此计算节点</span></label>
     </section>
-  `, existing ? '保存节点' : '完成创建', async values => {
-    const throughSsh = values.pveAccessMethod === 'ssh' || values.ikuaiAccessMethod === 'ssh';
-    if (!sshEnabled.checked && (throughSsh || uploadRequiresSsh(values.storageMode, false))) {
-      showConfigError(sshEnabled, t('请先启用节点 SSH'), revealStep);
-      return false;
+  `, existing ? '保存当前分区' : '完成创建', async (values, form, submitter) => {
+    const section = existing && submitter !== saveAllBtn ? steps[currentStep][0] : null;
+    saveStatus.textContent = '';
+    if (section) {
+      if (section === 'capacity' && values.enabled === 'on' && existing.driverType === 'pve' && !existing.pve?.endpoint) {
+        throw new Error(t('请先在「基础与 PVE」保存 PVE 地址，或保存全部分区。'));
+      }
+      if (!validatePane(currentStep)) return false;
+    } else {
+      const throughSsh = values.pveAccessMethod === 'ssh' || values.ikuaiAccessMethod === 'ssh';
+      if (!sshEnabled.checked && (throughSsh || uploadRequiresSsh(values.storageMode, false))) {
+        showConfigError(sshEnabled, t('请先启用节点 SSH'), revealStep);
+        return false;
+      }
     }
-    // 输入框里仍然显示固定掩码的凭据视为未修改，不发送，服务器会保留原来保存的值。
-  // 用户一旦改动过输入框，内容就不再等于掩码，会作为新凭据提交。
-  for (const name of NODE_SECRET_KEYS) {
-    if (values[name] === SAVED_SECRET_MASK) delete values[name];
-  }
-  const body = {
-      ...(existing ? {} : { id: values.id }),
-      name: values.name,
-      driverType: values.driverType,
-      enabled: values.enabled === 'on',
-      availabilityProbe: optionalBoolean(values.availabilityProbe),
-      bandwidth: { maxMbps: values.bandwidthMaxMbps === '' ? null : Number(values.bandwidthMaxMbps) },
-      maxNatRulesPerInstance: readExplicitLimit(values, 'maxNatRulesPerInstance'),
-      ipCooldownMinutes: values.ipCooldownMinutes === '' ? null : Number(values.ipCooldownMinutes),
-      pve: {
-        endpoint: values.pveEndpoint,
-        username: values.pveUsername,
-        nodeName: values.pveNodeName,
-        storage: values.pveStorage,
-        bridge: values.pveBridge,
-        templateVmid: p.templateVmid || '',
-        imageSources: p.imageSources || {},
-        cloudUser: values.pveCloudUser,
-        nameserver: values.pveNameserver,
-        cicustom: values.pveCicustom,
-        rescueIso: p.rescueIso || '',
-        winRescueIso: p.winRescueIso || '',
-        timeoutMs: Number(values.pveTimeoutMs || 30000),
-        tlsVerify: values.pveTlsVerify === 'on',
-        proxyViaSsh: values.pveAccessMethod === 'ssh',
-        cloudInit: true,
-        ...(values.driverType === 'pve' ? {
-          natDiskIoLimits: readDiskIoFields(values),
-          dedicatedDiskIoLimits: readDiskIoFields(values, 'dedicatedDiskIo'),
-        } : {}),
-        vmPreferences: readNodeVmPreferences(form)
-      },
-      ssh: readNodeSsh(values),
-      backup: readNodeBackup(values, backupSwitches),
-      ikuai: {
-        endpoint: values.ikuaiEndpoint,
-        // 选择「手动填写」时保存手填的接口名，否则保存所选的 WAN 口。
-        wanInterface: values.ikuaiWanInterface === '__manual__' ? (values.ikuaiWanInterfaceManual || '').trim() : values.ikuaiWanInterface,
-        srcAddr: values.ikuaiSrcAddr,
-        tlsInsecure: values.ikuaiTlsInsecure === 'on',
-        proxyViaSsh: values.ikuaiAccessMethod === 'ssh',
-        publicHost: values.ikuaiPublicHost,
-        portRanges: values.ikuaiPortRanges
-      },
-      capacity: {
-        cpuBase: Number(values.cpuBase),
-        cpuOvercommit: Number(values.cpuOvercommit),
-        memMbBase: Number(values.memMbBase),
-        memOvercommit: Number(values.memOvercommit),
-        diskGbBase: Number(values.diskGbBase)
-      },
-      pveAuthMethod: values.pveAuthMethod === 'keep' ? undefined : values.pveAuthMethod,
-      ikuaiAuthMethod: values.ikuaiAuthMethod,
-      pveToken: values.pveToken || undefined,
-      pvePassword: values.pvePassword || undefined,
-      sshPassword: values.sshPassword || undefined, sshPrivateKey: values.sshPrivateKey || undefined, sshPassphrase: values.sshPassphrase || undefined,
-      backupAccessKey: values.backupAccessKey || undefined, backupSecretKey: values.backupSecretKey || undefined, backupUsername: values.backupUsername || undefined, backupPassword: values.backupPassword || undefined, backupPrivateKey: values.backupPrivateKey || undefined, backupPassphrase: values.backupPassphrase || undefined,
-      ikuaiToken: values.ikuaiToken || undefined,
-      ikuaiUsername: values.ikuaiUsername || undefined,
-      ikuaiPassword: values.ikuaiPassword || undefined
-    };
+    const body = readNodeSettings(values, form, backupSwitches, section);
+    if (!existing) body.id = values.id;
+    if (section && !existing.ssh?.enabled && (body.pve?.proxyViaSsh || body.ikuai?.proxyViaSsh || body.backup?.storageMode === 'local_staging_cloud')) {
+      throw new Error(t('请先在「节点 SSH」启用并保存，或保存全部分区。'));
+    }
+    const submitted = section && snapshot(currentStep);
     let savedNode;
+    form.inert = true;
     try {
       savedNode = await api(existing ? '/admin/compute-nodes/' + existing.id : '/admin/compute-nodes', existing ? 'PATCH' : 'POST', body);
     } catch (error) {
-      if (showBackupCredentialError(error)) return false;
+      form.inert = false;
+      if ((!section || section === 'backup') && showBackupCredentialError(error)) return false;
       throw error;
+    }
+    form.inert = false;
+    if (section) {
+      existing = savedNode;
+      saved = existing.savedCredentials || {};
+      if (section === 'network') {
+        savedWanInterface = existing.ikuai.wanInterface;
+        explicitWan = true;
+      }
+      for (const el of controlsByPane[currentStep]) {
+        if (NODE_SECRET_KEYS.has(el.name)) el.value = mask(el.name);
+      }
+      syncConditional();
+      baseline[currentStep] = submitted;
+      persistDraft();
+      saveStatus.textContent = t('当前分区已保存');
+      await rerender({ preserveScroll: true });
+      return;
     }
     clearNodeWizardDraft(existing?.id);
     dialog.close();
@@ -2288,33 +2309,58 @@ export function nodeModal(existing, modernPreset) {
 
   dialog.classList.add('wizard-dialog');
   const form = dialog.querySelector('form');
-  bindExplicitLimitFields(form);
+  form.classList.add('node-editor');
+  const content = form.querySelector('.modal-content');
+  content.before(form.querySelector('.wizard-steps'));
   const footer = form.querySelector('.modal-footer');
   setNodeVmPreferences(form, p.vmPreferences || preset);
   const submitBtn = footer.querySelector('[type="submit"]');
   const cancelBtn = footer.querySelector('[data-close-dialog]');
-  const prevBtn = document.createElement('button');
-  prevBtn.type = 'button';
-  prevBtn.className = 'btn secondary';
-  prevBtn.textContent = '上一步';
-  const nextBtn = document.createElement('button');
-  nextBtn.type = 'button';
-  nextBtn.className = 'btn primary';
-  nextBtn.textContent = '下一步';
-  footer.insertBefore(prevBtn, submitBtn);
-  footer.insertBefore(nextBtn, submitBtn);
+  const saveStatus = document.createElement('span');
+  saveStatus.className = 'node-save-status positive';
+  saveStatus.setAttribute('role', 'status');
+  let saveAllBtn, prevBtn, nextBtn;
+  if (existing) {
+    cancelBtn.textContent = t('关闭窗口');
+    submitBtn.formNoValidate = true;
+    saveAllBtn = document.createElement('button');
+    saveAllBtn.type = 'submit';
+    saveAllBtn.className = 'btn secondary node-save-all';
+    saveAllBtn.textContent = t('保存全部并关闭');
+    footer.prepend(saveStatus);
+    // 默认提交（包括回车）只保存当前分区。
+    footer.append(saveAllBtn);
+  } else {
+    prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'btn secondary';
+    prevBtn.textContent = '上一步';
+    nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'btn primary';
+    nextBtn.textContent = '下一步';
+    footer.insertBefore(prevBtn, submitBtn);
+    footer.insertBefore(nextBtn, submitBtn);
+  }
 
   const panes = [...form.querySelectorAll('[data-wizard-pane]')];
   const stepBtns = [...form.querySelectorAll('[data-wizard-step]')];
 
   const validatePane = idx => {
-    const pane = panes[idx];
-    if (pane.dataset.wizardPane === '5' && uploadRequiresSsh(storageMode.value, sshEnabled.checked)) {
+    if (!existing && steps[idx][0] === 'backup' && uploadRequiresSsh(storageMode.value, sshEnabled.checked)) {
       showConfigError(sshEnabled, t('通用协议上传需要启用节点 SSH'), revealStep);
       return false;
     }
-    for (const inputEl of pane.querySelectorAll('input, select, textarea')) {
+    for (const inputEl of controlsByPane[idx]) {
       if (!inputEl.willValidate || inputEl.closest('[hidden]')) continue;
+      if (existing && inputEl.name === 'pveEndpoint') {
+        // 单独保存连接时，容量分区尚未提交的启用开关不能改变地址校验。
+        if (form.elements.driverType.value !== 'pve' || (!existing.enabled && form.elements.pveAccessMethod.value !== 'ssh')) continue;
+        if (!inputEl.value.trim()) {
+          showConfigError(inputEl, t('请填写此配置项'), revealStep);
+          return false;
+        }
+      }
       if (!inputEl.validity.valid) {
         showConfigError(inputEl, inputEl.validity.valueMissing ? t('请填写此配置项') : inputEl.validationMessage, revealStep);
         return false;
@@ -2324,13 +2370,29 @@ export function nodeModal(existing, modernPreset) {
   };
 
   const draftKeyId = existing?.id;
+  const controlsByPane = panes.map(pane => [...pane.querySelectorAll('[name]')]);
+  const snapshot = idx => Object.fromEntries(controlsByPane[idx]
+    .filter(el => !NODE_SECRET_KEYS.has(el.name))
+    .map(el => [el.name, el.type === 'checkbox' ? el.checked : el.value]));
   const persistDraft = () => {
     const values = {};
-    for (const el of form.elements) {
-      if (!el.name || NODE_SECRET_KEYS.has(el.name)) continue;
-      values[el.name] = el.type === 'checkbox' ? el.checked : el.value;
+    let dirty = false;
+    for (const [idx, controls] of controlsByPane.entries()) {
+      const changes = Object.entries(snapshot(idx)).filter(([key, value]) => baseline[idx][key] !== value);
+      const changed = changes.length > 0 || controls.some(el => NODE_SECRET_KEYS.has(el.name) && el.value && el.value !== SAVED_SECRET_MASK);
+      stepBtns[idx].classList.toggle('is-dirty', changed);
+      stepBtns[idx].title = changed ? t('未保存') : '';
+      dirty ||= changed;
+      Object.assign(values, Object.fromEntries(changes));
     }
-    saveNodeWizardDraft(draftKeyId, { step: steps[currentStep][0], values, explicitWan, autoPublicHost });
+    resetDraftBtn.hidden = !dirty;
+    if (!Object.keys(values).length) {
+      clearNodeWizardDraft(draftKeyId);
+      form.querySelector('.node-draft-notice')?.remove();
+      return;
+    }
+    const wan = stepBtns[3].classList.contains('is-dirty') ? { explicitWan, autoPublicHost } : {};
+    saveNodeWizardDraft(draftKeyId, { step: steps[currentStep][0], values, ...wan });
   };
 
   const resetDraftBtn = document.createElement('button');
@@ -2347,27 +2409,32 @@ export function nodeModal(existing, modernPreset) {
   footer.insertBefore(resetDraftBtn, footer.firstChild);
 
   const setStep = (idx, save = true) => {
+    clearConfigError(form);
+    saveStatus.textContent = '';
+    form.querySelector('.form-error').textContent = '';
     currentStep = Math.max(0, Math.min(steps.length - 1, idx));
     panes.forEach((pane, i) => { pane.hidden = i !== currentStep; });
     stepBtns.forEach((btnEl, i) => {
       btnEl.classList.toggle('is-active', i === currentStep);
       btnEl.setAttribute('aria-selected', String(i === currentStep));
     });
-    if (cancelBtn) cancelBtn.hidden = false;
-    prevBtn.hidden = currentStep === 0;
-    nextBtn.hidden = currentStep === steps.length - 1;
-    submitBtn.hidden = !existing && currentStep < steps.length - 1;
+    content.scrollTop = 0;
+    if (!existing) {
+      prevBtn.hidden = currentStep === 0;
+      nextBtn.hidden = currentStep === steps.length - 1;
+      submitBtn.hidden = currentStep < steps.length - 1;
+    }
     if (save) persistDraft();
     if (currentStep === 3) queueMicrotask(() => autoLoadWanInterfaces?.());
   };
 
   stepBtns.forEach(btnEl => btnEl.addEventListener('click', () => {
     const target = Number(btnEl.dataset.wizardStep);
-    if (target > currentStep && !validatePane(currentStep)) return;
+    if (!existing && target > currentStep && !validatePane(currentStep)) return;
     setStep(target);
   }));
-  prevBtn.addEventListener('click', () => setStep(currentStep - 1));
-  nextBtn.addEventListener('click', () => { if (validatePane(currentStep)) setStep(currentStep + 1); });
+  prevBtn?.addEventListener('click', () => setStep(currentStep - 1));
+  nextBtn?.addEventListener('click', () => { if (validatePane(currentStep)) setStep(currentStep + 1); });
   const revealStep = control => {
     const step = panes.indexOf(control.closest('[data-wizard-pane]'));
     if (step >= 0 && step !== currentStep) setStep(step, false);
@@ -2401,6 +2468,9 @@ export function nodeModal(existing, modernPreset) {
       if (label.dataset.auth === 'ssh') {
         control.disabled ||= !sshEnabled.checked;
         control.required = !control.disabled && control.name !== 'sshPassphrase' && !saved[control.name];
+      } else if (control.name !== 'ikuaiUsername') {
+        const hasAuth = label.dataset.auth === 'pve' ? existing?.hasPveAuth : existing?.hasIkuaiAuth;
+        control.required = Boolean(hasAuth && !saved[control.name]);
       }
     }
     // 模拟模式不连接真实爱快，不需要任何凭据。
@@ -2409,11 +2479,11 @@ export function nodeModal(existing, modernPreset) {
     form.elements.ikuaiAccessMethod.disabled = ikuaiMock;
     form.elements.pveAccessMethod.disabled = form.elements.driverType.value !== 'pve';
   };
-  for (const name of ['pveAuthMethod', 'sshAuthType', 'ikuaiAuthMethod']) form.elements[name].addEventListener('change', syncAuthFields);
 
   const syncConditional = () => {
     syncNodeVmPreferenceFields(form);
-    const managesDisks = form.elements.driverType.value === 'pve';
+    const pveDriver = form.elements.driverType.value === 'pve';
+    const managesDisks = pveDriver || existing?.driverType === 'pve';
     form.querySelector('[data-node-disk-io]').hidden = !managesDisks;
     syncDiskIoFields(form, managesDisks);
     syncDiskIoFields(form, managesDisks, 'dedicatedDiskIo');
@@ -2425,7 +2495,7 @@ export function nodeModal(existing, modernPreset) {
     }
     syncAuthFields();
     const controls = form.elements;
-    controls.pveEndpoint.required = managesDisks && (controls.enabled.checked || controls.pveAccessMethod.value === 'ssh');
+    controls.pveEndpoint.required = pveDriver && (controls.enabled.checked || controls.pveAccessMethod.value === 'ssh');
     controls.ikuaiEndpoint.required = controls.ikuaiAuthMethod.value !== 'mock';
     if (sshEnabled && sshFields) {
       sshFields.hidden = !sshEnabled.checked;
@@ -2443,6 +2513,10 @@ export function nodeModal(existing, modernPreset) {
     ikuaiWanName.disabled = !manual;
     ikuaiWanName.required = manual;
   };
+  // 先记录服务端初值。草稿只保存改动过的非凭据字段，单区保存后仅替换对应的基准。
+  syncConditional();
+  syncWanManual();
+  const baseline = panes.map((_, idx) => snapshot(idx));
   if (draft?.values) {
     for (const el of form.elements) {
       if (!el.name || NODE_SECRET_KEYS.has(el.name) || !Object.hasOwn(draft.values, el.name)) continue;
@@ -2458,14 +2532,15 @@ export function nodeModal(existing, modernPreset) {
       ikuaiWanName.value = draft.values.ikuaiWanInterface;
     }
     const tip = document.createElement('span');
-    tip.className = 'badge warning';
-    tip.textContent = '已恢复上次未提交草稿（密码/密钥需重新确认）';
-    form.querySelector('.wizard-steps')?.insertAdjacentElement('afterend', tip);
+    tip.className = 'badge warning node-draft-notice';
+    tip.textContent = '已恢复草稿，密码和密钥需重新确认';
+    content.prepend(tip);
   }
+  bindExplicitLimitFields(form);
 
   let storageTestRevision = 0;
   const onWizardInput = () => {
-    resetDraftBtn.hidden = false;
+    saveStatus.textContent = '';
     persistDraft();
     storageTestRevision++;
     storageTestResult.hidden = true;
@@ -2502,7 +2577,9 @@ export function nodeModal(existing, modernPreset) {
   storageMode?.addEventListener('change', syncConditional);
   cloudProtocol?.addEventListener('change', syncConditional);
   sshEnabled?.addEventListener('change', syncConditional);
-  form.elements.driverType.addEventListener('change', syncConditional);
+  for (const name of ['driverType', 'enabled', 'pveAccessMethod', 'pveAuthMethod', 'sshAuthType', 'ikuaiAuthMethod']) {
+    form.elements[name].addEventListener('change', syncConditional);
+  }
   form.elements.diskIoMode.addEventListener('change', syncConditional);
   form.elements.dedicatedDiskIoMode.addEventListener('change', syncConditional);
   for (const name of ['vpBios', 'vpKvm', 'vpCpuType', 'vpVga', 'vpScsihw', 'vpOnboot', 'vpBalloon', 'vpHotplugMode', 'vpNetModel', 'vpCache']) {
@@ -2511,8 +2588,7 @@ export function nodeModal(existing, modernPreset) {
   form.querySelector('[data-vm-pref-preset]').addEventListener('click', () => {
     setNodeVmPreferences(form, preset);
     syncConditional();
-    persistDraft();
-    resetDraftBtn.hidden = false;
+    onWizardInput();
     flash('已应用现代预设，安全启动默认关闭');
   });
   syncConditional();

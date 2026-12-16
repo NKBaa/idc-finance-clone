@@ -158,10 +158,13 @@ test('uploading from the node requires node SSH, matching the server-side rule',
   const validatePane = source.slice(source.indexOf('const validatePane = idx => {'), source.indexOf('const draftKeyId'));
   assert.ok(validatePane.includes("uploadRequiresSsh(storageMode.value, sshEnabled.checked)"), 'the backup step is checked');
   assert.ok(validatePane.includes("showConfigError(sshEnabled, t('通用协议上传需要启用节点 SSH'), revealStep)"), 'the admin is sent back to the SSH step');
-  assert.match(source, /\['ssh', '3\. 节点 SSH'\],\s*\['network', '4\. 爱快与网络'\]/);
+  assert.match(source, /\['ssh', '节点 SSH'\],\s*\['network', '爱快与网络'\]/);
   const panes = [...source.matchAll(/<section class="wizard-pane" data-wizard-pane="(\d)"(?: hidden)?>([\s\S]*?)<\/section>/g)];
+  assert.deepEqual(panes.map(match => Number(match[1])), [0, 1, 2, 3, 4, 5]);
   assert.match(panes[2][2], /name="sshEnabled"/, 'step 3 renders SSH settings');
   assert.match(panes[3][2], /select\('ikuaiAccessMethod'/, 'step 4 renders iKuai settings');
+  assert.match(panes[4][2], /select\('storageMode'/);
+  assert.match(panes[5][2], /input\('cpuBase'/);
 });
 
 test('the backup wizard tests current cloud settings without requiring an initial save', () => {
@@ -221,8 +224,116 @@ test('a saved credential is shown as a fixed mask, and an untouched mask is left
     const call = source.slice(opening, opening + 260);
     assert.ok(opening >= 0 && call.includes(`mask('${name}')`), name + ' shows the mask only when that field was saved');
   }
-  // A field that still holds the mask is not sent, so the server keeps the saved value.
-  assert.ok(source.includes('if (values[name] === SAVED_SECRET_MASK) delete values[name];'), 'an untouched mask is left out of the payload');
+  const mask = runInNewContext(definition.replace(/^export /, '') + '\nSAVED_SECRET_MASK');
+  const masked = Object.fromEntries(fields.map(key => [key, mask]));
+  const body = nodePayload(masked);
+  for (const key of fields) assert.ok(!Object.hasOwn(body, key), key + ' must not submit the mask');
   assert.match(source, /keepPveAuth = existing\?\.hasPveAuth && !pveAuthMethod/);
   assert.match(source, /values\.pveAuthMethod === 'keep' \? undefined : values\.pveAuthMethod/);
+});
+
+function nodePayload(values, section) {
+  const read = runInNewContext(helper + '\nreadNodeSettings', {
+    SAVED_SECRET_MASK: '••••••••••••••••',
+    optionalBoolean: value => value === 'true', readExplicitLimit: () => null,
+    readDiskIoFields: () => null, readNodeVmPreferences: () => ({ machine: 'q35' }),
+  });
+  return JSON.parse(JSON.stringify(read(values, {}, {}, section)));
+}
+
+test('node section patches separate PVE connection, VM defaults, secrets and quotas', () => {
+  const values = {
+    name: 'Node', driverType: 'pve', pveAccessMethod: 'ssh', pvePassword: 'pve-draft', pveAuthMethod: 'password',
+    pveEndpoint: 'https://example.test:8006', sshEnabled: 'on', sshPassword: 'ssh-draft',
+    ikuaiToken: 'router-draft', ikuaiAuthMethod: 'token', ikuaiWanInterface: '__manual__', ikuaiWanInterfaceManual: ' wan3 ',
+    bandwidthMaxMbps: '300', ipCooldownMinutes: '0', backupAccessKey: 'storage-draft', storageMode: 'local_staging_cloud',
+    enabled: 'on', cpuBase: '16', availabilityProbe: 'false',
+  };
+  const expected = {
+    basic: ['name', 'driverType', 'pve', 'pveAuthMethod', 'pvePassword'],
+    'vm-prefs': ['pve'],
+    ssh: ['ssh', 'sshPassword'],
+    network: ['ikuai', 'ikuaiAuthMethod', 'ikuaiToken', 'bandwidth', 'ipCooldownMinutes', 'maxNatRulesPerInstance'],
+    backup: ['backup', 'backupAccessKey'],
+    capacity: ['enabled', 'availabilityProbe', 'capacity'],
+  };
+  const patches = {};
+  for (const [key, fields] of Object.entries(expected)) {
+    patches[key] = nodePayload(values, key);
+    assert.deepEqual(Object.keys(patches[key]).sort(), fields.sort(), key);
+  }
+  assert.equal(patches.basic.pve.proxyViaSsh, true);
+  assert.equal(patches.basic.pve.vmPreferences, undefined);
+  assert.deepEqual(patches['vm-prefs'].pve, { vmPreferences: { machine: 'q35' }, natDiskIoLimits: null, dedicatedDiskIoLimits: null });
+  assert.equal(patches.network.ikuai.wanInterface, 'wan3');
+  assert.equal(patches.network.ipCooldownMinutes, 0);
+  assert.equal(patches.capacity.capacity.cpuBase, 16);
+  assert.deepEqual(nodePayload(values), {
+    ...patches.basic, ...patches.ssh, ...patches.network, ...patches.backup, ...patches.capacity,
+    pve: { ...patches.basic.pve, ...patches['vm-prefs'].pve },
+  });
+});
+
+test('node drafts retain changes in other sections after one section is saved and exclude secrets', () => {
+  const start = appSource.indexOf('  const snapshot = idx =>');
+  const end = appSource.indexOf('  const resetDraftBtn =', start);
+  const controlsByPane = [
+    [{ name: 'name', value: 'original' }, { name: 'pvePassword', value: 'new-secret' }],
+    [{ name: 'vpMachine', value: 'q35' }],
+    [{ name: 'sshEnabled', type: 'checkbox', checked: false }],
+    [],
+  ];
+  const baseline = [{ name: 'original' }, { vpMachine: 'auto' }, { sshEnabled: false }, {}];
+  const markers = controlsByPane.map(() => new Set());
+  const steps = controlsByPane.map((_, idx) => ({
+    classList: {
+      toggle: (name, active) => active ? markers[idx].add(name) : markers[idx].delete(name),
+      contains: name => markers[idx].has(name),
+    },
+  }));
+  let stored;
+  const persist = runInNewContext(appSource.slice(start, end) + '\npersistDraft', {
+    controlsByPane, baseline, stepBtns: steps, currentStep: 1, steps: [['basic'], ['vm-prefs'], ['ssh'], ['network']],
+    NODE_SECRET_KEYS: new Set(['pvePassword']), SAVED_SECRET_MASK: '••••••••••••••••', resetDraftBtn: {},
+    form: { querySelector: () => null }, t: String,
+    draftKeyId: 'node-1', explicitWan: true, autoPublicHost: '',
+    saveNodeWizardDraft(_id, value) { stored = JSON.parse(JSON.stringify(value)); },
+    clearNodeWizardDraft() { stored = null; },
+  });
+  persist();
+  assert.deepEqual(stored.values, { vpMachine: 'q35' });
+  assert.equal(markers[0].has('is-dirty'), true, 'an unsaved password marks its section');
+  baseline[1].vpMachine = 'q35';
+  controlsByPane[2][0].checked = true;
+  persist();
+  assert.deepEqual(stored.values, { sshEnabled: true }, 'saved section values leave the draft');
+  assert.equal(markers[1].has('is-dirty'), false);
+  baseline[2].sshEnabled = true;
+  controlsByPane[0][1].value = '••••••••••••••••';
+  persist();
+  assert.equal(stored, null);
+  assert.ok(markers.every(marker => !marker.has('is-dirty')));
+});
+
+test('section validation ignores unfinished fields in other sections and checks saved node enablement', () => {
+  const start = appSource.indexOf('  const validatePane = idx => {');
+  const end = appSource.indexOf('  const draftKeyId =', start);
+  const errors = [];
+  const valid = { willValidate: true, closest: () => null, validity: { valid: true }, name: 'vpMachine' };
+  const endpoint = {
+    ...valid, name: 'pveEndpoint', value: '', validity: { valid: false, valueMissing: true },
+  };
+  const existing = { enabled: false };
+  const form = { elements: { driverType: { value: 'pve' }, pveAccessMethod: { value: 'direct' } } };
+  const validate = runInNewContext(appSource.slice(start, end) + '\nvalidatePane', {
+    existing, form, controlsByPane: [[endpoint], [valid]],
+    t: String, revealStep() {}, showConfigError: input => errors.push(input),
+  });
+  assert.equal(validate(1), true);
+  assert.equal(validate(0), true, 'disabled PVE nodes can save an empty address');
+  existing.enabled = true;
+  assert.equal(validate(0), false);
+  endpoint.validity = { valid: true };
+  assert.equal(validate(0), false, 'a draft disable toggle cannot bypass address validation');
+  assert.deepEqual(errors, [endpoint, endpoint]);
 });

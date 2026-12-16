@@ -142,8 +142,8 @@ function dialogEvents() {
   dialog.addEventListener('submit', async event => {
     const handler = formHandler;
     event.preventDefault();
-    const form = event.target, submit = form.querySelector('[type="submit"]'), errorBox = form.querySelector('.form-error');
-    if (!handler || !submit || submit.disabled) return;
+    const form = event.target, submit = event.submitter || form.querySelector('[type="submit"]'), errorBox = form.querySelector('.form-error');
+    if (!handler || !submit || submit.disabled || form.querySelector('[type="submit"][aria-busy="true"]')) return;
     const draftKey = activeModalDraftKey;
     clearConfigError(form);
     if (errorBox) errorBox.textContent = '';
@@ -160,7 +160,7 @@ function dialogEvents() {
       form.appendChild(busyBar);
     }, 180) : null;
     try {
-      if (await handler(Object.fromEntries(new FormData(form)), form) === false) return;
+      if (await handler(Object.fromEntries(new FormData(form)), form, submit) === false) return;
       clearModalDraft(draftKey);
     }
     catch (error) { if (form.isConnected && dialog.open) showFormError(form, error); }
