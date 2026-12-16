@@ -913,8 +913,7 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
         return card('image-group', name, i, name === group, graphic);
       }).join('');
       const imageControls = !groups.length ? '<p class="muted">该商品暂无可用系统模板</p>' :
-        fieldGroup('镜像', `<div class="cvm-choice-grid image-options">${imageOptions}</div>`) + field('版本', select('image', images, image))
-        + (chosen?.checkout?.onDemandImages?.includes(image) ? '<small class="muted">节点没有此模板时，将在开通时自动下载。</small>' : '');
+        fieldGroup('镜像', `<div class="cvm-choice-grid image-options">${imageOptions}</div>`) + field('版本', select('image', images, image));
       const summaryValue = (key, value = '—') => `<span data-summary-${key}>${value}</span>`;
       const summary = info([
         ['线路', e(regionLabel(chosen?.region))], ['规格', summaryValue('spec')], ['镜像', summaryValue('image', e(image || '—'))],
