@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { addPendingJob } from './jobs.mjs';
 import { withInstanceLock } from './snapshot-backup.mjs';
 import { verifyVmBinding } from './instance-guard.mjs';
+import { guestFamily } from './windows-release-templates.mjs';
 
 export const NAT_SYNC_JOB = 'instance_nat_sync';
 
@@ -79,9 +80,13 @@ export async function syncInstanceNat(store, ikuaiFactory, job, driverFor) {
     if (job.payload.ruleId && !db.natRules.some(row => row.id === job.payload.ruleId)) return { skipped: true };
     try {
       if (!node?.enabled || instance.pendingNetworkChange) throw new Error('实例节点或网络状态与映射不匹配');
-      await verifyVmBinding(db, instance, driverFor(node));
-      const rule = await createNatMapping(store, ikuaiFactory, node, instance, job.payload.input,
-        { automaticSsh: job.payload.automaticSsh, jobId: job.id });
+      const config = await verifyVmBinding(db, instance, driverFor(node));
+      const input = job.payload.input ?? {};
+      const family = config?.ostype ? guestFamily(config) : instance.guestOsFamily;
+      // Older automatic jobs also used automaticSsh to request a default login mapping.
+      const useRdp = job.payload.automaticSsh && input.privatePort == null && family === 'windows';
+      const rule = await createNatMapping(store, ikuaiFactory, node, instance, useRdp ? { ...input, privatePort: 3389 } : input,
+        { automaticSsh: job.payload.automaticSsh && !useRdp, jobId: job.id });
       store.write(next => {
         const row = next.instances.find(item => item.id === instanceId);
         Object.assign(row, { natSyncStatus: 'active', natSyncError: '', updatedAt: now() });

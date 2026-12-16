@@ -12,7 +12,8 @@ import { normalizeIpEntry } from '../src/ipam.mjs';
 import { recoverJobs, runJobs } from '../src/jobs.mjs';
 import { previewLogCleanup } from '../src/log-cleanup.mjs';
 import { createNodeComponentJobHandlers, DEFAULT_GITHUB_TEMPLATE_REPO, listGitHubTemplates } from '../src/node-components.mjs';
-import { normalizeComputeNode } from '../src/node-management.mjs';
+import { NAT_SYNC_JOB } from '../src/nat-service.mjs';
+import { createIkuaiClient, normalizeComputeNode } from '../src/node-management.mjs';
 import { createProvisionJobHandlers } from '../src/provisioning.mjs';
 import { addRow, addUser } from '../src/store.mjs';
 import { createTestStore } from './test-store.mjs';
@@ -573,14 +574,17 @@ test('a failed shared import keeps its cause, survives cleanup while referenced,
 });
 
 test('Windows checkout pins the selected Release variant and reuses its node-scoped prefetch', async t => {
-  const { store, products, drivers, admin, user, fetchApi, orderInput, business, runDownloads, multipartCalls, observedDownloads,
-    agentPasswordCalls, failAgentPassword } = await setup(t);
+  const { store, products, drivers, handlers, admin, user, fetchApi, orderInput, business, runDownloads,
+    multipartCalls, observedDownloads, agentPasswordCalls, failAgentPassword } = await setup(t);
   const [core, desktop] = WINDOWS_RELEASE_TEMPLATES.map(item => normalizeMultipartAsset(item));
   store.write(db => products.forEach(({ id, nodeId }) => {
     const product = db.products.find(row => row.id === id);
     product.images = [core.alias, desktop.alias];
     product.disk = 50;
-    db.computeNodes.find(row => row.id === nodeId).pve.cloudUser = 'root';
+    const node = db.computeNodes.find(row => row.id === nodeId);
+    node.pve.cloudUser = 'root';
+    node.maxNatRulesPerInstance = 10;
+    node.ikuai = { ...node.ikuai, mode: 'mock', publicHost: nodeId === 'a' ? '203.0.113.10' : '203.0.113.11' };
   }));
   for (const product of products) for (const selected of [core, desktop]) {
     const bound = await fetchApi(`/admin/compute-nodes/${product.nodeId}/templates/bind-cloud`, { key: selected.key }, admin);
@@ -645,9 +649,25 @@ test('Windows checkout pins the selected Release variant and reuses its node-sco
   assert.equal([...drivers.values()].reduce((count, driver) => count + driver.machines.size, 0), vmCount);
   assert.equal(store.read().orders.filter(order => order.status === 'fulfilled').length, 3);
   assert.ok(store.read().instances.every(row => row.initialUser === 'Administrator' && row.guestOsFamily === 'windows'));
-  for (const row of store.read().instances) {
+  const natJobs = await runJobs(store, handlers, { matches: job => job.type === NAT_SYNC_JOB });
+  assert.equal(natJobs.length, 3);
+  assert.ok(natJobs.every(job => job.status === 'completed'), JSON.stringify(natJobs));
+  const state = store.read();
+  for (const row of state.instances) {
     const response = await fetchApi('/instances/' + row.id + '/credentials', undefined, user);
     assert.equal(response.data.username, 'Administrator');
+    assert.equal(row.sshEndpoint, undefined);
+    const { data: { rules } } = await fetchApi('/instances/' + row.id + '/nat-rules', undefined, user);
+    assert.equal(rules.length, 1);
+    const [rule] = rules;
+    assert.equal(rule.status, 'active');
+    assert.equal(rule.privateIp, row.ip);
+    assert.equal(rule.privatePort, 3389);
+    assert.equal(rule.protocol, 'tcp');
+    assert.equal(rule.automaticSsh, false);
+    const router = createIkuaiClient(state.computeNodes.find(node => node.id === row.node));
+    const remote = (await router.getDnatRules()).find(entry => String(entry.id) === String(rule.ikuaiRuleId));
+    assert.equal(Number(remote.lanPort), 3389);
   }
   const cloned = [...drivers.values()].flatMap(driver => [...driver.machines.values()].filter(vm => !vm.template));
   assert.ok(cloned.every(vm => vm.options.cloudUser === 'Administrator' && vm.options.diskGB === 50));
