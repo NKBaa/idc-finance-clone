@@ -977,6 +977,14 @@ main.console .product-container{padding-bottom:32px}
 .delivery-progress .progress-meta{gap:5px;flex-wrap:wrap}
 .delivery-progress .progress-stage{font-size:11px}
 .delivery-progress .progress-stat{font-size:11px}
+/* Order detail keeps delivery status and progress together. */
+.order-delivery-state{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;width:100%}
+.order-delivery-state>[data-template-progress]{flex:1 1 16rem;min-width:0;max-width:30rem}
+.order-delivery-state>[data-template-progress]:empty{display:none}
+.order-delivery-state .delivery-progress{width:100%;min-width:0}
+.order-delivery-state .progress-meta{column-gap:12px}
+.order-delivery-state .progress-stage,.order-delivery-state .progress-stat{font-size:13px;overflow-wrap:anywhere}
+.order-delivery-state .progress-stat{white-space:normal}
 @keyframes progress-slide{0%{transform:translateX(-110%)}100%{transform:translateX(260%)}}
 .comp-row .progress-box{margin-top:6px;max-width:420px}
 .comp-job{flex-wrap:wrap}

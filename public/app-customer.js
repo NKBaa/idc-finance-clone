@@ -1248,8 +1248,7 @@ export async function orderDetail(id, { operator = false } = {}) {
   }
   const instanceLinks = row => (row.visibleInstanceIds ?? row.instanceIds ?? [])
     .map(instanceId => aId(`/${row.product.kind === 'cloud' ? 'cloud' : 'dedicated'}-servers/server?id=${instanceId}${operator ? `&owner=${row.userId}` : ''}`, instanceId)).join('　') || '—';
-  const deliveryStatus = row => deliveryIsActive(row) && !deploymentFailed(row) && row.refundStatus !== 'processing'
-    ? statusBadge('warning', '开通中') : orderBadge(row);
+  const deliveryStatus = row => deliveryIsActive(row) ? '<span class="badge info">开通中</span>' : orderBadge(row);
   const upgrade = order.type === '升降级订单' && Boolean(order.upgradeQuote);
   const deliveryNotice = row => deploymentFailed(row) || row.provisionStatus === 'reconciliation_required'
     ? alertBox(`${e(row.provisionError || '订单部署失败，仍待处理。')} ${operator ? '' : link('/tickets/create', '提交工单', 'text-btn')}`) : '';
@@ -1276,7 +1275,12 @@ export async function orderDetail(id, { operator = false } = {}) {
     ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
     ...(operator ? [['归属用户', `${e(order.ownerName)} #${order.userId}`]] : []),
     ...(order.product.cpuModel ? [['CPU 型号', e(order.product.cpuModel)]] : []),
-    ['订单类型', e(order.type)], ['订单状态', `<div data-delivery-status>${deliveryStatus(order)}</div><div data-template-progress>${deliveryProgressHtml(order)}</div>`], ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
+    ['订单类型', e(order.type)],
+    ['订单状态', `<div class="order-delivery-state">
+      <div data-delivery-status role="status">${deliveryStatus(order)}</div>
+      <div data-template-progress>${deliveryProgressHtml(order)}</div>
+    </div>`],
+    ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
     ...resourceFields.map(([key,label,unit]) => {
       const value = order.config?.[key] ?? order.product[key];
       return [label, key === 'traffic' && Number(value) === 0 ? '不限流量' : e(`${value} ${unit}`)];
