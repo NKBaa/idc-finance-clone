@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { WINDOWS_RELEASE_TEMPLATES, normalizeMultipartAsset, registeredMultipartAsset } from '../src/windows-release-templates.mjs';
-import { resolveDeliveryTemplate, templateNodeScope } from '../src/template-delivery.mjs';
+import { approvedCloudTemplates, resolveDeliveryTemplate, templateNodeScope, verifiedReleaseAsset } from '../src/template-delivery.mjs';
 
 test('Windows Core and Desktop manifests independently match immutable Release metadata', async () => {
   const assets = WINDOWS_RELEASE_TEMPLATES.map(item => normalizeMultipartAsset(item));
@@ -13,9 +13,25 @@ test('Windows Core and Desktop manifests independently match immutable Release m
   assert.notEqual(assets[0].key, assets[1].key);
   assert.notEqual(assets[0].manifestUrl, assets[1].manifestUrl);
   assert.equal(registeredMultipartAsset(assets[0].id, assets[1].url), null);
+  const previousCore = registeredMultipartAsset('windows-2022-core',
+    'https://github.com/NKBaa/pve-vm-templates/releases/download/windows-server-2022-templates-2026-12-08/vzdump-qemu-9307-windows-server-2022-standard-core-amd64.vma.zst.parts.json');
+  const previousDesktop = registeredMultipartAsset('windows-2022-desktop',
+    'https://github.com/NKBaa/pve-vm-templates/releases/download/windows-server-2022-templates-2026-12-08/vzdump-qemu-9308-windows-server-2022-standard-desktop-amd64.vma.zst.parts.json');
+  assert.equal(previousCore.tag, 'windows-server-2022-templates-2026-12-08');
+  assert.equal(previousCore.sha256, '892de22f5240e56201a370b5c5ad93edf596ec46019442fe822750e4a0a28236');
+  assert.equal(previousDesktop.tag, 'windows-server-2022-templates-2026-12-08');
+  assert.equal(previousDesktop.sha256, 'f08344a2dc9cd12633b61e9d42fd8c7261a778dd03d9ac55de5aa218b33bf411');
+  assert.deepEqual(verifiedReleaseAsset(previousCore), previousCore);
+  assert.deepEqual(verifiedReleaseAsset(previousDesktop), previousDesktop);
+  assert.deepEqual(approvedCloudTemplates({}).filter(asset => asset.osFamily === 'windows'), assets);
   const node = { id: 'west', enabled: true, driverType: 'pve', pve: { nodeName: 'pve' },
     ssh: { enabled: true, hostKeyFingerprint: 'SHA256:host-a' }, sshAuthEnc: 'vault' };
+  for (const asset of [previousCore, previousDesktop]) {
+    const pinned = { asset, nodeId: node.id, nodeScope: templateNodeScope(node) };
+    assert.deepEqual(resolveDeliveryTemplate({}, { image: asset.alias, node, pinned }).remoteTemplate, asset);
+  }
   for (const asset of assets) {
+    assert.equal(asset.tag, 'windows-server-2022-templates-2026-12-16-rdp');
     const file = await readFile(new URL('./fixtures/windows-release/' + asset.filename + '.parts.json', import.meta.url));
     assert.equal(createHash('sha256').update(file).digest('hex'), asset.manifestSha256);
     assert.equal(new URL(asset.manifestUrl).pathname.split('/').at(-2), asset.tag);
