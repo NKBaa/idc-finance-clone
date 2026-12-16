@@ -86,6 +86,8 @@ function requestTimeout() {
 }
 
 export class PveClient {
+  #ticketRequest = null;
+
   constructor(config = {}) {
     this.config = config;
     const endpoint = String(config.endpoint || config.baseUrl || '').trim();
@@ -119,15 +121,19 @@ export class PveClient {
     if (this.apiToken) return;
     if (!this.password) throw new PveError('PVE 未配置认证凭据', { status: 503, code: 'PVE_NOT_CONFIGURED' });
     if (this.ticket && Date.now() - this.ticketAt < 55 * 60 * 1000) return;
-    const data = await this.#request('/access/ticket', {
+    this.#ticketRequest ??= this.#request('/access/ticket', {
       method: 'POST',
       body: { username: this.username, password: this.password },
       auth: false,
+    }).then(data => {
+      if (!data?.ticket) throw new PveError('PVE 登录失败：未返回票据', { code: 'PVE_AUTH_FAILED' });
+      this.ticket = data.ticket;
+      this.csrf = data.CSRFPreventionToken || '';
+      this.ticketAt = Date.now();
+    }).finally(() => {
+      this.#ticketRequest = null;
     });
-    if (!data?.ticket) throw new PveError('PVE 登录失败：未返回票据', { code: 'PVE_AUTH_FAILED' });
-    this.ticket = data.ticket;
-    this.csrf = data.CSRFPreventionToken || '';
-    this.ticketAt = Date.now();
+    await this.#ticketRequest;
   }
 
   async #headers(method, auth) {
@@ -215,9 +221,11 @@ export class PveClient {
     });
     const parsed = parsePayload(response.text);
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (retry && auth && !this.apiToken && [401, 403].includes(response.statusCode)) {
-        this.ticket = '';
-        this.csrf = '';
+      if (retry && auth && !this.apiToken && response.statusCode === 401) {
+        if (headers.Cookie === `PVEAuthCookie=${this.ticket}`) {
+          this.ticket = '';
+          this.csrf = '';
+        }
         return this.#request(pathname, { method, body, auth, retry: false });
       }
       throw new PveError(parseError(parsed, response.statusMessage || `PVE 请求失败（HTTP ${response.statusCode}）`), {

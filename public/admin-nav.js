@@ -48,6 +48,14 @@ export const adminGroups = [
   ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
+// 左侧独立入口按此顺序显示，顶部只显示平台管理分组。
+export const adminSidebarGroups = new Map([
+  ['support', 'tickets'],
+  ['finance', 'finance'],
+  ['dashboard', ''],
+  ['users', 'realnames'],
+]);
+const adminTopGroups = adminGroups.filter(([id]) => !adminSidebarGroups.has(id));
 const adminEntryMeta = {
   'config:epay': ['config:epay', '易支付参数', '/admin/system-config?group=epay'],
   'config:identity': ['config:identity', '实名渠道参数', '/admin/system-config?group=identity'],
@@ -71,7 +79,7 @@ export function adminNav(activeSection) {
   const entry = activeAdminEntry(activeSection);
   const [activeGroupId, , , activeKeys] = adminGroups.find(([, , , keys]) => keys.includes(entry)) || adminGroups[0];
   const groupItems = activeKeys.map(resolveAdminEntry);
-  return `<nav class="admin-cat-nav" aria-label="管理中心分类"><div class="admin-cat-pills">${adminGroups.map(([id, title, glyph, keys]) => {
+  return `<nav class="admin-cat-nav" aria-label="管理中心分类"><div class="admin-cat-pills">${adminTopGroups.map(([id, title, glyph, keys]) => {
     const firstHref = resolveAdminEntry(keys[0])[2];
     const current = id === activeGroupId;
     return `<a class="admin-cat-pill${current ? ' is-active' : ''}" href="${e(firstHref)}" ${current ? 'aria-current="true"' : ''}>${icon(glyph)}<span>${e(title)}</span></a>`;

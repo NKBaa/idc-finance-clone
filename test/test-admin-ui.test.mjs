@@ -296,6 +296,26 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
   };
 }
 
+test('the data dashboard shows live compute-node status while platform management stays unchanged', async () => {
+  const fixtures = {
+    '/api/v1/admin/products': [], '/api/v1/admin/orders': [], '/api/v1/admin/users': [],
+    '/api/v1/admin/tickets': [], '/api/v1/admin/withdrawals': [], '/api/v1/admin/ip-changes': [],
+    '/api/v1/admin/system-status': { database: 'sqlite', nodes: 2, enabledNodes: 1 },
+    '/api/v1/admin/config-center': { runtime: { host: '127.0.0.1', port: 4180 } },
+  };
+  for (const path of ['/admin/overview', '/admin/overview/']) {
+    const dashboard = await boot(path, admin, { fixtures });
+    assert.match(dashboard.html, /<h1>数据看板<\/h1>/);
+    assert.match(dashboard.html, /服务器实时情况/);
+    assert.match(dashboard.html, /data-node-overview-grid/);
+    assert.match(dashboard.html, /data-refresh-nodes/);
+  }
+
+  const management = await boot('/admin', admin, { fixtures });
+  assert.match(management.html, /<h1>平台管理<\/h1>/);
+  assert.doesNotMatch(management.html, /服务器实时情况|data-node-overview-grid/);
+});
+
 test('compute node diagnostics combines connectivity checks and resource discovery', async () => {
   const ui = await boot('/admin/compute-nodes', admin, { fixtures: {
     '/api/v1/admin/compute-nodes': { nodes: [{ id: 'pve-main', name: '测试节点', driverType: 'pve', enabled: true }] },
@@ -500,12 +520,21 @@ test('cloud template names can be set at binding and edited from the downloaded 
 test('node storage meters stay in name order when PVE changes the order and usage values', () => {
   const start = source.indexOf('const buildLiveMetrics =');
   const end = source.indexOf('const networkNotice =', start);
-  const buildLiveMetrics = vm.runInNewContext(source.slice(start, end) + 'buildLiveMetrics', {
+  const helpers = source.slice(source.indexOf('function nodeMetricNumber('), source.indexOf('function nodeOverviewCard('));
+  const buildLiveMetrics = vm.runInNewContext(helpers + source.slice(start, end) + 'buildLiveMetrics', {
     formatBytes: String,
     meterRow: (label, usedText) => `${label}: ${usedText}\n`,
   });
   const local = { storage: 'local', type: 'dir', total: 100, used: 7 };
   const lvm = { storage: 'local-lvm', type: 'lvmthin', total: 800, used: 93 };
+  const partial = buildLiveMetrics({ status: { cpu: '', uptime: 0, memory: { total: 200 }, rootfs: { total: 500, used: null } } });
+  assert.equal(partial.memText, '— / 200');
+  assert.equal(partial.memPct, null);
+  assert.equal(partial.cpuPct, null);
+  assert.equal(partial.upText, '0 小时 0 分钟');
+  assert.match(partial.storageHtml, /— \/ 500/);
+  assert.equal(buildLiveMetrics({ storage: [{ ...local, used: null }] }).storageHtml, 'local (dir): — / 100\n');
+  assert.equal(buildLiveMetrics({ status: { memory: { total: 200, used: 0 } } }).memText, '0 / 200');
   assert.equal(buildLiveMetrics({ storage: [lvm, local] }).storageHtml, 'local (dir): 7 / 100\nlocal-lvm (lvmthin): 93 / 800\n');
   assert.equal(buildLiveMetrics({ storage: [{ ...local, used: 8 }, lvm] }).storageHtml, 'local (dir): 8 / 100\nlocal-lvm (lvmthin): 93 / 800\n');
 });

@@ -239,7 +239,7 @@ export async function adminPage(section = 'overview') {
         instanceManageMenu(`compute-node-manage-${index}`,
           btn('编辑', 'text-btn', `data-edit-node="${nodeId}"`)
           + btn('网卡绑定', 'text-btn', `data-binding-node="${nodeId}"`)
-          + btn('节点控制', 'text-btn', `data-control-node="${nodeId}"`)
+          + btn('节点信息', 'text-btn', `data-control-node="${nodeId}"`)
           + btn('模板与组件', 'text-btn', `data-components-node="${nodeId}"`)
           + btn('节点综合测试', 'text-btn', `data-test-all="${nodeId}"`)
           + (['pbs', 'nfs', 'cifs'].includes(node.backup?.cloudProtocol) ? btn('同步存储', 'text-btn', `data-sync-storage="${nodeId}"`) : '')
@@ -780,8 +780,143 @@ export async function adminPage(section = 'overview') {
     ${tile('运行底座', info([['数据库', e(sysStatus.database)], ['监听地址', e(`${sysConfig.runtime?.host || '127.0.0.1'}:${sysConfig.runtime?.port || 4180}`)], ['配置加密', sysStatus.vault ? '已启用' : '未启用'], ['密钥来源', e(sysConfig.runtime?.vaultSource || '—')], ['实例 / 逾期', `${sysStatus.instances} / ${sysStatus.expiredInstances}`]]))}
     ${tile('节点与网络', info([['计算节点', `${sysStatus.enabledNodes} / ${sysStatus.nodes} 启用`], ['IP 地址', `${sysStatus.availableIps} / ${sysStatus.ipAddresses} 可用`], ['NAT 规则', sysStatus.natRules], ['优惠码 / 异步任务', `${sysStatus.coupons} / ${sysStatus.asyncJobs}`]]))}
   </div>`;
-  const overviewTitle = location.pathname === '/admin/overview' ? '数据看板' : '平台管理';
-  return view(overviewTitle, `${pageHead(overviewTitle)}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${summaryGrid}`, null);
+  const isDashboard = location.pathname.replace(/\/+$/, '') === '/admin/overview';
+  const overviewTitle = isDashboard ? '数据看板' : '平台管理';
+  const liveNodes = isDashboard ? `<section class="node-overview" id="node-overview" aria-labelledby="node-overview-title">
+    <div class="node-overview-head"><h2 id="node-overview-title">服务器实时情况</h2>${btn('刷新', 'secondary', 'data-refresh-nodes', 'refresh')}</div>
+    <div data-node-overview-error role="status"></div>
+    <div class="admin-overview-grid" data-node-overview-grid><div class="node-overview-loading" role="status" aria-label="${e(t('读取节点状态'))}"><span class="btn-spinner" aria-hidden="true"></span></div></div>
+  </section>` : '';
+  return view(overviewTitle, `${pageHead(overviewTitle)}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${liveNodes}${summaryGrid}`, isDashboard ? () => mountNodeOverview(document.querySelector('#node-overview')) : null);
+}
+
+function nodeMetricNumber(value) {
+  const parsed = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function nodeCapacityMetric(value) {
+  const used = nodeMetricNumber(value?.used), total = nodeMetricNumber(value?.total);
+  if (!(total > 0)) return { text: '—', percent: null };
+  return {
+    text: `${used == null ? '—' : formatBytes(used)} / ${formatBytes(total)}`,
+    percent: used == null ? null : used / total * 100,
+  };
+}
+
+function nodeOverviewCard(node, sample = {}) {
+  const title = `<h3 data-i18n-skip>${e(node.name || node.id)}</h3>`;
+  if (!node.enabled || sample.enabled === false) {
+    return `<div class="tile-head">${title}${statusBadge('stopped', t('已停用'))}</div>`;
+  }
+  if (!node.metricsSupported || sample.metricsSupported === false) {
+    return `<div class="tile-head">${title}${statusBadge('stopped', t('不支持采集'))}</div>`;
+  }
+  const status = sample.status || {};
+  const metric = (label, text, percent) => {
+    const value = percent == null ? null : Math.min(100, Math.max(0, percent));
+    return `<div class="node-res-grid"><div class="node-res-bar-head"><span>${e(label)}</span><strong>${e(text)}</strong></div>
+      <div class="progress-track"${value == null ? ' aria-hidden="true"' : ` role="meter" aria-label="${e(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value.toFixed(1)}"`}><div class="progress-fill" style="width:${value ?? 0}%"></div></div></div>`;
+  };
+  const capacity = (label, value) => {
+    const { text, percent } = nodeCapacityMetric(value);
+    return metric(label, text, percent);
+  };
+  const cpu = nodeMetricNumber(status.cpu);
+  const cpuPercent = cpu == null ? null : Math.min(100, cpu * 100);
+  const uptime = nodeMetricNumber(status.uptime);
+  const uptimeText = uptime == null ? '—' : t('{days} 天 {hours} 小时 {minutes} 分钟', {
+    days: Math.floor(uptime / 86400), hours: Math.floor(uptime % 86400 / 3600), minutes: Math.floor(uptime % 3600 / 60),
+  });
+  const load = Array.isArray(status.loadavg) && status.loadavg.length
+    ? status.loadavg.slice(0, 3).map(value => nodeMetricNumber(value)?.toFixed(2) ?? '—').join(' / ') : '—';
+  const pools = (sample.storage || []).filter(row => row.total > 0 || (row.active && row.total == null))
+    .sort((a, b) => String(a.storage).localeCompare(String(b.storage), 'en'));
+  const storageIncomplete = pools.some(pool => pool.total == null || pool.used == null);
+  const badge = sample.error ? statusBadge('pending', t('采集失败'))
+    : sample.storageUnavailable || storageIncomplete ? statusBadge('pending', t('部分采集失败'))
+    : sample.status ? statusBadge('active', t(node.driverType === 'mock' ? '模拟数据' : '在线'))
+    : `<span class="btn-spinner" role="status" aria-label="${e(t('读取节点状态'))}"></span>`;
+  const storageNote = sample.storageUnavailable
+    ? (sample.storageSampledAt ? '存储池采集失败，保留上次数据' : '暂时无法读取存储池')
+    : storageIncomplete ? '部分存储池用量不可用' : '';
+  return `<div class="tile-head">${title}${badge}</div>
+    <div class="node-overview-metrics">
+      ${metric(t('CPU 使用率'), cpuPercent == null ? '—' : `${cpuPercent.toFixed(1)}%`, cpuPercent)}
+      ${capacity(t('内存'), status.memory)}${capacity(t('根分区'), status.rootfs)}
+      ${pools.map(pool => capacity(t('存储池 · {name}', { name: pool.storage }), pool)).join('')}
+    </div>
+    <dl class="node-overview-details"><div><dt>${e(t('系统负载'))}</dt><dd>${e(load)}</dd></div><div><dt>${e(t('运行时间'))}</dt><dd>${e(uptimeText)}</dd></div></dl>
+    ${sample.error ? `<p class="node-overview-error" role="status" title="${e(t(sample.error))}">${e(t(sample.sampledAt ? '采集失败，保留上次数据' : '暂时无法读取节点状态'))}</p>` : ''}
+    ${storageNote ? `<p class="node-overview-error" role="status">${e(t(storageNote))}${sample.storageUnavailable && sample.storageSampledAt ? ` · <time datetime="${e(sample.storageSampledAt)}">${date(sample.storageSampledAt)}</time>` : ''}</p>` : ''}
+    ${sample.sampledAt ? `<div class="node-overview-updated"><span>${e(t('上次采集'))}</span><time datetime="${e(sample.sampledAt)}">${date(sample.sampledAt)}</time></div>` : ''}`;
+}
+
+function mountNodeOverview(root) {
+  if (!root) return;
+  const grid = root.querySelector('[data-node-overview-grid]');
+  const errorBox = root.querySelector('[data-node-overview-error]');
+  const button = root.querySelector('[data-refresh-nodes]');
+  let entries = new Map();
+  let listVersion;
+  let listError;
+  const paint = entry => {
+    const sample = listError ? { ...entry.sample, error: listError } : entry.sample;
+    entry.card.innerHTML = nodeOverviewCard(entry.node, sample);
+  };
+  async function collect(entry) {
+    const { node, sample: previous } = entry;
+    if (!node.enabled || !node.metricsSupported || entry.pending) return;
+    entry.pending = true;
+    try {
+      const sample = await api(`/admin/compute-nodes/metrics?nodeId=${encodeURIComponent(node.id)}`);
+      if (sample.configVersion !== node.configVersion) entry.sample = undefined;
+      else if (sample.storageUnavailable) entry.sample = { ...sample, storage: previous?.storage, storageSampledAt: previous?.storageSampledAt };
+      else entry.sample = { ...sample, storageSampledAt: sample.sampledAt };
+    } catch (error) {
+      // A deleted or replaced node has no valid last sample. A PVE HTTP 404 is a probe failure.
+      if (error.code === 'NODE_METRICS_CONFIG_CHANGED' || error.code === 'NOT_FOUND') entry.sample = undefined;
+      else entry.sample = { ...previous, error: error.message };
+    } finally {
+      entry.pending = false;
+    }
+    if (root.isConnected && entries.get(node.id) === entry) paint(entry);
+  }
+  const refresh = createPollingRefresh(root, async () => {
+    if (document.hidden) return true;
+    button.disabled = true;
+    try {
+      const { nodes } = await api('/admin/compute-nodes?view=metrics');
+      if (!root.isConnected) return false;
+      listError = undefined;
+      errorBox.innerHTML = '';
+      const nextVersion = JSON.stringify(nodes.map(({ id, configVersion }) => [id, configVersion]));
+      if (listVersion !== nextVersion) {
+        const nextEntries = nodes.map(node => {
+          const entry = entries.get(node.id);
+          return entry && entry.node.configVersion === node.configVersion ? entry : { node };
+        });
+        grid.innerHTML = nextEntries.length ? nextEntries.map(({ node, sample }) => `<article class="tile node-overview-card" data-node-live-card>${nodeOverviewCard(node, sample)}</article>`).join('') : empty('暂无计算节点', '', '', 'server');
+        grid.querySelectorAll('[data-node-live-card]').forEach((card, index) => { nextEntries[index].card = card; });
+        entries = new Map(nextEntries.map(entry => [entry.node.id, entry]));
+        listVersion = nextVersion;
+      }
+      // A slow node keeps its own request in flight while the other cards continue to refresh.
+      for (const entry of entries.values()) void collect(entry);
+    } catch (error) {
+      if (root.isConnected) {
+        listError = error.message;
+        if (listVersion === undefined) grid.innerHTML = '';
+        else for (const entry of entries.values()) paint(entry);
+        errorBox.innerHTML = alertBox(e(t(listError)), 'error');
+      }
+    } finally {
+      if (root.isConnected) button.disabled = false;
+    }
+    return true;
+  }, 10000);
+  button.addEventListener('click', () => { if (!button.disabled) void refresh(); });
+  void refresh();
 }
 export const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定', node_offline: '节点掉线', node_recovery: '节点恢复', daily_reconcile: '每日对账' };
 export async function adminLogCleanupPage(section) {
@@ -3142,10 +3277,9 @@ export function couponModal(existing, onSaved) {
 export async function nodeControlModal(nodeId) {
   let ctrlTimer = null;
   let ctrlBusy = false;
-  let ctrlData = null;
-  let ctrlMounted = false;
+  let ctrlNetwork = null;
   const clearCtrlPoll = () => { if (ctrlTimer) { clearInterval(ctrlTimer); ctrlTimer = null; } };
-  modal(`宿主机节点控制 · ${nodeId}`, '<div class="dialog-busy-bar" role="status"><span class="btn-spinner" aria-hidden="true"></span><span>正在读取节点运行状态与更新信息…</span></div>', '刷新状态', async () => {
+  modal(`节点信息 · ${nodeId}`, '<div class="dialog-busy-bar" role="status"><span class="btn-spinner" aria-hidden="true"></span><span>正在读取节点运行状态与更新信息…</span></div>', '刷新状态', async () => {
     await refreshControl({ live: false });
   }, { draft: false });
   dialog.classList.add('wizard-dialog');
@@ -3155,11 +3289,11 @@ export async function nodeControlModal(nodeId) {
   if (initCloseBtn) initCloseBtn.textContent = '关闭';
   dialog?.addEventListener?.('close', clearCtrlPoll, { once: true });
 
-  const meterRow = (label, usedText, pct, tone = '') => {
+  const meterRow = (label, usedText, pct) => {
     const safePct = pct == null ? null : Math.max(0, Math.min(100, Number(pct)));
     return `<div class="node-res-grid">
       <div class="node-res-bar-head"><strong>${e(label)}</strong><span class="node-res-meta">${e(usedText)}${safePct != null ? ` (${safePct.toFixed(1)}%)` : ''}</span></div>
-      ${safePct != null ? `<div class="progress-track"><div class="progress-fill${tone ? ' ' + tone : ''}" style="width:${safePct.toFixed(1)}%"></div></div>` : ''}
+      ${safePct != null ? `<div class="progress-track"><div class="progress-fill" style="width:${safePct.toFixed(1)}%"></div></div>` : ''}
     </div>`;
   };
 
@@ -3170,22 +3304,25 @@ export async function nodeControlModal(nodeId) {
     const cpuSockets = Number(cpuInfo.sockets || 1);
     const cpuModel = String(cpuInfo.model || '').trim();
     const cpuMhz = cpuInfo.mhz ? `${Number(cpuInfo.mhz).toFixed(0)} MHz` : '';
-    const cpuPct = st.cpu != null ? Number(st.cpu) * 100 : null;
+    const cpu = nodeMetricNumber(st.cpu);
+    const cpuPct = cpu == null ? null : Math.min(100, cpu * 100);
     const loadAvg = Array.isArray(st.loadavg) && st.loadavg.length ? st.loadavg.slice(0, 3).join(' / ') : '';
     const cpuSummaryText = [cpuModel, cpuCores ? `${cpuCores} 核${cpuSockets > 1 ? ` (${cpuSockets} 路)` : ''}` : '', cpuMhz, loadAvg ? `负载 ${loadAvg}` : ''].filter(Boolean).join(' · ') || '—';
-    const memUsed = Number(st.memory?.used || 0);
-    const memTotal = Number(st.memory?.total || 0);
-    const memPct = memTotal > 0 ? (memUsed / memTotal) * 100 : null;
-    const memText = memTotal > 0 ? `${formatBytes(memUsed)} / ${formatBytes(memTotal)}` : '—';
+    const { text: memText, percent: memPct } = nodeCapacityMetric(st.memory);
     const storageRows = Array.isArray(data.storage)
       ? data.storage.filter(s => s.total > 0).sort((a, b) => String(a.storage).localeCompare(String(b.storage), 'en'))
       : [];
-    const rootfs = st.rootfs && Number(st.rootfs.total || 0) > 0 ? { storage: 'rootfs (宿主机根分区)', total: Number(st.rootfs.total), used: Number(st.rootfs.used || 0) } : null;
-    const diskItems = storageRows.length ? storageRows : (rootfs ? [rootfs] : []);
-    const storageHtml = diskItems.length
-      ? diskItems.map(s => meterRow(s.storage + (s.type ? ` (${s.type})` : ''), `${formatBytes(s.used)} / ${formatBytes(s.total)}`, (s.used / s.total) * 100)).join('')
+    if (!storageRows.length && nodeMetricNumber(st.rootfs?.total) > 0) {
+      storageRows.push({ ...st.rootfs, storage: 'rootfs (宿主机根分区)' });
+    }
+    const storageHtml = storageRows.length
+      ? storageRows.map(s => {
+        const { text, percent } = nodeCapacityMetric(s);
+        return meterRow(s.storage + (s.type ? ` (${s.type})` : ''), text, percent);
+      }).join('')
       : '<span class="muted">未读取到存储池容量信息</span>';
-    const upText = st.uptime ? `${Math.floor(st.uptime / 3600)} 小时 ${Math.floor((st.uptime % 3600) / 60)} 分钟` : '—';
+    const uptime = nodeMetricNumber(st.uptime);
+    const upText = uptime == null ? '—' : `${Math.floor(uptime / 3600)} 小时 ${Math.floor((uptime % 3600) / 60)} 分钟`;
     return { cpuSummaryText, cpuPct, memText, memPct, storageHtml, upText };
   };
 
@@ -3294,10 +3431,10 @@ export async function nodeControlModal(nodeId) {
             input.defaultValue = asInputValue(saved[input.name]);
             input.value = draft === submitted[input.name] ? input.defaultValue : draft;
           });
-          const latest = ctrlData?.network?.interfaces.find((item) => item.name === port.name);
+          const latest = ctrlNetwork?.interfaces.find((item) => item.name === port.name);
           if (latest) {
             Object.assign(latest, saved);
-            paintPort(card, latest, ctrlData.network.status);
+            paintPort(card, latest, ctrlNetwork.status);
           }
           if (inputs.every(input => input.value === input.defaultValue)) savedNote.textContent = '已保存';
         } catch (error) {
@@ -3305,7 +3442,7 @@ export async function nodeControlModal(nodeId) {
           errorNote.hidden = false;
         } finally { activeSaves.delete(port.name); }
       }, '保存中');
-      if (ctrlData?.network?.status === 'unavailable') button.disabled = true;
+      if (ctrlNetwork?.status === 'unavailable') button.disabled = true;
     });
     return card;
   };
@@ -3341,6 +3478,11 @@ export async function nodeControlModal(nodeId) {
     applyPortVisibility(wrap);
   };
 
+  const maintenanceJobsHtml = data => {
+    const jobsHtml = (data.jobs || []).slice(0, 5).map(j => `<div class="comp-job"><span>#${j.id} · ${e(j.payload?.action)}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', j.status)}${j.result?.pveVersion ? `<small>${e(j.result.pveVersion)}</small>` : ''}${j.error ? `<small class="negative">${e(j.error)}</small>` : ''}</div>`).join('');
+    return jobsHtml ? `<div class="section-label">最近维护任务</div><div class="comp-jobs">${jobsHtml}</div>` : '';
+  };
+
   const patchLiveDom = (content, data) => {
     const m = buildLiveMetrics(data);
     const cpuCell = content.querySelector('[data-ctrl-cpu]');
@@ -3354,15 +3496,13 @@ export async function nodeControlModal(nodeId) {
     if (uptimeCell) uptimeCell.textContent = m.upText;
     const jobsWrap = content.querySelector('[data-ctrl-jobs-wrap]');
     if (jobsWrap) {
-      const jobsHtml = (data.jobs || []).slice(0, 5).map(j => `<div class="comp-job"><span>#${j.id} · ${e(j.payload?.action)}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', j.status)}${j.result?.pveVersion ? `<small>${e(j.result.pveVersion)}</small>` : ''}${j.error ? `<small class="negative">${e(j.error)}</small>` : ''}</div>`).join('');
-      jobsWrap.innerHTML = jobsHtml ? `<div class="section-label">最近维护任务</div><div class="comp-jobs">${jobsHtml}</div>` : '';
+      const jobsHtml = maintenanceJobsHtml(data);
+      jobsWrap.innerHTML = jobsHtml;
       jobsWrap.hidden = !jobsHtml;
     }
   };
 
-  const mountControl = (data) => {
-    const content = dialog.querySelector('.modal-content');
-    if (!content) return;
+  const mountControl = (content, data) => {
     const filterOpen = content.querySelector('[data-node-nic-filter]')?.open;
     const st = data.status || {};
     const ver = data.version || {};
@@ -3379,7 +3519,7 @@ export async function nodeControlModal(nodeId) {
     const updateBox = updates.length
       ? `<div class="node-pkg-scroll"><div class="comp-list" style="margin:0">${updateRows}</div></div>` + (updates.length > 20 ? `<small class="muted" style="margin-top:8px">仅显示前 20 项，共 ${updates.length} 个可更新软件包</small>` : '')
       : '<p class="muted">当前软件源无待更新软件包（可点「刷新更新列表」重新检查）。</p>';
-    const jobsHtml = (data.jobs || []).slice(0, 5).map(j => `<div class="comp-job"><span>#${j.id} · ${e(j.payload?.action)}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', j.status)}${j.result?.pveVersion ? `<small>${e(j.result.pveVersion)}</small>` : ''}${j.error ? `<small class="negative">${e(j.error)}</small>` : ''}</div>`).join('');
+    const jobsHtml = maintenanceJobsHtml(data);
 
     content.innerHTML = `<div class="node-ctrl-body">
       ${zPanel([
@@ -3418,7 +3558,7 @@ export async function nodeControlModal(nodeId) {
         <div class="section-label">待更新软件包（${updates.length}）</div>
         ${updateBox}
       </div>
-      <div class="node-ctrl-section" data-ctrl-jobs-wrap ${jobsHtml ? '' : 'hidden'}>${jobsHtml ? `<div class="section-label">最近维护任务</div><div class="comp-jobs">${jobsHtml}</div>` : ''}</div>
+      <div class="node-ctrl-section" data-ctrl-jobs-wrap ${jobsHtml ? '' : 'hidden'}>${jobsHtml}</div>
     </div>`;
 
     // Refresh is independent of the per-port bandwidth fields and must not validate them.
@@ -3457,7 +3597,6 @@ export async function nodeControlModal(nodeId) {
         button.disabled = false;
       }
     }));
-    ctrlMounted = true;
   };
 
   const refreshControl = async ({ live = false } = {}) => {
@@ -3466,26 +3605,18 @@ export async function nodeControlModal(nodeId) {
     try {
       const data = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/control${live ? '?live=1' : ''}`);
       if (!isCurrentControl()) return;
-      if (live && ctrlData) {
-        data.version = data.version || ctrlData.version;
-        data.updates = ctrlData.updates;
-        data.services = ctrlData.services;
-      }
-      ctrlData = data;
-      const content = dialog.querySelector('.modal-content');
-      if (!ctrlMounted || !live) {
-        const prevScroll = content?.scrollTop || 0;
-        mountControl(data);
-        if (content) content.scrollTop = prevScroll;
-      } else if (content) {
-        patchLiveDom(content, data);
+      ctrlNetwork = data.network;
+      if (live) {
+        patchLiveDom(controlContent, data);
+      } else {
+        const prevScroll = controlContent.scrollTop;
+        mountControl(controlContent, data);
+        controlContent.scrollTop = prevScroll;
       }
     } catch (error) {
-      if (isCurrentControl() && ctrlData?.network) {
-        const network = ctrlData.network;
-        const unavailable = { ...network, status: 'unavailable', interfaces: network.interfaces.map(port => ({ ...port, rxMbps: null, txMbps: null })) };
-        ctrlData.network = unavailable;
-        patchNetwork(controlContent, unavailable);
+      if (isCurrentControl() && ctrlNetwork) {
+        ctrlNetwork = { ...ctrlNetwork, status: 'unavailable', interfaces: ctrlNetwork.interfaces.map(port => ({ ...port, rxMbps: null, txMbps: null })) };
+        patchNetwork(controlContent, ctrlNetwork);
       }
       throw error;
     } finally {

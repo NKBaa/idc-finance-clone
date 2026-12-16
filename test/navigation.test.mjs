@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appSource } from './app-source.mjs';
+import { appSource, stripImports } from './app-source.mjs';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -81,17 +81,23 @@ test('tabs wrap cleanly across rows instead of snapping back horizontally', () =
   assert.match(app, /querySelector\('\.tabs \[aria-current\]'\)\?\.scrollIntoView/);
 });
 
-test('admin center exposes the major admin areas as peer sidebar links and retains categorized admin navigation', () => {
-  const sectionsMatch = app.match(/const adminSections = (\[[\s\S]*?\]);/);
-  const groupsMatch = app.match(/const adminGroups = (\[[\s\S]*?\]);/);
-  assert.ok(sectionsMatch && groupsMatch);
-  const adminSections = JSON.parse(sectionsMatch[1].replace(/'/g, '"'));
-  const adminGroups = JSON.parse(groupsMatch[1].replace(/'/g, '"'));
+test('admin center keeps its sidebar and top-level entries distinct while retaining section tabs', async () => {
+  const session = { user: { role: 'admin' } };
+  const location = new URL('http://example.test/admin/overview');
+  const navSource = stripImports(await readFile(new URL('../public/admin-nav.js', import.meta.url), 'utf8')).replace(/^export /gm, '');
+  const tabsSource = app.slice(app.indexOf('const tabs ='), app.indexOf('const aId ='));
+  const sidebarSource = app.slice(app.indexOf('const adminSidebarItems ='), app.indexOf('function brandMarkHtml'));
+  const { adminSections, adminGroups, sidebar, adminNav } = vm.runInNewContext([
+    tabsSource, navSource, sidebarSource, '({ adminSections, adminGroups, sidebar, adminNav })',
+  ].join('\n'), {
+    session, location, URLSearchParams,
+    brand: () => ({}), e: value => value, icon: () => '', isAdmin: user => user.role === 'admin',
+  });
   const groupedKeys = adminGroups.flatMap(([, , , keys]) => keys);
   assert.equal(new Set(groupedKeys).size, groupedKeys.length);
   const sectionKeys = groupedKeys.map(key => key.startsWith('config:') ? 'config' : key);
   assert.deepEqual(new Set(sectionKeys), new Set(adminSections.map(([key]) => key)));
-  assert.deepEqual(adminGroups.map(([, title]) => title), [
+  assert.deepEqual(Array.from(adminGroups, ([, title]) => title), [
     '数据看板', '商品配置', '用户管理', '实例管理', '工单处理',
     '财务管理', '营销推广', '站点内容', '系统设置', '日志中心',
   ]);
@@ -101,15 +107,23 @@ test('admin center exposes the major admin areas as peer sidebar links and retai
   assert.ok(keysFor('settings').includes('config:epay'));
   assert.ok(!keysFor('settings').includes('config:smtp'));
   assert.ok(keysFor('settings').includes('email'));
-  assert.deepEqual(keysFor('logs'), ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']);
-  assert.match(app, /class="admin-cat-nav"/);
+  assert.deepEqual([...keysFor('logs')], ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']);
 
-  const session = { user: { role: 'admin' } };
-  const location = new URL('http://example.test/admin/overview');
-  const sidebar = vm.runInNewContext(app.slice(app.indexOf('const adminSidebarItems ='), app.indexOf('function brandMarkHtml')) + '\nsidebar', {
-    session, location, adminGroups, resolveAdminEntry: key => adminSections.find(([id]) => id === key),
-    brand: () => ({}), e: value => value, icon: () => '', isAdmin: user => user.role === 'admin',
-  });
+  for (const [section, active] of [['overview', null], ['tickets', null], ['withdrawals', null], ['realname', null], ['vms', '/admin/instances']]) {
+    const nav = adminNav(section);
+    assert.deepEqual([...nav.matchAll(/class="admin-cat-pill( is-active)?" href="([^"]+)"[^>]*><span>([^<]+)/g)].map(([, current, href, title]) => [title, Boolean(current), href]), [
+      ['商品配置', false, '/admin/products'], ['实例管理', active === '/admin/instances', '/admin/instances'],
+      ['营销推广', false, '/admin/coupons'], ['站点内容', false, '/admin/branding'],
+      ['系统设置', false, '/admin/system-config?group=runtime'], ['日志中心', false, '/admin/jobs'],
+    ], section);
+  }
+  const financeNav = adminNav('withdrawals');
+  assert.match(financeNav, /<a href="\/admin\/orders" >订单交付<\/a>/);
+  assert.match(financeNav, /<a href="\/admin\/withdrawals" aria-current="page">提现审核<\/a>/);
+  const usersNav = adminNav('realname');
+  assert.match(usersNav, /<a href="\/admin\/users" >用户列表<\/a>/);
+  assert.match(usersNav, /<a href="\/admin\/realnames" aria-current="page">实名认证<\/a>/);
+
   const markup = sidebar();
   const operations = markup.slice(markup.indexOf('<div class="nav-label">运营</div>'));
   assert.deepEqual([...operations.matchAll(/href="([^"]+)" class="nav-item(?: current)?"[^>]*>.*?<span class="nav-text">([^<]+)/g)].map(([, href, title]) => [href, title]), [

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { appSource } from './app-source.mjs';
+import vm from 'node:vm';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -502,6 +503,8 @@ test('node control returns host resources and saves independent physical-interfa
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
   store.write(db => {
     db.computeNodes.push(normalizeComputeNode({ id: 'pve-metrics', name: 'Metrics', driverType: 'mock', bandwidth: { totalMbps: 1000, maxMbps: 200 } }));
+    db.computeNodes.push(normalizeComputeNode({ id: '001', name: 'Disabled', driverType: 'mock', enabled: false }));
+    for (const driverType of ['manual', 'zmf']) db.computeNodes.push(normalizeComputeNode({ id: driverType, driverType }));
   });
   const app = createApp({ store, bootstrapAdmin: false, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
   const server = createServer(app); server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -511,6 +514,33 @@ test('node control returns host resources and saves independent physical-interfa
     const cookie = login.headers.get('set-cookie').split(';')[0];
     const csrf = (await login.json()).data.csrf;
     const nodeUrl = base + '/admin/compute-nodes/pve-metrics';
+    const metricsUrl = base + '/admin/compute-nodes/metrics?nodeId=pve-metrics';
+    const metricsResponse = await fetch(metricsUrl, { headers: { cookie } });
+    assert.equal(metricsResponse.status, 200);
+    const metrics = (await metricsResponse.json()).data;
+    assert.equal(metrics.nodeId, 'pve-metrics');
+    assert.equal(metrics.enabled, true);
+    assert.equal(metrics.metricsSupported, true);
+    assert.equal(metrics.status.cpuinfo.model, 'Mock EPYC 7763');
+    assert.equal(metrics.status.memory.total, 16 * 1024 ** 3);
+    assert.ok(metrics.sampledAt);
+    const list = await (await fetch(base + '/admin/compute-nodes?view=metrics', { headers: { cookie } })).json();
+    assert.deepEqual(Object.keys(list.data.nodes[0]), ['id', 'name', 'driverType', 'enabled', 'metricsSupported', 'configVersion']);
+    assert.deepEqual(list.data.nodes.map(node => node.metricsSupported), [true, true, false, false]);
+    const configVersionFor = id => list.data.nodes.find(node => node.id === id).configVersion;
+    assert.ok(configVersionFor('pve-metrics'));
+    assert.equal(metrics.configVersion, configVersionFor('pve-metrics'));
+    const disabled = await (await fetch(base + '/admin/compute-nodes/metrics?nodeId=001', { headers: { cookie } })).json();
+    assert.deepEqual(disabled.data, { nodeId: '001', enabled: false, metricsSupported: true, configVersion: configVersionFor('001') });
+    for (const nodeId of ['manual', 'zmf']) {
+      const response = await fetch(base + `/admin/compute-nodes/metrics?nodeId=${nodeId}`, { headers: { cookie } });
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).data, { nodeId, enabled: true, metricsSupported: false, configVersion: configVersionFor(nodeId) });
+    }
+    assert.equal((await fetch(metricsUrl)).status, 401);
+    const missing = await fetch(base + '/admin/compute-nodes/metrics?nodeId=removed', { headers: { cookie } });
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).error.code, 'NOT_FOUND');
     const control = async () => (await (await fetch(nodeUrl + '/control?live=1', { headers: { cookie } })).json()).data;
     const patch = (path, data) => fetch(nodeUrl + path, { method: 'PATCH', headers: { 'content-type': 'application/json', cookie, 'x-csrf-token': csrf }, body: JSON.stringify(data) });
     const setPort = (name, data) => patch('/network-interfaces/' + name + '/bandwidth', data);
@@ -538,6 +568,327 @@ test('node control returns host resources and saves independent physical-interfa
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('dashboard probes reuse PVE tickets and validate successful and failed samples against the current node', { timeout: 5000 }, async () => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  const { createApp } = await import('../server.mjs');
+  const { addUser } = await import('../src/store.mjs');
+  const store = await createTestStore();
+  const vault = new SecretVault('dashboard-metrics-test-vault-key');
+  const logins = [];
+  let storageFailure;
+  let storageRequests = 0;
+  let pausedStatus;
+  let expiredTicket;
+  let hostStatus = { cpu: 0.25 };
+  let hostStatusCode = 200;
+  let storageRows = [{ storage: 'local', total: 100, used: 40 }];
+  const pve = createServer(async (req, res) => {
+    const send = (data, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ data }));
+    if (req.url === '/api2/json/access/ticket') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      logins.push(new URLSearchParams(body).get('password'));
+      return send({ ticket: `ticket-${logins.length}` });
+    }
+    if (req.headers.cookie === expiredTicket || req.headers.cookie !== `PVEAuthCookie=ticket-${logins.length}`) return send(null, 401);
+    if (req.url.endsWith('/status')) {
+      if (pausedStatus) {
+        pausedStatus.started.resolve();
+        await pausedStatus.release.promise;
+      }
+      return send(hostStatus, hostStatusCode);
+    }
+    if (req.url.endsWith('/storage')) {
+      storageRequests++;
+      return storageFailure ? send(null, storageFailure) : send(storageRows);
+    }
+    send(null, 404);
+  });
+  const server = createServer(createApp({ store, vault, bootstrapAdmin: false }));
+  pve.listen(0, '127.0.0.1');
+  server.listen(0, '127.0.0.1');
+  try {
+    await Promise.all([once(pve, 'listening'), once(server, 'listening')]);
+    store.write(db => {
+      addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+      db.computeNodes.push(normalizeComputeNode({
+        id: 'pve-dashboard', pveAuthMethod: 'password', pvePassword: 'fixture-password',
+        pve: { endpoint: `http://127.0.0.1:${pve.address().port}` },
+      }, null, { vault }));
+    });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const login = await fetch(base + '/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account: 'admin@example.test', password: 'admin-password-123' }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const { data: { csrf } } = await login.json();
+    const readMetrics = () => fetch(base + '/admin/compute-nodes/metrics?nodeId=pve-dashboard', { headers: { cookie } });
+    const metrics = async () => {
+      const response = await readMetrics();
+      assert.equal(response.status, 200);
+      return (await response.json()).data;
+    };
+    const first = await metrics();
+    assert.equal(first.storage[0].storage, 'local');
+    assert.deepEqual(logins, ['fixture-password']);
+
+    for (const status of [503, 403, 403]) {
+      storageFailure = status;
+      const partial = await metrics();
+      assert.equal(partial.status.cpu, 0.25);
+      assert.equal(partial.storageUnavailable, true);
+      assert.equal(partial.configVersion, first.configVersion);
+    }
+    assert.equal(storageRequests, 4);
+    assert.deepEqual(logins, ['fixture-password']);
+
+    storageFailure = undefined;
+    expiredTicket = 'PVEAuthCookie=ticket-1';
+    const recovered = await metrics();
+    assert.equal(recovered.storage[0].storage, 'local');
+    assert.equal(recovered.storageUnavailable, undefined);
+    assert.deepEqual(logins, ['fixture-password', 'fixture-password']);
+
+    storageRows = [
+      { storage: 'unknown-usage', total: 100 },
+      { storage: 'empty', total: '100', used: '0' },
+      { storage: 'invalid-usage', total: 100, used: '' },
+    ];
+    const partialStorage = await metrics();
+    assert.deepEqual(partialStorage.storage.map(({ storage, total, used }) => [storage, total, used]), [
+      ['unknown-usage', 100, null], ['empty', 100, 0], ['invalid-usage', 100, null],
+    ]);
+    storageRows = [{ storage: 'local', total: 100, used: 40 }];
+
+    for (const emptyStatus of [null, {}, { memory: {}, loadavg: [] }, {
+      cpu: false, uptime: ' ', memory: { total: 100 }, rootfs: { total: 0, used: 0 }, loadavg: ['not available'],
+    }]) {
+      hostStatus = emptyStatus;
+      const unavailable = await readMetrics();
+      assert.equal(unavailable.status, 502);
+      assert.equal((await unavailable.json()).error.code, 'NODE_STATUS_UNAVAILABLE');
+    }
+    hostStatus = { memory: { total: '100', used: 0 } };
+    assert.equal((await metrics()).status.memory.used, 0);
+    hostStatus = { loadavg: ['0.00'] };
+    assert.deepEqual((await metrics()).status.loadavg, ['0.00']);
+    hostStatus = { cpu: 0 };
+    assert.equal((await metrics()).status.cpu, 0);
+
+    hostStatusCode = 503;
+    const failed = await readMetrics();
+    assert.equal(failed.status, 503);
+    assert.equal((await failed.json()).error.code, 'PVE_HTTP_ERROR');
+
+    let configVersion = first.configVersion;
+    for (const upstreamStatus of [200, 503]) {
+      hostStatusCode = upstreamStatus;
+      pausedStatus = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+      const outdated = readMetrics();
+      await pausedStatus.started.promise;
+      const updated = await fetch(base + '/admin/compute-nodes/pve-dashboard', {
+        method: 'PATCH', headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+        body: JSON.stringify({ pvePassword: 'fixture-password-' + upstreamStatus }),
+      });
+      assert.equal(updated.status, 200);
+      pausedStatus.release.resolve();
+      pausedStatus = undefined;
+      const rejected = await outdated;
+      assert.equal(rejected.status, 409, 'Outdated probe returned HTTP ' + upstreamStatus + ' from PVE');
+      assert.equal((await rejected.json()).error.code, 'NODE_METRICS_CONFIG_CHANGED');
+
+      hostStatusCode = 200;
+      const latest = await metrics();
+      assert.notEqual(latest.configVersion, configVersion);
+      assert.equal(latest.status.cpu, 0);
+      configVersion = latest.configVersion;
+    }
+    assert.deepEqual(logins, ['fixture-password', 'fixture-password', 'fixture-password-200', 'fixture-password-503']);
+  } finally {
+    pausedStatus?.release.resolve();
+    await Promise.all([server, pve].map(listener => new Promise(resolve => listener.close(resolve))));
+  }
+});
+
+test('live node cards keep refreshing past a slow node and retain stale storage with its original timestamp', async () => {
+  const source = appSource;
+  const start = source.indexOf('function nodeMetricNumber(');
+  const end = source.indexOf('\nconst emailTypes =', start);
+  assert.ok(start >= 0 && end > start);
+  const grid = { cards: [], markup: '', querySelectorAll() { return this.cards; } };
+  Object.defineProperty(grid, 'innerHTML', {
+    get() { return this.markup; },
+    set(markup) {
+      this.markup = markup;
+      this.cards = [...markup.matchAll(/<article class="tile node-overview-card" data-node-live-card>([\s\S]*?)<\/article>/g)]
+        .map(([, content]) => ({ innerHTML: content }));
+    },
+  });
+  const button = { disabled: false, addEventListener(_type, handler) { this.listener = handler; } };
+  const errorBox = { innerHTML: '' };
+  const root = {
+    isConnected: true,
+    querySelector(selector) {
+      return ({ '[data-node-overview-grid]': grid, '[data-node-overview-error]': errorBox, '[data-refresh-nodes]': button })[selector];
+    },
+  };
+  const requests = [];
+  const slowNode = Promise.withResolvers();
+  const timers = new Map();
+  const pollingSource = source.slice(source.indexOf('function createPollingRefresh('), source.indexOf('const record ='));
+  const settle = () => new Promise(setImmediate);
+  let nextTimer = 0;
+  let nodeARequests = 0;
+  let nodeASample = {
+    configVersion: 'host-a', sampledAt: '2026-12-15T00:00:00Z',
+    status: { cpu: 0, uptime: 0, loadavg: [0, 0.1, 0.2], memory: { total: 16, used: 0 }, rootfs: { total: 100, used: 10 } },
+    storage: [{ storage: 'local-lvm', total: 100, used: 10 }],
+  };
+  const refresh = async (next = nodeASample) => {
+    nodeASample = next;
+    button.listener();
+    await settle();
+  };
+  let listUnavailable = false;
+  const nodes = [
+    { id: 'node-a', name: '零值节点', enabled: true, driverType: 'pve', metricsSupported: true, configVersion: 'host-a' },
+    { id: 'node-b', name: '响应慢的节点', enabled: true, driverType: 'pve', metricsSupported: true, configVersion: 'slow-host' },
+    { id: 'node-off', name: '停用节点', enabled: false, driverType: 'pve', metricsSupported: true },
+    { id: 'node-manual', name: '人工节点', enabled: true, driverType: 'manual', metricsSupported: false },
+  ];
+  vm.runInNewContext(`
+    ${pollingSource}
+    ${source.slice(start, end)}
+    mountNodeOverview(root);
+  `, {
+    root, document: { hidden: false },
+    setTimeout(callback, delay) { assert.equal(delay, 10000); timers.set(++nextTimer, callback); return nextTimer; },
+    clearTimeout(timer) { timers.delete(timer); },
+    alertBox: message => message, empty: message => message,
+    e: value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]),
+    t: (message, params = {}) => Object.entries(params).reduce((text, [key, value]) => text.replaceAll(`{${key}}`, value), message),
+    statusBadge: (_status, label) => `<b>${label}</b>`, formatBytes: value => `${Number(value).toFixed(0)} B`, date: value => value,
+    async api(path) {
+      requests.push(path);
+      if (path === '/admin/compute-nodes?view=metrics') {
+        if (listUnavailable) throw new Error('Node list unavailable');
+        return { nodes };
+      }
+      if (path.endsWith('?nodeId=node-a')) {
+        nodeARequests++;
+        if (nodeASample instanceof Error) throw nodeASample;
+        return nodeASample;
+      }
+      if (path.endsWith('?nodeId=node-b')) return slowNode.promise;
+      assert.fail(path);
+    },
+  });
+  await settle();
+  assert.deepEqual(requests, ['/admin/compute-nodes?view=metrics', '/admin/compute-nodes/metrics?nodeId=node-a', '/admin/compute-nodes/metrics?nodeId=node-b']);
+  assert.equal(grid.cards.length, 4);
+  assert.match(grid.cards[0].innerHTML, /CPU 使用率[\s\S]*0\.0%/);
+  assert.match(grid.cards[0].innerHTML, /aria-valuenow="0\.0"/);
+  assert.match(grid.cards[0].innerHTML, /0 B \/ 16 B/);
+  assert.match(grid.cards[1].innerHTML, /读取节点状态/);
+  assert.match(grid.cards[2].innerHTML, /已停用/);
+  assert.match(grid.cards[3].innerHTML, /不支持采集/);
+  assert.equal(errorBox.innerHTML, '');
+  assert.equal(button.disabled, false);
+  assert.equal(timers.size, 1);
+
+  await refresh({
+    configVersion: 'host-a', sampledAt: '2026-12-15T00:00:10Z', status: { cpu: 0.25 }, storage: [], storageUnavailable: true,
+  });
+  assert.equal(nodeARequests, 2);
+  assert.match(grid.cards[0].innerHTML, /25\.0%[\s\S]*local-lvm/);
+  assert.match(grid.cards[0].innerHTML, /部分采集失败/);
+  assert.match(grid.cards[0].innerHTML, /存储池采集失败，保留上次数据[\s\S]*datetime="2026-12-15T00:00:00Z"/);
+  assert.match(grid.cards[0].innerHTML, /上次采集[\s\S]*datetime="2026-12-15T00:00:10Z"/);
+
+  const [timer, callback] = timers.entries().next().value;
+  timers.delete(timer);
+  nodeASample = new Error('node-a temporarily unavailable');
+  callback();
+  await settle();
+  assert.equal(nodeARequests, 3);
+  assert.equal(requests.filter(path => path.endsWith('?nodeId=node-b')).length, 1);
+  assert.match(grid.cards[0].innerHTML, /采集失败，保留上次数据/);
+  assert.match(grid.cards[0].innerHTML, /25\.0%[\s\S]*local-lvm/);
+
+  listUnavailable = true;
+  await refresh();
+  assert.equal(nodeARequests, 3);
+  assert.equal(errorBox.innerHTML, 'Node list unavailable');
+  assert.match(grid.cards[1].innerHTML, /暂时无法读取节点状态/);
+  slowNode.resolve({ configVersion: 'slow-host', status: { cpu: 0.6 }, sampledAt: '2026-12-15T00:00:05Z' });
+  await settle();
+  assert.match(grid.cards[1].innerHTML, /采集失败，保留上次数据/);
+  assert.doesNotMatch(grid.cards[1].innerHTML, /<b>在线<\/b>/);
+  listUnavailable = false;
+
+  // The node was edited after the list request and the sample is for another host.
+  await refresh({
+    configVersion: 'host-b', sampledAt: '2026-12-15T00:00:10Z', status: { cpu: 0.9 }, storage: [], storageUnavailable: true,
+  });
+  assert.match(grid.cards[0].innerHTML, /读取节点状态/);
+  assert.doesNotMatch(grid.cards[0].innerHTML, /local-lvm|90\.0%/);
+
+  nodes[0] = { ...nodes[0], name: '新宿主机', configVersion: 'host-b' };
+  await refresh();
+  assert.match(grid.cards[0].innerHTML, /新宿主机[\s\S]*90\.0%[\s\S]*暂时无法读取存储池/);
+  assert.doesNotMatch(grid.cards[0].innerHTML, /local-lvm/);
+
+  await refresh(Object.assign(new Error('Node config changed'), { code: 'NODE_METRICS_CONFIG_CHANGED' }));
+  assert.match(grid.cards[0].innerHTML, /读取节点状态/);
+  assert.doesNotMatch(grid.cards[0].innerHTML, /90\.0%|保留上次数据/);
+
+  await refresh({
+    configVersion: 'host-b', sampledAt: '2026-12-15T00:00:20Z', status: { cpu: 0.5 },
+    storage: [{ storage: 'unknown-usage', total: 100, used: null }, { storage: 'empty-pool', total: 100, used: 0 }],
+  });
+  assert.match(grid.cards[0].innerHTML, /unknown-usage<\/span><strong>— \/ 100 B/);
+  assert.match(grid.cards[0].innerHTML, /empty-pool<\/span><strong>0 B \/ 100 B/);
+  assert.match(grid.cards[0].innerHTML, /部分存储池用量不可用/);
+  assert.match(grid.cards[1].innerHTML, /<b>在线<\/b>/);
+  assert.equal(errorBox.innerHTML, '');
+
+  listUnavailable = true;
+  await refresh();
+  assert.equal(nodeARequests, 7);
+  assert.match(grid.cards[1].innerHTML, /采集失败，保留上次数据/);
+  assert.match(grid.cards[1].innerHTML, /60\.0%[\s\S]*datetime="2026-12-15T00:00:05Z"/);
+  assert.doesNotMatch(grid.cards[1].innerHTML, /<b>在线<\/b>/);
+  assert.match(grid.cards[2].innerHTML, /已停用/);
+  assert.match(grid.cards[3].innerHTML, /不支持采集/);
+
+  listUnavailable = false;
+  [nodes[0], nodes[1]] = [nodes[1], nodes[0]];
+  await refresh(Object.assign(new Error('PVE 404'), { status: 404, code: 'PVE_HTTP_ERROR' }));
+  assert.match(grid.cards[1].innerHTML, /新宿主机[\s\S]*50\.0%[\s\S]*采集失败，保留上次数据/);
+  assert.match(grid.cards[0].innerHTML, /响应慢的节点[\s\S]*60\.0%/);
+  await refresh(Object.assign(new Error('Node deleted'), { status: 404, code: 'NOT_FOUND' }));
+  assert.doesNotMatch(grid.cards[1].innerHTML, /50\.0%|保留上次数据|unknown-usage/);
+
+  const oldProbe = Promise.withResolvers();
+  await refresh(oldProbe.promise);
+  nodes[1] = { ...nodes[1], configVersion: 'replacement', name: '重新添加的节点' };
+  await refresh(new Error('First sample failed'));
+  oldProbe.resolve({ configVersion: 'host-b', status: { cpu: 0.8 }, sampledAt: '2026-12-15T00:00:30Z' });
+  await settle();
+  assert.match(grid.cards[1].innerHTML, /重新添加的节点[\s\S]*暂时无法读取节点状态/);
+  assert.doesNotMatch(grid.cards[1].innerHTML, /80\.0%|保留上次数据/);
+  nodes.length = 0;
+  await refresh();
+  assert.equal(grid.innerHTML, '暂无计算节点');
+  root.isConnected = false;
+  const count = requests.length;
+  await refresh();
+  assert.equal(requests.length, count);
 });
 
 test('POST /admin/compute-nodes/:id/rescue-iso switches active Linux or Windows PE rescue ISO', async () => {

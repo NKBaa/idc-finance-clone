@@ -25,6 +25,9 @@ test('every English entry replaces Chinese with text that contains no Chinese', 
 });
 
 test('placeholder variables survive translation and unknown text is left alone', () => {
+  assert.equal(translate('刷新'), 'Refresh');
+  assert.equal(translate('节点信息 · pve-01'), 'Node information · pve-01');
+  assert.equal(translate('存储池 · {name}'), 'Storage pool · {name}');
   assert.equal(translate('欢迎回来，小明'), 'Welcome back, 小明');
   assert.equal(translate('订单 #12'), 'Order #12');
   assert.equal(translate('3 个'), '3');

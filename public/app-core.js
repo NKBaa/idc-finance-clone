@@ -1,5 +1,5 @@
 import { brand, isAdmin, rerender, session } from './context.js';
-import { adminGroups, resolveAdminEntry } from './admin-nav.js';
+import { adminGroups, adminSidebarGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
 import { alertBox, btn, date, e, empty, field, icon, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zSettingRow } from './ui.js';
 export const app = document.querySelector('#app');
@@ -355,12 +355,7 @@ async function transitionView(update) {
   try { await document.startViewTransition(update).finished; }
   finally { viewTransitionBusy = false; }
 }
-const adminSidebarItems = [
-  ['support', 'tickets'],
-  ['finance', 'finance'],
-  ['dashboard', ''],
-  ['users', 'realnames'],
-].map(([id, countKey]) => {
+const adminSidebarItems = [...adminSidebarGroups].map(([id, countKey]) => {
   const [, title, glyph, keys] = adminGroups.find(([groupId]) => groupId === id);
   return { title, glyph, countKey, paths: keys.map(key => resolveAdminEntry(key)[2]) };
 });

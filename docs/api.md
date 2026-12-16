@@ -171,7 +171,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/orders/:id/manual-ddos-refund` | `{ amount, note, requestId }` | 将管理员核定的历史防护费用退入原客户钱包，并关联原账单 |
 | POST | `/admin/orders/:id/reconcile-hardware` | `{ confirmed: true }` | 有实例管理权限的管理员可核对并结算待处理的规格或数据盘订单。已支付的规格变更若未写入节点，仅在相关配置仍与变更前一致时继续下发；不覆盖节点上另行修改过的配置。 |
 | POST | `/admin/orders/:id/deployment-failure` | `{}` | 保留为待交付并登记部署失败的订单 |
-| GET | `/admin/compute-nodes` | 无 | `{ nodes, bindings, vmPreferencePreset }`（包含新节点的虚拟机偏好预设） |
+| GET | `/admin/compute-nodes` | `?view=metrics` 可选 | 默认返回 `{ nodes, bindings, vmPreferencePreset }`。`view=metrics` 返回 `{ nodes }`，每个节点包含看板所需的基本字段、`metricsSupported` 和 `configVersion`。 |
 | POST | `/admin/compute-nodes` | `ComputeNodeInput` | 节点 |
 | PATCH | `/admin/compute-nodes/:id` | `Partial<ComputeNodeInput>` | 节点 |
 | DELETE | `/admin/compute-nodes/:id` | 路径 ID | `{ id }` |
@@ -191,6 +191,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/:id/templates/prefetch` | `{ alias, key }` | `{ job }`（使用当前绑定名称手动下载。适用于旧绑定、补配 SSH 或重试） |
 | GET | `/admin/compute-nodes/:id/github-templates?repo=&branch=` | `?repo=&branch=` | `GitHubTemplateCatalog`（读取 GitHub 仓库 `templates.json` 与 Release 模板资产） |
 | POST | `/admin/compute-nodes/:id/templates/import-github` | `{ url, filename?, alias?, vmid?, asDefault?, ostype?, async? }` | `{ job }` 或 `{ result }`（节点通过 SSH 断点下载模板并还原/转换为 PVE 模板且自动绑定） |
+| GET | `/admin/compute-nodes/metrics` | `?nodeId=` | `{ nodeId, enabled, metricsSupported, configVersion, status?, storage?, storageUnavailable?, sampledAt? }`。返回单个 PVE 或模拟节点的实时指标。停用或不支持采集的节点仅返回基本状态。样本的 `configVersion` 应与节点列表中的值一致。采集中配置变更返回 `409 NODE_METRICS_CONFIG_CHANGED`。存储池采集失败时返回 `storageUnavailable: true`，其余指标仍可更新。存储用量缺失时以 `null` 表示。宿主机状态没有可用指标时返回 `502 NODE_STATUS_UNAVAILABLE`。 |
 | GET | `/admin/compute-nodes/:id/control` | `?live=1` 可选 | `NodeHostControl`（含 `network.status` 与物理网口 `network.interfaces`：`name`、`link`、`rxMbps`、`txMbps`、`totalMbps`、`totalInMbps`） |
 | POST | `/admin/compute-nodes/:id/control` | `{ action, async? }` | `{ job }` 或 `{ result }`（宿主机重启、关机、刷新 APT、升级 PVE、重启服务） |
 | PATCH | `/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth` | `{ totalMbps?: number\|null, totalInMbps?: number\|null }` | `{ name, totalMbps, totalInMbps }`（设置单个物理网口的出口/入口总带宽，仅用于占用率显示，不修改网卡限速；入口 `null` 继承出口） |

@@ -48,6 +48,22 @@ function asInt(value, fallback, min, max) {
   return number;
 }
 
+function nodeMetricNumber(value) {
+  const number = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+function hasCapacityUsage(value) {
+  return nodeMetricNumber(value?.total) > 0 && nodeMetricNumber(value?.used) != null;
+}
+
+export function hasNodeMetrics(status) {
+  if (!status || typeof status !== 'object' || Array.isArray(status)) return false;
+  return nodeMetricNumber(status.cpu) != null || nodeMetricNumber(status.uptime) != null
+    || hasCapacityUsage(status.memory) || hasCapacityUsage(status.rootfs)
+    || (Array.isArray(status.loadavg) && status.loadavg.slice(0, 3).some(value => nodeMetricNumber(value) != null));
+}
+
 function encodeSshKeys(value) {
   if (!value) return '';
   const text = Array.isArray(value) ? value.join('\n') : String(value);
@@ -1085,16 +1101,17 @@ export class PveDriver {
       live ? Promise.resolve(null) : this.client.nodeVersion(this.nodeName).catch(() => null),
       live ? Promise.resolve([]) : this.client.aptUpdates(this.nodeName).catch(() => []),
       live ? Promise.resolve([]) : this.client.nodeServices(this.nodeName).catch(() => []),
-      this.client.storage(this.nodeName).catch(() => []),
+      this.client.storage(this.nodeName).catch(() => null),
     ]);
-    const storageList = (Array.isArray(storage) ? storage : []).map((row) => ({
+    const storageUnavailable = !Array.isArray(storage) || storage.some(row => typeof row?.storage !== 'string');
+    const storageList = (storageUnavailable ? [] : storage).map((row) => ({
       storage: row.storage,
       type: row.type,
       content: row.content || '',
       active: Boolean(row.active),
-      total: Number(row.total || 0),
-      used: Number(row.used || 0),
-      avail: Number(row.avail || 0),
+      total: nodeMetricNumber(row.total),
+      used: nodeMetricNumber(row.used),
+      avail: nodeMetricNumber(row.avail),
     }));
     return {
       node: this.nodeName,
@@ -1103,6 +1120,7 @@ export class PveDriver {
       updates: Array.isArray(updates) ? updates : [],
       services: Array.isArray(services) ? services : [],
       storage: storageList,
+      ...(storageUnavailable && { storageUnavailable }),
     };
   }
   async nodePower(command) {

@@ -14,7 +14,7 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { detectedPveNetworkMode, extractPveVmSpecs, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
+import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
 import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, canonicalIpAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
 import { normalizeCoupon, couponAvailable } from './coupons.mjs';
 import { addPendingJob, enqueueJob, runJobs, wakeJobWorkers } from './jobs.mjs';
@@ -3792,11 +3792,29 @@ addRoute('DELETE', '/admin/network-bindings/:nodeId', 'admin', '路径 nodeId �
   return { nodeId: c.params.nodeId };
 }));
 addRoute('GET', '/admin/capacity', 'admin', '无 → NodeCapacity[]', c => (c.db.computeNodes || []).map((node) => nodeCapacity(c.db, node.id)).filter(Boolean));
-addRoute('GET', '/admin/compute-nodes', 'admin', '无 → { nodes, bindings, vmPreferencePreset }', c => ({
-  nodes: (c.db.computeNodes || []).map(node => publicComputeNode(node, c.vault)),
-  bindings: c.db.nodeNetworkBindings || [],
-  vmPreferencePreset: MODERN_VM_PREFERENCES,
-}));
+const nodeMetricsIdentity = node => JSON.stringify([
+  nodeNetworkIdentity(node), node.pve?.username, node.pve?.timeoutMs, node.pve?.tlsVerify, node.pve?.proxyViaSsh, node.pveAuthEnc,
+]);
+const nodeMetricsInfo = (node, identity = nodeMetricsIdentity(node)) => ({
+  enabled: node.enabled,
+  metricsSupported: node.driverType === 'pve' || node.driverType === 'mock',
+  configVersion: createHash('sha256')
+    .update(JSON.stringify([identity, node.name, node.enabled, node.updatedAt]))
+    .digest('base64url'),
+});
+addRoute('GET', '/admin/compute-nodes', 'admin', '?view=metrics 可选 → { nodes, bindings?, vmPreferencePreset? }', c => {
+  const nodes = c.db.computeNodes || [];
+  if (c.url.searchParams.get('view') === 'metrics') {
+    return { nodes: nodes.map(node => ({
+      id: node.id, name: node.name, driverType: node.driverType, ...nodeMetricsInfo(node),
+    })) };
+  }
+  return {
+    nodes: nodes.map(node => publicComputeNode(node, c.vault)),
+    bindings: c.db.nodeNetworkBindings || [],
+    vmPreferencePreset: MODERN_VM_PREFERENCES,
+  };
+});
 addRoute('POST', '/admin/compute-nodes', 'admin', 'ComputeNodeInput → ComputeNode', c => c.write(db => {
   const node = normalizeComputeNode(c.body, null, { vault: c.vault });
   if (db.computeNodes.some((row) => row.id === node.id)) conflict('节点编号已存在');
@@ -4182,9 +4200,39 @@ addRoute('GET', '/admin/compute-nodes/:id/github-templates', 'admin', '?repo=&br
     });
     return result;
   });
-  addRoute('GET', '/admin/compute-nodes/:id/control', 'admin', '?live=1 → NodeHostControl', async c => {
-  const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
-  if (!node) notFound();
+addRoute('GET', '/admin/compute-nodes/metrics', 'admin', '?nodeId= → { nodeId, enabled, metricsSupported, configVersion, status?, storage?, storageUnavailable?, sampledAt? }', async c => {
+  const node = get(c.db, 'computeNodes', c.url.searchParams.get('nodeId'));
+  const identity = nodeMetricsIdentity(node);
+  const result = { nodeId: node.id, ...nodeMetricsInfo(node, identity) };
+  const cache = c.nodeMetricsCache;
+  if (!result.enabled || !result.metricsSupported) {
+    cache.delete(node.id);
+    return result;
+  }
+  const time = Date.now();
+  pruneExpiringMap(cache, time, 5000);
+  let entry = cache.get(node.id);
+  if (entry?.identity !== identity) {
+    entry = { identity, driver: createNodeDriver(node, c.vault), pending: null };
+    cache.set(node.id, entry);
+  }
+  entry.expiresAt = time + 55 * 60_000;
+  entry.pending ??= entry.driver.nodeHostStatus({ live: true }).then(({ status, storage, storageUnavailable }) => {
+    if (!hasNodeMetrics(status)) throw fail(502, 'NODE_STATUS_UNAVAILABLE', '暂时无法读取节点状态');
+    return { status, storage, ...(storageUnavailable && { storageUnavailable }), sampledAt: now() };
+  }).finally(() => { entry.pending = null; });
+  try {
+    const sample = await entry.pending;
+    return { ...result, ...sample };
+  } finally {
+    const current = c.store.read().computeNodes.find(row => row.id === node.id);
+    if (!current || nodeMetricsInfo(current).configVersion !== result.configVersion) {
+      throw fail(409, 'NODE_METRICS_CONFIG_CHANGED', '节点连接配置已变更，请刷新后重试');
+    }
+  }
+});
+addRoute('GET', '/admin/compute-nodes/:id/control', 'admin', '?live=1 → NodeHostControl', async c => {
+  const node = get(c.db, 'computeNodes', c.params.id);
   const live = c.url.searchParams.get('live') === '1';
   const driver = createNodeDriver(node, c.vault);
   const [host, network] = await Promise.all([driver.nodeHostStatus({ live }), readNodeNetwork(node, c.vault)]);
@@ -6369,6 +6417,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
   const loginEmailVerifier = createLoginEmailVerifier(email);
   const loginGuard = createLoginGuard();
   const sessions = new Map(), attempts = new Map(), totpChallenges = new Map(), oauthStates = new Map(), availabilityCache = {}, dummyHash = hashPassword(secret());
+  const nodeMetricsCache = new Map();
   const cookie = (token, age) => `idc_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secureCookie ? '; Secure' : ''}`;
   return async (req, res, url) => {
     try {
@@ -6434,7 +6483,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         if (writing && req.headers['x-csrf-token'] !== session.csrf) throw fail(403, 'CSRF_REQUIRED', '请求令牌无效');
       }
       const ctx = {
-        req, secureCookie, body, db, params, url, user, session, dummyHash, loginGuard, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
+        req, secureCookie, body, db, params, url, user, session, dummyHash, loginGuard, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, nodeMetricsCache, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
         setOAuthCookie(token) {
           res.setHeader('Set-Cookie', 'idc_oauth=' + token + '; Path=/api/v1/oauth; HttpOnly; SameSite=Lax; Max-Age=600' + (secureCookie ? '; Secure' : ''));
         },

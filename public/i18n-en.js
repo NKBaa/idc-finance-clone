@@ -1,6 +1,27 @@
 // 用户端界面的英文文案。键是界面上的中文原文（整段文字或带插值的片段），值是英文。
 // 自动翻译的补充词条在 i18n-auto.js；这份文件是人工维护与校对过的文案。
 export const en = {
+  '刷新': 'Refresh',
+  '服务器实时情况': 'Live server status',
+  '读取节点状态': 'Reading node status',
+  '暂无计算节点': 'No compute nodes',
+  'CPU 使用率': 'CPU usage',
+  '根分区': 'Root filesystem',
+  '存储池 · {name}': 'Storage pool · {name}',
+  '系统负载': 'System load',
+  '运行时间': 'Uptime',
+  '上次采集': 'Last sampled',
+  '在线': 'Online',
+  '模拟数据': 'Simulated data',
+  '不支持采集': 'Metrics unavailable for this driver',
+  '采集失败': 'Collection failed',
+  '部分采集失败': 'Some metrics unavailable',
+  '采集失败，保留上次数据': 'Collection failed. Showing the last sample.',
+  '暂时无法读取节点状态': 'Node status is temporarily unavailable.',
+  '存储池采集失败，保留上次数据': 'Storage metrics unavailable. Showing the last sample.',
+  '暂时无法读取存储池': 'Storage metrics are temporarily unavailable.',
+  '部分存储池用量不可用': 'Usage data is unavailable for some storage pools.',
+  '{days} 天 {hours} 小时 {minutes} 分钟': '{days}d {hours}h {minutes}m',
   '等待重建': 'Queued for rebuild',
   '准备系统模板': 'Preparing the system template',
   '创建新虚拟机': 'Creating the replacement VM',
@@ -1051,7 +1072,8 @@ export const en = {
   "请先填写 SSH 地址": "Enter the SSH address first", "SSH 端口须为 1–65535": "The SSH port must be between 1 and 65535",
   "连接宿主机超时，请检查 SSH 地址、端口和防火墙": "Connecting to the host timed out. Check the SSH address, port and firewall",
   "宿主机未提供公钥": "The host did not provide a public key", "SSH 连接已关闭，未能读取主机指纹": "The SSH connection closed before the host key could be read",
-  // 宿主机节点控制：物理网卡读取失败的原因
+  // 节点信息
+  "节点信息": "Node information",
   "尚未设置 SSH 主机指纹，请在节点设置中填写后重试。": "No SSH host key is set yet. Fill it in under the node settings and try again.",
   "SSH 主机指纹与宿主机不一致，请核对节点设置中的主机指纹。": "The SSH host key does not match this host. Check the host key in the node settings.",
   "节点 SSH 尚未保存登录凭据，请在节点设置中填写密码或私钥。": "No SSH credentials are saved for this node. Enter a password or private key in the node settings.",
@@ -1083,6 +1105,7 @@ export const en = {
 };
 // 带变量的文案：按正则匹配中文原文，替换成带同样变量的英文。
 export const patterns = [
+  [/^节点信息 · (.+)$/, 'Node information · $1'],
   [/^(低档|中档|高档) · (\d+ \/ \d+ MiB\/s · \d+ \/ \d+ IOPS)$/, (_, translate, tier, limits) => `${translate(tier)} · ${limits}`],
   [/^IP 地址 (\S+) 已关联其他订单或实例$/, 'IP address $1 is already linked to another order or server.'],
   [/^实例 #(\d+) 手动延长 (\d+) 天，有效期从 (\S+) 延长至 (\S+)$/, 'Server #$1 manually extended by $2 day(s), from $3 to $4'],
