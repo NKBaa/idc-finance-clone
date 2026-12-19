@@ -10,7 +10,7 @@ import { ipImportModalWithPool, resourceLimitsButton } from './app-admin.js';
 export async function ordersPage() {
   let orders = await api('/orders');
   const orderRow = row => record(row, [date(row.createdAt), aId(`/orders/order?id=${row.id}`, row.id), e(row.type),
-    e(row.product.name), e(row.payment), deliveryProgressHtml(row) || orderBadge(row), formatMoney(row.total), ''], {
+    e(row.product.name), e(row.payment), deliveryProgressHtml(row) || orderBadge(row), formatMoney(row.total)], {
     choice: ({ '新订单': 'new', '续费订单': 'renew', '升降级订单': 'upgrade', '充值订单': 'recharge' }[row.type] || 'manual'),
     search: `${row.id} ${row.product.name} ${row.type}`,
   });
@@ -18,7 +18,8 @@ export async function ordersPage() {
   return list({
     title: '订单', tableClass: 'orders-table', patchCells: true,
     orderBy: { 0: row => Date.parse(row.createdAt), 1: row => row.id, 6: row => row.total },
-    columns: ['下单时间','ID','类型','商品','支付方式','状态','总价',''],
+    columns: ['下单时间','ID','类型','商品','支付方式','状态','总价'],
+    compactColumns: ['time','id','detail','title','detail','status','amount'],
     choices: [['all','全部'],['new','新订单'],['renew','续费订单'],['upgrade','升降级订单'],['manual','人工订单'],['recharge','充值订单']],
     defaultChoice: 'all', rows: orders.map(orderRow), placeholder: '输入关键字',
     filters: [filters('status', '选择状态', [['unpaid','待支付'],['pending','待处理'],['provisioning','开通中'],['fulfilled','已开通'],['cancelled','已取消'],['refunded','已退款'],['awaiting_payment','待支付'],['credited','已到账']])],
@@ -1490,6 +1491,15 @@ export async function serviceDetail(id) {
   </details>` : '';
   const claimEdit = isAdmin(session.user) && item.canEditClaim && !isOwner
     ? btn('编辑认领资料', 'text-btn', `data-user-vm-edit="${e(`${userVmsPath(item.userId)}/${item.id}`)}"`, 'pencil') : '';
+  const moreActions = [
+    cap.password && btn('重置登录密码', 'text-btn', 'data-password'),
+    item.hasInitialPassword && btn('查看登录凭据', 'text-btn', 'data-show-credentials'),
+    cap.upgrade && btn('配置升降级', 'text-btn', 'data-upgrade-open'),
+    cap.resize && btn('扩容系统盘', 'text-btn', 'data-resize'),
+    cap.rescue && btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue'),
+    canEditConfig && !claimEdit && btn('编辑实例设置', 'text-btn', 'data-instance-edit'),
+    cap.terminate && btn('删除实例', 'text-btn danger', 'data-terminate-instance'),
+  ].filter(Boolean).join('');
   const adminActions = isAdmin(session.user) && !isOwner ? claimEdit
     + (item.resourceLimitsTarget ? resourceLimitsButton(item.resourceLimitsTarget, item.resourceLimitsVmid, item.name, item.diskIoAvailable ? item.id : '', 'text-btn', '编辑资源限制') : '') : '';
   const adminOptionsMenu = adminActions ? `<details class="z-more-menu" data-admin-options>
@@ -1511,7 +1521,16 @@ export async function serviceDetail(id) {
         </div>
       </div>
     </div>
-    ${item.kind === 'cloud' ? `<div class="z-hero-actions">${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}${remoteControlMenu}${cap.renew ? btn('续费', 'secondary', 'data-renew', 'wallet') : ''}<details class="z-more-menu"><summary class="btn secondary">${icon('plus')}<span>更多</span></summary><div class="z-more-dropdown">${cap.password ? btn('重置登录密码', 'text-btn', 'data-password') : ''}${item.hasInitialPassword ? btn('查看登录凭据', 'text-btn', 'data-show-credentials') : ''}${cap.upgrade ? btn('配置升降级', 'text-btn', 'data-upgrade-open') : ''}${cap.resize ? btn('扩容系统盘', 'text-btn', 'data-resize') : ''}${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue') : ''}${cap.reinstall ? btn('重装系统', 'text-btn danger', 'data-reinstall') : ''}${canEditConfig && !claimEdit ? btn('编辑实例设置', 'text-btn', 'data-instance-edit') : ''}${cap.terminate ? btn('删除实例', 'text-btn danger', 'data-terminate-instance') : ''}</div></details>${adminOptionsMenu}</div>` : ''}
+    ${item.kind === 'cloud' ? `<div class="z-hero-actions">
+      ${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}
+      ${remoteControlMenu}
+      ${cap.renew ? btn('续费', 'secondary', 'data-renew', 'wallet') : ''}
+      ${cap.reinstall ? btn('重装系统', 'secondary danger', 'data-reinstall', 'hammer') : ''}
+      ${moreActions ? `<details class="z-more-menu">
+        <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
+        <div class="z-more-dropdown">${moreActions}</div>
+      </details>` : ''}${adminOptionsMenu}
+    </div>` : ''}
   </header>`;
   const navTabs = `<div class="z-server-tabs">${tabs(sections.map(([value, label]) => [value, label, instancesLink(item) + (value === 'overview' ? '' : `&tab=${value}`) + detailContext]), active)}</div>`;
   const rescueBanner = item.rescueMode
@@ -2086,10 +2105,10 @@ export async function serviceDetail(id) {
       const currentImage = choices.includes(item.image) ? item.image : (choices[0] || '');
       const curGroup = imageGroup(currentImage);
       const notice = zNoticeCard('重装系统注意事项', [
-        '重装系统会清除系统盘上的所有数据，包括操作系统、已安装的软件和系统设置。',
+        '重装会更换系统盘。原有操作系统、软件和数据将无法从实例访问，旧系统盘会保留在节点上以便恢复。',
         '检测到附加数据盘时会阻止重装。',
       ], 'info');
-      const snapWarn = zNoticeCard('如果该实例有已创建的快照，重装系统可能会导致快照失效，请提前备份。', [], 'danger');
+      const snapWarn = zNoticeCard('请先备份重要数据。有快照的实例需要删除快照后才能重装。', [], 'danger');
       const versionsFor = grp => choices.filter(c => imageGroup(c) === grp);
       const body = notice + snapWarn
         + field('镜像', osSelectHtml('imgGroup', groupList, curGroup))

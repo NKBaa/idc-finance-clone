@@ -12,29 +12,44 @@ export async function homePage() {
     ...pendingOrders.map(order => ({
       href: `/orders/order?id=${order.id}`,
       title: order.product?.name || '云服务器',
-      sub: `订单 #${order.id} / 等待开通`,
+      sub: `订单 #${order.id}`,
       dateText: '—',
       badge: statusBadge('warning', order.status === 'unpaid' ? '待支付' : order.status === 'provisioning' ? '开通中' : '等待开通'),
     })),
     ...instances.map(instance => ({
       href: instancesLink(instance),
-      title: instance.product.name,
+      title: instance.product?.name || instance.name || (instance.kind === 'cloud' ? '云服务器' : '物理服务器'),
       sub: `#${instance.id} / ${instance.ip || '待分配'}`,
       dateText: expiryDate(instance.expiresAt),
       badge: instanceBillingBadge(instance),
     })),
   ].slice(0, 5);
-  const serviceRows = homeServers.length ? `<div class="mini-table"><div class="mini-row mini-head"><span>名称</span><span>到期时间</span><span>计费状态</span></div>${homeServers.map(item => `<a class="mini-row" href="${e(item.href)}"><span><strong>${e(item.title)}</strong><small>${e(item.sub)}</small></span><span>${item.dateText}</span><span>${item.badge}</span></a>`).join('')}</div><div class="card-footer">${link('/cloud-servers', '查看全部', 'text-btn')}</div>` : empty('暂无服务器', '', link('/products/cloud-server', '订购云服务器', 'btn primary', 'plus'), 'server');
+  const serviceRows = homeServers.length ? `<div class="mini-table">
+    <div class="mini-row mini-head"><span>名称</span><span>到期时间</span><span>状态</span></div>
+    ${homeServers.map(item => `<a class="mini-row" href="${e(item.href)}">
+      <span><strong>${e(item.title)}</strong><small>${e(item.sub)}</small></span>
+      <span>${item.dateText === '—' ? '—' : `<span class="expiry-label">到期时间</span> ${item.dateText}`}</span><span>${item.badge}</span>
+    </a>`).join('')}
+  </div>` : empty('暂无服务器', '', link('/products/cloud-server', '订购云服务器', 'btn primary', 'plus'), 'server');
   const noticeRows = data.notices.length ? `<div class="notice-list">${data.notices.map(row => `<a class="notice-item" href="/notices/notice?id=${row.id}"><div><span class="badge">${row.category === 'service' ? '服务公告' : '安全公告'}</span><strong>${e(row.title)}</strong></div><small>${date(row.createdAt)}</small></a>`).join('')}</div><div class="card-footer">${link('/notices', '查看全部', 'text-btn')}</div>` : empty('暂无公告');
   const ticketRows = data.tickets.length ? `<div class="notice-list">${data.tickets.map(row => feedLink(`/tickets/ticket?id=${row.id}`, row.title, statusBadge(row.status))).join('')}</div>` : empty('提交工单', '', link('/tickets/create', '提交工单', 'btn primary', 'plus'), 'tickets');
   const account = `<div class="account-summary"><div><strong>欢迎回来，${e(data.user.name)}</strong><div class="account-meta"><span class="account-role">${data.user.role === 'admin' ? '管理员' : '普通账户'}</span><small>#${data.user.id}</small>${btn('', 'bare', 'data-copy-account aria-label="复制账户编号"', 'copy')}</div></div></div><div class="account-contact"><small>邮箱</small><span>${e(data.user.email || '未绑定')}</span></div>`;
   const wallet = `<div class="wallet-summary"><div><span class="muted">可用余额</span><strong>${formatMoney(data.user.balance)}</strong></div><div class="wallet-actions">${btn('提现', 'secondary', 'data-wallet-withdraw')}${btn('充值', 'primary', 'data-home-topup', 'plus')}</div></div>`;
   const help = `<div class="help-grid">${[['⚡','产品指南','丰富的功能，满足您的需求'],['🧑','用户指南','详细的账户操作说明'],['📘','操作指南','订购、续费和使用教程'],['🛠','疑难解答','专业的工单支持']].map(([glyph,title,desc]) => `<a href="/help"><b>${glyph}</b><span><strong>${title}</strong><small>${desc}</small></span></a>`).join('')}</div><div class="card-footer">${link('/help','浏览文档','secondary','book')}</div>`;
   const overview = `<section class="tile overview"><div class="tile-head">${icon('home')}<a href="/account" aria-label="查看账户">${icon('next')}</a></div>${account}</section>`;
-  const serverCard = `<section class="tile server-card"><div class="tile-head"><strong>服务器</strong><div class="server-links">${link('/cloud-servers','云服务器')}${link('/dedicated-servers','物理服务器')}</div></div>${serviceRows}</section>`;
-  const affiliate = `<section class="tile affiliate-card"><div class="affiliate-copy"><small>合作伙伴</small><h3>推广返利计划即将上线</h3><p>推广本站产品即可获得返利。功能上线后，可在这里查看推广链接与返利记录。</p></div><div class="affiliate-art"><svg class="affiliate-svg" viewBox="0 0 170 190" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M54 47c-13 0-23 9-23 20s9 19 21 19h62c13 0 23-9 23-21 0-11-9-19-20-19-4-14-16-24-31-24-15 0-27 10-32 25Z"/><path d="M84 92v39"/><path d="M66 111h36"/><path d="M65 147c0-14 9-25 20-25s20 11 20 25"/><path d="M53 183c2-20 13-31 32-31s30 11 32 31"/><circle cx="120" cy="34" r="9"/><circle cx="145" cy="56" r="4"/><path d="M31 91h12M25 104h8"/></svg></div></section>`;
+  const serverCard = `<section class="tile server-card">
+    <div class="tile-head"><strong>服务器</strong><div class="server-links">
+      ${link('/cloud-servers', '云服务器')}${link('/dedicated-servers', '物理服务器')}${link('/orders', '订单')}
+    </div></div>${serviceRows}
+  </section>`;
+  const expiring = data.expiringInstances || [];
+  const reminders = expiring.length ? tile('7 天内到期', `<div class="expiry-list">${expiring.map(instance =>
+    `<a href="${e(instancesLink(instance))}&amp;tab=billing">
+      <span><strong>${e(instance.name || (instance.kind === 'cloud' ? '云服务器' : '物理服务器'))}</strong> <small>#${e(instance.id)}</small></span>
+      <time datetime="${e(instance.expiresAt)}">${expiryDate(instance.expiresAt)}</time>${icon('next')}
+    </a>`).join('')}</div>`, 'expiry-card') : '';
   const customHome = brand().homeContent ? tile('站点公告与介绍', '<div class="prose">' + e(brand().homeContent) + '</div>', 'home-custom-card') : '';
-  const body = customHome + `<div class="home-grid"><div class="home-main">${overview}${tile('钱包', wallet, 'wallet-card', '/wallet')}${tile('工单处理', ticketRows + `<div class="card-footer">${link('/tickets','查看全部','text-btn')}</div>`, 'tickets-card','/tickets')}${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div><div class="home-bottom">${tile('帮助文档', help, 'help-card','/help')}${affiliate}</div></div>`;
+  const body = customHome + `<div class="home-grid"><div class="home-main">${overview}${tile('钱包', wallet, 'wallet-card', '/wallet')}${tile('工单处理', ticketRows + `<div class="card-footer">${link('/tickets','查看全部','text-btn')}</div>`, 'tickets-card','/tickets')}${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div><div class="home-bottom">${tile('帮助文档', help, 'help-card','/help')}${reminders}</div></div>`;
   return view('控制台首页', body, () => {
     document.querySelector('[data-wallet-withdraw]')?.addEventListener('click', () => withdrawModal());
     document.querySelector('[data-home-topup]')?.addEventListener('click', async () => {
@@ -59,7 +74,8 @@ export async function withdrawModal() {
 export async function ticketsPage() {
   const rows = await api('/tickets');
   return list({ intro: alertBox('<p>尊敬的用户您好：</p><p>为了提升沟通效率，请在提交工单时描述问题场景，并附上相关信息，帮助工程师更精准定位问题。</p><p>也可在帮助文档中查看相关说明。</p>', 'info ticket-guidance'),
-    title: '工单', tableClass: 'tickets-table', action: link('/tickets/create', '创建工单', 'primary', 'plus'), columns: ['ID','标题','工单类型','优先级','SLA 截止','提交时间','最近回复时间','状态'],
+    title: '工单', tableClass: 'tickets-table', actionInHead: true, action: link('/tickets/create', '创建工单', 'primary', 'plus'), columns: ['ID','标题','工单类型','优先级','SLA 截止','提交时间','最近回复时间','状态'],
+    compactColumns: ['id','title','detail','detail','detail','detail','time','status'],
     filters: [filters('category','选择工单类型',categories),filters('status','选择工单状态',[['open','待回复'],['closed','已关闭']])],
     rows: rows.map(row => record(row, [aId(`/tickets/ticket?id=${row.id}`, row.id), link(`/tickets/ticket?id=${row.id}`, row.title), e(row.category), e(ticketPriorityLabel(row.priority)), date(row.slaDueAt), date(row.createdAt), date(row.updatedAt), statusBadge(row.status)])), emptyMarkup: empty('暂无工单', '', '', 'tickets') });
 }

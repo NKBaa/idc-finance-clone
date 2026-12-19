@@ -116,6 +116,168 @@ test('PVE driver handles guest powerdown timeout without forcing a running VM of
   assert.deepEqual(calls, ['start', 'UPID:start']);
 });
 
+function reinstallFixture({ failStart = false, snapshots = [], extraDisk = false, windows = false } = {}) {
+  const client = new PveClient();
+  const driver = new PveDriver({ nodeName: 'pve', client });
+  const originalDisk = 'local-lvm:vm-106-disk-0';
+  const newDisk = 'local-lvm:vm-106-disk-1';
+  const source = 'local-lvm:base-9000-disk-0';
+  const hardware = windows ? { ostype: 'win11', citype: 'configdrive2', bios: 'ovmf', scsihw: 'virtio-scsi-single' } : {};
+  const config = {
+    digest: '1', description: 'idc-instance:reinstall-106', boot: 'order=scsi0;net0', ciuser: 'root',
+    scsi0: originalDisk + ',size=32G,iothread=1', ide2: 'local-lvm:vm-106-cloudinit,media=cdrom',
+    net0: 'virtio=BC:24:11:AA:BB:01,bridge=vmbr1,tag=42,firewall=1,rate=100',
+    ipconfig0: 'ip=192.0.2.106/24,gw=192.0.2.1', memory: 4096, cores: 2,
+    ...hardware, ...(extraDisk && { scsi1: 'local-lvm:vm-106-disk-2,size=10G' }),
+  };
+  const template = { template: 1, boot: 'order=scsi0', scsi0: source + ',size=8G', ide2: 'local-lvm:vm-9000-cloudinit,media=cdrom', ...hardware };
+  const original = { ...config };
+  let status = 'running';
+  const events = [];
+  const volume = value => value.split(',')[0];
+  const retire = value => {
+    const unused = ['unused0', 'unused1'].find(key => !config[key]);
+    assert.ok(unused);
+    config[unused] = volume(value);
+  };
+  const updateDigest = () => { config.digest = String(Number(config.digest) + 1); };
+  client.vmConfig = async (_node, vmid) => ({ ...(String(vmid) === '9000' ? template : config) });
+  client.listSnapshots = async () => [{ name: 'current' }, ...snapshots];
+  client.vmStatus = async () => ({ status });
+  client.waitForTask = async () => {};
+  client.shutdownVm = async () => { events.push('shutdown'); status = 'stopped'; return 'UPID:shutdown'; };
+  client.startVm = async () => {
+    events.push('start');
+    if (failStart && volume(config.scsi0) === newDisk) throw new Error('start failed');
+    status = 'running';
+    return 'UPID:start';
+  };
+  client.deleteVm = async () => assert.fail('reinstallation must preserve the VM');
+  client.configureVm = async (_node, vmid, { digest, delete: remove, ...patch }) => {
+    assert.equal(String(vmid), '106');
+    assert.equal(digest, config.digest);
+    if (!remove?.startsWith('unused')) assert.equal(status, 'stopped');
+    if (patch.scsi1?.includes('import-from=')) {
+      assert.equal(patch.scsi1, 'local-lvm:0,import-from=' + source);
+      assert.equal(config.scsi0, original.scsi0);
+      config.scsi1 = newDisk + ',size=8G';
+      events.push('import');
+    } else {
+      for (const key of (remove || '').split(',').filter(Boolean)) {
+        if (key === 'scsi1') retire(config[key]);
+        delete config[key];
+      }
+      if (patch.scsi0 && volume(patch.scsi0) !== volume(config.scsi0)) {
+        retire(config.scsi0);
+        for (const key of ['unused0', 'unused1']) if (config[key] === volume(patch.scsi0)) delete config[key];
+        events.push(volume(patch.scsi0) === newDisk ? 'switch' : 'restore');
+      }
+      Object.assign(config, patch);
+    }
+    updateDigest();
+    return 'UPID:config';
+  };
+  client.resizeDisk = async (_node, _vmid, key, size, { digest }) => {
+    assert.equal(key, 'scsi1');
+    assert.equal(size, '32G');
+    assert.equal(digest, config.digest);
+    config.scsi1 = newDisk + ',size=' + size;
+    updateDigest();
+    events.push('resize');
+    return 'UPID:resize';
+  };
+  const reinstall = (overrides = {}) => driver.reinstall('106', {
+    templateVmid: '9000', diskGB: 32, password: 'Next-Password123!', previousPassword: 'Previous-Password123!',
+    vmIdentity: 'reinstall-106', expectedDigest: original.digest, ...overrides,
+  });
+  return { reinstall, config, original, originalDisk, newDisk, events, client, template };
+}
+
+test('PVE reinstall imports and resizes a replacement before switching the original VM', async () => {
+  const { reinstall, config, original, originalDisk, newDisk, events } = reinstallFixture();
+  assert.equal(PveDriver.capabilities.reinstall, true);
+  assert.deepEqual(await reinstall(), { guestOsFamily: 'linux', username: 'root', previousSystemDiskRetained: true });
+  assert.deepEqual(events, ['shutdown', 'import', 'resize', 'switch', 'start']);
+  assert.equal(config.scsi0, newDisk + ',iothread=1');
+  assert.equal(config.cipassword, 'Next-Password123!');
+  assert.equal(config.unused1, originalDisk);
+  assert.equal(config.scsi1, undefined);
+  for (const key of ['description', 'net0', 'ipconfig0', 'ide2', 'memory', 'cores']) assert.equal(config[key], original[key]);
+});
+
+test('PVE reinstall restores the previous system disk and credentials if starting the replacement fails', async () => {
+  const { reinstall, config, original, events } = reinstallFixture({ failStart: true });
+  await assert.rejects(reinstall, /start failed/);
+  assert.deepEqual(events, ['shutdown', 'import', 'resize', 'switch', 'start', 'restore', 'start']);
+  assert.equal(config.scsi0, original.scsi0);
+  assert.equal(config.boot, original.boot);
+  assert.equal(config.cipassword, 'Previous-Password123!');
+  assert.equal(Object.keys(config).some(key => key.startsWith('unused')), false);
+});
+
+test('PVE reinstall leaves concurrent edits intact when the disk switch conflicts', async () => {
+  const { reinstall, config, original, client, events } = reinstallFixture();
+  const configure = client.configureVm;
+  client.configureVm = async (node, vmid, patch) => {
+    if (patch.delete === 'scsi1' && patch.scsi0 !== original.scsi0) {
+      config.boot = 'order=net0';
+      config.ciuser = 'operator';
+      config.digest = 'conflict';
+      throw new Error('digest conflict');
+    }
+    return configure(node, vmid, patch);
+  };
+  await assert.rejects(reinstall, /digest conflict/);
+  assert.deepEqual(events, ['shutdown', 'import', 'resize']);
+  assert.equal(config.scsi0, original.scsi0);
+  assert.equal(config.boot, 'order=net0');
+  assert.equal(config.ciuser, 'operator');
+  assert.equal(config.cipassword, undefined);
+});
+
+test('PVE reinstall never resizes or removes foreign or previously detached volumes', async () => {
+  for (const volume of ['local-lvm:vm-107-disk-1', 'local-lvm:vm-106-disk-3']) {
+    const { reinstall, config, client, events } = reinstallFixture();
+    config.unused0 = 'local-lvm:vm-106-disk-3';
+    const configure = client.configureVm;
+    client.configureVm = async (...args) => {
+      const task = await configure(...args);
+      config.scsi1 = volume + ',size=8G';
+      return task;
+    };
+    await assert.rejects(reinstall, /Unexpected PVE disk import/);
+    assert.deepEqual(events, ['shutdown', 'import']);
+    assert.equal(config.scsi1, volume + ',size=8G');
+  }
+});
+
+test('PVE reinstall rejects oversized templates before shutdown', async () => {
+  const { reinstall, template, events } = reinstallFixture();
+  template.scsi0 = 'local-lvm:base-9000-disk-0,size=64G';
+  await assert.rejects(reinstall, { code: 'PVE_REINSTALL_TEMPLATE_INCOMPATIBLE' });
+  assert.deepEqual(events, []);
+});
+
+test('PVE reinstall blocks attached data disks and snapshots before making changes', async () => {
+  const dataDisk = reinstallFixture({ extraDisk: true });
+  await assert.rejects(dataDisk.reinstall, { code: 'INSTANCE_REINSTALL_DATA_DISK' });
+  assert.deepEqual(dataDisk.events, []);
+  const snapshot = reinstallFixture({ snapshots: [{ name: 'before' }] });
+  await assert.rejects(snapshot.reinstall, { code: 'PVE_REINSTALL_SNAPSHOTS' });
+  assert.deepEqual(snapshot.events, []);
+});
+
+test('PVE reinstall uses the Windows administrator login and preserves ConfigDrive2', async () => {
+  const { reinstall, config, events } = reinstallFixture({ windows: true });
+  await assert.rejects(() => reinstall({ requestedSshKey: true }), { code: 'PVE_REINSTALL_WINDOWS_SSH' });
+  assert.deepEqual(events, []);
+  const result = await reinstall();
+  assert.equal(result.guestOsFamily, 'windows');
+  assert.equal(config.ciuser, 'Administrator');
+  assert.equal(config.citype, 'configdrive2');
+  assert.equal(config.bios, 'ovmf');
+});
+
 test('PVE snapshot rollback preserves an already running VM', async () => {
   const client = new PveClient();
   const calls = [];

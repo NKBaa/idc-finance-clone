@@ -1,7 +1,7 @@
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
-import { adminNav, adminSections, periods } from './admin-nav.js';
+import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal, NIC_BANDWIDTH_MAX_MBPS } from './nic-allocation.js';
@@ -766,6 +766,7 @@ export async function adminPage(section = 'overview') {
       },
     });
   }
+  if (!location.pathname.match(/^\/admin\/overview\/*$/)) return platformManagementPage();
   const [products,orders,users,tickets,withdrawals,ipChanges,sysStatus,sysConfig] = await Promise.all([
     api('/admin/products'),
     api('/admin/orders'),
@@ -780,14 +781,100 @@ export async function adminPage(section = 'overview') {
     ${tile('运行底座', info([['数据库', e(sysStatus.database)], ['监听地址', e(`${sysConfig.runtime?.host || '127.0.0.1'}:${sysConfig.runtime?.port || 4180}`)], ['配置加密', sysStatus.vault ? '已启用' : '未启用'], ['密钥来源', e(sysConfig.runtime?.vaultSource || '—')], ['实例 / 逾期', `${sysStatus.instances} / ${sysStatus.expiredInstances}`]]))}
     ${tile('节点与网络', info([['计算节点', `${sysStatus.enabledNodes} / ${sysStatus.nodes} 启用`], ['IP 地址', `${sysStatus.availableIps} / ${sysStatus.ipAddresses} 可用`], ['NAT 规则', sysStatus.natRules], ['优惠码 / 异步任务', `${sysStatus.coupons} / ${sysStatus.asyncJobs}`]]))}
   </div>`;
-  const isDashboard = location.pathname.replace(/\/+$/, '') === '/admin/overview';
-  const overviewTitle = isDashboard ? '数据看板' : '平台管理';
-  const liveNodes = isDashboard ? `<section class="node-overview" id="node-overview" aria-labelledby="node-overview-title">
+  const overviewTitle = '数据看板';
+  const liveNodes = `<section class="node-overview" id="node-overview" aria-labelledby="node-overview-title">
     <div class="node-overview-head"><h2 id="node-overview-title">服务器实时情况</h2>${btn('刷新', 'secondary', 'data-refresh-nodes', 'refresh')}</div>
     <div data-node-overview-error role="status"></div>
     <div class="admin-overview-grid" data-node-overview-grid><div class="node-overview-loading" role="status" aria-label="${e(t('读取节点状态'))}"><span class="btn-spinner" aria-hidden="true"></span></div></div>
-  </section>` : '';
-  return view(overviewTitle, `${pageHead(overviewTitle)}${adminNav('overview')}<div class="metric-grid">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${liveNodes}${summaryGrid}`, isDashboard ? () => mountNodeOverview(document.querySelector('#node-overview')) : null);
+  </section>`;
+  return view(overviewTitle, `${pageHead(overviewTitle)}<div class="metric-grid dashboard-metrics">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${liveNodes}${summaryGrid}`, () => mountNodeOverview(document.querySelector('#node-overview')));
+}
+
+const platformShortcuts = [
+  ['业务运营', [
+    ['orders', 'order'], ['users', 'user'], ['tickets', 'tickets'], ['products', 'cart'],
+    ['recharges', 'wallet'], ['withdrawals', 'transfer'], ['reconcile', 'file'], ['coupons', 'tag'],
+  ]],
+  ['资源管理', [
+    ['instances', 'server'], ['vms', 'desktop'], ['nodes', 'database'], ['backups', 'cloud'],
+    ['ipam', 'network'], ['ipv6-pool', 'grid'], ['nat', 'transfer'], ['ip-changes', 'refresh'],
+  ]],
+  ['平台设置', [
+    ['branding', 'desktop'], ['notices', 'notice'], ['help-docs', 'book'], ['operations', 'bell'],
+    ['config:runtime', 'cog', '系统设置'], ['auth-settings', 'shield'], ['email', 'mail'], ['audit', 'file'],
+  ]],
+];
+
+function platformDirectory() {
+  return platformShortcuts.map(([title, items]) => `<section class="platform-group">
+    <h2>${title}</h2><div class="platform-links">${items.map(([key, glyph, label]) => {
+      const [, name, href] = resolveAdminEntry(key);
+      return `<a href="${e(href)}">${icon(glyph)}<span>${e(label || name)}</span></a>`;
+    }).join('')}</div>
+  </section>`).join('');
+}
+
+function pendingWork(counts) {
+  const tasks = [
+    ['orders', '待交付订单', 'order', counts?.orders],
+    ['tickets', '待处理工单', 'tickets', counts?.tickets],
+    ['withdrawals', '待审提现', 'wallet', counts?.withdrawals],
+    ['realname', '待审实名', 'shield', counts?.realnames],
+    ['ip-changes', '待处理 IP 更换', 'transfer', counts?.ipChanges],
+  ];
+  return `<section class="platform-tasks" aria-label="待办事项">${tasks.map(([key, label, glyph, count]) =>
+    `<a href="${e(resolveAdminEntry(key)[2])}" class="platform-task${count > 0 ? ' has-work' : ''}">
+      <span class="task-icon">${icon(glyph)}</span><span class="task-label">${label}</span>
+      <strong>${count ?? '—'}</strong>${icon('next')}
+    </a>`).join('')}</section>`;
+}
+
+function platformResources(status, products, customers) {
+  const metric = (key, label, count) => `<a href="${e(resolveAdminEntry(key)[2])}"><span>${label}</span><strong>${count ?? '—'}</strong></a>`;
+  const capacity = (key, label, current, total) => `<a class="platform-capacity" href="${e(resolveAdminEntry(key)[2])}">
+    <span>${label}</span><strong>${current ?? '—'} / ${total ?? '—'}</strong>
+    <meter min="0" max="${total || 1}" value="${current || 0}" aria-label="${label}"></meter>
+  </a>`;
+  return `<section class="platform-panel platform-resources">
+    <header><h2>资源概况</h2>${link('/admin/overview', '数据看板', 'platform-more', 'pulse')}</header>
+    <div class="platform-totals">
+      ${metric('products', '商品', products)}${metric('users', '客户', customers)}
+      ${metric('instances', '实例', status.instances)}${metric('instances', '逾期', status.expiredInstances)}
+    </div>
+    ${capacity('nodes', '已启用节点', status.enabledNodes, status.nodes)}
+    ${capacity('ipam', '可用 IP 地址', status.availableIps, status.ipAddresses)}
+    <div class="platform-counts">
+      ${metric('nat', 'NAT 规则', status.natRules)}${metric('coupons', '优惠码', status.coupons)}${metric('jobs', '异步任务', status.asyncJobs)}
+    </div>
+  </section>`;
+}
+
+async function platformManagementPage() {
+  const [counts, products, users, status, config] = await Promise.all([
+    refreshNavCounts(true), api('/admin/products'), api('/admin/users'), api('/admin/system-status'), api('/admin/config-center'),
+  ]);
+  const runtime = config.runtime || {};
+  const environment = `<section class="platform-panel platform-runtime">
+    <header><h2>运行环境</h2>${link(resolveAdminEntry('config:runtime')[2], '运行参数', 'platform-more', 'cog')}</header>
+    ${info([
+      ['数据库', e(status.database || '—')],
+      ['监听地址', e(`${runtime.host || '127.0.0.1'}:${runtime.port || 4180}`)],
+      ['配置加密', `<span class="vault-state${status.vault ? ' enabled' : ''}">${status.vault ? '已启用' : '未启用'}</span>`],
+      ['密钥来源', e(runtime.vaultSource || '—')],
+    ])}
+  </section>`;
+  const title = '平台管理';
+  return view(title, `<div class="platform-home">
+    ${pageHead(title, btn('刷新', 'secondary', 'data-platform-refresh', 'refresh'))}
+    ${pendingWork(counts)}
+    <div class="platform-layout">
+      <div class="platform-panel platform-directory">${platformDirectory()}</div>
+      <div class="platform-status">${platformResources(status, products.length, users.filter(user => user.role === 'customer').length)}${environment}</div>
+    </div>
+  </div>`, () => {
+    document.querySelector('[data-platform-refresh]')?.addEventListener('click', event =>
+      runAction(event.currentTarget, () => rerender({ preserveScroll: true })));
+  });
 }
 
 function nodeMetricNumber(value) {

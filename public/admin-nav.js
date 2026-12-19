@@ -1,5 +1,5 @@
 // 管理后台的导航结构：分组、条目与分类导航栏。
-import { e, icon, tabs } from './ui.js';
+import { tabs } from './ui.js';
 
 export const periods = [[1,'1个月'],[3,'3个月'],[6,'6个月'],[12,'12个月'],[24,'24个月'],[36,'36个月']];
 export const adminSections = [
@@ -38,24 +38,21 @@ export const adminSections = [
 ];
 export const adminGroups = [
   ['dashboard', '数据看板', 'pulse', ['overview']],
-  ['catalog', '商品配置', 'cart', ['products']],
-  ['users', '用户管理', 'user', ['users', 'realname']],
-  ['instances', '实例管理', 'server', ['instances', 'vms', 'nodes', 'ipam', 'ipv6-pool', 'nat', 'ip-changes', 'backups', 'config:templates']],
-  ['support', '工单处理', 'tickets', ['tickets']],
-  ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings', 'reconcile']],
-  ['marketing', '营销推广', 'notice', ['coupons']],
+  ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings', 'reconcile'], 'finance'],
+  ['users', '用户管理', 'user', ['users', 'realname'], 'realnames'],
+  ['support', '工单处理', 'tickets', ['tickets'], 'tickets'],
+  ['catalog', '商品与营销', 'cart', ['products', 'coupons']],
+  ['instances', '实例管理', 'server', ['instances', 'vms', 'nodes', 'backups', 'config:templates']],
+  ['network', '网络管理', 'network', ['ipam', 'ipv6-pool', 'nat', 'ip-changes'], 'ipChanges'],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'wrench', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
-  ['logs', '日志中心', 'order', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
+  ['settings', '系统设置', 'cog', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
+  ['logs', '日志中心', 'file', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
-// 左侧独立入口按此顺序显示，顶部只显示平台管理分组。
-export const adminSidebarGroups = new Map([
-  ['support', 'tickets'],
-  ['finance', 'finance'],
-  ['dashboard', ''],
-  ['users', 'realnames'],
-]);
-const adminTopGroups = adminGroups.filter(([id]) => !adminSidebarGroups.has(id));
+export const adminSidebarGroups = [
+  ['业务运营', ['finance', 'users', 'support', 'catalog']],
+  ['资源管理', ['instances', 'network']],
+  ['平台设置', ['content', 'settings', 'logs']],
+];
 const adminEntryMeta = {
   'config:epay': ['config:epay', '易支付参数', '/admin/system-config?group=epay'],
   'config:identity': ['config:identity', '实名渠道参数', '/admin/system-config?group=identity'],
@@ -75,13 +72,11 @@ const activeAdminEntry = section => {
   const group = new URLSearchParams(location.search).get('group') || 'runtime';
   return adminEntryMeta[`config:${group}`] ? `config:${group}` : 'config:runtime';
 };
+export function adminGroupFor(section) {
+  const entry = activeAdminEntry(section);
+  return adminGroups.find(([, , , keys]) => keys.includes(entry));
+}
 export function adminNav(activeSection) {
-  const entry = activeAdminEntry(activeSection);
-  const [activeGroupId, , , activeKeys] = adminGroups.find(([, , , keys]) => keys.includes(entry)) || adminGroups[0];
-  const groupItems = activeKeys.map(resolveAdminEntry);
-  return `<nav class="admin-cat-nav" aria-label="管理中心分类"><div class="admin-cat-pills">${adminTopGroups.map(([id, title, glyph, keys]) => {
-    const firstHref = resolveAdminEntry(keys[0])[2];
-    const current = id === activeGroupId;
-    return `<a class="admin-cat-pill${current ? ' is-active' : ''}" href="${e(firstHref)}" ${current ? 'aria-current="true"' : ''}>${icon(glyph)}<span>${e(title)}</span></a>`;
-  }).join('')}</div>${groupItems.length > 1 ? tabs(groupItems, entry) : ''}</nav>`;
+  const keys = adminGroupFor(activeSection)?.[3];
+  return keys?.length > 1 ? tabs(keys.map(resolveAdminEntry), activeAdminEntry(activeSection)) : '';
 }

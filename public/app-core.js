@@ -1,5 +1,5 @@
 import { brand, isAdmin, rerender, session } from './context.js';
-import { adminGroups, adminSidebarGroups, resolveAdminEntry } from './admin-nav.js';
+import { adminGroupFor, adminGroups, adminSections, adminSidebarGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
 import { alertBox, btn, date, e, empty, field, icon, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zSettingRow } from './ui.js';
 export const app = document.querySelector('#app');
@@ -356,29 +356,41 @@ async function transitionView(update) {
   try { await document.startViewTransition(update).finished; }
   finally { viewTransitionBusy = false; }
 }
-const adminSidebarItems = [...adminSidebarGroups].map(([id, countKey]) => {
-  const [, title, glyph, keys] = adminGroups.find(([groupId]) => groupId === id);
-  return { title, glyph, countKey, paths: keys.map(key => resolveAdminEntry(key)[2]) };
-});
+const adminSidebarItems = new Map(adminGroups.map(([id, title, glyph, keys, countKey]) =>
+  [id, { title, glyph, countKey, href: resolveAdminEntry(keys[0])[2] }]));
+
+function activeAdminPath() {
+  if (!isAdmin(session.user)) return '';
+  const path = location.pathname.replace(/\/+$/, '');
+  if (path === '/admin') return path;
+  let section;
+  if (path.startsWith('/admin/')) {
+    const slug = path.split('/')[2];
+    section = slug === 'vm-purchase' ? 'vms' : adminSections.find(([key, , href]) => key === slug || href === '/admin/' + slug)?.[0];
+  } else if (path === '/cloud-servers/server' || path === '/dedicated-servers/server') {
+    const params = new URLSearchParams(location.search);
+    if (params.has('owner')) section = 'users';
+    else if (params.get('from') === 'vms' || params.has('vmid')) section = 'vms';
+    else return '';
+  } else return '';
+  const group = adminGroupFor(section);
+  return adminSidebarItems.get(group?.[0])?.href || '/admin';
+}
 
 const navMatches = url => {
-  const current = location.pathname + location.search;
-  if (url.includes('?')) return current === url;
-  const matchesPath = path => location.pathname === path || location.pathname.startsWith(path + '/');
-  const adminItem = adminSidebarItems.find(({ paths }) => paths[0] === url);
-  if (adminItem) return adminItem.paths.some(matchesPath);
-  if (url === '/admin') return matchesPath(url) && !adminSidebarItems.some(({ paths }) => paths.some(matchesPath));
-  if (url === '/') return location.pathname === '/';
-  return matchesPath(url);
+  if (url.startsWith('/admin')) return activeAdminPath() === url;
+  if (url.includes('?')) return location.pathname + location.search === url;
+  return location.pathname === url || location.pathname.startsWith(url + '/');
 };
 let navCounts;
 // 侧边栏角标：待处理数量。每次渲染时若数据超过 60 秒就在后台刷新，不阻塞页面。
-async function refreshNavCounts() {
+export async function refreshNavCounts(force = false) {
   if (!session.user || session.user.mustChangePassword) return;
   if (navCounts?.user !== session.user) navCounts = { user: session.user, value: null, at: 0, loading: null };
   const cache = navCounts;
-  if (Date.now() - cache.at < 60000 || cache.loading) return cache.loading;
-  cache.loading = api('/nav-counts').then(counts => { cache.value = counts; paintNavCounts(); })
+  if (cache.loading) return cache.loading;
+  if (!force && Date.now() - cache.at < 60000) return cache.value;
+  cache.loading = api('/nav-counts').then(counts => { cache.value = counts; paintNavCounts(); return counts; })
     .catch(() => {})
     .finally(() => { cache.at = Date.now(); cache.loading = null; });
   return cache.loading;
@@ -407,17 +419,30 @@ function navGroup(title, glyph, children, activePaths = children.map(([url]) => 
   return `<div class="nav-group${open ? ' open' : ''}" data-nav-group><button type="button" class="nav-item nav-group-toggle" data-nav-group-toggle aria-expanded="${open}"><span class="nav-icon">${icon(glyph)}</span><span class="nav-text">${e(title)}</span>${icon('next', 'chevron')}</button><div class="nav-children" data-nav-children style="max-height:${open ? 'none' : '0px'}"><div class="nav-children-inner">${children.map(([url, label]) => menuLink(url, label, '', true)).join('')}</div></div></div>`;
 }
 export const navSection = (label, content) => `<div class="nav-section"><div class="nav-label">${e(label)}</div><div class="nav-list">${content}</div></div>`;
+function operationsMenu() {
+  const item = id => {
+    const { href, title, glyph, countKey } = adminSidebarItems.get(id);
+    return menuLink(href, title, glyph, false, countKey);
+  };
+  return '<div class="nav-list">' + menuLink('/admin', '平台管理', 'grid') + item('dashboard') + '</div>'
+    + adminSidebarGroups.map(([label, ids]) => navSection(label, ids.map(item).join(''))).join('');
+}
 export function sidebar() {
-  const adminLinks = isAdmin(session.user) ? navSection('运营',
-    adminSidebarItems.map(({ title, glyph, countKey, paths }) => menuLink(paths[0], title, glyph, false, countKey)).join('')
-    + menuLink('/admin', '平台管理', 'shield', false, 'admin')) : '';
-  return `<aside class="sidebar" id="sidebar"><nav aria-label="控制台导航">
-    <div class="nav-list">${menuLink('/', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
+  const operations = Boolean(activeAdminPath());
+  const switcher = isAdmin(session.user) ? `<div class="workspace-switch">
+    <a href="/" ${operations ? '' : 'aria-current="true"'}>控制台</a>
+    <a href="/admin" ${operations ? 'aria-current="true"' : ''}>运营${operations ? '' : navBadge('admin')}</a>
+  </div>` : '';
+  return `<aside class="sidebar" id="sidebar" data-workspace="${operations ? 'operations' : 'console'}"><nav aria-label="${operations ? '运营导航' : '控制台导航'}">
+    ${switcher}${operations ? operationsMenu() : consoleMenu()}
+  </nav></aside>`;
+}
+function consoleMenu() {
+  return `<div class="nav-list">${menuLink('/', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
     ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']]) + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']]) + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']]) + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
     ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order', false, 'orders') + menuLink('/logbook', '日志', 'file'))}
     ${navSection('支持', (brand().availabilityEnabled !== false ? menuLink('/status', '可用性监控', 'pulse') : '') + (brand().helpEnabled !== false ? menuLink('/help', '帮助文档', 'book') : '') + menuLink('/notices', '公告', 'notice'))}
-    ${adminLinks}
-  </nav></aside>`;
+  `;
 }
 export function brandMarkHtml(b) {
   if (b.logoUrl) return '<span class="brand-mark has-logo"><img src="' + e(b.logoUrl) + '" alt=""></span>';
@@ -451,7 +476,8 @@ export function shell(content, title, mode = 'console') {
   const mainHtml = content + siteFooterHtml(b);
   const existingMain = app.querySelector?.(':scope > .shell > main');
   const existingSidebar = app.querySelector?.(':scope > .shell > #sidebar');
-  if (withNav && existingMain && existingSidebar && existingMain.className === 'console') {
+  const workspace = activeAdminPath() ? 'operations' : 'console';
+  if (withNav && existingMain && existingSidebar?.dataset.workspace === workspace && existingMain.className === 'console') {
     const existingHeader = app.querySelector(':scope > header.topbar');
     if (existingHeader) existingHeader.outerHTML = topbarHtml;
     for (const a of existingSidebar.querySelectorAll('a.nav-item')) {
@@ -675,6 +701,11 @@ export function attachTable(root, spec) {
   let previousBody, previousPager, previousRows = [];
   const selected = new Set();
   const offset = selectable ? 1 : 0;
+  const cellAttributes = spec.compactColumns?.map((field, index) =>
+    ` data-field="${field}" data-label="${e(t(columns[index]))}"`);
+  const detailToggle = cellAttributes ? `<td class="row-toggle">
+    <button type="button" data-row-details aria-expanded="false">详情${icon('next')}</button>
+  </td>` : '';
   const headings = [
     ...(selectable ? ['<th scope="col" class="select-cell"><input type="checkbox" data-select-all aria-label="选择当前页全部记录"></th>'] : []),
     ...columns.map((label, index) => orderBy[index]
@@ -724,7 +755,11 @@ export function attachTable(root, spec) {
     const pages = Math.max(1, Math.ceil(filtered.length / size));
     page = Math.min(page, pages);
     currentRows = filtered.slice((page - 1) * size, page * size);
-    const body = currentRows.length ? currentRows.map(row => `<tr>${selectable ? `<td class="select-cell"><input type="checkbox" data-select-row="${row.id}" aria-label="选择第 ${row.id} 项" ${selected.has(String(row.id)) ? 'checked' : ''}></td>` : ''}${row.cells.map(cell => `<td>${cell}</td>`).join('')}</tr>`).join('') : `<tr><td class="empty-cell" colspan="${columns.length + offset}">${emptyMarkup}</td></tr>`;
+    const body = currentRows.length ? currentRows.map(row => {
+      const checkbox = selectable ? `<td class="select-cell"><input type="checkbox" data-select-row="${row.id}" aria-label="选择第 ${row.id} 项" ${selected.has(String(row.id)) ? 'checked' : ''}></td>` : '';
+      const cells = row.cells.map((cell, index) => `<td${cellAttributes?.[index] || ''}>${cell}</td>`).join('');
+      return `<tr>${checkbox}${cells}${detailToggle}</tr>`;
+    }).join('') : `<tr><td class="empty-cell" colspan="${columns.length + offset}">${emptyMarkup}</td></tr>`;
     if (body !== previousBody) {
       if (spec.patchCells && currentRows.length && currentRows.length === previousRows.length
         && currentRows.every((row, i) => row.id === previousRows[i].id)) {
@@ -743,6 +778,10 @@ export function attachTable(root, spec) {
   root.addEventListener('click', async event => {
     const control = event.target.closest('button,summary');
     if (!control) return;
+    if ('rowDetails' in control.dataset) {
+      control.setAttribute('aria-expanded', String(control.getAttribute('aria-expanded') !== 'true'));
+      return;
+    }
     if ('choice' in control.dataset) { choice = control.dataset.choice; page = 1; root.querySelectorAll('[data-choice]').forEach(item => item.setAttribute('aria-pressed', String(item === control))); update(); }
     if ('clear' in control.dataset) { form.reset(); page = 1; update(); }
     if ('sortKey' in control.dataset) {

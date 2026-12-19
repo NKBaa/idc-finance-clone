@@ -39,7 +39,7 @@ import { assignableOwner, isAdminVmAddressReserved, publicAdminVmJob, registerAd
 import { cancelPendingInstanceOperations, cleanupInstanceBackups, instanceBusy, resolveBackupLimit, resolveSnapshotLimit, withInstanceLock } from './snapshot-backup.mjs';
 import { appendVmIdentity, matchesVmIdentity, requireLiveInstance, verifyVmBinding, vmIdentityDescription } from './instance-guard.mjs';
 import { directPveEnabled } from './pve-direct.mjs';
-import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, nicBandwidthLimits, normalizeDiskIoLimits, pveDiskParts, pveNicSlots, readPveNicBandwidth, UNLIMITED_DISK_IO } from './disk-io.mjs';
+import { diskIoConfigMatches, ensureManagedDiskIo, instanceDiskIoDefault, instanceDiskIoLimits, nicBandwidthLimits, normalizeDiskIoLimits, pveDataDisks, pveDiskParts, pveNicSlots, readPveNicBandwidth, UNLIMITED_DISK_IO } from './disk-io.mjs';
 import { BILLING_MONTH, calculateServiceRefund, hasWalletDebit, isLegacyUpstreamOrder, isLegacyUpstreamProduct, isLegacyUpstreamInstance, refundNodeFingerprint, returnInstanceStock, returnUnpaidOrderStock } from './refunds.mjs';
 import { createLoginGuard, loginPolicy } from './login-guard.mjs';
 import { buildReconcileReport, beijingDay, beijingDayStart, saveReconcileReport } from './daily-reconcile.mjs';
@@ -409,7 +409,9 @@ const visibleInstance = async (c, instance) => {
       upgrade: hasTermBilling && (canOperate || canAdjustSuspendedTraffic(instance))
         && instance.userId === user.id && typeof driver?.configure === 'function',
       rescue: canOperate && typeof driver?.rescue === 'function',
-      reinstall: canOperate && canReinstall(driver) && !(Number(instance.options?.dataDisk) > 0) && (!productless || reinstallImages.length > 0),
+      reinstall: canOperate && canReinstall(driver) && !reinstallBusy(instance)
+        && !(Number(instance.options?.dataDisk) > 0) && (!hasLiveConfig || pveDataDisks(live).length <= 1)
+        && (!productless || reinstallImages.length > 0),
       renew: hasTermBilling && !isLegacyUpstreamInstance(instance) && instance.userId === user.id && !instance.lifecycleAction && !instance.pendingBillingChange && !instance.pendingNetworkChange
         && !legacyDdosRenewalReview && ['active', 'running', 'stopped', 'expired', 'suspended'].includes(instance.status),
       removeIpv6: typeof driver?.configure === 'function' && canRemoveInstanceIpv6(db, instance, user),
@@ -942,14 +944,25 @@ addRoute('GET', '/nav-counts', 'customer', '无 → { orders?, tickets, withdraw
     ipChanges: count(mine('ipChanges') || [], row => row.status === 'pending'),
   };
 });
-addRoute('GET', '/dashboard', 'customer', '无 → Dashboard', c => ({
-  user: asUser(c.user),
-  instances: ownerRows(c.db, 'instances', c.user).filter(instance => !instance.recordRemovedAt).slice(0, 5).map(customerInstance),
-  pendingOrders: ownerRows(c.db, 'orders', c.user).filter(o => ['unpaid', 'pending', 'provisioning'].includes(o.status) && (!o.instanceIds || o.instanceIds.length === 0))
-    .slice(0, 5),
-  tickets: ownerRows(c.db, 'tickets', c.user).slice(0, 5).map(customerTicket),
-  notices: announcements(c.db).slice(0, 5)
-}));
+addRoute('GET', '/dashboard', 'customer', '无 → Dashboard', c => {
+  const instances = ownerRows(c.db, 'instances', c.user).filter(instance => !instance.recordRemovedAt);
+  const now = Date.now();
+  const expiringInstances = instances.filter(instance => {
+    const expires = Date.parse(instance.expiresAt);
+    return ['active', 'running', 'stopped', 'suspended'].includes(instance.status)
+      && instance.lifecycleAction !== 'refund_destroy' && expires > now && expires <= now + 7 * DAY;
+  }).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))
+    .map(({ id, kind, name, product, expiresAt }) => ({ id, kind, name: name || product?.name, expiresAt }));
+  return {
+    user: asUser(c.user),
+    instances: instances.slice(0, 5).map(customerInstance),
+    expiringInstances,
+    pendingOrders: ownerRows(c.db, 'orders', c.user).filter(o => ['unpaid', 'pending', 'provisioning'].includes(o.status) && (!o.instanceIds || o.instanceIds.length === 0))
+      .slice(0, 5),
+    tickets: ownerRows(c.db, 'tickets', c.user).slice(0, 5).map(customerTicket),
+    notices: announcements(c.db).slice(0, 5)
+  };
+});
 addRoute('GET', '/account', 'customer', '无 → User', c => ({ ...asUser(c.user), features: { telegramLinking: socialTelegramEnabled() } }));
 addRoute('PATCH', '/account', 'customer', '{ name?, username?, email?, emailNotifications?, language?, currentPassword?, organization?, country?, address?, telegram? } → User', c => c.write(db => {
   const user = get(db, 'users', c.user.id);
@@ -1194,7 +1207,10 @@ async function observedPowerStatus(driver, vmid) {
   }
 }
 
-const canReinstall = driver => typeof driver?.reinstall === 'function' && driver.constructor?.capabilities?.reinstall !== false;
+const canReinstall = (driver, unmanaged = false) => typeof driver?.reinstall === 'function'
+  && driver.constructor?.capabilities?.reinstall !== false
+  && (!unmanaged || driver.constructor?.capabilities?.reinstallUnmanaged !== false);
+const reinstallBusy = instance => instance.rescueMode || instance.rescuePlan || instance.pendingBillingChange || instance.pendingNetworkChange;
 const safeReinstallUnavailable = () => fail(409, 'PVE_SAFE_REINSTALL_UNAVAILABLE', '此节点暂不支持安全重装');
 
 async function setGuestPassword(driver, vmid, username, password, verifiedConfig, windows) {
@@ -2771,6 +2787,7 @@ addRoute('POST', '/instances/:id/network-mode', 'customer', '{ networkMode: dedi
 
 addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, sshKeyId? } → Instance', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
+  if (reinstallBusy(instance)) throw fail(409, 'INSTANCE_BUSY', '请先退出救援模式并完成待处理的配置变更，再重装系统');
   if (Number(instance.options?.dataDisk) > 0) throw fail(409, 'INSTANCE_REINSTALL_DATA_DISK', '当前重装方式会删除附加数据盘。请先联系客服处理数据盘，避免数据丢失');
   if (!instance.pve?.vmid) throw fail(409, 'INSTANCE_REINSTALL_UNAVAILABLE', '当前实例没有可重装的 PVE 虚拟机');
   const driver = instanceDriverFor(c, instance);
@@ -2799,7 +2816,8 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
     const cache = source.remoteTemplate && verifiedTemplateCache(c.db, node, source.remoteTemplate);
     templateVmid = cache && await confirmedTemplate(driver, cache.vmid, importedTemplateName(cacheKeyFor(node, source.remoteTemplate))) ? cache.vmid : '';
   }
-  if (!templateVmid) throw fail(503, 'PVE_SOURCE_NOT_CONFIGURED', '该重装模板尚未在实例节点准备好，请联系管理员');
+  const importFrom = templateVmid ? undefined : source.importFrom;
+  if (!templateVmid && !importFrom) throw fail(503, 'PVE_SOURCE_NOT_CONFIGURED', '该重装模板尚未在实例节点准备好，请联系管理员');
   if (String(templateVmid) === String(instance.pve.vmid)) throw fail(409, 'PVE_TEMPLATE_INSTANCE_CONFLICT', '不能使用当前实例本身作为重装模板');
   if (!c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '无法安全保存重装后的登录凭据');
   const vmid = instance.pve.vmid;
@@ -2808,11 +2826,11 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
   if (specs.dataDiskGB > 0 || Number(instance.options?.dataDisk || 0) > 0) throw fail(409, 'INSTANCE_REINSTALL_DATA_DISK', 'PVE 检测到附加数据盘，已阻止重装以免丢失数据');
   const profile = instance.networkProfile || {};
   const cloudUser = instance.initialUser || node?.pve?.cloudUser || 'root';
-  let nextPassword = requestedPwd;
-  if (!nextPassword && instance.initialPasswordEnc) {
-    try { nextPassword = c.vault.decrypt(instance.initialPasswordEnc); } catch { /* Replace an unreadable old secret with a fresh credential. */ }
+  let previousPassword;
+  if (instance.initialPasswordEnc) {
+    try { previousPassword = c.vault.decrypt(instance.initialPasswordEnc); } catch { /* Replace an unreadable old secret with a fresh credential. */ }
   }
-  nextPassword ||= `Idc-${secret(18)}-9a`;
+  const nextPassword = requestedPwd || previousPassword || `Idc-${secret(18)}-9a`;
   const encryptedPassword = c.vault.encrypt(nextPassword);
   const ipv6 = isIP(instance.ipv6 || '') === 6
     ? `ip6=${instance.ipv6}/${profile.ipv6Prefix || 64}${profile.ipv6Gateway ? `,gw6=${profile.ipv6Gateway}` : ''}`
@@ -2823,13 +2841,15 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
     !bridge1 ? ipv6 : '',
   ].filter(Boolean).join(',');
   const nicMac = value => String(value || '').match(/(?:^|,|=)([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?:,|$)/i)?.[1];
+  let result;
   try {
-    await driver.reinstall(vmid, {
+    result = await driver.reinstall(vmid, {
       name: live.name || instance.pve.name || instance.name,
       cores: live.cores ? specs.cpus : (product.cpu || 1), memoryMB: Number(live.memory || Number(product.memory || 1) * 1024),
-      diskGB: Math.max(Number(product.disk || 10), specs.diskGB), templateVmid,
+      diskGB: Math.max(Number(product.disk || 10), specs.diskGB), templateVmid, importFrom,
       ...(instance.diskIoPolicy ? { diskIoLimits: instanceDiskIoLimits(instance) } : {}),
-      cloudUser, vmIdentity: instance.pve.identity, password: nextPassword, sshPublicKey: requestedSshKey || (live.sshkeys ? decodeURIComponent(live.sshkeys) : undefined),
+      cloudUser, vmIdentity: instance.pve.identity, expectedDigest: live.digest, password: nextPassword, previousPassword,
+      requestedSshKey: Boolean(requestedSshKey), sshPublicKey: requestedSshKey || (live.sshkeys ? decodeURIComponent(live.sshkeys) : undefined),
       nameserver: live.nameserver || node?.pve?.nameserver || undefined,
       cloudInitCustom: live.cicustom || node?.pve?.cicustom || undefined,
       bridge: specs.bridge || profile.bridge || node?.pve?.bridge || 'vmbr0',
@@ -2840,12 +2860,14 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
       ipconfig0,
     });
   } catch (error) {
-    if (error.code === 'PVE_SAFE_REINSTALL_UNAVAILABLE') throw error;
+    if (['PVE_SAFE_REINSTALL_UNAVAILABLE', 'PVE_REINSTALL_TEMPLATE_INCOMPATIBLE', 'PVE_REINSTALL_SNAPSHOTS',
+      'PVE_REINSTALL_WINDOWS_SSH', 'INVALID_WINDOWS_PASSWORD', 'INSTANCE_REINSTALL_DATA_DISK'].includes(error.code)) throw error;
     throw fail(502, 'PVE_REINSTALL_FAILED', 'PVE 重装未完成，请检查节点任务与实例状态');
   }
   return c.write(db => {
     const row = instanceForActor(db, instance.id, c.user);
-    row.initialUser = cloudUser; row.initialPasswordEnc = encryptedPassword; row.rootPasswordSet = true;
+    row.initialUser = result?.username || cloudUser; row.initialPasswordEnc = encryptedPassword; row.rootPasswordSet = true;
+    if (result?.guestOsFamily) row.guestOsFamily = result.guestOsFamily;
     row.image = image; row.reinstalledAt = now(); row.status = 'active'; row.updatedAt = now();
     log(db, c.user, `实例 #${row.id} 已重装系统`, { instanceId: row.id });
     return customerInstance(row);
@@ -4475,7 +4497,7 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
     rescueRecoveryPending: /^(entering|exiting)$/.test(String((instance?.rescuePlan || c.db.unmanagedVmRescue?.[`${nodeId}:${vmid}`])?.phase || '')),
     imageChoices: Object.keys(node?.pve?.imageSources || {}),
     capabilities: {
-      reinstall: canReinstall(driver),
+      reinstall: canReinstall(driver, true),
       serial: Boolean(c.vncBroker) && typeof driver.serial === 'function'
         && !summary?.template && !Number(vmConfig?.template)
         && hasPveSerialConsole(vmConfig) && guestFamily(vmConfig) !== 'windows' && instance?.guestOsFamily !== 'windows',
@@ -4530,7 +4552,7 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/rescue', 'admin', '{ mode: enter|
 });
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/reinstall', 'admin', '{ image?, cores?, memoryMB?, diskGB? } → { vmid, reinstalled }', async c => {
   const { nodeId, vmid, node, driver } = resolveAdminPveVm(c);
-  if (!canReinstall(driver)) throw safeReinstallUnavailable();
+  if (!canReinstall(driver, true)) throw safeReinstallUnavailable();
   const attachedDataDisk = c.db.instances.some(row => row.status !== 'deleted' && String(row.pve?.vmid) === String(vmid) && (row.pve?.nodeId || row.node) === nodeId && Number(row.options?.dataDisk) > 0);
   if (attachedDataDisk) throw fail(409, 'INSTANCE_REINSTALL_DATA_DISK', '此实例有附加数据盘，当前重装方式会删除数据盘，已阻止重装');
   const cfg = await driver.config?.(vmid).catch(() => ({})) || {};

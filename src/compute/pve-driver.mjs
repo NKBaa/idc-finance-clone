@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import { isPublicIpv4 } from '../ipam.mjs';
 import { PveClient, PveError } from './pve-client.mjs';
-import { guestFamily, guestUsername } from '../windows-release-templates.mjs';
+import { guestFamily, guestUsername, validWindowsPassword } from '../windows-release-templates.mjs';
 import { matchesVmIdentity, vmIdentityDescription } from '../instance-guard.mjs';
 import { normalizeVmPreferences } from '../vm-preferences.mjs';
 import { diskIoConfigMatches, isPveCloudInitVolume, matchesPveDiskIo, nicBandwidthLimits, pveDataDisks, pveDiskIoOptions, pveDiskParts, pveNicBandwidth, pveNicSlots, readPveNicBandwidth, replacePveDiskIo } from '../disk-io.mjs';
@@ -287,7 +287,8 @@ export class PveDriver {
     resetPassword: true,
     resizeDisk: true,
     rescue: true,
-    reinstall: false,
+    reinstall: true,
+    reinstallUnmanaged: false,
     metrics: true,
     traffic: true,
     backup: true,
@@ -842,10 +843,170 @@ export class PveDriver {
     return pveDiskParts(desired[slot]).volume === pveDiskParts(current[slot]).volume
       && diskIoConfigMatches({ [slot]: current[slot] }, limits) ? 'applied' : 'pending';
   }
-  async reinstall() {
-    // Deleting the source before a full clone is verified can leave the customer
-    // without their original system even when the new template cannot boot.
-    throw new PveError('节点暂不支持安全重装；未对原虚拟机执行任何操作', { status: 409, code: 'PVE_SAFE_REINSTALL_UNAVAILABLE' });
+  async reinstall(vmid, { templateVmid, importFrom, diskGB, diskIoLimits, password, previousPassword,
+    sshPublicKey, requestedSshKey, vmIdentity, expectedDigest } = {}) {
+    const blocked = (code, message) => new PveError(message, { status: 409, code });
+    const read = async () => {
+      const config = await this.config(vmid);
+      if (!config?.digest || Number(config.template) || config.lock
+        || (vmIdentity && !matchesVmIdentity(config, vmIdentity))) {
+        throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '无法核对虚拟机身份或配置，暂不能重装');
+      }
+      return config;
+    };
+    const original = await read();
+    const current = await this.currentConfig(vmid);
+    if (Number(original.protection) || (expectedDigest && original.digest !== expectedDigest)
+      || Object.keys({ ...original, ...current }).some(key => original[key] !== current[key])) {
+      throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '虚拟机受保护或有待应用的配置变更，暂不能重装');
+    }
+    const disk = primaryDisk(original);
+    const { volume: oldVolume, parts } = pveDiskParts(disk.value);
+    const storage = oldVolume.match(/^([\w.-]+):/)?.[1];
+    if (pveDataDisks(original).length > 1) {
+      throw blocked('INSTANCE_REINSTALL_DATA_DISK', 'PVE 检测到附加数据盘，已阻止重装以免丢失数据');
+    }
+    if (!storage || !hasPveCloudInit(original)) {
+      throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '重装需要 PVE 托管的系统盘和 Cloud-Init 盘');
+    }
+    const snapshots = await this.client.listSnapshots(this.nodeName, vmid);
+    if (!Array.isArray(snapshots) || snapshots.some(snapshot => snapshot.name !== 'current')) {
+      throw blocked('PVE_REINSTALL_SNAPSHOTS', '请先备份并删除实例快照，再重装系统');
+    }
+    const volumeAt = (config, slot) => pveDiskParts(config[slot]).volume;
+    const template = templateVmid && String(templateVmid) !== String(vmid)
+      ? await this.config(templateVmid) : null;
+    const templateDisk = template && primaryDisk(template);
+    const source = templateDisk ? pveDiskParts(templateDisk.value).volume : importFrom;
+    const family = template ? guestFamily(template) : 'linux';
+    const windows = family === 'windows';
+    const bus = disk.key.replace(/\d+$/, '');
+    if (!source || /[,\r\n\0]/.test(source) || (templateVmid && (!Number(template?.template) || pveDataDisks(template).length !== 1
+      || !/^[\w.-]+:/.test(source) || !hasPveCloudInit(template)))
+      || family !== guestFamily(original)
+      || (template && (template.bios || 'seabios') !== (original.bios || 'seabios'))
+      || (windows && (template.citype !== 'configdrive2' || original.citype !== 'configdrive2'
+        || !templateDisk.key.startsWith(bus) || (bus === 'scsi' && template.scsihw !== original.scsihw)))) {
+      throw blocked('PVE_REINSTALL_TEMPLATE_INCOMPATIBLE', '所选镜像与当前虚拟机的系统类型或引导配置不兼容');
+    }
+    if (windows && requestedSshKey) {
+      throw new PveError('Windows 镜像仅支持密码登录', { status: 400, code: 'PVE_REINSTALL_WINDOWS_SSH' });
+    }
+    if (windows && !validWindowsPassword(password)) {
+      throw new PveError('Windows 密码须包含至少三类字符（大写字母、小写字母、数字、符号），且不能包含 Administrator', { status: 400, code: 'INVALID_WINDOWS_PASSWORD' });
+    }
+    const targetSize = Math.ceil(Math.max(Number(diskGB) || 0, pveDiskSizeGB(disk.value) || 0));
+    const oversized = () => blocked('PVE_REINSTALL_TEMPLATE_INCOMPATIBLE', '所选镜像大于当前系统盘，请先扩容系统盘');
+    if (targetSize && templateDisk && pveDiskSizeGB(templateDisk.value) > targetSize) throw oversized();
+    const slots = { ide: 4, sata: 6, virtio: 16, scsi: 31 };
+    const stagingSlot = Array.from({ length: slots[bus] }, (_, index) => bus + index).find(slot => !original[slot]);
+    if (!stagingSlot) throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '没有可用于准备新系统盘的空闲磁盘插槽');
+
+    const username = guestUsername(family);
+    const power = (await this.status(vmid)).status;
+    if (!['running', 'stopped'].includes(power)) throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '当前虚拟机电源状态无法重装');
+    const wasRunning = power === 'running';
+    const unattached = (config, volume) => Object.keys(config).find(key => /^unused\d+$/.test(key) && volumeAt(config, key) === volume);
+    const change = async (config, patch, taskOptions) => {
+      const task = await this.client.configureVm(this.nodeName, vmid, { ...patch, digest: config.digest });
+      if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task, taskOptions);
+    };
+    const preparedConfigMatches = config => config[disk.key] === original[disk.key]
+      && (config.boot === original.boot || (original.boot?.startsWith('order=') && config.boot === original.boot + ';' + stagingSlot))
+      && ['bootdisk', 'ciuser', 'sshkeys', 'cipassword'].every(key => config[key] === original[key])
+      && pveDataDisks(config).length === 2;
+    let stagedVolume;
+    let recoveryDigest = original.digest;
+    try {
+      if (wasRunning && (await this.shutdown(vmid)).status !== 'stopped') {
+        throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '虚拟机未正常关机，无法切换系统盘');
+      }
+      const stopped = await read();
+      if (stopped.digest !== original.digest || (await this.status(vmid)).status !== 'stopped') {
+        throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '虚拟机配置或电源状态已变化，暂不能重装');
+      }
+      await change(stopped, { [stagingSlot]: storage + ':0,import-from=' + source }, { timeoutMs: 21600000, intervalMs: 3000 });
+      let prepared = await read();
+      const imported = volumeAt(prepared, stagingSlot);
+      const owner = imported.slice(storage.length + 1).match(/^(?:(\d+)\/)?vm-(\d+)-disk-\d+(?:\.[\w-]+)?$/);
+      if (!imported.startsWith(storage + ':') || !owner || owner[2] !== String(vmid) || (owner[1] && owner[1] !== String(vmid))
+        || imported === oldVolume || imported === source || unattached(original, imported)
+        || !preparedConfigMatches(prepared)) throw new Error('Unexpected PVE disk import result');
+      stagedVolume = imported;
+      recoveryDigest = prepared.digest;
+      const size = pveDiskSizeGB(prepared[stagingSlot]);
+      if (!size) throw new Error('Unable to determine imported PVE disk size');
+      if (targetSize && size > targetSize) throw oversized();
+      if (targetSize > size) {
+        const task = await this.client.resizeDisk(this.nodeName, vmid, stagingSlot, targetSize + 'G', { digest: prepared.digest });
+        if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
+        prepared = await read();
+      }
+      if (!preparedConfigMatches(prepared) || volumeAt(prepared, stagingSlot) !== stagedVolume
+        || !(pveDiskSizeGB(prepared[stagingSlot]) >= targetSize)
+        || (await this.status(vmid)).status !== 'stopped') {
+        throw new Error('PVE disk topology changed during reinstall');
+      }
+      const settings = parts.filter(part => /^(?!file=|volume=|size=|format=)[^=]+=/.test(part));
+      const replacement = [stagedVolume, ...settings].join(',');
+      recoveryDigest = prepared.digest;
+      await change(prepared, {
+        [disk.key]: diskIoLimits ? replacePveDiskIo(replacement, diskIoLimits) : replacement,
+        delete: stagingSlot,
+        boot: 'order=' + disk.key,
+        ciuser: username,
+        cipassword: password,
+        ...(sshPublicKey && !windows && { sshkeys: encodeSshKeys(sshPublicKey) }),
+      });
+      const installed = await this.currentConfig(vmid);
+      if (!installed.digest || volumeAt(installed, disk.key) !== stagedVolume || installed[stagingSlot]
+        || (diskIoLimits && !matchesPveDiskIo(installed[disk.key], diskIoLimits))
+        || !unattached(installed, oldVolume) || installed.boot !== 'order=' + disk.key) {
+        throw new Error('PVE did not confirm the system disk switch');
+      }
+      recoveryDigest = installed.digest;
+      if (wasRunning && (await this.start(vmid)).status !== 'running') throw new Error('Reinstalled PVE VM did not start');
+      return { guestOsFamily: family, username, previousSystemDiskRetained: true };
+    } catch (error) {
+      // Recover only while the VM is stopped and its disks still match this attempt.
+      // An uncertain PVE task may still be running. Keep its volumes for inspection.
+      if (!['PVE_TASK_TIMEOUT', 'PVE_TIMEOUT', 'PVE_CONNECT_FAILED', 'PVE_RESPONSE_INTERRUPTED'].includes(error.code)) {
+        try {
+          if ((await this.status(vmid)).status === 'stopped') {
+            const failed = await read();
+            // Do not undo a concurrent change or an unconfirmed partial switch.
+            if (failed.digest !== recoveryDigest) throw error;
+            const currentVolume = volumeAt(failed, disk.key);
+            if (![oldVolume, stagedVolume].includes(currentVolume) || (failed[stagingSlot] && volumeAt(failed, stagingSlot) !== stagedVolume)) throw error;
+            const restore = {};
+            const remove = failed[stagingSlot] ? [stagingSlot] : [];
+            if (stagedVolume && currentVolume === stagedVolume) {
+              if (!unattached(failed, oldVolume)) throw error;
+              restore[disk.key] = original[disk.key];
+              for (const key of ['boot', 'bootdisk', 'ciuser', 'sshkeys']) {
+                if (original[key] !== undefined) restore[key] = original[key];
+                else if (failed[key] !== undefined) remove.push(key);
+              }
+              if (previousPassword) restore.cipassword = previousPassword;
+              else if (!original.cipassword && failed.cipassword) remove.push('cipassword');
+            }
+            if (remove.length) restore.delete = remove.join(',');
+            if (Object.keys(restore).length) await change(failed, restore);
+            const restored = await read();
+            if (volumeAt(restored, disk.key) !== oldVolume || restored[stagingSlot]) throw error;
+            if (wasRunning) await this.start(vmid);
+            const unused = stagedVolume && unattached(restored, stagedVolume);
+            if (unused) {
+              const ready = await read();
+              if (ready.digest === restored.digest && volumeAt(ready, disk.key) === oldVolume && unattached(ready, stagedVolume) === unused) {
+                await change(ready, { delete: unused });
+              }
+            }
+          }
+        } catch { /* The original disk is preserved for recovery on the node. */ }
+      }
+      throw error;
+    }
   }
 
   async rescue(vmid, { mode = 'enter', iso = '', boot = '', cdSlot = '', previousSlotValue = '', plan, requireIdentity = false, autoRestart = true, onPrepared } = {}) {

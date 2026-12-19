@@ -275,8 +275,8 @@ export class PveClient {
     return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu/${safeVmid(vmid)}/config`, { method: 'POST', body: config });
   }
 
-  resizeDisk(node, vmid, disk, size) {
-    return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu/${safeVmid(vmid)}/resize`, { method: 'PUT', body: { disk, size } });
+  resizeDisk(node, vmid, disk, size, { digest } = {}) {
+    return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu/${safeVmid(vmid)}/resize`, { method: 'PUT', body: { disk, size, digest } });
   }
 
   startVm(node, vmid) { return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu/${safeVmid(vmid)}/status/start`, { method: 'POST' }); }

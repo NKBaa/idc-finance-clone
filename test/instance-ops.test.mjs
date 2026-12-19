@@ -11,6 +11,7 @@ import { createTestStore } from './test-store.mjs';
 import { runJobs } from '../src/jobs.mjs';
 import { runLifecycle, processLifecycleActions } from '../src/lifecycle.mjs';
 import { SecretVault } from '../src/vault.mjs';
+import { PveDriver } from '../src/compute/pve-driver.mjs';
 
 async function call(base, path, options = {}, state = {}) {
   const headers = { ...options.headers, ...(options.body === undefined ? {} : { 'content-type': 'application/json' }), ...(state.cookie ? { cookie: state.cookie } : {}), ...(state.csrf ? { 'x-csrf-token': state.csrf } : {}) };
@@ -21,6 +22,42 @@ async function call(base, path, options = {}, state = {}) {
   if (data.data?.csrf) state.csrf = data.data.csrf;
   return { response, data };
 }
+
+test('dashboard finds upcoming expirations beyond the five recent instances for this customer only', async () => {
+  const store = await createTestStore();
+  const credentials = { email: 'expiry@example.test', password: 'expiry-customer-password' };
+  const expected = store.write(db => {
+    const owner = addUser(db, { ...credentials, name: 'Owner' });
+    const other = addUser(db, { email: 'other@example.test', password: 'other-customer-password', name: 'Other' });
+    const add = (days, fields = {}) => addRow(db, 'instances', {
+      userId: owner.id, name: 'Server', kind: 'cloud', status: 'active',
+      expiresAt: new Date(Date.now() + days * 86400000).toISOString(), ...fields,
+    }).id;
+    const first = add(1, { kind: 'dedicated' });
+    const second = add(7, { status: 'stopped' });
+    add(1, { userId: other.id });
+    add(1, { status: 'deleted' });
+    add(1, { recordRemovedAt: new Date().toISOString() });
+    add(1, { lifecycleAction: 'refund_destroy' });
+    add(1, { expiresAt: '' });
+    add(-1);
+    add(8);
+    return [first, second];
+  });
+  const server = createServer(createApp({ store, secureCookie: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const customer = {};
+    await call(base, '/login', { method: 'POST', body: credentials }, customer);
+    const { data: { data } } = await call(base, '/dashboard', {}, customer);
+    assert.equal(data.instances.length, 5);
+    assert.deepEqual(data.expiringInstances.map(row => row.id), expected);
+  } finally {
+    server.close();
+  }
+});
 
 test('customer cloud power status reflects PVE without changing the stored instance status', async () => {
   const store = await createTestStore();
@@ -154,10 +191,9 @@ test('customer reinstall uses the mapped template and keeps the real VM network,
     sshkeys: encodeURIComponent('ssh-ed25519 AAAATEST customer@example.test'),
     nameserver: '192.0.2.53',
   };
-  const directPve = {
-    config: async vmid => { calls.push(['config', String(vmid)]); return liveConfig; },
-    reinstall: async (vmid, options) => { calls.push(['reinstall', String(vmid), options]); },
-  };
+  const directPve = new PveDriver();
+  directPve.config = async vmid => { calls.push(['config', String(vmid)]); return liveConfig; };
+  directPve.reinstall = async (vmid, options) => { calls.push(['reinstall', String(vmid), options]); };
   const instance = store.write(db => {
     const product = { name: 'Ubuntu test', kind: 'cloud', images: ['Ubuntu-24.04'], pveImageSources: { 'Ubuntu-24.04': 'template:9000' }, cpu: 2, memory: 4, disk: 20, bandwidth: 1000 };
     return addRow(db, 'instances', {
@@ -174,6 +210,10 @@ test('customer reinstall uses the mapped template and keeps the real VM network,
   try {
     const customer = {};
     await call(base, '/login', { method: 'POST', body: { email: 'reinstall@example.test', password: 'reinstall-password-123' } }, customer);
+    const detail = await call(base, '/instances/' + instance.id, {}, customer);
+    assert.equal(detail.response.status, 200);
+    assert.equal(detail.data.data.capabilities.reinstall, true);
+    calls.length = 0;
     const response = await call(base, `/instances/${instance.id}/reinstall`, { method: 'POST', body: {} }, customer);
     assert.equal(response.response.status, 200, JSON.stringify(response.data));
     assert.equal(response.data.data.image, 'Ubuntu-24.04');

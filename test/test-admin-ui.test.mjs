@@ -248,7 +248,7 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
     },
     async fetch(path, options) {
       // 侧边栏角标的后台请求不计入页面本身的接口调用。
-      if (path === '/api/v1/nav-counts') return { ok: true, json: async () => ({ data: {} }) };
+      if (path === '/api/v1/nav-counts') return { ok: true, json: async () => ({ data: fixtures[path] || {} }) };
       requests.push(path);
       let data;
       if (path === '/api/v1/session') data = currentSession;
@@ -296,8 +296,9 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
   };
 }
 
-test('the data dashboard shows live compute-node status while platform management stays unchanged', async () => {
+test('the dashboard shows live nodes and platform management links to pending work and resource pages', async () => {
   const fixtures = {
+    '/api/v1/nav-counts': { orders: 2, tickets: 0, withdrawals: 3, realnames: 7, ipChanges: 1 },
     '/api/v1/admin/products': [], '/api/v1/admin/orders': [], '/api/v1/admin/users': [],
     '/api/v1/admin/tickets': [], '/api/v1/admin/withdrawals': [], '/api/v1/admin/ip-changes': [],
     '/api/v1/admin/system-status': { database: 'sqlite', nodes: 2, enabledNodes: 1 },
@@ -313,6 +314,11 @@ test('the data dashboard shows live compute-node status while platform managemen
 
   const management = await boot('/admin', admin, { fixtures });
   assert.match(management.html, /<h1>平台管理<\/h1>/);
+  assert.match(management.html, /href="\/admin\/realnames" class="platform-task has-work">[^]*?待审实名<\/span>\s*<strong>7<\/strong>/);
+  assert.match(management.html, /href="\/admin\/tickets" class="platform-task">[^]*?待处理工单<\/span>\s*<strong>0<\/strong>/);
+  assert.match(management.html, /资源概况[\s\S]*?已启用节点<\/span><strong>1 \/ 2<\/strong>/);
+  assert.match(management.html, /运行环境[\s\S]*?127\.0\.0\.1:4180/);
+  assert.equal(management.requests.includes('/api/v1/admin/orders'), false);
   assert.doesNotMatch(management.html, /服务器实时情况|data-node-overview-grid/);
 });
 
@@ -1450,8 +1456,18 @@ test('VM details separate administrator actions from the customer menu', async (
   await ui.visit(path);
   assert.doesNotMatch(ui.html, /data-admin-options|加载失败/);
   instance.canEditClaim = true;
+  instance.capabilities.reinstall = true;
   const customer = await boot(path, { user: { id: 7, name: '客户', role: 'user' }, csrf: 'customer' }, { fixtures });
   assert.match(customer.html, /data-password/);
+  assert.match(customer.html, /<div class="z-hero-actions">.*data-reinstall.*<span>更多<\/span>/s);
+  assert.doesNotMatch(customer.html.match(/<span>更多<\/span>.*?<\/details>/s)[0], /data-reinstall/);
+  instance.capabilities = { config: false, reinstall: true };
+  await customer.visit(path);
+  assert.match(customer.html, /data-reinstall/);
+  assert.doesNotMatch(customer.html, /<span>更多<\/span>/);
+  instance.capabilities.reinstall = false;
+  await customer.visit(path);
+  assert.doesNotMatch(customer.html, /data-reinstall/);
   assert.doesNotMatch(customer.html, /data-admin-options|data-user-vm-edit|data-resource-limits|加载失败/);
 });
 

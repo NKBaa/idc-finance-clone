@@ -32,7 +32,7 @@ test('sidebar uses the reference accordion, dimensions and transition timing', (
 test('admin navigation and TOTP login challenge are available in the UI', () => {
   assert.match(app, /const isAdmin = user => user\?\.role === 'admin'/);
   assert.doesNotMatch(app, /super_admin/);
-  assert.match(app, /isAdmin\(session\.user\) \? navSection/);
+  assert.match(app, /isAdmin\(session\.user\) \? .+workspace-switch/);
   assert.match(app, /result\.requiresTotp/);
   assert.match(app, /\/login\/totp\/confirm/);
   assert.match(app, /totpField/);
@@ -81,7 +81,7 @@ test('tabs wrap cleanly across rows instead of snapping back horizontally', () =
   assert.match(app, /querySelector\('\.tabs \[aria-current\]'\)\?\.scrollIntoView/);
 });
 
-test('admin center keeps its sidebar and top-level entries distinct while retaining section tabs', async () => {
+test('operations sidebar groups the admin routes and keeps each section tab reachable', async () => {
   const session = { user: { role: 'admin' } };
   const location = new URL('http://example.test/admin/overview');
   const navSource = stripImports(await readFile(new URL('../public/admin-nav.js', import.meta.url), 'utf8')).replace(/^export /gm, '');
@@ -98,8 +98,8 @@ test('admin center keeps its sidebar and top-level entries distinct while retain
   const sectionKeys = groupedKeys.map(key => key.startsWith('config:') ? 'config' : key);
   assert.deepEqual(new Set(sectionKeys), new Set(adminSections.map(([key]) => key)));
   assert.deepEqual(Array.from(adminGroups, ([, title]) => title), [
-    '数据看板', '商品配置', '用户管理', '实例管理', '工单处理',
-    '财务管理', '营销推广', '站点内容', '系统设置', '日志中心',
+    '数据看板', '财务管理', '用户管理', '工单处理', '商品与营销',
+    '实例管理', '网络管理', '站点内容', '系统设置', '日志中心',
   ]);
   const keysFor = id => adminGroups.find(([key]) => key === id)[3];
   assert.ok(keysFor('settings').includes('config:identity'));
@@ -109,14 +109,11 @@ test('admin center keeps its sidebar and top-level entries distinct while retain
   assert.ok(keysFor('settings').includes('email'));
   assert.deepEqual([...keysFor('logs')], ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']);
 
-  for (const [section, active] of [['overview', null], ['tickets', null], ['withdrawals', null], ['realname', null], ['vms', '/admin/instances']]) {
-    const nav = adminNav(section);
-    assert.deepEqual([...nav.matchAll(/class="admin-cat-pill( is-active)?" href="([^"]+)"[^>]*><span>([^<]+)/g)].map(([, current, href, title]) => [title, Boolean(current), href]), [
-      ['商品配置', false, '/admin/products'], ['实例管理', active === '/admin/instances', '/admin/instances'],
-      ['营销推广', false, '/admin/coupons'], ['站点内容', false, '/admin/branding'],
-      ['系统设置', false, '/admin/system-config?group=runtime'], ['日志中心', false, '/admin/jobs'],
-    ], section);
-  }
+  assert.equal(adminNav('overview'), '');
+  assert.equal(adminNav('tickets'), '');
+  assert.match(adminNav('products'), /href="\/admin\/coupons"/);
+  assert.match(adminNav('ipam'), /href="\/admin\/ip-changes"/);
+  assert.doesNotMatch(adminNav('vms'), /href="\/admin\/ip-changes"/);
   const financeNav = adminNav('withdrawals');
   assert.match(financeNav, /<a href="\/admin\/orders" >订单交付<\/a>/);
   assert.match(financeNav, /<a href="\/admin\/withdrawals" aria-current="page">提现审核<\/a>/);
@@ -125,20 +122,31 @@ test('admin center keeps its sidebar and top-level entries distinct while retain
   assert.match(usersNav, /<a href="\/admin\/realnames" aria-current="page">实名认证<\/a>/);
 
   const markup = sidebar();
-  const operations = markup.slice(markup.indexOf('<div class="nav-label">运营</div>'));
-  assert.deepEqual([...operations.matchAll(/href="([^"]+)" class="nav-item(?: current)?"[^>]*>.*?<span class="nav-text">([^<]+)/g)].map(([, href, title]) => [href, title]), [
-    ['/admin/tickets', '工单处理'], ['/admin/orders', '财务管理'],
-    ['/admin/overview', '数据看板'], ['/admin/users', '用户管理'], ['/admin', '平台管理'],
+  assert.match(markup, /data-workspace="operations"/);
+  assert.doesNotMatch(markup, /订购产品|href="\/wallet"/);
+  assert.deepEqual([...markup.matchAll(/class="nav-label">([^<]+)/g)].map(match => match[1]), ['业务运营', '资源管理', '平台设置']);
+  assert.deepEqual([...markup.matchAll(/href="([^"]+)" class="nav-item(?: current)?"[^>]*>.*?<span class="nav-text">([^<]+)/g)].map(([, href, title]) => [href, title]), [
+    ['/admin', '平台管理'], ['/admin/overview', '数据看板'], ['/admin/orders', '财务管理'],
+    ['/admin/users', '用户管理'], ['/admin/tickets', '工单处理'], ['/admin/products', '商品与营销'],
+    ['/admin/instances', '实例管理'], ['/admin/ip-addresses', '网络管理'], ['/admin/branding', '站点内容'],
+    ['/admin/system-config?group=runtime', '系统设置'], ['/admin/jobs', '日志中心'],
   ]);
   for (const [path, active] of [
-    ['/admin/overview', '/admin/overview'], ['/admin/products', '/admin'], ['/admin/tickets', '/admin/tickets'],
+    ['/admin', '/admin'], ['/admin/overview', '/admin/overview'], ['/admin/products', '/admin/products'], ['/admin/tickets', '/admin/tickets'],
     ['/admin/withdrawals', '/admin/orders'], ['/admin/realnames', '/admin/users'], ['/admin/users/42/instances', '/admin/users'],
+    ['/admin/system-config?group=templates', '/admin/instances'], ['/admin/system-config?group=security', '/admin/system-config?group=runtime'],
+    ['/admin/ipv6-addresses', '/admin/ip-addresses'], ['/admin/coupons', '/admin/products'], ['/admin/audit', '/admin/jobs'],
+    ['/cloud-servers/server?id=11&from=vms', '/admin/instances'], ['/cloud-servers/server?id=5&owner=42', '/admin/users'],
   ]) {
-    location.pathname = path;
+    location.href = new URL(path, location).href;
     assert.deepEqual([...sidebar().matchAll(/href="([^"]+)" class="nav-item current"/g)].map(([, href]) => href), [active], path);
   }
+  location.pathname = '/';
+  assert.match(sidebar(), /data-workspace="console"/);
+  assert.match(sidebar(), /data-nav-count="admin"/);
+  assert.match(sidebar(), /订购产品/);
   session.user.role = 'customer';
-  assert.doesNotMatch(sidebar(), /href="\/admin/);
+  assert.doesNotMatch(sidebar(), /href="\/admin|workspace-switch/);
 });
 
 test('branding management page and public endpoints work across state persistence', async () => {
