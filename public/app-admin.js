@@ -1,4 +1,4 @@
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
@@ -916,15 +916,34 @@ function nodeOverviewCard(node, sample = {}) {
     return `<div class="tile-head">${title}${statusBadge('stopped', t('不支持采集'))}</div>`;
   }
   const status = sample.status || {};
+  const metricHeading = (label, text) => `<div class="node-res-bar-head"><span>${e(label)}</span><strong>${e(text)}</strong></div>`;
   const metric = (label, text, percent) => {
     const value = percent == null ? null : Math.min(100, Math.max(0, percent));
-    return `<div class="node-res-grid"><div class="node-res-bar-head"><span>${e(label)}</span><strong>${e(text)}</strong></div>
+    return `<div class="node-res-grid">${metricHeading(label, text)}
       <div class="progress-track"${value == null ? ' aria-hidden="true"' : ` role="meter" aria-label="${e(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value.toFixed(1)}"`}><div class="progress-fill" style="width:${value ?? 0}%"></div></div></div>`;
   };
   const capacity = (label, value) => {
     const { text, percent } = nodeCapacityMetric(value);
     return metric(label, text, percent);
   };
+  const bandwidth = (label, rate, total, partial) => {
+    if (rate == null) return metricHeading(label, '—');
+    const text = rate > 0 && rate < 0.005 ? '< 0.01' : rate.toFixed(2);
+    if (partial) return metricHeading(t('{label}（部分网口）', { label }), `${text} Mbps`);
+    if (!(total > 0)) return metricHeading(label, `${text} Mbps`);
+    return metric(label, `${text} / ${total} Mbps`, rate / total * 100);
+  };
+  const network = sample.network || {};
+  const rx = nodeMetricNumber(network.rxMbps), tx = nodeMetricNumber(network.txMbps);
+  const networkState = {
+    pending: '正在读取带宽', waiting: '等待采样', ok: '等待采样',
+    ssh_disabled: 'SSH 未启用', disconnected: '链路断开', no_interfaces: '未检测到物理网口',
+    host_mismatch: '节点名称不匹配', unavailable: '带宽采集失败',
+  }[network.status];
+  const networkMetrics = rx == null && tx == null
+    ? metricHeading(t('带宽'), networkState ? t(networkState) : '—')
+    : bandwidth(t('入口带宽'), rx, nodeMetricNumber(network.totalInMbps), network.rxPartial)
+      + bandwidth(t('出口带宽'), tx, nodeMetricNumber(network.totalMbps), network.txPartial);
   const cpu = nodeMetricNumber(status.cpu);
   const cpuPercent = cpu == null ? null : Math.min(100, cpu * 100);
   const uptime = nodeMetricNumber(status.uptime);
@@ -936,8 +955,9 @@ function nodeOverviewCard(node, sample = {}) {
   const pools = (sample.storage || []).filter(row => row.total > 0 || (row.active && row.total == null))
     .sort((a, b) => String(a.storage).localeCompare(String(b.storage), 'en'));
   const storageIncomplete = pools.some(pool => pool.total == null || pool.used == null);
+  const networkIncomplete = ['partial', 'unavailable', 'host_mismatch'].includes(network.status);
   const badge = sample.error ? statusBadge('pending', t('采集失败'))
-    : sample.storageUnavailable || storageIncomplete ? statusBadge('pending', t('部分采集失败'))
+    : sample.storageUnavailable || storageIncomplete || networkIncomplete ? statusBadge('pending', t('部分采集失败'))
     : sample.status ? statusBadge('active', t(node.driverType === 'mock' ? '模拟数据' : '在线'))
     : `<span class="btn-spinner" role="status" aria-label="${e(t('读取节点状态'))}"></span>`;
   const storageNote = sample.storageUnavailable
@@ -948,6 +968,7 @@ function nodeOverviewCard(node, sample = {}) {
       ${metric(t('CPU 使用率'), cpuPercent == null ? '—' : `${cpuPercent.toFixed(1)}%`, cpuPercent)}
       ${capacity(t('内存'), status.memory)}${capacity(t('根分区'), status.rootfs)}
       ${pools.map(pool => capacity(t('存储池 · {name}', { name: pool.storage }), pool)).join('')}
+      ${networkMetrics}
     </div>
     <dl class="node-overview-details"><div><dt>${e(t('系统负载'))}</dt><dd>${e(load)}</dd></div><div><dt>${e(t('运行时间'))}</dt><dd>${e(uptimeText)}</dd></div></dl>
     ${sample.error ? `<p class="node-overview-error" role="status" title="${e(t(sample.error))}">${e(t(sample.sampledAt ? '采集失败，保留上次数据' : '暂时无法读取节点状态'))}</p>` : ''}
@@ -967,6 +988,24 @@ function mountNodeOverview(root) {
     const sample = listError ? { ...entry.sample, error: listError } : entry.sample;
     entry.card.innerHTML = nodeOverviewCard(entry.node, sample);
   };
+  async function collectNetwork(entry) {
+    const { node } = entry;
+    if (entry.networkRequest || !root.isConnected || entries.get(node.id) !== entry) return;
+    const request = api(`/admin/compute-nodes/metrics?nodeId=${encodeURIComponent(node.id)}&view=network`);
+    entry.networkRequest = request;
+    let network;
+    try {
+      const result = await request;
+      if (result.configVersion === node.configVersion) network = result.network;
+    } catch (error) {
+      if (error.code !== 'NODE_METRICS_CONFIG_CHANGED' && error.code !== 'NOT_FOUND') network = { status: 'unavailable' };
+    }
+    if (entry.networkRequest !== request || !root.isConnected || entries.get(node.id) !== entry) return;
+    entry.networkRequest = null;
+    if (network) entry.sample.network = network;
+    else entry.sample = undefined;
+    paint(entry);
+  }
   async function collect(entry) {
     const { node, sample: previous } = entry;
     if (!node.enabled || !node.metricsSupported || entry.pending) return;
@@ -974,13 +1013,20 @@ function mountNodeOverview(root) {
     try {
       const sample = await api(`/admin/compute-nodes/metrics?nodeId=${encodeURIComponent(node.id)}`);
       if (sample.configVersion !== node.configVersion) entry.sample = undefined;
-      else if (sample.storageUnavailable) entry.sample = { ...sample, storage: previous?.storage, storageSampledAt: previous?.storageSampledAt };
-      else entry.sample = { ...sample, storageSampledAt: sample.sampledAt };
+      else {
+        entry.sample = sample.storageUnavailable
+          ? { ...sample, storage: previous?.storage, storageSampledAt: previous?.storageSampledAt }
+          : { ...sample, storageSampledAt: sample.sampledAt };
+        if (sample.network?.status === 'pending') {
+          void collectNetwork(entry);
+        } else entry.networkRequest = null;
+      }
     } catch (error) {
       // A deleted or replaced node has no valid last sample. A PVE HTTP 404 is a probe failure.
       if (error.code === 'NODE_METRICS_CONFIG_CHANGED' || error.code === 'NOT_FOUND') entry.sample = undefined;
       else entry.sample = { ...previous, error: error.message };
     } finally {
+      if (!entry.sample) entry.networkRequest = null;
       entry.pending = false;
     }
     if (root.isConnected && entries.get(node.id) === entry) paint(entry);
@@ -3020,10 +3066,19 @@ export async function userDetailModal(userId) {
       ${roField('邮箱', u.email || '-')}
       ${roField('Telegram ID', bindText('telegram', u.telegram))}
     </div>
-    ${(u.transactions || []).length ? `<div class="section-label" style="margin-top:16px">近期余额变动</div><div class="table-wrap" style="margin:0"><table><thead><tr><th>时间</th><th>类型</th><th>金额</th><th>余额</th><th>说明</th></tr></thead><tbody>${u.transactions.slice(0, 6).map(tx => `<tr><td>${date(tx.createdAt)}</td><td>${e(tx.type)}</td><td>${tx.amount >= 0 ? '+' : ''}${formatMoney(tx.amount)}</td><td>${formatMoney(tx.balance)}</td><td>${e(tx.note || '—')}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    ${u.transactions?.length ? '<div class="section-label" style="margin-top:16px">近期余额变动</div><div id="user-transactions"></div>' : ''}
   `;
   modal(`用户详情 · ${u.username || u.name}`, body, '关闭', async () => dialog.close(), { draft: false });
   dialog.classList.add('wizard-dialog');
+  const transactions = dialog.querySelector('#user-transactions');
+  if (transactions) attachTable(transactions, {
+    simple: true,
+    columns: ['时间', '类型', '金额', '余额', '说明'],
+    rows: u.transactions.map(tx => record(tx, [
+      date(tx.createdAt), e(tx.type), (tx.amount >= 0 ? '+' : '') + formatMoney(tx.amount),
+      formatMoney(tx.balance), e(tx.note || '—'),
+    ])),
+  });
   dialog.querySelector('[data-ud-vms]')?.addEventListener('click', async () => {
     dialog.close();
     await goTo(userVmsPath(u.id));
@@ -5269,22 +5324,32 @@ async function adminBillingSettingsPage(section) {
 
   const body = pageHead('货币与支付网关') + adminNav(section) + `<form id="billing-settings-form" class="config-page" method="post">${gatewayCard}</form>`;
   return view('货币与支付网关', body, () => {
-    const renderPayMethods = () => {
-      const wrap = document.querySelector('#pay-methods-table-wrap');
-      if (!wrap) return;
-      wrap.innerHTML = `<div class="table-wrap" style="margin:8px 0"><table><thead><tr><th>名称</th><th>支付处理标识</th><th>图标</th><th>最低充值</th><th>状态</th><th>操作</th></tr></thead><tbody>${
-        payMethods.length ? payMethods.map((m, idx) => `<tr>
-          <td><strong>${e(m.name)}</strong></td>
-          <td><code>${e(m.type)}</code></td>
-          <td><code>${e(m.icon || 'LuCreditCard')}</code></td>
-          <td>${m.minAmount ? `￥${m.minAmount}` : '—'}</td>
-          <td>${statusBadge(m.enabled !== false ? 'active' : 'pending', m.enabled !== false ? '启用' : '停用')}</td>
-          <td>${btn('编辑', 'text-btn', `data-edit-method="${idx}"`)}${btn('删除', 'text-btn danger', `data-del-method="${idx}"`)}</td>
-        </tr>`).join('') : '<tr><td colspan="6" class="empty-cell muted">暂无付款方式</td></tr>'
-      }</tbody></table></div>`;
-      wrap.querySelectorAll('[data-edit-method]').forEach(b => b.addEventListener('click', () => openMethodModal(Number(b.dataset.editMethod))));
-      wrap.querySelectorAll('[data-del-method]').forEach(b => b.addEventListener('click', () => { payMethods.splice(Number(b.dataset.delMethod), 1); renderPayMethods(); }));
+    const methodList = document.querySelector('#pay-methods-table-wrap');
+    const updateMethods = refreshableTable(methodList);
+    const renderPayMethods = (showLastPage = false) => {
+      if (!methodList) return;
+      updateMethods({
+        showLastPage,
+        simple: true,
+        columns: ['名称', '支付处理标识', '图标', '最低充值', '状态', '操作'],
+        rows: payMethods.map((m, idx) => record(m, [
+          `<strong>${e(m.name)}</strong>`, `<code>${e(m.type)}</code>`, `<code>${e(m.icon || 'LuCreditCard')}</code>`,
+          m.minAmount ? `￥${e(m.minAmount)}` : '—',
+          statusBadge(m.enabled !== false ? 'active' : 'pending', m.enabled !== false ? '启用' : '停用'),
+          btn('编辑', 'text-btn', `data-edit-method="${idx}"`) + btn('删除', 'text-btn danger', `data-del-method="${idx}"`),
+        ])),
+        emptyMarkup: '暂无付款方式',
+      });
     };
+    methodList?.addEventListener('click', event => {
+      const edit = event.target.closest('[data-edit-method]');
+      if (edit) openMethodModal(Number(edit.dataset.editMethod));
+      const remove = event.target.closest('[data-del-method]');
+      if (remove) {
+        payMethods.splice(Number(remove.dataset.delMethod), 1);
+        renderPayMethods();
+      }
+    });
 
     const renderPresets = () => {
       const wrap = document.querySelector('#preset-chips-wrap');
@@ -5316,7 +5381,7 @@ async function adminBillingSettingsPage(section) {
         const next = { id: values.type.trim(), name: values.name.trim(), type: values.type.trim(), icon: values.icon.trim() || 'LuCreditCard', minAmount: values.minAmount ? Number(values.minAmount) : null, enabled: formEl.elements.enabled.checked };
         if (editIdx >= 0) payMethods[editIdx] = next; else payMethods.push(next);
         dialog.close();
-        renderPayMethods();
+        renderPayMethods(editIdx < 0);
       }, { draft: false });
     };
 

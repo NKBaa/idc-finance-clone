@@ -8,6 +8,7 @@ import test from 'node:test';
 import { createTestStore } from './test-store.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { normalizeComputeNode } from '../src/node-management.mjs';
+import { nodeBandwidthSummary } from '../src/node-network-metrics.mjs';
 import { inspectNodeComponents, createNodeComponentJobHandlers } from '../src/node-components.mjs';
 import { enqueueJob, runJobs } from '../src/jobs.mjs';
 
@@ -522,6 +523,7 @@ test('node control returns host resources and saves independent physical-interfa
     assert.equal(metrics.enabled, true);
     assert.equal(metrics.metricsSupported, true);
     assert.equal(metrics.status.cpuinfo.model, 'Mock EPYC 7763');
+    assert.deepEqual(metrics.network, { status: 'simulated', rxMbps: 6, txMbps: 14.9, totalInMbps: null, totalMbps: null });
     assert.equal(metrics.status.memory.total, 16 * 1024 ** 3);
     assert.ok(metrics.sampledAt);
     const list = await (await fetch(base + '/admin/compute-nodes?view=metrics', { headers: { cookie } })).json();
@@ -560,6 +562,8 @@ test('node control returns host resources and saves independent physical-interfa
     assert.equal(second.status, 200);
     assert.equal((await patch('', { bandwidth: { maxMbps: 250 } })).status, 200);
     assert.deepEqual((await control()).network.interfaces.map(p => [p.name, p.totalMbps, p.totalInMbps]), [['eno1', 2500, 1200], ['eno2', 100, null]]);
+    const updated = await (await fetch(metricsUrl, { headers: { cookie } })).json();
+    assert.deepEqual(updated.data.network, { status: 'simulated', rxMbps: 6, txMbps: 14.9, totalInMbps: 1300, totalMbps: 2600 });
     assert.equal((await setPort('eno1', { totalMbps: null })).status, 200);
     assert.equal((await control()).network.interfaces[0].totalMbps, null);
     assert.equal(store.read().computeNodes[0].bandwidth.maxMbps, 250);
@@ -568,6 +572,19 @@ test('node control returns host resources and saves independent physical-interfa
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('dashboard bandwidth excludes disconnected ports and identifies subtotals per direction', () => {
+  const network = { status: 'ok', interfaces: [
+    { name: 'eno1', link: 'up', rxMbps: 0, txMbps: 4 },
+    { name: 'eno2', link: 'up', rxMbps: 0, txMbps: null },
+    { name: 'eno3', link: 'down', rxMbps: null, txMbps: null },
+  ] };
+  const bandwidth = { interfaces: { eno1: { totalMbps: 100 }, eno2: { totalMbps: 100, totalInMbps: 200 } } };
+  assert.deepEqual(nodeBandwidthSummary(network, bandwidth), {
+    status: 'partial', txPartial: true, rxMbps: 0, txMbps: 4, totalInMbps: 300, totalMbps: null,
+  });
+  assert.deepEqual(nodeBandwidthSummary({ status: 'ok', interfaces: [network.interfaces[2]] }), { status: 'disconnected' });
 });
 
 test('dashboard probes reuse PVE tickets and validate successful and failed samples against the current node', { timeout: 5000 }, async () => {
@@ -635,6 +652,7 @@ test('dashboard probes reuse PVE tickets and validate successful and failed samp
     };
     const first = await metrics();
     assert.equal(first.storage[0].storage, 'local');
+    assert.deepEqual(first.network, { status: 'ssh_disabled' });
     assert.deepEqual(logins, ['fixture-password']);
 
     for (const status of [503, 403, 403]) {
@@ -709,6 +727,36 @@ test('dashboard probes reuse PVE tickets and validate successful and failed samp
       configVersion = latest.configVersion;
     }
     assert.deepEqual(logins, ['fixture-password', 'fixture-password', 'fixture-password-200', 'fixture-password-503']);
+
+    // Accept the TCP connection but withhold the SSH greeting until the host metrics arrive.
+    const { createServer: createTcpServer } = await import('node:net');
+    const ssh = createTcpServer();
+    ssh.listen(0, '127.0.0.1');
+    await once(ssh, 'listening');
+    const connected = once(ssh, 'connection');
+    let socket;
+    try {
+      store.write(db => {
+        db.computeNodes[0] = normalizeComputeNode({
+          ssh: { enabled: true, host: '127.0.0.1', port: ssh.address().port, username: 'fixture', hostKeyFingerprint: 'SHA256:AAAA' },
+          sshPassword: 'test-password',
+        }, db.computeNodes[0], { vault });
+      });
+      const host = await metrics();
+      assert.equal(host.status.cpu, 0);
+      assert.deepEqual(host.network, { status: 'pending' });
+      [socket] = await connected;
+      const before = storageRequests;
+      const pending = fetch(base + '/admin/compute-nodes/metrics?nodeId=pve-dashboard&view=network', { headers: { cookie } });
+      socket.destroy();
+      const { data } = await (await pending).json();
+      assert.equal(data.configVersion, host.configVersion);
+      assert.deepEqual(data.network, { status: 'unavailable' });
+      assert.equal(storageRequests, before);
+    } finally {
+      socket?.destroy();
+      ssh.close();
+    }
   } finally {
     pausedStatus?.release.resolve();
     await Promise.all([server, pve].map(listener => new Promise(resolve => listener.close(resolve))));
@@ -739,6 +787,7 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
   };
   const requests = [];
   const slowNode = Promise.withResolvers();
+  let slowNetwork = Promise.withResolvers();
   const timers = new Map();
   const pollingSource = source.slice(source.indexOf('function createPollingRefresh('), source.indexOf('const record ='));
   const settle = () => new Promise(setImmediate);
@@ -746,6 +795,7 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
   let nodeARequests = 0;
   let nodeASample = {
     configVersion: 'host-a', sampledAt: '2026-12-15T00:00:00Z',
+    network: { status: 'ok', rxMbps: 0, txMbps: 12.5, totalInMbps: null, totalMbps: 100 },
     status: { cpu: 0, uptime: 0, loadavg: [0, 0.1, 0.2], memory: { total: 16, used: 0 }, rootfs: { total: 100, used: 10 } },
     storage: [{ storage: 'local-lvm', total: 100, used: 10 }],
   };
@@ -779,6 +829,7 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
         if (listUnavailable) throw new Error('Node list unavailable');
         return { nodes };
       }
+      if (path.endsWith('?nodeId=node-a&view=network')) return slowNetwork.promise;
       if (path.endsWith('?nodeId=node-a')) {
         nodeARequests++;
         if (nodeASample instanceof Error) throw nodeASample;
@@ -794,6 +845,8 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
   assert.match(grid.cards[0].innerHTML, /CPU 使用率[\s\S]*0\.0%/);
   assert.match(grid.cards[0].innerHTML, /aria-valuenow="0\.0"/);
   assert.match(grid.cards[0].innerHTML, /0 B \/ 16 B/);
+  assert.match(grid.cards[0].innerHTML, /入口带宽<\/span><strong>0\.00 Mbps/);
+  assert.match(grid.cards[0].innerHTML, /出口带宽<\/span><strong>12\.50 \/ 100 Mbps[\s\S]*aria-valuenow="12\.5"/);
   assert.match(grid.cards[1].innerHTML, /读取节点状态/);
   assert.match(grid.cards[2].innerHTML, /已停用/);
   assert.match(grid.cards[3].innerHTML, /不支持采集/);
@@ -803,8 +856,11 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
 
   await refresh({
     configVersion: 'host-a', sampledAt: '2026-12-15T00:00:10Z', status: { cpu: 0.25 }, storage: [], storageUnavailable: true,
+    network: { status: 'waiting' },
   });
   assert.equal(nodeARequests, 2);
+  assert.match(grid.cards[0].innerHTML, /等待采样/);
+  assert.doesNotMatch(grid.cards[0].innerHTML, /Mbps/);
   assert.match(grid.cards[0].innerHTML, /25\.0%[\s\S]*local-lvm/);
   assert.match(grid.cards[0].innerHTML, /部分采集失败/);
   assert.match(grid.cards[0].innerHTML, /存储池采集失败，保留上次数据[\s\S]*datetime="2026-12-15T00:00:00Z"/);
@@ -874,14 +930,27 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
   await refresh(Object.assign(new Error('Node deleted'), { status: 404, code: 'NOT_FOUND' }));
   assert.doesNotMatch(grid.cards[1].innerHTML, /50\.0%|保留上次数据|unknown-usage/);
 
+  await refresh({ configVersion: 'host-b', status: { cpu: 0.3 }, network: { status: 'pending' } });
+  assert.match(grid.cards[1].innerHTML, /30\.0%[\s\S]*正在读取带宽/);
+  await refresh({ configVersion: 'host-b', status: { cpu: 0.4 }, network: { status: 'pending' } });
+  assert.equal(requests.filter(path => path.endsWith('&view=network')).length, 1);
+  slowNetwork.resolve({ configVersion: 'host-b', network: { status: 'partial', rxMbps: 0.008, txMbps: 0.004, txPartial: true } });
+  await settle();
+  assert.match(grid.cards[1].innerHTML, /部分采集失败[\s\S]*40\.0%[\s\S]*0\.01 Mbps[\s\S]*出口带宽（部分网口）[\s\S]*&lt; 0\.01 Mbps/);
+
+  slowNetwork = Promise.withResolvers();
+  await refresh({ configVersion: 'host-b', status: { cpu: 0.4 }, network: { status: 'pending' } });
+  assert.match(grid.cards[1].innerHTML, /正在读取带宽/);
+  assert.doesNotMatch(grid.cards[1].innerHTML, /Mbps/);
   const oldProbe = Promise.withResolvers();
   await refresh(oldProbe.promise);
   nodes[1] = { ...nodes[1], configVersion: 'replacement', name: '重新添加的节点' };
   await refresh(new Error('First sample failed'));
   oldProbe.resolve({ configVersion: 'host-b', status: { cpu: 0.8 }, sampledAt: '2026-12-15T00:00:30Z' });
+  slowNetwork.resolve({ configVersion: 'host-b', network: { status: 'ok', rxMbps: 99, txMbps: 100 } });
   await settle();
   assert.match(grid.cards[1].innerHTML, /重新添加的节点[\s\S]*暂时无法读取节点状态/);
-  assert.doesNotMatch(grid.cards[1].innerHTML, /80\.0%|保留上次数据/);
+  assert.doesNotMatch(grid.cards[1].innerHTML, /80\.0%|保留上次数据|Mbps/);
   nodes.length = 0;
   await refresh();
   assert.equal(grid.innerHTML, '暂无计算节点');

@@ -836,37 +836,43 @@ export function enqueueSnapshotOperation(store, { type, instance, user, payload 
   });
 }
 
-export function listInstanceTasks(store, instanceId, { db = store.read(), includeAllActive = false } = {}) {
+export function listInstanceTasks(store, instanceId, { db = store.read(), includeAllActive = false, paginate } = {}) {
   const id = Number(instanceId);
-  return (db.asyncJobs || [])
+  const jobs = (db.asyncJobs || [])
     .filter((job) => INSTANCE_QUEUE_JOB_TYPES.has(job.type) && jobMatchesInstance(db, job, id))
-    .sort((a, b) => b.id - a.id)
-    .filter((job, index) => index < 30 || (includeAllActive && ACTIVE_JOB.has(job.status)))
-    .map((job) => {
-      const backupId = Number(job.payload?.backupId || (job.targetType === 'backup' ? job.targetId : 0));
-      const backup = backupId ? (db.instanceBackups || []).find((b) => b.id === backupId) : null;
-      let progress = job.progress || null;
-      if (backup?.status === 'pausing' && job.status === 'running') {
-        progress = { phase: 'backup_pausing', bytes: backup.progressBytes || 0, total: backup.sizeBytes || 0 };
-      } else if (!progress?.phase && backup && job.status === 'running') {
-        // Jobs started by earlier versions may have backup state without a recorded phase.
-        if (backup.status === 'uploading') progress = { phase: 'uploading', bytes: backup.progressBytes || 0, total: backup.sizeBytes || 0 };
-        else if (job.type === 'backup_delete') progress = { phase: 'backup_deleting' };
-        else if (job.type === 'backup_create' && !backup.localVolid) progress = { phase: 'backup_generating' };
-        else progress = { phase: 'backup_preparing' };
-      }
-      return {
-        id: job.id,
-        type: job.type,
-        status: job.status,
-        ...(backupId && { backupId }),
-        targetName: job.payload?.name || job.payload?.snapName || job.payload?.backupName || backup?.name || (backupId ? `备份 #${backupId}` : `实例 #${id}`),
-        progress,
-        error: job.error || '',
-        createdAt: job.createdAt,
-        updatedAt: job.updatedAt,
-      };
-    });
+    .sort((a, b) => b.id - a.id);
+  const publicTask = job => {
+    const backupId = Number(job.payload?.backupId || (job.targetType === 'backup' ? job.targetId : 0));
+    const backup = backupId ? (db.instanceBackups || []).find((b) => b.id === backupId) : null;
+    let progress = job.progress || null;
+    if (backup?.status === 'pausing' && job.status === 'running') {
+      progress = { phase: 'backup_pausing', bytes: backup.progressBytes || 0, total: backup.sizeBytes || 0 };
+    } else if (!progress?.phase && backup && job.status === 'running') {
+      // Jobs started by earlier versions may have backup state without a recorded phase.
+      if (backup.status === 'uploading') progress = { phase: 'uploading', bytes: backup.progressBytes || 0, total: backup.sizeBytes || 0 };
+      else if (job.type === 'backup_delete') progress = { phase: 'backup_deleting' };
+      else if (job.type === 'backup_create' && !backup.localVolid) progress = { phase: 'backup_generating' };
+      else progress = { phase: 'backup_preparing' };
+    }
+    return {
+      id: job.id,
+      type: job.type,
+      status: job.status,
+      ...(backupId && { backupId }),
+      targetName: job.payload?.name || job.payload?.snapName || job.payload?.backupName || backup?.name || (backupId ? `备份 #${backupId}` : `实例 #${id}`),
+      progress,
+      error: job.error || '',
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+    };
+  };
+  if (paginate) {
+    const { rows, pagination } = paginate(jobs);
+    // Polling and backup progress must also cover active jobs outside the visible page.
+    const activeTasks = jobs.filter(job => ACTIVE_JOB.has(job.status)).map(publicTask);
+    return { tasks: rows.map(publicTask), pagination, activeTasks };
+  }
+  return jobs.filter((job, index) => index < 30 || (includeAllActive && ACTIVE_JOB.has(job.status))).map(publicTask);
 }
 
 export function cancelInstanceTask(store, instanceId, jobId, user) {

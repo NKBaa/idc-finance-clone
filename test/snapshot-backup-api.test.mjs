@@ -213,6 +213,39 @@ test('snapshot and backup API covers ownership, lifecycle, retries, concurrency 
     const resume = await post(`/admin/backups/${c.backup.id}/retry`, admin);
     assert.equal(resume.data.data.backup.status, 'queued');
     assert.equal(resume.data.data.job.type, 'backup_upload');
+
+    const history = store.write(db => {
+      const logIds = [], jobIds = [];
+      for (let i = 0; i < 56; i++) {
+        logIds.push(addRow(db, 'logs', { instanceId: snapshotInstance.id, userId: ownerId, description: `event ${i}` }).id);
+        jobIds.push(addRow(db, 'asyncJobs', {
+          type: 'snapshot_create', targetType: 'instance', targetId: String(snapshotInstance.id),
+          status: i === 0 ? 'pending' : 'completed', payload: { name: `snapshot-${i}` },
+        }).id);
+      }
+      addRow(db, 'logs', { instanceId: snapshotInstance.id, userId: null, description: 'system' });
+      return { logIds, jobIds };
+    });
+    const path = `/instances/${snapshotInstance.id}`;
+    const detail = (await call(base, path, {}, owner)).data.data;
+    assert.equal(detail.activity.length, 50);
+    assert.ok(detail.activityTotal >= 56);
+    const activity = (await call(base, path + '/activity?page=11&pageSize=5', {}, owner)).data.data;
+    assert.deepEqual(activity.pagination, { page: 11, pageSize: 5, total: detail.activityTotal });
+    assert.deepEqual(activity.activity.map(row => row.id), history.logIds.slice(1, 6).reverse());
+    assert.equal((await call(base, path + '/activity', {}, admin)).data.data.activity[0].description, 'system');
+    assert.equal((await call(base, path + '/activity?page=2', {}, other)).response.status, 404);
+    assert.equal((await call(base, path + '/activity?pageSize=51', {}, owner)).response.status, 400);
+    assert.equal((await call(base, path + '/tasks?page=0', {}, owner)).response.status, 400);
+    assert.equal((await call(base, path + '/tasks', {}, owner)).data.data.tasks.length, 30);
+    const first = (await call(base, path + '/tasks?includeBackups=1&page=1', {}, owner)).data.data;
+    assert.deepEqual(first.pagination, { page: 1, pageSize: 5, total: 56 });
+    assert.deepEqual(first.tasks.map(row => row.id), history.jobIds.slice(-5).reverse());
+    assert.deepEqual(first.activeTasks.map(row => row.id), [history.jobIds[0]]);
+    assert.deepEqual(first.backups, []);
+    const last = (await call(base, path + '/tasks?page=99&pageSize=5', {}, owner)).data.data;
+    assert.deepEqual(last.pagination, { page: 12, pageSize: 5, total: 56 });
+    assert.deepEqual(last.tasks.map(row => row.id), [history.jobIds[0]]);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

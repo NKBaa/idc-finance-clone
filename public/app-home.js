@@ -1,4 +1,4 @@
-import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
 import { instanceBillingBadge, rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
@@ -463,6 +463,7 @@ export async function adminVmDetail(nodeId, vmid) {
   const body = heroHeader + navTabs + `<div class="z-tab-content">${pane[active]}</div>`;
 
   return view(`#${vmid} · ${displayName}`, body, async () => {
+    paginateDeviceTables();
     document.querySelectorAll('[data-vm-op-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ node: nodeId, vmid })));
     document.querySelectorAll('[data-vm-op-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ node: nodeId, vmid })));
     document.querySelectorAll('[data-vm-op-power]').forEach(button => button.addEventListener('click', () => {

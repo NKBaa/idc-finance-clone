@@ -9,7 +9,10 @@ const helpers = source.slice(source.indexOf('const tableListenerControllers'), s
 function tableFixture() {
   const root = new EventTarget();
   const body = {};
-  const pager = {};
+  const pager = {
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
+  };
   const writes = { body: 0, pager: 0 };
   for (const [part, element] of Object.entries({ body, pager })) {
     let markup;
@@ -44,6 +47,72 @@ test('refreshing table rows preserves the page and skips unchanged DOM writes', 
   refresh({ rows: rows('2') });
   assert.match(body.innerHTML, /B2/);
   assert.deepEqual(writes, { ...previous, body: previous.body + 1 });
+});
+
+test('appending a payment method shows its page and deleting the last item returns to the previous page', () => {
+  const refreshableTable = runInNewContext(helpers + '\nrefreshableTable', {
+    AbortController, e: String, btn: (_, __, attributes) => attributes ?? '',
+  });
+  const { root, body, pager } = tableFixture();
+  const refresh = refreshableTable(root);
+  const rows = Array.from({ length: 5 }, (_, i) => ({ cells: [`method-${i}`] }));
+  refresh({ simple: true, columns: ['付款方式'], rows });
+  assert.doesNotMatch(pager.innerHTML, /data-page=/);
+  refresh({ rows: [...rows, { cells: ['added'] }], showLastPage: true });
+  assert.match(body.innerHTML, /added/);
+  assert.match(pager.innerHTML, /第2页，共2页/);
+  assert.match(pager.innerHTML, /aria-current="page" disabled/);
+  refresh({ rows });
+  assert.match(body.innerHTML, /method-4/);
+  assert.doesNotMatch(pager.innerHTML, /data-page=/);
+});
+
+test('ordinary tables hide single-page navigation and keep the size selector after enlarging the page', () => {
+  const tablePager = runInNewContext(helpers + '\ntablePager', { btn: () => 'button', select: () => 'select' });
+  assert.equal(tablePager(15, 1, 15, 15, false), '');
+  assert.equal(tablePager(20, 1, 25, 15, false), 'select');
+});
+
+test('remote pagination blocks repeat clicks, recovers after failure and clears loading on retry', async () => {
+  const errors = [];
+  const attachTable = runInNewContext(helpers + '\nattachTable', {
+    AbortController, e: String, btn: (_, __, attributes) => attributes, flash: message => errors.push(message),
+  });
+  const { root, body, pager } = tableFixture();
+  root.isConnected = true;
+  const requests = [];
+  const pagination = { page: 1, pageSize: 5, total: 8 };
+  const replace = attachTable(root, {
+    simple: true, columns: ['名称'], rows: [{ cells: ['first'] }], pagination,
+    async onPage({ page, pageSize }) {
+      const request = Promise.withResolvers();
+      requests.push(request);
+      const rows = await request.promise;
+      replace(rows, { pagination: { ...pagination, page, pageSize } });
+    },
+  });
+  assert.match(root.innerHTML, /pager-loading" role="status".*加载中/);
+  const firstPage = pager.innerHTML;
+  root.click({ page: '2' });
+  root.click({ page: '2' });
+  assert.equal(requests.length, 1);
+  assert.equal(pager.inert, true);
+  assert.equal(pager['aria-busy'], 'true');
+  requests[0].reject(new Error('offline'));
+  await new Promise(setImmediate);
+  assert.deepEqual(errors, ['offline']);
+  assert.equal(pager.inert, false);
+  assert.equal(pager['aria-busy'], undefined);
+  assert.equal(pager.innerHTML, firstPage);
+  assert.match(body.innerHTML, /first/);
+
+  root.click({ page: '2' });
+  requests[1].resolve([{ cells: ['second'] }]);
+  await new Promise(setImmediate);
+  assert.equal(pager.inert, false);
+  assert.equal(pager['aria-busy'], undefined);
+  assert.match(pager.innerHTML, /第2页，共2页/);
+  assert.match(body.innerHTML, /second/);
 });
 
 test('remounting a table removes the previous delegated listeners', () => {

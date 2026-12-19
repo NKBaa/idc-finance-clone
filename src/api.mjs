@@ -11,7 +11,7 @@ import { createEmailVerifier } from './email-verification.mjs';
 import { createLoginEmailVerifier, loginEmailEnabled } from './login-email-verification.mjs';
 import { normalizeComputeNode, normalizeIkuaiEndpoint, publicComputeNode, createNodeDriver, createIkuaiClient, nodeBandwidthLimit, resolvePveImageSource, resolveInstanceNode as instanceNodeFor } from './node-management.mjs';
 import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
-import { isNetworkInterfaceName, networkInterfaceTotals, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
+import { isNetworkInterfaceName, networkInterfaceTotals, nodeBandwidthSummary, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
 import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
@@ -284,8 +284,21 @@ function quote(db, body) {
   return { productId: product.id, months, quantity, monthlyPrice, optionMonthlyPrice, discount, couponId, total, config, options, resourceReservation, available, quoteKey };
 }
 const noticeAudience = (row, user) => row.userId === null || row.userId === user.id;
-const serviceActivity = (db, instance, user) => (canManageInstanceAsOperator(instance, user) ? db.logs : ownerRows(db, 'logs', user)).filter(row => row.instanceId === instance.id).slice(0, 50)
-  .map(({ id, createdAt, description }) => ({ id, createdAt, description }));
+function historyPage(rows, params) {
+  const requested = integer(Number(params.get('page') ?? 1), 'page', 1);
+  const pageSize = integer(Number(params.get('pageSize') ?? 5), 'pageSize', 1, 50);
+  const page = Math.min(requested, Math.max(1, Math.ceil(rows.length / pageSize)));
+  const start = (page - 1) * pageSize;
+  return { rows: rows.slice(start, start + pageSize), pagination: { page, pageSize, total: rows.length } };
+}
+function serviceActivity(db, instance, user, params) {
+  const operator = canManageInstanceAsOperator(instance, user);
+  const logs = db.logs.filter(row => row.instanceId === instance.id && (operator || row.userId === user.id));
+  const publicLog = ({ id, createdAt, description }) => ({ id, createdAt, description });
+  if (!params) return { activity: logs.slice(0, 50).map(publicLog), activityTotal: logs.length };
+  const { rows, pagination } = historyPage(logs, params);
+  return { activity: rows.map(publicLog), pagination };
+}
 const isOperator = user => user?.role === 'admin';
 const canManageInstanceAsOperator = (instance, actor) => isOperator(actor) && instance.userId !== actor.id;
 const canManageUserVmOwner = (actor, owner) => isOperator(actor) && Boolean(owner);
@@ -417,7 +430,7 @@ const visibleInstance = async (c, instance) => {
       removeIpv6: typeof driver?.configure === 'function' && canRemoveInstanceIpv6(db, instance, user),
     },
     legacyDdosRenewalReview,
-    activity: serviceActivity(db, instance, user),
+    ...serviceActivity(db, instance, user),
     orderAccessible: db.orders.some(row => row.id === instance.orderId && row.userId === user.id)
   };
 };
@@ -799,7 +812,7 @@ addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => 
   });
 });
 registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, get, now, log });
-registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner });
+registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner, historyPage });
 registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer, decimal });
 addRoute('POST', '/logout', 'customer', '{} → { ok: true }', async c => { await c.logout(); return { ok: true }; });
 function localCheckoutNode(db, product, image) {
@@ -1656,6 +1669,11 @@ addRoute('GET', '/instances/power-status', 'customer', '无 → { id, powerStatu
   return statuses;
 });
 addRoute('GET', '/instances/:id', 'customer', '路径 id → Instance 含活动与操作能力', c => visibleInstance(c, instanceForActor(c.db, c.params.id, c.user)));
+addRoute('GET', '/instances/:id/activity', 'customer', 'page?, pageSize? → { activity, pagination }', c => {
+  const instance = instanceForActor(c.db, c.params.id, c.user);
+  if (instance.recordRemovedAt) notFound();
+  return serviceActivity(c.db, instance, c.user, c.url.searchParams);
+});
 addRoute('PATCH', '/instances/:id', 'customer', '{ name?, autoRenew?, autoTrafficPurchase?, autoTrafficPackageGB?, autoTrafficCycleLimitCents? } → Instance', c => c.write(db => {
   const instance = instanceForActor(db, c.params.id, c.user);
   if (isProductlessVm(instance) && (c.body.autoRenew === true || c.body.autoTrafficPurchase === true)) {
@@ -4222,7 +4240,7 @@ addRoute('GET', '/admin/compute-nodes/:id/github-templates', 'admin', '?repo=&br
     });
     return result;
   });
-addRoute('GET', '/admin/compute-nodes/metrics', 'admin', '?nodeId= → { nodeId, enabled, metricsSupported, configVersion, status?, storage?, storageUnavailable?, sampledAt? }', async c => {
+addRoute('GET', '/admin/compute-nodes/metrics', 'admin', '?nodeId= & view=network 可选 → { nodeId, enabled, metricsSupported, configVersion, status?, storage?, storageUnavailable?, network?, sampledAt? }', async c => {
   const node = get(c.db, 'computeNodes', c.url.searchParams.get('nodeId'));
   const identity = nodeMetricsIdentity(node);
   const result = { nodeId: node.id, ...nodeMetricsInfo(node, identity) };
@@ -4239,13 +4257,20 @@ addRoute('GET', '/admin/compute-nodes/metrics', 'admin', '?nodeId= → { nodeId,
     cache.set(node.id, entry);
   }
   entry.expiresAt = time + 55 * 60_000;
-  entry.pending ??= entry.driver.nodeHostStatus({ live: true }).then(({ status, storage, storageUnavailable }) => {
-    if (!hasNodeMetrics(status)) throw fail(502, 'NODE_STATUS_UNAVAILABLE', '暂时无法读取节点状态');
-    return { status, storage, ...(storageUnavailable && { storageUnavailable }), sampledAt: now() };
-  }).finally(() => { entry.pending = null; });
+  // The network monitor shares in-flight SSH reads and caches the completed sample.
+  const probe = readNodeNetwork(node, c.vault).catch(() => ({ status: 'unavailable', interfaces: [] }));
   try {
+    if (c.url.searchParams.get('view') === 'network') {
+      return { ...result, network: nodeBandwidthSummary(await probe, node.bandwidth) };
+    }
+    entry.pending ??= entry.driver.nodeHostStatus({ live: true }).then(({ status, storage, storageUnavailable }) => {
+      if (!hasNodeMetrics(status)) throw fail(502, 'NODE_STATUS_UNAVAILABLE', '暂时无法读取节点状态');
+      return { status, storage, ...(storageUnavailable && { storageUnavailable }), sampledAt: now() };
+    }).finally(() => { entry.pending = null; });
     const sample = await entry.pending;
-    return { ...result, ...sample };
+    // Return host metrics immediately. Only the network-only request waits for slow SSH.
+    const network = await Promise.race([probe, { status: 'pending', interfaces: [] }]);
+    return { ...result, ...sample, network: nodeBandwidthSummary(network, node.bandwidth) };
   } finally {
     const current = c.store.read().computeNodes.find(row => row.id === node.id);
     if (!current || nodeMetricsInfo(current).configVersion !== result.configVersion) {

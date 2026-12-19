@@ -1035,7 +1035,31 @@ dialog.wizard-dialog .node-editor .modal-content{flex:1;min-height:0;max-height:
 .z-snapshot-row-actions .btn{min-height:30px;padding:4px 8px}
 .z-setting-content>.z-box,.z-setting-content>#backup-list>.z-box,.z-setting-content>#snapshot-list>.z-box,.z-setting-content>#instance-nat>.z-box{margin-bottom:0}
 .z-setting-content #backup-list>.z-box,.z-setting-content #snapshot-list>.z-box,.z-setting-content #instance-nat>.z-box{margin-bottom:0}
-.z-setting-content .pager{display:none}
+.detail-pager:empty{display:none}
+.z-setting-content>.detail-pager{width:100%}
+.detail-pager:not(:empty){display:flex;gap:8px 14px;margin-top:12px;align-items:center;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.detail-pager .page-controls{display:inline-flex;align-items:center;gap:4px}
+.detail-pager .page-total{white-space:nowrap}
+.detail-pager .btn{border-radius:8px}
+.detail-pager .btn:enabled:hover{background:var(--tint);color:var(--blue)}
+.detail-pager select{min-width:100px}
+.pager .page-current:disabled{opacity:1;filter:none}
+.pager-region{position:relative}
+.pager-loading{display:none}
+.pager[aria-busy="true"]{visibility:hidden}
+.pager[aria-busy="true"]+.pager-loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:8px;color:var(--blue);font-size:14px}
+:is(#instance-activity,#user-transactions) .table-wrap tr>:last-child{position:static;box-shadow:none;white-space:normal;overflow-wrap:anywhere}
+#user-transactions .table-wrap th:last-child{min-width:9rem}
+#instance-activity .table-wrap th:first-child{width:22%;min-width:180px}
+@media(max-width:600px){
+  .detail-pager .page-controls{order:-1;flex-basis:100%;justify-content:center;gap:2px}
+  #instance-activity :is(table,tbody,tr,td){display:block}
+  #instance-activity thead{display:none}
+  #instance-activity tbody tr+tr{border-top:1px solid var(--table-line)}
+  #instance-activity .table-wrap td{border:0;padding:12px 14px}
+  #instance-activity .table-wrap td:first-child:not(.empty-cell){color:var(--muted);font-size:13px;padding-bottom:0}
+  #instance-activity .table-wrap td+td{padding-top:4px}
+}
 
 /* Nested DataTable inside Zouter Descriptions Row */
 .z-setting-content .z-box{background:transparent;box-shadow:none;margin-bottom:0 !important;border-radius:7px}
@@ -1548,7 +1572,6 @@ dialog .form-error:not(:empty){margin:10px 0 0}
 .z-snapshot-list .table-wrap th:last-child{background:color-mix(in srgb,var(--panel) 70%,var(--card))}
 .z-snapshot-list tr>:last-child:not(.empty-cell){text-align:right}
 .z-snapshot-list .table-wrap .empty-cell{background:var(--card)}
-.z-snapshot-list .pager:not(:empty){display:flex;margin-top:8px}
 @container (max-width:500px){.z-snapshot-list table:has(.empty-cell) thead{display:none}}
 
 /* Submit & async action loading spinner state */

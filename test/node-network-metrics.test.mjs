@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { createNodeNetworkMonitor, networkFailureReason, networkInterfaceTotals, PHYSICAL_NETWORK_SCRIPT } from '../src/node-network-metrics.mjs';
+import { createNodeNetworkMonitor, networkFailureReason, networkInterfaceTotals, nodeBandwidthSummary, PHYSICAL_NETWORK_SCRIPT } from '../src/node-network-metrics.mjs';
 
 const makeNode = (id) => ({ id, driverType: 'pve', pve: { nodeName: id }, ssh: { enabled: true } });
 const nic = (name, ifindex, rx, tx, carrier = '1') => ({ name, ifindex, rx: String(rx), tx: String(tx), carrier });
@@ -72,6 +72,27 @@ test('physical rates use independent node and interface counters, including 64-b
   bootId = 'boot-b';
   atMs += 2000;
   assert.deepEqual(await getRates(), [['eno1', null, null], ['enp3s0', null, null]]);
+});
+
+test('node totals preserve small rates and distinguish missing counters from the first sample', async () => {
+  let atMs = 0;
+  const node = makeNode('pve-rates');
+  const read = createNodeNetworkMonitor({ clock: () => atMs, sshRunner: async () => {
+    const interfaces = ['eno1', 'eno2'].map((name, i) => nic(name, String(i + 2), atMs / 2, atMs / 2));
+    if (atMs >= 20000) interfaces[1].rx = interfaces[1].tx = null;
+    if (atMs >= 30000) interfaces[0].rx = interfaces[0].tx = null;
+    return { stdout: 'IDC_PHYSICAL_NET ' + JSON.stringify({ hostname: node.id, atMs, bootId: 'boot', interfaces }) };
+  } });
+  const summary = async () => nodeBandwidthSummary(await read(node));
+  assert.deepEqual(await summary(), { status: 'waiting' });
+  atMs = 10000;
+  assert.deepEqual(await summary(), { status: 'ok', rxMbps: 0.008, txMbps: 0.008, totalInMbps: null, totalMbps: null });
+  atMs = 20000;
+  assert.deepEqual(await summary(), {
+    status: 'partial', rxPartial: true, txPartial: true, rxMbps: 0.004, txMbps: 0.004, totalInMbps: null, totalMbps: null,
+  });
+  atMs = 30000;
+  assert.deepEqual(await summary(), { status: 'unavailable' });
 });
 
 test('physical monitor coalesces polling, reports offline, and starts a new sample after reconnecting', async () => {

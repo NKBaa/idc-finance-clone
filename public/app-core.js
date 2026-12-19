@@ -690,12 +690,67 @@ export function setupForm(selector, handler) {
   });
 }
 const tableListenerControllers = new WeakMap();
+export const detailPageSize = 5;
+
+function tablePager(total, page, size, pageSize, simple) {
+  if (!total) return '';
+  const pages = Math.ceil(total / size);
+  const sizes = [...new Set([pageSize, 10, 15, 25, 50])];
+  const canResize = total > Math.min(...sizes);
+  if (!simple && pages === 1 && (size === pageSize || !canResize)) return '';
+  const controls = pages === 1 ? '' : [
+    btn('', 'bare', `aria-label="第一页" data-page="1" ${page === 1 ? 'disabled' : ''}`, 'firstPage'),
+    btn('', 'bare', `aria-label="上一页" data-page="${page - 1}" ${page === 1 ? 'disabled' : ''}`, 'prevPage'),
+    btn(String(page), 'page-current', `aria-label="第${page}页，共${pages}页" aria-current="page" disabled`),
+    `<span class="page-total">/ ${pages}</span>`,
+    btn('', 'bare', `aria-label="下一页" data-page="${page + 1}" ${page === pages ? 'disabled' : ''}`, 'nextPage'),
+    btn('', 'bare', `aria-label="最后一页" data-page="${pages}" ${page === pages ? 'disabled' : ''}`, 'lastPage'),
+  ].join('');
+  if (!simple) return controls + select('size', sizes, size, '每页行数');
+  const count = `<span class="page-count">共 ${total} 条</span>`;
+  if (!canResize) return count;
+  const options = sizes.map(n => `<option value="${n}"${size === n ? ' selected' : ''}>${n} 条/页</option>`);
+  const navigation = controls ? `<span class="page-controls">${controls}</span>` : '';
+  return `${count}${navigation}
+    <select aria-label="每页行数" data-page-size>${options.join('')}</select>`;
+}
+
+// Device tables already have their own headers, column widths and formatted cells.
+export function paginateDeviceTables() {
+  for (const wrap of document.querySelectorAll('.z-tab-content .z-setting-content > .table-wrap')) {
+    const body = wrap.querySelector('tbody');
+    const rows = Array.from(body.rows);
+    if (rows.length <= detailPageSize) continue;
+    const pager = document.createElement('nav');
+    pager.className = 'pager detail-pager';
+    pager.setAttribute('aria-label', '分页');
+    wrap.after(pager);
+    let size = detailPageSize;
+    function show(page) {
+      const start = (page - 1) * size;
+      body.replaceChildren(...rows.slice(start, start + size));
+      pager.innerHTML = tablePager(rows.length, page, size, detailPageSize, true);
+    }
+    pager.addEventListener('click', event => {
+      const button = event.target.closest('[data-page]');
+      if (button) show(Number(button.dataset.page));
+    });
+    pager.addEventListener('change', event => {
+      size = Number(event.target.value);
+      show(1);
+    });
+    show(1);
+  }
+}
+
 export function attachTable(root, spec) {
   tableListenerControllers.get(root)?.abort();
   const listenerController = new AbortController();
   tableListenerControllers.set(root, listenerController);
-  const { columns, filters = [], choices = [], defaultChoice = '', emptyMarkup = '暂无数据', pageSize = 15, simple = false, tabsClass = '', orderBy = {}, selectable = false, bulkActions = [], onBulk } = spec;
+  const { columns, filters = [], choices = [], defaultChoice = '', emptyMarkup = '暂无数据', simple = false,
+    pageSize = simple ? detailPageSize : 15, tabsClass = '', orderBy = {}, selectable = false, bulkActions = [], onBulk } = spec;
   let rows = spec.rows;
+  let pagination = spec.pagination;
   let choice = defaultChoice, page = 1, size = pageSize, sortKey = null, sortDirection = 1, currentRows = [];
   let previousBody, previousPager, previousRows = [];
   const selected = new Set();
@@ -716,7 +771,11 @@ export function attachTable(root, spec) {
     ? `<details class="bulk-menu"><summary class="btn secondary">批量操作 <span class="bulk-count" data-selected-count hidden>0</span></summary><div class="bulk-actions">${bulkActions.map(action => { const value = typeof action === 'string' ? action : action.value; const label = typeof action === 'string' ? action : action.label; return btn(label, 'text-btn', `data-bulk="${e(value)}"`); }).join('')}</div></details>`
     : '';
   const extraItems = [bulkMenuHtml, spec.toolbarRight].filter(Boolean).join('');
-  root.innerHTML = `${simple ? '' : `<div class="toolbar">${choices.length ? `<div class="segments ${tabsClass}" role="group">${choices.map(([value, label]) => `<button class="btn segment" type="button" data-choice="${e(value)}" aria-pressed="${value === choice}"><span>${e(label)}</span></button>`).join('')}</div>` : ''}<form class="filters" role="search"><label class="search-field">${icon('search')}<input name="q" aria-label="输入关键字" placeholder="${e(spec.placeholder || '输入关键字')}"></label>${filterMarkup}${btn('清除筛选', 'secondary', 'data-clear', 'clear')}</form>${extraItems ? `<div class="toolbar-extra">${extraItems}</div>` : ''}</div>`}<div class="z-box" style="margin-bottom:16px"><div class="z-box-body"><div class="table-wrap" tabindex="0"><table><thead><tr>${headings.join('')}</tr></thead><tbody></tbody></table></div></div></div><nav class="pager" aria-label="分页"></nav>`;
+  const navigation = `<nav class="pager${simple ? ' detail-pager' : ''}" aria-label="分页"></nav>`;
+  const pagerMarkup = pagination
+    ? `<div class="pager-region">${navigation}<span class="pager-loading" role="status"><span class="btn-spinner" aria-hidden="true"></span>加载中...</span></div>`
+    : navigation;
+  root.innerHTML = `${simple ? '' : `<div class="toolbar">${choices.length ? `<div class="segments ${tabsClass}" role="group">${choices.map(([value, label]) => `<button class="btn segment" type="button" data-choice="${e(value)}" aria-pressed="${value === choice}"><span>${e(label)}</span></button>`).join('')}</div>` : ''}<form class="filters" role="search"><label class="search-field">${icon('search')}<input name="q" aria-label="输入关键字" placeholder="${e(spec.placeholder || '输入关键字')}"></label>${filterMarkup}${btn('清除筛选', 'secondary', 'data-clear', 'clear')}</form>${extraItems ? `<div class="toolbar-extra">${extraItems}</div>` : ''}</div>`}<div class="z-box" style="margin-bottom:16px"><div class="z-box-body"><div class="table-wrap" tabindex="0"><table><thead><tr>${headings.join('')}</tr></thead><tbody></tbody></table></div></div></div>${pagerMarkup}`;
   const form = root.querySelector('.filters');
   const tbody = root.querySelector('tbody');
   const pager = root.querySelector('.pager');
@@ -751,9 +810,15 @@ export function attachTable(root, spec) {
         return sortDirection * compared;
       });
     }
-    const pages = Math.max(1, Math.ceil(filtered.length / size));
-    page = Math.min(page, pages);
-    currentRows = filtered.slice((page - 1) * size, page * size);
+    if (pagination) {
+      page = pagination.page;
+      size = pagination.pageSize;
+      currentRows = filtered;
+    } else {
+      const pages = Math.max(1, Math.ceil(filtered.length / size));
+      page = Math.min(page, pages);
+      currentRows = filtered.slice((page - 1) * size, page * size);
+    }
     const body = currentRows.length ? currentRows.map(row => {
       const checkbox = selectable ? `<td class="select-cell"><input type="checkbox" data-select-row="${row.id}" aria-label="选择第 ${row.id} 项" ${selected.has(String(row.id)) ? 'checked' : ''}></td>` : '';
       const cells = row.cells.map((cell, index) => `<td${cellAttributes?.[index] || ''}>${cell}</td>`).join('');
@@ -769,9 +834,31 @@ export function attachTable(root, spec) {
       previousBody = body;
     }
     previousRows = currentRows;
-    const pagination = (simple && pages <= 1) || !filtered.length ? '' : `${btn('', 'bare', `aria-label="第一页" data-page="1" ${page === 1 ? 'disabled' : ''}`, 'firstPage')}${btn('', 'bare', `aria-label="上一页" data-page="${page - 1}" ${page === 1 ? 'disabled' : ''}`, 'prevPage')}${btn(String(page), 'page-current', `aria-label="第${page}页，共${pages}页" aria-current="page"`)}<span class="page-total">/ ${pages}</span>${btn('', 'bare', `aria-label="下一页" data-page="${page + 1}" ${page === pages ? 'disabled' : ''}`, 'nextPage')}${btn('', 'bare', `aria-label="最后一页" data-page="${pages}" ${page === pages ? 'disabled' : ''}`, 'lastPage')}${simple ? '' : select('size', [...new Set([pageSize, 10, 15, 25, 50])], size, '每页行数')}`;
-    if (pagination !== previousPager) pager.innerHTML = previousPager = pagination;
+    const markup = tablePager(pagination?.total ?? filtered.length, page, size, pageSize, simple);
+    if (markup !== previousPager) pager.innerHTML = previousPager = markup;
     updateSelection();
+  }
+  async function changePage(nextPage, nextSize = size) {
+    if (!pagination) {
+      page = nextPage;
+      size = nextSize;
+      update();
+      return;
+    }
+    if (pager.inert) return;
+    pager.inert = true;
+    pager.setAttribute('aria-busy', 'true');
+    try {
+      await spec.onPage({ page: nextPage, pageSize: nextSize });
+    } catch (error) {
+      if (!listenerController.signal.aborted && root.isConnected) {
+        pager.innerHTML = previousPager;
+        flash(error.message, true);
+      }
+    } finally {
+      pager.inert = false;
+      pager.removeAttribute('aria-busy');
+    }
   }
   const listenerOptions = { signal: listenerController.signal };
   root.addEventListener('click', async event => {
@@ -795,7 +882,7 @@ export function attachTable(root, spec) {
       }
       update();
     }
-    if ('page' in control.dataset) { page = Number(control.dataset.page); update(); }
+    if ('page' in control.dataset) await changePage(Number(control.dataset.page));
     if ('bulk' in control.dataset) {
       control.closest('details')?.removeAttribute('open');
       const picked = rows.filter(row => selected.has(String(row.id)));
@@ -804,7 +891,9 @@ export function attachTable(root, spec) {
   }, listenerOptions);
   root.addEventListener('input', event => { if (form?.contains(event.target)) { page = 1; update(); } }, listenerOptions);
   root.addEventListener('change', event => {
-    if (event.target.name === 'size') { size = Number(event.target.value) || pageSize; page = 1; update(); }
+    if (event.target.name === 'size' || event.target.matches('[data-page-size]')) {
+      void changePage(1, Number(event.target.value) || pageSize);
+    }
     if (event.target.matches('[data-select-all]')) {
       for (const row of currentRows) event.target.checked ? selected.add(String(row.id)) : selected.delete(String(row.id));
       updateSelection();
@@ -817,12 +906,17 @@ export function attachTable(root, spec) {
   }, listenerOptions);
   form?.addEventListener('submit', event => event.preventDefault(), listenerOptions);
   update();
-  return nextRows => { rows = nextRows; update(); };
+  return (nextRows, options = {}) => {
+    rows = nextRows;
+    pagination = options.pagination;
+    if (options.showLastPage) page = Math.max(1, Math.ceil(rows.length / size));
+    update();
+  };
 }
 export function refreshableTable(root) {
   let replaceRows;
   return spec => {
-    if (replaceRows) replaceRows(spec.rows);
+    if (replaceRows) replaceRows(spec.rows, spec);
     else replaceRows = attachTable(root, spec);
   };
 }
@@ -836,13 +930,13 @@ export function createPollingRefresh(root, readAndRender, delay = 1500, initiall
       void refresh().catch(() => {});
     }, typeof delay === 'function' ? delay() : delay);
   }
-  function refresh() {
+  function refresh(request) {
     if (!root?.isConnected) return Promise.resolve();
     if (timer !== null) clearTimeout(timer);
     timer = null;
     // A user action needs a fresh result, not a response already in flight.
     const next = (pending || Promise.resolve()).catch(() => {}).then(async () => {
-      if (root.isConnected) active = Boolean(await readAndRender());
+      if (root.isConnected) active = Boolean(await readAndRender(request));
     }).finally(() => {
       if (pending === next) {
         pending = null;

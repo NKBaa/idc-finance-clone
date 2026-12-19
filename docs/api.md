@@ -77,7 +77,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/instances/:id/termination` | `{ quoteKey }` | `Order` 含退款状态。确认后异步停机并销毁实例；节点确认销毁后按剩余服务期退款至钱包。仅本地钱包购买、未开启销毁保护且无待处理操作的实例支持 |
 | GET | `/instances?kind=cloud\|dedicated` | 可选筛选 | 当前用户实例 |
 | GET | `/instances/power-status` | 无 | 当前用户可操作的 PVE 云实例电源状态 `{ id, powerStatus: 'running' \| 'stopped' \| null }[]`，无法核实时返回 `null` |
-| GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含本人活动及购买订单链接权限、自动购流触发比例 `autoTrafficThreshold`）。已从台账移除的实例返回 404。 |
+| GET | `/instances/:id` | 路径 ID | `InstanceDetail`（含最近 50 条可见活动、活动总数 `activityTotal`、购买订单链接权限、自动购流触发比例 `autoTrafficThreshold`）。已从台账移除的实例返回 404。 |
+| GET | `/instances/:id/activity` | 可选 `page`（默认 1）、`pageSize`（1–50，默认 5） | `{ activity, pagination: { page, pageSize, total } }`，按时间倒序返回当前用户可见的实例日志，超出末页时返回末页。 |
 | GET | `/instances/:id/metrics` | `?timeframe=hour|day|week|month|year` | `{ timeframe, source, live, points }`（PVE RRD 监控曲线与实时资源状态） |
 | PATCH | `/instances/:id` | `{ name?, remark?, autoRenew?, autoTrafficPurchase?, autoTrafficPackageGB?, autoTrafficCycleLimitCents? }` | 更新后的实例。自动购流需设置购买包大小（GB）和周期消费上限（分），流量达到触发比例（默认 80%，可配置 `LIFECYCLE_TRAFFIC_WARN_RATIO`）后按流量升级单价从钱包一次性扣款并只扩展当前周期配额。 |
 | POST | `/instances/:id/renew` | `{ months, requestId }` | `{ order, instance }`。已停用的历史供应商实例须人工处理 |
@@ -114,7 +115,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/instances/:id/backups/:backupId/retry` | `{}` | `{ backup, job }`，重试失败任务或继续已暂停的上传 |
 | POST | `/instances/:id/backups/:backupId/restore` | `{}` | `{ backup, job }` |
 | DELETE | `/instances/:id/backups/:backupId` | 路径 backupId | `{ backup, job }`，同步清理本地和云端 |
-| GET | `/instances/:id/tasks` | 可选 `?includeBackups=1` | `{ tasks }`，返回当前实例的快照与备份任务。启用查询参数后，同一次读取会返回全部活跃任务及 `{ backups, maxBackups, storageMode }` |
+| GET | `/instances/:id/tasks` | 可选 `includeBackups=1`、`page`、`pageSize` | 默认返回最近 30 条 `tasks`。传入任一分页参数，按任务 ID 倒序返回当前页 `tasks`、`pagination`（规则同实例日志）及所有活跃任务 `activeTasks`。启用 `includeBackups` 时额外返回 `{ backups, maxBackups, storageMode }`，未分页时还会将全部活跃任务纳入 `tasks`。 |
 | POST | `/instances/:id/tasks/:jobId/cancel` | `{}` | `{ task }`，取消尚未执行的排队任务 |
 | GET | `/wallet` | 无 | 余额、账单和提现记录 |
 | GET | `/wallet/recharge-options` | 无 | `RechargeOptions` |
@@ -191,7 +192,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/compute-nodes/:id/templates/prefetch` | `{ alias, key }` | `{ job }`（使用当前绑定名称手动下载。适用于旧绑定、补配 SSH 或重试） |
 | GET | `/admin/compute-nodes/:id/github-templates?repo=&branch=` | `?repo=&branch=` | `GitHubTemplateCatalog`（读取 GitHub 仓库 `templates.json` 与 Release 模板资产） |
 | POST | `/admin/compute-nodes/:id/templates/import-github` | `{ url, filename?, alias?, vmid?, asDefault?, ostype?, async? }` | `{ job }` 或 `{ result }`（节点通过 SSH 断点下载模板并还原/转换为 PVE 模板且自动绑定） |
-| GET | `/admin/compute-nodes/metrics` | `?nodeId=` | `{ nodeId, enabled, metricsSupported, configVersion, status?, storage?, storageUnavailable?, sampledAt? }`。返回单个 PVE 或模拟节点的实时指标。停用或不支持采集的节点仅返回基本状态。样本的 `configVersion` 应与节点列表中的值一致。采集中配置变更返回 `409 NODE_METRICS_CONFIG_CHANGED`。存储池采集失败时返回 `storageUnavailable: true`，其余指标仍可更新。存储用量缺失时以 `null` 表示。宿主机状态没有可用指标时返回 `502 NODE_STATUS_UNAVAILABLE`。 |
+| GET | `/admin/compute-nodes/metrics` | `?nodeId=`，可选 `&view=network` | `{ nodeId, enabled, metricsSupported, configVersion, status?, storage?, storageUnavailable?, network?, sampledAt? }`。返回单个 PVE 或模拟节点的实时指标。SSH 仍在采集时返回 `network.status=pending`，追加 `view=network` 可单独等待带宽结果。首次采样为 `waiting`，采集失败为 `unavailable`。`network` 按未断开的物理网口汇总入口、出口速率 `rxMbps/txMbps` 和总带宽 `totalInMbps/totalMbps`（Mbps）。部分网口缺少读数时返回 `partial`，受影响方向标记 `rxPartial` 或 `txPartial`，速率仅合计有效读数（全缺时为 `null`），该方向总带宽为 `null`。停用或不支持采集的节点仅返回基本状态。样本的 `configVersion` 应与节点列表中的值一致。采集中配置变更返回 `409 NODE_METRICS_CONFIG_CHANGED`。存储池采集失败时返回 `storageUnavailable: true`，其余指标仍可更新。存储用量缺失时以 `null` 表示。宿主机状态没有可用指标时返回 `502 NODE_STATUS_UNAVAILABLE`。 |
 | GET | `/admin/compute-nodes/:id/control` | `?live=1` 可选 | `NodeHostControl`（含 `network.status` 与物理网口 `network.interfaces`：`name`、`link`、`rxMbps`、`txMbps`、`totalMbps`、`totalInMbps`） |
 | POST | `/admin/compute-nodes/:id/control` | `{ action, async? }` | `{ job }` 或 `{ result }`（宿主机重启、关机、刷新 APT、升级 PVE、重启服务） |
 | PATCH | `/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth` | `{ totalMbps?: number\|null, totalInMbps?: number\|null }` | `{ name, totalMbps, totalInMbps }`（设置单个物理网口的出口/入口总带宽，仅用于占用率显示，不修改网卡限速；入口 `null` 继承出口） |

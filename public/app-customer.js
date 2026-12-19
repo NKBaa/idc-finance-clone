@@ -1,4 +1,4 @@
-import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, finishInstanceIpChange, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, finishInstanceIpChange, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
 import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
 import { withdrawModal } from './app-home.js';
@@ -1792,12 +1792,30 @@ export async function serviceDetail(id) {
     activity: `<div class="z-section-stack">
       <section class="z-section-block">
         <div class="z-section-head"><h2>实例日志</h2></div>
-        ${item.activity?.length ? `<div class="table-wrap" style="margin:0"><table><thead><tr><th>时间</th><th>事件说明</th></tr></thead><tbody>${item.activity.map(row => `<tr><td>${date(row.createdAt)}</td><td>${e(row.description)}</td></tr>`).join('')}</tbody></table></div>` : empty('暂无活动记录')}
+        <div id="instance-activity"></div>
       </section>
     </div>`,
   };
   const body = heroHeader + navTabs + rescueBanner + `<div class="z-tab-content">${pane[active]}</div>`;
   return view(item.name, body, async () => {
+    paginateDeviceTables();
+    const activityRoot = document.querySelector('#instance-activity');
+    if (activityRoot) {
+      const activity = item.activity || [];
+      const activityRows = logs => logs.map(row => record(row, [date(row.createdAt), e(row.description)]));
+      const paged = item.activityTotal > activity.length;
+      const replaceActivity = attachTable(activityRoot, {
+        simple: true,
+        columns: ['时间', '事件说明'],
+        rows: activityRows(paged ? activity.slice(0, detailPageSize) : activity),
+        pagination: paged ? { page: 1, pageSize: detailPageSize, total: item.activityTotal } : null,
+        async onPage({ page, pageSize }) {
+          const data = await api(`/instances/${id}/activity?page=${page}&pageSize=${pageSize}`);
+          if (activityRoot.isConnected) replaceActivity(activityRows(data.activity), data);
+        },
+        emptyMarkup: empty('暂无活动记录'),
+      });
+    }
     document.querySelectorAll('[data-copy-id]').forEach(btnEl => btnEl.addEventListener('click', async () => {
       await copyTextSafe(String(item.id), '实例编号已复制');
     }));
@@ -2405,12 +2423,18 @@ export async function serviceDetail(id) {
     let snapshotTaskRevision;
     let snapshotRefreshPending = null;
     const activeTask = task => task.status === 'pending' || task.status === 'running';
-    const renderTaskTable = createPollingRefresh(taskRoot, async () => {
-      const data = await api(`/instances/${id}/tasks${backupRoot ? '?includeBackups=1' : ''}`);
+    let taskPage = { page: 1, pageSize: detailPageSize };
+    const renderTaskTable = createPollingRefresh(taskRoot, async (request = taskPage) => {
+      const params = new URLSearchParams({ page: request.page, pageSize: request.pageSize });
+      if (backupRoot) params.set('includeBackups', '1');
+      const data = await api(`/instances/${id}/tasks?${params}`);
       if (!taskRoot.isConnected) return;
       const tasks = data.tasks || [];
+      if (data.pagination) taskPage = data.pagination;
       updateTaskTable({
         simple: true,
+        pagination: data.pagination,
+        onPage: renderTaskTable,
         columns: ['任务 ID', '类型', '对象', '状态', '进度 / 说明', '创建时间', '操作'],
         rows: tasks.map(t => {
           const badgeTone = t.status === 'completed' ? 'active' : t.status === 'failed' ? 'pending' : t.status === 'cancelled' ? 'cancelled' : t.status === 'running' ? 'warning' : 'pending';
@@ -2433,11 +2457,12 @@ export async function serviceDetail(id) {
         }),
         emptyMarkup: '<span class="muted">暂无任务</span>'
       });
-      const backupActive = backupRoot?.isConnected && renderBackupTable(data, tasks);
+      const activeTasks = data.activeTasks ?? tasks.filter(activeTask);
+      const backupActive = backupRoot?.isConnected && renderBackupTable(data, activeTasks);
       // Avoid calling the node's snapshot API while only backup uploads are progressing.
-      const snapshotTasks = tasks.filter(t => t.type?.startsWith('snapshot_') || t.type === 'backup_restore');
+      const snapshotTasks = activeTasks.filter(t => t.type?.startsWith('snapshot_') || t.type === 'backup_restore');
       const revision = snapshotTasks.map(t => `${t.id}:${t.status}`).join(',');
-      if (revision !== snapshotTaskRevision || (!snapshotRefreshPending && snapshotTasks.some(activeTask))) {
+      if (revision !== snapshotTaskRevision || (!snapshotRefreshPending && snapshotTasks.length)) {
         snapshotTaskRevision = revision;
         const refresh = renderSnapshotTable().catch(() => {
           if (snapshotRefreshPending === refresh) snapshotTaskRevision = undefined;
@@ -2446,7 +2471,7 @@ export async function serviceDetail(id) {
         });
         snapshotRefreshPending = refresh;
       }
-      return tasks.some(activeTask) || backupActive;
+      return activeTasks.length > 0 || backupActive;
     });
     if (snapshotRoot) {
       if (!taskRoot) await renderSnapshotTable();
@@ -2455,6 +2480,8 @@ export async function serviceDetail(id) {
         form.reset();
         if (res?.queued) {
           flash(`当前实例有任务进行中，快照创建已自动排队（任务 #${res.job?.id || '—'}）`);
+          // A fast worker can finish before the next active-task query.
+          snapshotTaskRevision = undefined;
           await renderTaskTable();
         } else {
           flash('快照已创建');
@@ -2499,7 +2526,7 @@ export async function serviceDetail(id) {
         });
       });
     }
-    const renderBackupTable = (backupData, tasks) => {
+    const renderBackupTable = (backupData, activeTasks) => {
       const modeLabel = mode => ({ local: '本地', cloud: '远程云端', local_staging_cloud: '暂存+云端' }[mode] || mode);
       const backups = backupData.backups || [];
       const backupCount = backups.filter(b => b.status !== 'deleted').length;
@@ -2512,7 +2539,7 @@ export async function serviceDetail(id) {
         bkSubmit.disabled = full || maxBackups === null;
         bkSubmit.textContent = full ? '已达上限' : '立即备份';
       }
-      const taskByBackupId = new Map(tasks.filter(task => task.backupId && activeTask(task)).map(task => [task.backupId, task]));
+      const taskByBackupId = new Map(activeTasks.filter(task => task.backupId).map(task => [task.backupId, task]));
       updateBackupTable({
         simple: true,
         columns: ['名称', '模式', '状态', '进度', '创建时间', '操作'],
@@ -2521,12 +2548,12 @@ export async function serviceDetail(id) {
           const uploadStatus = ['uploading', 'pausing'].includes(backup.status);
           const status = task && !uploadStatus ? (task.status === 'pending' ? 'queued' : 'running') : backup.status;
           const badge = statusBadge(status, status === 'pausing' ? '正在暂停上传' : status === 'paused' ? '上传已暂停' : undefined) + (backup.errorMessage ? `<div class="muted">${e(backup.errorMessage)}</div>` : '');
-          const pause = backup.status === 'uploading' ? btn('强制暂停', 'text-btn danger', `data-backup-pause="${backup.id}"`) : '';
-          const retry = ['failed', 'paused'].includes(backup.status)
-            ? btn(backup.status === 'paused' ? '继续上传' : '重试', 'text-btn', `data-backup-retry="${backup.id}"`) : '';
-          const restore = backup.status === 'completed' ? btn('恢复', 'text-btn', `data-backup-restore="${backup.id}"`, 'refresh') : '';
-          const remove = uploadStatus || backup.status === 'deleted' ? '' : btn('删除', 'text-btn danger', `data-backup-delete="${backup.id}"`);
-          const actions = `<span class="action-row" style="margin-top:0">${pause}${retry}${restore}${remove}</span>`;
+          const pause = status === 'uploading' ? btn('强制暂停', 'text-btn danger', `data-backup-pause="${backup.id}"`) : '';
+          const retry = ['failed', 'paused'].includes(status)
+            ? btn(status === 'paused' ? '继续上传' : '重试', 'text-btn', `data-backup-retry="${backup.id}"`) : '';
+          const restore = status === 'completed' ? btn('恢复', 'text-btn', `data-backup-restore="${backup.id}"`, 'refresh') : '';
+          const remove = task || uploadStatus || status === 'deleted' ? '' : btn('删除', 'text-btn danger', `data-backup-delete="${backup.id}"`);
+          const actions = `<span class="action-row" style="margin-top:0">${pause + retry + restore + remove || '—'}</span>`;
           return record(backup, [e(backup.name), e(modeLabel(backup.storageMode)), badge, backupProgressHtml(backup, task), date(backup.createdAt), actions]);
         }),
         emptyMarkup: '<span class="muted">暂无数据</span>'
@@ -2559,6 +2586,7 @@ export async function serviceDetail(id) {
             const result = await api(`/instances/${id}/backups/${restoreBtn.dataset.backupRestore}/restore`, 'POST', {});
             dialog.close();
             flash(`恢复任务已排队（任务 #${result.job?.id || '—'}）`);
+            snapshotTaskRevision = undefined;
             await renderTaskTable();
           });
           return;

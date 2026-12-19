@@ -72,8 +72,8 @@ function withRates(sample, previous) {
   const elapsed = sample.atMs - (previous?.atMs ?? sample.atMs);
   const comparable = sample.bootId === previous?.bootId && elapsed >= 500 && elapsed <= MAX_GAP_MS;
   const rate = (bytes, before) => bytes != null && before != null && bytes >= before
-    ? Number((Number(bytes - before) * 8 / (elapsed * 1000)).toFixed(2)) : null;
-  return Array.from(sample.interfaces, ([name, current]) => {
+    ? Number(bytes - before) * 8 / (elapsed * 1000) : null;
+  const interfaces = Array.from(sample.interfaces, ([name, current]) => {
     const old = previous?.interfaces.get(name);
     const valid = comparable && old?.ifindex && old.ifindex === current.ifindex && old.link !== 'down' && current.link !== 'down';
     return {
@@ -82,6 +82,7 @@ function withRates(sample, previous) {
       txMbps: valid ? rate(current.tx, old.tx) : null,
     };
   });
+  return { interfaces, waitingForSample: !comparable };
 }
 
 // Keep per-host sample windows independent across node edits/recreation.
@@ -101,6 +102,34 @@ export function networkInterfaceTotals(bandwidth = {}, interfaceNames, name) {
     return { totalMbps: bandwidth.totalMbps ?? null, totalInMbps: bandwidth.totalInMbps ?? null };
   }
   return { totalMbps: null, totalInMbps: null };
+}
+
+export function nodeBandwidthSummary({ status, interfaces, waitingForSample }, bandwidth) {
+  if (!interfaces.length || status === 'unavailable') return { status };
+  const names = interfaces.map(port => port.name);
+  const ports = interfaces.filter(port => port.link !== 'down').map(port => ({
+    ...port, ...networkInterfaceTotals(bandwidth, names, port.name),
+  }));
+  if (!ports.length) return { status: 'disconnected' };
+  if (waitingForSample) return { status: 'waiting' };
+
+  const sum = values => values.reduce((total, value) => total + value, 0);
+  const rx = ports.map(port => port.rxMbps).filter(Number.isFinite);
+  const tx = ports.map(port => port.txMbps).filter(Number.isFinite);
+  if (!rx.length && !tx.length) return { status: 'unavailable' };
+  const rxPartial = rx.length !== ports.length;
+  const txPartial = tx.length !== ports.length;
+  // A subtotal cannot be compared with the capacity of all ports.
+  const capacity = values => values.every(Number.isFinite) ? sum(values) : null;
+  return {
+    status: rxPartial || txPartial ? 'partial' : status,
+    ...(rxPartial && { rxPartial }),
+    ...(txPartial && { txPartial }),
+    rxMbps: rx.length ? sum(rx) : null,
+    txMbps: tx.length ? sum(tx) : null,
+    totalInMbps: rxPartial ? null : capacity(ports.map(port => port.totalInMbps ?? port.totalMbps)),
+    totalMbps: txPartial ? null : capacity(ports.map(port => port.totalMbps)),
+  };
 }
 
 // SSH 连接和命令执行抛出的错误带 code；Python 自身报错时命令以非零退出码结束。
@@ -155,10 +184,10 @@ export function createNodeNetworkMonitor({ sshRunner = runSshCommand, clock = Da
           entry.previous = null;
           return entry.result = { status: 'host_mismatch', interfaces: [] };
         }
-        const interfaces = withRates(sample, entry.previous);
+        const { interfaces, waitingForSample } = withRates(sample, entry.previous);
         entry.previous = sample;
         return entry.result = {
-          status: interfaces.length ? 'ok' : 'no_interfaces', interfaces, sampledAt: new Date(clock()).toISOString(),
+          status: interfaces.length ? 'ok' : 'no_interfaces', interfaces, waitingForSample, sampledAt: new Date(clock()).toISOString(),
         };
       } catch (error) {
         entry.previous = null;

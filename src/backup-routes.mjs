@@ -94,11 +94,16 @@ export function registerBackupRoutes(addRoute, helpers) {
     return deleteSnapshot({ ...backupContext(c), user: c.user }, instance, c.params.snapName);
   });
 
-  addRoute('GET', '/instances/:id/tasks', 'customer', 'includeBackups? → { tasks, backups?, maxBackups?, storageMode? }', (c) => {
+  addRoute('GET', '/instances/:id/tasks', 'customer', 'includeBackups?, page?, pageSize? → { tasks, pagination?, activeTasks?, backups?, maxBackups?, storageMode? }', (c) => {
     const instance = instanceFor(c);
-    const includeBackups = c.url.searchParams.get('includeBackups') === '1';
-    const tasks = listInstanceTasks(c.store, instance.id, { db: c.db, includeAllActive: includeBackups });
-    return includeBackups ? { tasks, ...backupList(c, instance) } : { tasks };
+    const params = c.url.searchParams;
+    const includeBackups = params.get('includeBackups') === '1';
+    const paged = params.has('page') || params.has('pageSize');
+    const result = listInstanceTasks(c.store, instance.id, {
+      db: c.db, includeAllActive: includeBackups,
+      paginate: paged ? jobs => helpers.historyPage(jobs, params) : null,
+    });
+    return { ...(paged ? result : { tasks: result }), ...(includeBackups && backupList(c, instance)) };
   });
   addRoute('POST', '/instances/:id/tasks/:jobId/cancel', 'customer', '{} → { task }', (c) => {
     const instance = instanceFor(c);
