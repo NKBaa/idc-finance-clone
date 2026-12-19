@@ -702,7 +702,7 @@ export function attachTable(root, spec) {
   const selected = new Set();
   const offset = selectable ? 1 : 0;
   const cellAttributes = spec.compactColumns?.map((field, index) =>
-    ` data-field="${field}" data-label="${e(t(columns[index]))}"`);
+    ` data-field="${field}" data-label="${e(columns[index])}"`);
   const detailToggle = cellAttributes ? `<td class="row-toggle">
     <button type="button" data-row-details aria-expanded="false">详情${icon('next')}</button>
   </td>` : '';
@@ -863,7 +863,7 @@ export const list = spec => {
     ? { ...spec, toolbarRight: [spec.toolbarRight, spec.action].filter(Boolean).join('') }
     : spec;
   return {
-    body: (spec.intro || '') + pageHead(spec.title, headAction) + (spec.navigation || '') + (spec.afterNavigation || '') + `<div id="list" class="${spec.tableClass || ''}"></div>`,
+    body: (spec.intro || '') + pageHead(spec.title, headAction) + (spec.navigation || '') + (spec.afterNavigation || '') + `<div id="list" class="${spec.tableClass || ''}${spec.compactColumns ? ' compact-table' : ''}"></div>`,
     title: spec.title,
     mount: () => {
       const root = document.querySelector('#list');

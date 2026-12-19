@@ -3,24 +3,22 @@
 import { createTranslator } from './i18n-core.js';
 
 const STORAGE_KEY = 'idc-language';
-const ATTRIBUTES = ['placeholder', 'title', 'aria-label', 'alt'];
+const ATTRIBUTES = ['placeholder', 'title', 'aria-label', 'alt', 'data-label'];
 const SKIP_SELECTOR = 'script,style,code,pre,textarea,[contenteditable="true"],[data-i18n-skip]';
 // 多行输入框的内容不翻译，但它的 placeholder、title 仍然要翻译。
 const ATTRIBUTE_SKIP = 'script,style,code,pre,[contenteditable="true"],[data-i18n-skip]';
 // 手工维护的词条在 i18n-en.js，自动翻译的补充词条在 i18n-auto.js；
 // 两者都只在英文界面加载，避免中文界面也下载它们。
-const dictionary = {};
-const patterns = [];
 // 通用兜底：形如「动作 #123」的记录行，先翻译动作名再拼回编号。
 // 放在所有具体模式之后，具体规则优先。
 // 动作名必须确实有译文才改写，避免把用户自己写的「xx #123」当成日志行。
-const numberPattern = [/^(.+?) #(\d+)(.*)$/, (match, label, id, rest) => {
-  const text = translateEn(label);
-  const tail = rest ? translateEn(rest) : '';
+const numberPattern = [/^(.+?) #(\d+)(.*)$/, (match, translate, label, id, rest) => {
+  const text = translate(label);
+  const tail = rest ? translate(rest) : '';
   if (text === label && tail === rest) return match;
   return `${text} #${id}${tail}`;
 }];
-const translateEn = createTranslator({ dict: dictionary, patterns });
+let translateEn = text => text;
 let loading;
 function loadEnglish() {
   if (!loading) loading = load();
@@ -29,8 +27,7 @@ function loadEnglish() {
 async function load() {
   // 先加载人工校对过的词条，自动翻译的补充词条不覆盖它们。
   const [{ en, patterns: rules }, { auto }] = await Promise.all([import('./i18n-en.js'), import('./i18n-auto.js')]);
-  Object.assign(dictionary, auto, en);
-  patterns.push(...rules, numberPattern);
+  translateEn = createTranslator({ dict: { ...auto, ...en }, patterns: [...rules, numberPattern] });
 }
 
 let current = 'zh';

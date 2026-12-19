@@ -4,6 +4,12 @@ import { brand, goTo, rerender } from './context.js';
 import { instanceBillingBadge, rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
 import { infraRoleLabel, pvePowerBadge, resourceLimitsButton } from './app-admin.js';
+function serviceOrderBadge(order) {
+  const waiting = order.status === 'pending' && !order.provisionStatus && !order.legacyUpstreamOrder
+    && !deploymentFailed(order) && !order.refundedAmount && order.refundStatus !== 'processing';
+  return waiting ? statusBadge('pending', '等待开通') : orderBadge(order);
+}
+
 export async function homePage() {
   const data = await api('/dashboard');
   const instances = data.instances;
@@ -14,7 +20,7 @@ export async function homePage() {
       title: order.product?.name || '云服务器',
       sub: `订单 #${order.id}`,
       dateText: '—',
-      badge: statusBadge('warning', order.status === 'unpaid' ? '待支付' : order.status === 'provisioning' ? '开通中' : '等待开通'),
+      badge: serviceOrderBadge(order),
     })),
     ...instances.map(instance => ({
       href: instancesLink(instance),
@@ -31,12 +37,32 @@ export async function homePage() {
       <span>${item.dateText === '—' ? '—' : `<span class="expiry-label">到期时间</span> ${item.dateText}`}</span><span>${item.badge}</span>
     </a>`).join('')}
   </div>` : empty('暂无服务器', '', link('/products/cloud-server', '订购云服务器', 'btn primary', 'plus'), 'server');
-  const noticeRows = data.notices.length ? `<div class="notice-list">${data.notices.map(row => `<a class="notice-item" href="/notices/notice?id=${row.id}"><div><span class="badge">${row.category === 'service' ? '服务公告' : '安全公告'}</span><strong>${e(row.title)}</strong></div><small>${date(row.createdAt)}</small></a>`).join('')}</div><div class="card-footer">${link('/notices', '查看全部', 'text-btn')}</div>` : empty('暂无公告');
-  const ticketRows = data.tickets.length ? `<div class="notice-list">${data.tickets.map(row => feedLink(`/tickets/ticket?id=${row.id}`, row.title, statusBadge(row.status))).join('')}</div>` : empty('提交工单', '', link('/tickets/create', '提交工单', 'btn primary', 'plus'), 'tickets');
-  const account = `<div class="account-summary"><div><strong>欢迎回来，${e(data.user.name)}</strong><div class="account-meta"><span class="account-role">${data.user.role === 'admin' ? '管理员' : '普通账户'}</span><small>#${data.user.id}</small>${btn('', 'bare', 'data-copy-account aria-label="复制账户编号"', 'copy')}</div></div></div><div class="account-contact"><small>邮箱</small><span>${e(data.user.email || '未绑定')}</span></div>`;
-  const wallet = `<div class="wallet-summary"><div><span class="muted">可用余额</span><strong>${formatMoney(data.user.balance)}</strong></div><div class="wallet-actions">${btn('提现', 'secondary', 'data-wallet-withdraw')}${btn('充值', 'primary', 'data-home-topup', 'plus')}</div></div>`;
-  const help = `<div class="help-grid">${[['⚡','产品指南','丰富的功能，满足您的需求'],['🧑','用户指南','详细的账户操作说明'],['📘','操作指南','订购、续费和使用教程'],['🛠','疑难解答','专业的工单支持']].map(([glyph,title,desc]) => `<a href="/help"><b>${glyph}</b><span><strong>${title}</strong><small>${desc}</small></span></a>`).join('')}</div><div class="card-footer">${link('/help','浏览文档','secondary','book')}</div>`;
-  const overview = `<section class="tile overview"><div class="tile-head">${icon('home')}<a href="/account" aria-label="查看账户">${icon('next')}</a></div>${account}</section>`;
+  const noticeRows = data.notices.length ? `<div class="notice-list">${data.notices.map(row =>
+    `<a class="notice-item" href="/notices/notice?id=${e(row.id)}">
+      <div><span class="badge">${row.category === 'service' ? '服务公告' : '安全公告'}</span><strong>${e(row.title)}</strong></div>
+      <small>${date(row.createdAt)}</small>
+    </a>`).join('')}</div>` : empty('暂无公告', '', '', 'notice');
+  const ticketRows = data.tickets.length ? `<div class="notice-list">${data.tickets.map(row =>
+    feedLink(`/tickets/ticket?id=${row.id}`, row.title, statusBadge(row.status))).join('')}</div>` : empty('暂无工单', '', '', 'tickets');
+  const overview = `<section class="tile account-summary">
+    <div class="account-meta">
+      <span class="summary-icon">${icon('user')}</span>
+      <div><span>${data.user.role === 'admin' ? '管理员' : '普通账户'}</span>
+        <button type="button" data-copy-account aria-label="复制账户编号">#${e(data.user.id)} ${icon('copy')}</button>
+        <small>${e(data.user.email || '未绑定')}</small>
+      </div>
+    </div>
+    <a class="wallet-summary" href="/wallet">
+      <span class="summary-icon">${icon('wallet')}</span>
+      <div><small>可用余额</small><strong>${formatMoney(data.user.balance)}</strong></div>${icon('next')}
+    </a>
+    <div class="wallet-actions">${btn('提现', 'secondary', 'data-wallet-withdraw')}${btn('充值', 'primary', 'data-home-topup', 'plus')}</div>
+  </section>`;
+  const support = `<div class="home-support">
+    ${link('/tickets/create', '提交工单', '', 'tickets')}
+    ${brand().helpEnabled !== false ? link('/help', '帮助文档', '', 'book') : ''}
+    ${brand().availabilityEnabled !== false ? link('/status', '可用性监控', '', 'pulse') : ''}
+  </div>`;
   const serverCard = `<section class="tile server-card">
     <div class="tile-head"><strong>服务器</strong><div class="server-links">
       ${link('/cloud-servers', '云服务器')}${link('/dedicated-servers', '物理服务器')}${link('/orders', '订单')}
@@ -49,7 +75,14 @@ export async function homePage() {
       <time datetime="${e(instance.expiresAt)}">${expiryDate(instance.expiresAt)}</time>${icon('next')}
     </a>`).join('')}</div>`, 'expiry-card') : '';
   const customHome = brand().homeContent ? tile('站点公告与介绍', '<div class="prose">' + e(brand().homeContent) + '</div>', 'home-custom-card') : '';
-  const body = customHome + `<div class="home-grid"><div class="home-main">${overview}${tile('钱包', wallet, 'wallet-card', '/wallet')}${tile('工单处理', ticketRows + `<div class="card-footer">${link('/tickets','查看全部','text-btn')}</div>`, 'tickets-card','/tickets')}${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div><div class="home-bottom">${tile('帮助文档', help, 'help-card','/help')}${reminders}</div></div>`;
+  const body = `<div class="customer-home">
+    ${pageHead(`欢迎回来，${data.user.name}`, link('/account', '查看账户', 'secondary', 'user'))}
+    ${customHome}${overview}
+    <div class="home-grid">
+      <div class="home-main">${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div>
+      <div class="home-side">${reminders}${tile('工单处理', ticketRows, 'tickets-card', '/tickets')}${tile('支持', support)}</div>
+    </div>
+  </div>`;
   return view('控制台首页', body, () => {
     document.querySelector('[data-wallet-withdraw]')?.addEventListener('click', () => withdrawModal());
     document.querySelector('[data-home-topup]')?.addEventListener('click', async () => {
@@ -133,9 +166,7 @@ export async function serviceList(kind) {
     const state = order.status === 'unpaid' ? 'unpaid' : 'provisioning';
     const orderUrl = `/orders/order?id=${order.id}`;
     const progress = deliveryProgressHtml(order);
-    const badge = order.status === 'pending' && !order.provisionStatus && !order.legacyUpstreamOrder
-      && !deploymentFailed(order) && !order.refundedAmount && order.refundStatus !== 'processing'
-      ? statusBadge('pending', '等待开通') : orderBadge(order);
+    const badge = serviceOrderBadge(order);
     const trafficGB = Number(order.config?.traffic ?? order.product?.traffic ?? 0);
     const prodCode = productCodeOf(order, order.productId);
     return record({

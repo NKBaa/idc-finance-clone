@@ -573,6 +573,7 @@ export const en = {
   "每页行数": "Rows per page",
   "查看钱包": "View wallet",
   "查看工单处理": "View tickets",
+  "打开工单": "Open ticket",
   "查看公告板": "View notices",
   "查看帮助文档": "View help docs",
   "配置费用": "Cost breakdown",

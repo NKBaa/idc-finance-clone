@@ -644,7 +644,9 @@ export async function adminPage(section = 'overview') {
     });
     return adminTab(section, {
       title: '订单交付',
+      tableClass: 'admin-records',
       columns: ['时间','ID','客户','商品','类型','金额','状态','交付方式','操作'],
+      compactColumns: ['time','id','detail','title','detail','amount','status','detail','actions'],
       rows,
       emptyMarkup: empty('暂无订单'),
     });
@@ -727,7 +729,17 @@ export async function adminPage(section = 'overview') {
   if (section === 'tickets') {
     const [tickets, users] = await Promise.all([api('/admin/tickets'), api('/admin/users')]);
     const names = new Map(users.map(user => [user.id, user.name]));
-    return view('工单处理', `${pageHead('工单处理')}${adminNav('tickets')}<div id="admin-list"></div>`, () => attachTable(document.querySelector('#admin-list'), {columns:['ID','标题','用户','类型','优先级','SLA 截止','指派','更新时间','状态','操作'],rows:tickets.map(row=>record(row,[`#${row.id}`,e(row.title),`#${row.userId}`,e(row.category),e(ticketPriorityLabel(row.priority)),date(row.slaDueAt),e(row.assignedTo ? (names.get(row.assignedTo) || `#${row.assignedTo}`) : '未指派'),date(row.updatedAt),statusBadge(row.status),btn('查看','text-btn','data-admin-ticket="'+row.id+'"')])),emptyMarkup:empty('暂无工单')}));
+    return adminTab(section, {
+      title: '工单处理', tableClass: 'admin-records',
+      columns: ['ID','标题','用户','类型','优先级','SLA 截止','指派','更新时间','状态','操作'],
+      compactColumns: ['id','title','detail','detail','detail','detail','detail','time','status','actions'],
+      rows: tickets.map(row => record(row, [
+        `#${row.id}`, e(row.title), `#${row.userId}`, e(row.category), e(ticketPriorityLabel(row.priority)),
+        date(row.slaDueAt), e(row.assignedTo ? (names.get(row.assignedTo) || `#${row.assignedTo}`) : '未指派'),
+        date(row.updatedAt), statusBadge(row.status), btn('打开工单', 'text-btn', `data-admin-ticket="${row.id}"`),
+      ])),
+      emptyMarkup: empty('暂无工单'),
+    });
   }
   if (section === 'lifecycle') {
     const logs = await api('/admin/lifecycle-logs');
