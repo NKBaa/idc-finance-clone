@@ -1,6 +1,9 @@
 // 用户端界面的英文文案。键是界面上的中文原文（整段文字或带插值的片段），值是英文。
 // 自动翻译的补充词条在 i18n-auto.js；这份文件是人工维护与校对过的文案。
 export const en = {
+  '登录方式': 'Sign-in method', '请尽可能详细地描述问题': 'Describe the issue in detail',
+  '邮件通知': 'Email notifications', '接收业务通知': 'Receive service notifications', '保存通知偏好': 'Save preferences',
+  '提交审核': 'Submit for review', '禁用账户': 'Disable account', '全部认领状态': 'All claims', '所属节点': 'Node',
   '运营导航': 'Operations navigation', '业务运营': 'Business', '资源管理': 'Resources', '平台设置': 'Platform',
   '商品与营销': 'Catalog & promotions', '资源概况': 'Resource overview', '待办事项': 'Pending work',
   '待审实名': 'Identity reviews', '已启用节点': 'Enabled nodes', '可用 IP 地址': 'Available IPs',

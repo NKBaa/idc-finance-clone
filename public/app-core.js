@@ -83,9 +83,8 @@ export function listTrafficHtml(usedGB, totalGB) {
   const used = Math.max(0, Number(usedGB || 0));
   const total = Math.max(0, Number(totalGB || 0));
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
-  const label = total > 0
-    ? `已用流量 ${used.toFixed(2)}GB (${pct}%)`
-    : `已用流量 ${used.toFixed(2)}GB (不限)`;
+  const usage = total > 0 ? `${pct}%` : t('不限');
+  const label = `${t('已用流量')} ${used.toFixed(2)}GB (${usage})`;
   return `<div class="list-traffic-cell"><div class="list-traffic-bar"><span style="width:${pct}%"></span></div><div class="list-traffic-label">${icon('transfer')}<span>${e(label)}</span></div></div>`;
 }
 export const accountTabs = [['profile','资料','/account'],['password','密码','/account?tab=password'],['email','邮箱','/account?tab=email'],['realname','实名认证','/account?tab=realname'],['totp','两步验证','/account?tab=totp']];
@@ -703,9 +702,9 @@ export function attachTable(root, spec) {
   const offset = selectable ? 1 : 0;
   const cellAttributes = spec.compactColumns?.map((field, index) =>
     ` data-field="${field}" data-label="${e(columns[index])}"`);
-  const detailToggle = cellAttributes ? `<td class="row-toggle">
-    <button type="button" data-row-details aria-expanded="false">详情${icon('next')}</button>
-  </td>` : '';
+  const detailToggle = cellAttributes
+    ? `<td class="row-toggle"><button type="button" data-row-details aria-expanded="false">详情${icon('next')}</button></td>`
+    : '';
   const headings = [
     ...(selectable ? ['<th scope="col" class="select-cell"><input type="checkbox" data-select-all aria-label="选择当前页全部记录"></th>'] : []),
     ...columns.map((label, index) => orderBy[index]

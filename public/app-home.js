@@ -114,7 +114,20 @@ export async function ticketsPage() {
 }
 export async function ticketCreatePage() {
   const instances = await api('/instances');
-  const body = pageHead('创建工单') + `<form class="form-card narrow" id="ticket-form"><div class="section-label">基本信息</div><fieldset><legend>工单类型</legend><div class="radio-row">${categories.map(category => `<label><input type="radio" name="category" value="${e(category)}" required> ${e(category)}</label>`).join('')}</div></fieldset>${field('工单标题', input('title', { placeholder: '输入工单标题', required: true }))}${field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], 'normal'))}${field('关联产品', select('instanceId', instances.map(x => [x.id, `${x.name} #${x.id}`]), new URLSearchParams(location.search).get('instance'), '选择关联产品'))}<div class="section-label">详细信息</div>${field('工单内容', area('content', '请尽可能详细地描述问题'))}<div class="form-actions">${link('/tickets', '取消', 'secondary')}<button class="btn primary" type="submit">提交工单</button></div><p class="form-error" role="alert"></p></form>`;
+  const body = pageHead('创建工单') + `<form class="form-card narrow" id="ticket-form">
+    <fieldset class="config-field"><legend>工单类型</legend>
+      <div class="radio-row">${categories.map(category =>
+        `<label><input type="radio" name="category" value="${e(category)}" required> ${e(category)}</label>`).join('')}</div>
+    </fieldset>
+    ${field('工单标题', input('title', { placeholder: '输入工单标题', required: true }))}
+    <div class="ticket-fields">
+      ${field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], 'normal'))}
+      ${field('关联产品', select('instanceId', instances.map(x => [x.id, `${x.name} #${x.id}`]), new URLSearchParams(location.search).get('instance'), '选择关联产品'))}
+    </div>
+    ${field('工单内容', area('content', '请尽可能详细地描述问题'))}
+    <div class="form-actions">${link('/tickets', '取消', 'secondary')}<button class="btn primary" type="submit">提交工单</button></div>
+    <p class="form-error" role="alert"></p>
+  </form>`;
   return view('创建工单', body, () => setupForm('#ticket-form', async values => { const ticket = await api('/tickets', 'POST', { ...values, instanceId: values.instanceId ? Number(values.instanceId) : null }); flash('工单已提交'); await goTo(`/tickets/ticket?id=${ticket.id}`); }));
 }
 export async function serviceList(kind) {
@@ -141,14 +154,15 @@ export async function serviceList(kind) {
     const statusLabel = (showPower && powerLabels[displayStatus]) || labels[state] || state;
     const ipText = item.sshEndpoint || item.ipv4 || item.ip || '待分配';
     const prodCode = productCodeOf(item, item.productId);
-    const displayName = item.product?.name || item.name;
+    const displayName = item.name || item.product?.name;
+    const productName = item.product?.name;
     const { totalGB: totalTrafficGB, usedGB: usedTrafficGB } = instanceTraffic(item);
     return record(item, [
       `<span class="status-dot ${e(dotState)}" title="${e(statusLabel)}"></span>`,
       aId(instancesLink(item), item.id),
       e(ipText),
       e(prodCode),
-      link(instancesLink(item), displayName),
+      link(instancesLink(item), displayName) + (productName && productName !== displayName ? `<small>${e(productName)}</small>` : ''),
       listTrafficHtml(usedTrafficGB, totalTrafficGB),
       expiryDate(item.expiresAt),
       osLogoHtml(item.provisionMode === 'upstream' ? upstreamSystemLabel : item.image),
@@ -159,7 +173,7 @@ export async function serviceList(kind) {
       choice: state,
       trafficGB: totalTrafficGB,
       tags: Date.parse(item.expiresAt) - Date.now() <= 604800000 && (showPower || state === 'active') ? ['soon'] : [],
-      search: `${item.name} ${displayName} ${ipText} ${prodCode} ${item.id}`,
+      search: `${displayName} ${productName || ''} ${ipText} ${prodCode} ${item.id}`,
     });
   };
   const orderRow = order => {
@@ -197,6 +211,8 @@ export async function serviceList(kind) {
   const buildRows = () => [...pendingOrders.map(orderRow), ...instances.map(instanceRow)];
   return list({
     title, action, selectable: true, pageSize: 10, patchCells: true,
+    tableClass: 'server-list', actionInHead: true,
+    compactColumns: ['indicator','id','address','detail','title','traffic','time','detail','status'],
     columns:['','ID','IP','产品编号','名称','流量','到期时间','镜像','状态'], rows: buildRows(),
     filters:[
       filters('status','全部状态',[['active','使用中'],['provisioning','等待开通 / 开通中'],['unpaid','未支付'],['soon','即将到期'],['expired','已逾期'],['deleted','已删除'],['suspended','已暂停']], ''),
@@ -323,13 +339,13 @@ export async function adminVmDetail(nodeId, vmid) {
       <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 56) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
       <div class="z-hero-main">
         <div class="z-hero-title-row"><h1 data-i18n-skip>${e(displayName)}</h1><span class="z-hero-id">#${e(vmid)}</span>${infra && infra.protected !== false ? statusBadge('', '已开启销毁保护') : ''}</div>
-        <div class="z-hero-facts">
-          <div class="z-fact"><span>所属节点</span><strong data-i18n-skip>${e(detail.nodeName)}</strong></div>
-          <div class="z-fact"><span>系统配置</span><strong>${vcpus}vCPU | ${totalMemGB ? totalMemGB + ' GB' : '—'} | ${diskCapacity(currentDiskGB)}</strong></div>
-          <div class="z-fact"><span>实时状态</span><div>${pvePowerBadge(vmStatus)}</div></div>
-          <div class="z-fact"><span>认领状态</span><div>${infra ? statusBadge('active', '基础设施') : statusBadge('pending', '未认领')}</div></div>
-        </div>
       </div>
+    </div>
+    <div class="z-hero-facts">
+      <div class="z-fact"><span>所属节点</span><strong data-i18n-skip>${e(detail.nodeName)}</strong></div>
+      <div class="z-fact"><span>系统配置</span><strong>${vcpus}vCPU | ${totalMemGB ? totalMemGB + ' GB' : '—'} | ${diskCapacity(currentDiskGB)}</strong></div>
+      <div class="z-fact"><span>实时状态</span><div>${pvePowerBadge(vmStatus)}</div></div>
+      <div class="z-fact"><span>认领状态</span><div>${infra ? statusBadge('active', '基础设施') : statusBadge('pending', '未认领')}</div></div>
     </div>
     <div class="z-hero-actions">
       ${isRunning ? btn('关机', 'danger-solid', 'data-vm-op-power="stop"', 'power') : btn('开机', 'primary', 'data-vm-op-power="start"', 'power')}
@@ -521,7 +537,7 @@ export async function groupsPage() {
   const [groups, instances] = await Promise.all([api('/security/groups'), api('/instances')]);
   const counts = new Map();
   for (const instance of instances) if (instance.securityGroupId) counts.set(instance.securityGroupId, (counts.get(instance.securityGroupId) || 0) + 1);
-  return list({ title: '安全组', action: btn('创建安全组', 'primary', 'data-new-group', 'plus'), placeholder: '输入关键字', columns: ['ID','名称','描述','创建时间','实例数量','规则数量'], rows: groups.map(row => record(row, [row.id, link(`/security/groups/group?id=${row.id}`,row.name), e(row.description || '—'), date(row.createdAt), counts.get(row.id) || 0, row.rules.length])), emptyMarkup: empty('暂无安全组', '', '', 'shield') });
+  return list({ title: '安全组', actionInHead: true, compactColumns: ['id','title','detail','time','detail','detail'], action: btn('创建安全组', 'primary', 'data-new-group', 'plus'), placeholder: '输入关键字', columns: ['ID','名称','描述','创建时间','实例数量','规则数量'], rows: groups.map(row => record(row, [row.id, link(`/security/groups/group?id=${row.id}`,row.name), e(row.description || '—'), date(row.createdAt), counts.get(row.id) || 0, row.rules.length])), emptyMarkup: empty('暂无安全组', '', '', 'shield') });
 }
 export async function groupDetail(id) {
   const group = await api(`/security/groups/${id}`);
@@ -555,24 +571,26 @@ export async function groupDetail(id) {
 export async function keysPage() {
   const keyRow = row => record(row, [row.id, e(row.name), e(row.fingerprint), btn('删除', 'text-btn danger', `data-delete-key="${row.id}"`)]);
   let rows = (await api('/security/ssh-keys')).map(keyRow);
-  return list({ title: 'SSH 密钥', action: btn('创建密钥', 'primary', 'data-new-key', 'plus'), placeholder: '输入关键字', columns: ['ID','名称','指纹',''], rows,
+  return list({ title: 'SSH 密钥', tableClass: 'key-list', actionInHead: true, compactColumns: ['id','title','detail','actions'], action: btn('创建密钥', 'primary', 'data-new-key', 'plus'), placeholder: '输入关键字', columns: ['ID','名称','指纹',''], rows,
     emptyMarkup: empty('暂无密钥', '', '', 'key'),
-    afterMount: (root, replaceRows) => root.addEventListener('click', event => {
-      if (event.target.closest('[data-new-key]')) {
+    afterMount: (root, replaceRows) => {
+      document.querySelector('[data-new-key]').addEventListener('click', () => {
         modal('创建 SSH 密钥', field('名称', input('name', { required: true })) + field('公钥', area('publicKey', '粘贴 OpenSSH 公钥')), '创建', async values => {
           const saved = await api('/security/ssh-keys', 'POST', values);
           dialog.close();
           if (root.isConnected) replaceRows(rows = [keyRow(saved), ...rows]);
           flash('SSH 密钥已创建');
         });
-      }
-      const button = event.target.closest('[data-delete-key]');
-      if (button) localAction('删除密钥', '删除后将无法使用该密钥关联新实例。', async () => {
-        const { id } = await api(`/security/ssh-keys/${button.dataset.deleteKey}`, 'DELETE');
-        dialog.close();
-        if (root.isConnected) replaceRows(rows = rows.filter(row => row.id !== id));
-        flash('SSH 密钥已删除');
       });
-    }),
+      root.addEventListener('click', event => {
+        const button = event.target.closest('[data-delete-key]');
+        if (button) localAction('删除密钥', '删除后将无法使用该密钥关联新实例。', async () => {
+          const { id } = await api(`/security/ssh-keys/${button.dataset.deleteKey}`, 'DELETE');
+          dialog.close();
+          if (root.isConnected) replaceRows(rows = rows.filter(row => row.id !== id));
+          flash('SSH 密钥已删除');
+        });
+      });
+    },
   });
 }

@@ -128,6 +128,8 @@ export async function adminPage(section = 'overview') {
     return adminTab(section, {
       title: '虚拟机列表',
       selectable: true,
+      tableClass: 'admin-records vm-list',
+      compactColumns: ['detail','id','title','status','detail','time','detail','detail','actions'],
       bulkActions: [
         { value: 'start', label: '批量开机' },
         { value: 'shutdown', label: '批量正常关机' },
@@ -211,8 +213,8 @@ export async function adminPage(section = 'overview') {
           pvePowerBadge(vm.status) + (vm.deletionLocked || vm.infraProtected ? ' ' + statusBadge('', '已开启销毁保护') : ''),
           `${vm.cpus} vCPU / ${pveGiB(vm.maxmem)} GiB / ${pveGiB(vm.maxdisk)} GiB`,
           e(up),
-          networkCell,
-          ownerCell,
+          `<div>${networkCell}</div>`,
+          `<div>${ownerCell}</div>`,
           instanceManageMenu(`pve-vm-manage-${index}`, actions),
         ], {
           claimStatus: claimed ? 'claimed' : 'unclaimed',
@@ -667,6 +669,8 @@ export async function adminPage(section = 'overview') {
     return adminTab(section, {
       title: '用户管理',
       selectable: true,
+      tableClass: 'admin-records user-list', actionInHead: true,
+      compactColumns: ['id','title','detail','status','amount','detail','detail','time','actions'],
       bulkActions: [
         { value: 'credit', label: '批量赠送余额' },
         { value: 'enable', label: '批量启用账户' },
@@ -699,14 +703,14 @@ export async function adminPage(section = 'overview') {
       rows: users.map(row => {
         const accountState = row.disabled ? 'disabled' : 'enabled';
         const actions = [
-          btn('详情', 'text-btn', `data-user-detail="${row.id}"`),
+          btn('资料', 'text-btn', `data-user-detail="${row.id}"`),
           btn('编辑', 'text-btn', `data-edit-user="${row.id}"`),
           btn('调整额度', 'text-btn', `data-adjust-balance="${row.id}"`),
         ].filter(Boolean).join('');
         return record(row, [
           `#${row.id}`,
           `<button type="button" class="btn text-btn" style="padding:0;min-height:auto;font-weight:700" data-user-detail="${row.id}">${e(row.username || row.name)}</button>${row.username && row.name !== row.username ? `<small>${e(row.name)}</small>` : ''}`,
-          e(row.email || '—') + (row.email ? ' ' + statusBadge(row.emailVerifiedAt ? 'active' : 'pending', row.emailVerifiedAt ? '已验证' : '待验证') : ''),
+          `<div>${e(row.email || '—')}${row.email ? ' ' + statusBadge(row.emailVerifiedAt ? 'active' : 'pending', row.emailVerifiedAt ? '已验证' : '待验证') : ''}</div>`,
           statusBadge(row.disabled ? 'cancelled' : 'active', row.disabled ? '已禁用' : '已启用'),
           formatMoney(row.balance),
           e(roleLabel(row.role)),
@@ -5758,16 +5762,20 @@ export async function adminConfigPage(section) {
     ? tile('运行底座', info([['数据库', e(status.database)], ['监听地址', e(`${config.runtime?.host || '127.0.0.1'}:${config.runtime?.port || 4180}`)], ['配置加密', status.vault ? '已启用' : '未启用'], ['密钥来源', e(config.runtime?.vaultSource || '—')], ['实例 / 逾期', `${status.instances} / ${status.expiredInstances}`]]))
     : '';
   const formBody = `<form class="form-card config-card" id="system-config-form" method="post">
-    <div class="config-card-head"><div><h2>${e(currentGroup?.name || '环境变量配置')}</h2><p class="muted">${e(currentGroup?.description || '')}</p></div><div class="action-row">${overrideButton}${btn('导出 .env 模板', 'secondary', 'data-export-env', 'copy')}<button class="btn primary" type="submit">保存当前分组</button></div></div>
+    ${currentGroup?.description ? `<p class="muted">${e(currentGroup.description)}</p>` : ''}
     ${currentGroup?.id === 'runtime' ? alertBox('此分组中标记「重启生效」的监听地址与端口在服务启动前读取；数据库配置已固定由服务端环境变量读取（未设置时默认使用 SQLite）。') : ''}
     ${groupFields.some(i => i.type === 'boolean') ? `<div class="setting-switch-list">${groupFields.filter(i => i.type === 'boolean').map(renderConfigField).join('')}</div>` : ''}
     <div class="config-grid">${groupFields.filter(i => i.type !== 'boolean').map(renderConfigField).join('')}</div>
+    <div class="form-actions">
+      ${overrideButton}${btn('导出 .env 模板', 'secondary', 'data-export-env', 'copy')}
+      <button class="btn primary" type="submit">保存当前分组</button>
+    </div>
     <p class="form-error" role="alert"></p>
   </form>`;
   const backupBtn = activeGroup === 'runtime' && status.database === 'sqlite' ? btn('创建 SQLite 备份', 'secondary', 'data-backup', 'copy') : '';
   const body = pageHead(currentGroup?.name || '系统配置', backupBtn)
     + adminNav(section)
-    + `<div class="config-page">${runtimeCard}${formBody}</div>`;
+    + `<div class="config-page system-settings">${formBody}${runtimeCard}</div>`;
   return view(currentGroup?.name || '系统配置', body, () => {
     document.querySelector('[data-delivery-overrides]')?.addEventListener('click', event => editDeliveryOverrides(event.currentTarget));
     setupForm('#system-config-form', async (values, form) => {
