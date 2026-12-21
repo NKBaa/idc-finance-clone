@@ -3527,9 +3527,37 @@ export async function nodeControlModal(nodeId) {
   dialog.classList.add('wizard-dialog');
   const controlContent = dialog.querySelector('.modal-content');
   const isCurrentControl = () => dialog.open && dialog.querySelector('.modal-content') === controlContent;
+  const isControlVisible = () => isCurrentControl() && !document.hidden;
+  const onVisibilityChange = () => {
+    if (!isCurrentControl()) {
+      cleanupControlPoll();
+      return;
+    }
+    if (document.hidden) {
+      clearCtrlPoll();
+      return;
+    }
+    void refreshControl({ live: true }).catch(() => {});
+    startCtrlPoll();
+  };
+  const cleanupControlPoll = () => {
+    clearCtrlPoll();
+    document.removeEventListener?.('visibilitychange', onVisibilityChange);
+  };
+  const startCtrlPoll = () => {
+    if (!isControlVisible() || ctrlTimer || typeof setInterval !== 'function') return;
+    ctrlTimer = setInterval(async () => {
+      if (!isControlVisible()) {
+        clearCtrlPoll();
+        return;
+      }
+      try { await refreshControl({ live: true }); } catch {}
+    }, 500);
+  };
   const initCloseBtn = dialog.querySelector('.modal-footer [data-close-dialog]');
   if (initCloseBtn) initCloseBtn.textContent = '关闭';
-  dialog?.addEventListener?.('close', clearCtrlPoll, { once: true });
+  dialog?.addEventListener?.('close', cleanupControlPoll, { once: true });
+  document.addEventListener?.('visibilitychange', onVisibilityChange);
 
   const meterRow = (label, usedText, pct) => {
     const safePct = pct == null ? null : Math.max(0, Math.min(100, Number(pct)));
@@ -3842,7 +3870,7 @@ export async function nodeControlModal(nodeId) {
   };
 
   const refreshControl = async ({ live = false } = {}) => {
-    if (ctrlBusy || !isCurrentControl()) return;
+    if (ctrlBusy || !isControlVisible()) return;
     ctrlBusy = true;
     try {
       const data = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/control${live ? '?live=1' : ''}`);
@@ -3867,12 +3895,7 @@ export async function nodeControlModal(nodeId) {
   };
 
   await refreshControl({ live: false });
-  if (isCurrentControl() && !ctrlTimer && typeof setInterval === 'function') {
-    ctrlTimer = setInterval(async () => {
-      if (!isCurrentControl()) { clearCtrlPoll(); return; }
-      try { await refreshControl({ live: true }); } catch {}
-    }, 2000);
-  }
+  startCtrlPoll();
 }
 export async function nodeComponentsModal(nodeId) {
   let ghRepo = 'NKBaa/pve-vm-templates';

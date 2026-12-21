@@ -545,6 +545,17 @@ test('node storage meters stay in name order when PVE changes the order and usag
   assert.equal(buildLiveMetrics({ storage: [{ ...local, used: 8 }, lvm] }).storageHtml, 'local (dir): 8 / 100\nlocal-lvm (lvmthin): 93 / 800\n');
 });
 
+test('node control modal polls live metrics every half second only while visible', () => {
+  const start = source.indexOf('async function nodeControlModal(');
+  const end = source.indexOf('async function nodeComponentsModal(', start);
+  const body = source.slice(start, end);
+  assert.ok(body.includes('const isControlVisible = () => isCurrentControl() && !document.hidden'));
+  assert.ok(body.includes("document.addEventListener?.('visibilitychange', onVisibilityChange)"));
+  assert.ok(body.includes('if (ctrlBusy || !isControlVisible()) return;'));
+  assert.ok(body.includes('}, 500);'));
+  assert.ok(!body.includes('}, 2000);'));
+});
+
 test('global delivery settings display the saved switch and lock time outside the orders page', async () => {
   const ui = await boot('/admin/system-config?group=delivery', admin, { fixtures: {
     '/api/v1/admin/system-status': {},
