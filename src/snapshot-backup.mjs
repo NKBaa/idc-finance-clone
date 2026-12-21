@@ -12,7 +12,7 @@ const SNAPSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
 const BACKUP_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$/;
 const ACTIVE_JOB = new Set(['pending', 'running']);
 const BACKUP_JOB_TYPES = new Set(['backup_create', 'backup_upload', 'backup_restore', 'backup_delete']);
-export const INSTANCE_QUEUE_JOB_TYPES = new Set([...BACKUP_JOB_TYPES, 'snapshot_create', 'snapshot_rollback', 'snapshot_delete']);
+export const INSTANCE_QUEUE_JOB_TYPES = new Set([...BACKUP_JOB_TYPES, 'snapshot_create', 'snapshot_rollback', 'snapshot_delete', 'instance_reinstall']);
 const INSTANCE_LOCKS = new WeakMap();
 const BACKUP_UPLOAD_ABORTS = new WeakMap();
 function ensureRestoreKeepsIpv6Removal(instance, capturedAt) {

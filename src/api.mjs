@@ -22,7 +22,7 @@ import { clearLogHistory, LOG_CLEANUP_CATEGORIES, LOG_RETENTION_DAY, previewLogC
 import { activeProvisionJobs, addPveProvisionJobs, automaticProvisionEnabled, isProvisionJob, orderHasProvisionResources, provisionResourceNeedsReview, pveProvisionNeedsReview, resolveProvisionNode, queueAutomaticProvision, nodeBandwidthError } from './provisioning.mjs';
 import { WINDOWS_RELEASE_MIN_DISK_GIB, registeredMultipartAsset, guestFamily, guestUsername, validWindowsPassword } from './windows-release-templates.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
-import { approvedCloudTemplates, cacheKeyFor, canDownloadTemplate, clearTemplateCacheForVm, cloudBindingName, confirmedTemplate, hasDeliverySource, imageKey, importedTemplateName, matchesTemplateNodeScope, nodeCloudBinding, nodeProductTemplates, orderTemplateProgress, rememberTemplateCatalog, resolveDeliveryTemplate, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
+import { approvedCloudTemplates, cacheKeyFor, canDownloadTemplate, clearTemplateCacheForVm, cloudBindingName, confirmedTemplate, hasDeliverySource, imageKey, importedTemplateName, matchesTemplateNodeScope, nodeCloudBinding, nodeProductTemplates, orderTemplateProgress, prepareDeliveryTemplate, rememberTemplateCatalog, resolveDeliveryTemplate, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
 import { generateTotpSecret, verifyTotp, totpUri } from './totp.mjs';
 import { realnameView, registerIdentityRoutes } from './identity-routes.mjs';
 import { normalizeNetworkBinding, resolveNodeNetwork } from './network-bindings.mjs';
@@ -355,7 +355,7 @@ function productlessReinstallImages(db, node) {
   return nodeProductTemplates(node).filter(option => {
     if (option.source === 'local') return true;
     const asset = nodeCloudBinding(node, option.alias);
-    return asset && verifiedTemplateCache(db, node, asset);
+    return asset && (verifiedTemplateCache(db, node, asset) || canDownloadTemplate(node));
   }).map(option => option.alias);
 }
 const visibleInstance = async (c, instance) => {
@@ -1225,6 +1225,113 @@ const canReinstall = (driver, unmanaged = false) => typeof driver?.reinstall ===
   && (!unmanaged || driver.constructor?.capabilities?.reinstallUnmanaged !== false);
 const reinstallBusy = instance => instance.rescueMode || instance.rescuePlan || instance.pendingBillingChange || instance.pendingNetworkChange;
 const safeReinstallUnavailable = () => fail(409, 'PVE_SAFE_REINSTALL_UNAVAILABLE', '此节点暂不支持安全重装');
+export const INSTANCE_REINSTALL_JOB = 'instance_reinstall';
+
+async function executeInstanceReinstall({ store, vault, instance, actor, driver, node, image, requestedPwd, requestedSshKey, source, live }) {
+  const product = instance.product || {};
+  const vmid = instance.pve.vmid;
+  const specs = extractPveVmSpecs(live);
+  const profile = instance.networkProfile || {};
+  const cloudUser = instance.initialUser || node?.pve?.cloudUser || 'root';
+  let previousPassword;
+  if (instance.initialPasswordEnc) {
+    try { previousPassword = vault.decrypt(instance.initialPasswordEnc); } catch { /* Replace an unreadable old secret with a fresh credential. */ }
+  }
+  const nextPassword = requestedPwd || previousPassword || `Idc-${secret(18)}-9a`;
+  const encryptedPassword = vault.encrypt(nextPassword);
+  const ipv6 = isIP(instance.ipv6 || '') === 6
+    ? `ip6=${instance.ipv6}/${profile.ipv6Prefix || 64}${profile.ipv6Gateway ? `,gw6=${profile.ipv6Gateway}` : ''}`
+    : (profile.ipv6Mode === 'slaac' ? 'ip6=auto' : '');
+  const bridge1 = specs.bridge1 || (instance.dualNic && instance.bridge1) || '';
+  const ipconfig0 = live.ipconfig0 || [
+    instance.ip ? `ip=${instance.ip}/${profile.prefix || 24}${profile.gateway ? `,gw=${profile.gateway}` : ''}` : 'ip=dhcp',
+    !bridge1 ? ipv6 : '',
+  ].filter(Boolean).join(',');
+  const nicMac = value => String(value || '').match(/(?:^|,|=)([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?:,|$)/i)?.[1];
+  const templateVmid = source.templateVmid;
+  const importFrom = templateVmid ? undefined : source.importFrom;
+  if (!templateVmid && !importFrom) throw fail(503, 'PVE_SOURCE_NOT_CONFIGURED', '该重装模板尚未在实例节点准备好，请联系管理员');
+  if (String(templateVmid) === String(instance.pve.vmid)) throw fail(409, 'PVE_TEMPLATE_INSTANCE_CONFLICT', '不能使用当前实例本身作为重装模板');
+  let result;
+  try {
+    result = await driver.reinstall(vmid, {
+      name: live.name || instance.pve.name || instance.name,
+      cores: live.cores ? specs.cpus : (product.cpu || 1), memoryMB: Number(live.memory || Number(product.memory || 1) * 1024),
+      diskGB: Math.max(Number(product.disk || 10), specs.diskGB), templateVmid, importFrom,
+      ...(instance.diskIoPolicy ? { diskIoLimits: instanceDiskIoLimits(instance) } : {}),
+      cloudUser, vmIdentity: instance.pve.identity, expectedDigest: live.digest, password: nextPassword, previousPassword,
+      requestedSshKey: Boolean(requestedSshKey), sshPublicKey: requestedSshKey || (live.sshkeys ? decodeURIComponent(live.sshkeys) : undefined),
+      nameserver: live.nameserver || node?.pve?.nameserver || undefined,
+      cloudInitCustom: live.cicustom || node?.pve?.cicustom || undefined,
+      bridge: specs.bridge || profile.bridge || node?.pve?.bridge || 'vmbr0',
+      vlanTag: specs.vlanTag ?? profile.vlanTag, mac: nicMac(live.net0),
+      bandwidthMbps: trafficExhausted(instance) ? Math.min(Number(product.bandwidth) || 5, 5) : product.bandwidth || specs.bandwidthMbps,
+      nicBandwidthAllocation: trafficNicLimits(instance, pveBandwidthNicSlots(live)),
+      ...(bridge1 ? { bridge1, vlanTag1: profile.vlanTag1, mac1: nicMac(live.net1), ipconfig1: live.ipconfig1 || ipv6 } : {}),
+      ipconfig0,
+    });
+  } catch (error) {
+    if (['PVE_SAFE_REINSTALL_UNAVAILABLE', 'PVE_REINSTALL_TEMPLATE_INCOMPATIBLE', 'PVE_REINSTALL_SNAPSHOTS',
+      'PVE_REINSTALL_WINDOWS_SSH', 'INVALID_WINDOWS_PASSWORD'].includes(error.code)) throw error;
+    throw fail(502, 'PVE_REINSTALL_FAILED', 'PVE 重装未完成，请检查节点任务与实例状态');
+  }
+  return store.write(db => {
+    const row = db.instances.find(item => item.id === instance.id);
+    if (!row) throw fail(404, 'NOT_FOUND', '记录不存在');
+    row.initialUser = result?.username || cloudUser; row.initialPasswordEnc = encryptedPassword; row.rootPasswordSet = true;
+    if (result?.guestOsFamily) row.guestOsFamily = result.guestOsFamily;
+    row.image = image; row.reinstalledAt = now(); row.status = 'active'; row.updatedAt = now();
+    if (actor) log(db, actor, `实例 #${row.id} 已重装系统`, { instanceId: row.id });
+    return customerInstance(row);
+  });
+}
+
+export function createInstanceReinstallJobHandlers({ store, vault, directPve = null } = {}) {
+  return {
+    [INSTANCE_REINSTALL_JOB]: async job => {
+      const db = store.read();
+      const instance = db.instances.find(row => row.id === Number(job.payload?.instanceId || job.targetId));
+      if (!instance || instance.status === 'deleted') throw Object.assign(new Error('实例不存在或已删除'), { retryable: false });
+      if (!vault) throw Object.assign(new Error('无法安全保存重装后的登录凭据'), { retryable: false });
+      const node = instanceNodeFor(db, instance);
+      const driver = node ? createNodeDriver(node, vault) : (typeof directPve === 'function' ? directPve() : directPve);
+      if (!driver || !canReinstall(driver)) throw Object.assign(safeReinstallUnavailable(), { retryable: false });
+      const product = instance.product || {};
+      const productless = isProductlessVm(instance);
+      const choices = productless ? productlessReinstallImages(db, node) : product.images || [];
+      const image = text(job.payload?.image || instance.image, 'image', 1, 80);
+      if (productless && !choices.length) throw Object.assign(new Error('该重装模板尚未在实例节点准备好，请联系管理员'), { retryable: false });
+      if (!choices.includes(image) && (productless || image !== instance.image)) throw Object.assign(new Error('所选镜像不在可用列表中'), { retryable: false });
+      const cloudBinding = nodeCloudBinding(node, image, { includePrevious: true });
+      let source = resolveDeliveryTemplate(db, { image: cloudBinding ? cloudBindingName(cloudBinding) : image, product, node });
+      let templateVmid = source.templateVmid;
+      if (node?.driverType === 'pve' && !(templateVmid && await confirmedTemplate(driver, templateVmid))) {
+        const cache = source.remoteTemplate && verifiedTemplateCache(db, node, source.remoteTemplate);
+        templateVmid = cache && await confirmedTemplate(driver, cache.vmid, importedTemplateName(cacheKeyFor(node, source.remoteTemplate))) ? cache.vmid : '';
+      }
+      if (!templateVmid && source.remoteTemplate) {
+        source = await prepareDeliveryTemplate(store, job, node, driver, source);
+        if (source.deferred) return source;
+        templateVmid = source.templateVmid;
+      }
+      source = { ...source, templateVmid };
+      const live = await verifyVmBinding(store.read(), instance, driver);
+      let requestedPwd = '';
+      if (job.payload?.passwordEnc) {
+        try { requestedPwd = vault.decrypt(job.payload.passwordEnc); }
+        catch { throw Object.assign(new Error('无法读取重装凭据，请重新提交重装任务'), { retryable: false }); }
+      }
+      let requestedSshKey = '';
+      if (job.payload?.sshKeyId) {
+        const keyRow = (db.keys || []).find(k => k.id === Number(job.payload.sshKeyId) && k.userId === instance.userId);
+        if (!keyRow) throw Object.assign(new Error('指定的 SSH 密钥不存在'), { retryable: false });
+        requestedSshKey = keyRow.publicKey || '';
+      }
+      const actor = (db.users || []).find(row => row.id === Number(job.payload?.actorId));
+      return executeInstanceReinstall({ store, vault, instance, actor, driver, node, image, requestedPwd, requestedSshKey, source, live });
+    },
+  };
+}
 
 async function setGuestPassword(driver, vmid, username, password, verifiedConfig, windows) {
   try {
@@ -2825,6 +2932,9 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
   const choices = productless ? productlessReinstallImages(c.db, node) : product.images || [];
   const image = c.body.image == null ? (productless && !choices.includes(instance.image) ? choices[0] : instance.image)
     : text(c.body.image, 'image', 1, 80);
+  const activeReinstall = (c.db.asyncJobs || []).find(row => row.type === INSTANCE_REINSTALL_JOB
+    && String(row.targetId) === String(instance.id) && ['pending', 'running'].includes(row.status));
+  if (activeReinstall && activeReinstall.payload?.image !== image) throw fail(409, 'INSTANCE_BUSY', '实例已有重装任务正在执行，请等待完成');
   if (productless && !choices.length) throw fail(503, 'PVE_SOURCE_NOT_CONFIGURED', '该重装模板尚未在实例节点准备好，请联系管理员');
   if (!choices.includes(image) && (productless || image !== instance.image)) throw fail(400, 'VM_IMAGE_NOT_AVAILABLE', '所选镜像不在可用列表中');
   const requestedPwd = c.body.password == null || c.body.password === '' ? '' : String(c.body.password);
@@ -2841,6 +2951,17 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
   if (node?.driverType === 'pve' && !(templateVmid && await confirmedTemplate(driver, templateVmid))) {
     const cache = source.remoteTemplate && verifiedTemplateCache(c.db, node, source.remoteTemplate);
     templateVmid = cache && await confirmedTemplate(driver, cache.vmid, importedTemplateName(cacheKeyFor(node, source.remoteTemplate))) ? cache.vmid : '';
+  }
+  if (!templateVmid && source.remoteTemplate && source.canDownload) {
+    if (!c.vault) throw fail(503, 'VAULT_UNAVAILABLE', '无法安全保存重装后的登录凭据');
+    const existing = (c.db.asyncJobs || []).find(row => row.type === INSTANCE_REINSTALL_JOB
+      && String(row.targetId) === String(instance.id) && ['pending', 'running'].includes(row.status));
+    const job = existing || enqueueJob(c.store, {
+      type: INSTANCE_REINSTALL_JOB, targetType: 'instance', targetId: String(instance.id),
+      payload: { instanceId: instance.id, image, passwordEnc: requestedPwd ? c.vault.encrypt(requestedPwd) : '', sshKeyId: c.body.sshKeyId ? Number(c.body.sshKeyId) : null, actorId: c.user.id },
+    });
+    c.write(db => log(db, c.user, `实例 #${instance.id} 重装已排队，等待下载系统模板（任务 #${job.id}）`, { instanceId: instance.id, jobId: job.id }));
+    return { queued: true, job: { id: job.id, type: job.type, status: job.status, createdAt: job.createdAt, updatedAt: job.updatedAt }, instance: customerInstance(instance) };
   }
   const importFrom = templateVmid ? undefined : source.importFrom;
   if (!templateVmid && !importFrom) throw fail(503, 'PVE_SOURCE_NOT_CONFIGURED', '该重装模板尚未在实例节点准备好，请联系管理员');

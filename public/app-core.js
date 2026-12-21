@@ -151,7 +151,7 @@ export function submitBackgroundTask(task, { pending = '任务已提交，正在
   void Promise.resolve().then(task).then(async result => {
     try {
       flash(typeof success === 'function' ? success(result) : success);
-      if (refresh) await refresh();
+      if (refresh) await refresh(result);
     } catch (error) {
       flash(error?.message || failure, true);
     }

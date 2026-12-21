@@ -89,7 +89,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/instances/:id/resize-disk` | `{ sizeGB }` | `Instance` |
 | POST | `/instances/:id/data-disk` | `{ sizeGB, requestId? }` | `{ instance, order, chargedCents, monthlyDelta, action, disk }`。按 100 GB 档新增或扩容数据盘，购买实例与认领实例均可使用。关联商品的固定期限实例按剩余周期折算，并调整续费月价。无限期或未关联商品的认领实例按档一次性收费。 |
 | POST | `/instances/:id/rescue` | `{ mode: enter\|exit }` | `Instance` |
-| POST | `/instances/:id/reinstall` | `{ image?, password?, sshKeyId? }` | `Instance`，仅支持声明安全重装能力的驱动 |
+| POST | `/instances/:id/reinstall` | `{ image?, password?, sshKeyId? }` | `Instance`，未缓存云端模板时返回 `{ queued, job, instance }` 并在后台下载后继续重装，仅支持声明安全重装能力的驱动 |
 | GET | `/instances/:id/nat-rules` | 无 | `{ maxRules, rules }`（上限为 `null` 表示未配置，为 `0` 表示不限） |
 | POST | `/instances/:id/nat-rules` | `{ publicPort?, privatePort?, privateIp?, protocol? }` | `NatRule` |
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |

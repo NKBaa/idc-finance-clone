@@ -490,6 +490,8 @@ export const en = {
   '重装会更换系统盘。原有操作系统、软件和数据将无法从实例访问，重装完成后旧系统盘会从节点删除。': 'Reinstalling replaces the system disk. The existing operating system, software, and data become inaccessible from the instance. The previous system disk is deleted after reinstallation completes.',
   '重装任务已提交，正在后台执行': 'The reinstallation task was submitted and is running in the background.',
   '系统重装失败，请检查节点任务与实例状态': 'System reinstallation failed. Check the node task and server status.',
+  '实例已有重装任务正在执行，请等待完成': 'A reinstallation task is already running for this server. Please wait for it to finish.',
+  '无法读取重装凭据，请重新提交重装任务': 'Unable to read the reinstallation credentials. Please submit the reinstallation task again.',
   '重装已完成，但页面刷新失败，请手动刷新': 'Reinstallation completed, but the page could not refresh. Refresh it manually.',
   '任务已提交，正在后台执行': 'The task was submitted and is running in the background.',
   '任务已完成': 'The task has completed.',

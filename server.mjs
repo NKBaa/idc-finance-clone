@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApi } from './src/api.mjs';
+import { createApi, createInstanceReinstallJobHandlers } from './src/api.mjs';
 import { publicAuthOptions } from './src/auth-settings.mjs';
 import { createEpay } from './src/epay.mjs';
 import { createEmailService } from './src/email.mjs';
@@ -74,6 +74,7 @@ export function createApp({
   const resolveDirectPve = () => typeof directPve === 'function' ? directPve() : directPve;
   const api = createApi(store, { secureCookie, trustProxy, epay, email, sessionStore, directPve: resolveDirectPve, vault, vncBroker, configCenter, reloadConfig, identity });
   const jobHandlers = {
+    ...createInstanceReinstallJobHandlers({ store, directPve: resolveDirectPve, vault }),
     ...createProvisionJobHandlers({ store, directPve: resolveDirectPve, vault, email }),
     ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }),
     ...createNodeComponentJobHandlers({ store, vault }),

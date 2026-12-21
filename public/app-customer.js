@@ -2274,14 +2274,12 @@ export async function serviceDetail(id) {
         const payload = { image: values.image || item.image };
         if (values.reinstallAuth === 'ssh' && values.sshKeyId) payload.sshKeyId = Number(values.sshKeyId);
         else if (values.reinstallPassword) payload.password = values.reinstallPassword;
-        const request = api(`/instances/${id}/reinstall`, 'POST', payload);
-        dialog.close();
-        flash('重装任务已提交，正在后台执行');
-        void request.then(async () => {
-          flash('系统重装已完成');
-          try { await rerender(); }
-          catch { flash('重装已完成，但页面刷新失败，请手动刷新', true); }
-        }, error => flash(error.message || '系统重装失败，请检查节点任务与实例状态', true));
+        submitBackgroundTask(() => api(`/instances/${id}/reinstall`, 'POST', payload), {
+          pending: '重装任务已提交，正在后台执行',
+          success: result => result?.queued ? `重装任务已排队，正在下载系统模板（任务 #${result.job?.id || '—'}）` : '系统重装已完成',
+          failure: '系统重装失败，请检查节点任务与实例状态',
+          refresh: result => result?.queued ? undefined : rerender(),
+        });
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
 
@@ -2512,6 +2510,7 @@ export async function serviceDetail(id) {
       backup_upload: '上传云端备份',
       backup_restore: '恢复备份',
       backup_delete: '删除备份',
+      instance_reinstall: '重装系统',
       snapshot_create: '创建快照',
       snapshot_rollback: '回滚快照',
       snapshot_delete: '删除快照',
