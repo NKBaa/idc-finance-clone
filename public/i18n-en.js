@@ -478,7 +478,7 @@ export const en = {
   '重置密码': 'Reset password', '按流量配额计费': 'Billed by traffic quota', '按月固定计费': 'Fixed monthly billing', '续费金额': 'Renewal amount', '自动续费': 'Auto-renewal',
   '网络': 'Network', '带宽上限': 'Bandwidth limit', '内网 / 入口': 'Private / public address', '入口': 'Public address', '实时网络吞吐': 'Live network throughput', '网络管理': 'Network',
   '资源': 'Resources', '升降级': 'Upgrade / downgrade', '硬盘管理': 'Disks', '如果问题仍然存在，请通过提交工单与我们联系。': 'If the problem persists, please contact us by submitting a ticket.',
-  '小时': 'hours', '天': 'days', '个月': 'months', '年': 'years', '实时监控数据': 'Live monitoring data', '上游仅提供实例状态': 'Only the server status is available', '暂无采样数据': 'No samples yet',
+  '小时': 'hours', '天': 'days', '个月': 'months', '年': 'years', '历史监控数据': 'Historical monitoring data', '上游仅提供实例状态': 'Only the server status is available', '暂无采样数据': 'No samples yet',
   '暂未分配 IPv4 地址': 'No IPv4 address assigned', '自动': 'Automatic', '暂未配置 IPv6 地址': 'No IPv6 address configured', '占用率（%）': 'Usage (%)', '内存使用量（GB）': 'Memory usage (GB)',
   '已用内存': 'Memory used', '总内存': 'Total memory', '网络上下行速率（Mbps）': 'Network throughput (Mbps)', '下行': 'Download', '上行': 'Upload', '磁盘 I/O 速率（MB/s）': 'Disk I/O (MB/s)',
   '读取': 'Read', '写入': 'Write', '打开 VNC 控制台': 'Open VNC console', '串口终端': 'Serial terminal', '打开串口终端': 'Open serial terminal', '远程控制': 'Remote control', 'VNC 控制台': 'VNC console',

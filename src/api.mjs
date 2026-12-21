@@ -1775,16 +1775,27 @@ addRoute('POST', '/instances/:id/password', 'customer', '{ password } → Instan
   });
 });
 const vmMetricTimeframes = ['hour', 'day', 'week', 'month', 'year'];
-const vmMetricPoints = (rrd, maxMemory) => Array.isArray(rrd) ? rrd.filter(p => p?.time).map(p => ({
-  time: Number(p.time) * 1000,
-  cpu: Math.round(Number(p.cpu || 0) * 10000) / 100,
-  memUsedGB: Number(((p.mem || 0) / 1024 ** 3).toFixed(2)),
-  memTotalGB: Number(((p.maxmem || maxMemory) / 1024 ** 3).toFixed(2)),
-  netInMbps: Number((((p.netin || 0) * 8) / 1e6).toFixed(3)),
-  netOutMbps: Number((((p.netout || 0) * 8) / 1e6).toFixed(3)),
-  diskReadMBps: Number(((p.diskread || 0) / 1048576).toFixed(2)),
-  diskWriteMBps: Number(((p.diskwrite || 0) / 1048576).toFixed(2)),
-})) : [];
+function vmMetricValue(raw, scale, precision = 2) {
+  if (raw == null || raw === '' || !Number.isFinite(Number(raw))) return null;
+  return Number((Number(raw) * scale).toFixed(precision));
+}
+function vmMetricPoints(rrd) {
+  if (!Array.isArray(rrd)) return [];
+  const points = rrd.filter(p => p?.time && Number.isFinite(Number(p.time))).map(p => ({
+    time: Number(p.time) * 1000,
+    cpu: vmMetricValue(p.cpu, 100),
+    memUsedGB: vmMetricValue(p.mem, 1 / 1024 ** 3),
+    memTotalGB: vmMetricValue(p.maxmem, 1 / 1024 ** 3),
+    netInMbps: vmMetricValue(p.netin, 8 / 1e6, 3),
+    netOutMbps: vmMetricValue(p.netout, 8 / 1e6, 3),
+    diskReadMBps: vmMetricValue(p.diskread, 1 / 1024 ** 2),
+    diskWriteMBps: vmMetricValue(p.diskwrite, 1 / 1024 ** 2),
+  }));
+  // Omit empty buckets at the edges but retain gaps between actual samples.
+  const hasValues = ({ time, ...values }) => Object.values(values).some(value => value !== null);
+  const first = points.findIndex(hasValues);
+  return first === -1 ? [] : points.slice(first, points.findLastIndex(hasValues) + 1);
+}
 
 addRoute('GET', '/instances/:id/metrics', 'customer', '?timeframe=hour|day|week|month|year → InstanceMetrics', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -1810,10 +1821,8 @@ addRoute('GET', '/instances/:id/metrics', 'customer', '?timeframe=hour|day|week|
           netout: Number(st.netout || 0),
         };
       }
-      if (Array.isArray(rrd) && rrd.length) {
-        source = 'pve';
-        points = vmMetricPoints(rrd, (instance.product?.memory || 1) * 1024 ** 3);
-      }
+      points = vmMetricPoints(rrd);
+      if (points.length) source = 'pve';
     } catch { /* fallback below */ }
   }
   return { timeframe, source, live, points };
@@ -4508,11 +4517,7 @@ addRoute('GET', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid �
     config: vmConfig,
     networkInterfaces,
     disks: vmConfig ? pveVmDisks(vmConfig, summary || {}) : [],
-    ...(timeframe && !instance && { metrics: vmMetricPoints(
-      Array.isArray(rrd) ? rrd.filter(point => point?.cpu != null || point?.mem != null || point?.netin != null
-        || point?.netout != null || point?.diskread != null || point?.diskwrite != null) : [],
-      vmStatus?.maxmem || summary?.maxmem || (Number(vmConfig?.memory) || 0) * 1024 ** 2,
-    ) }),
+    ...(timeframe && !instance && { metrics: vmMetricPoints(rrd) }),
     instance: instance ? { ...customerInstance(instance), ownerName: owner?.name || '' } : null,
     resourceLimitsAvailable: Boolean(vmConfig && driver.setResourceLimits && !summary?.template && !Number(vmConfig.template)
       && !isNodeTemplateVm(node, vmid) && (!instance || instanceResourceLimitsTarget(c, instance, node))),

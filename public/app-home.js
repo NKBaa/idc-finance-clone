@@ -1,7 +1,7 @@
 import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
-import { instanceBillingBadge, rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
+import { instanceBillingBadge, mountVmMonitorCharts, rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
 import { matchOsIcon, osIconImage, osLogoHtml, osSelectHtml } from './catalog.js';
 import { infraRoleLabel, pvePowerBadge, resourceLimitsButton } from './app-admin.js';
 function serviceOrderBadge(order) {
@@ -310,7 +310,8 @@ export async function adminVmDetail(nodeId, vmid) {
   const canResize = Boolean(systemDisk && (currentDiskGB ?? 0) < 4096);
   const networkInterfaces = detail.networkInterfaces || [];
   const metrics = detail.metrics || [];
-  const recentMetrics = metrics.slice(-24);
+  const recentCpu = metrics.map(point => point.cpu).filter(Number.isFinite).slice(-24);
+  const recentMemory = metrics.map(point => point.memUsedGB).filter(Number.isFinite).slice(-24);
   const nicPurpose = { public: '公网', nat: 'NAT IPv4', 'nat-public-v6': 'NAT IPv4 + IPv6', private: '内网通信', routed: '已配置路由' };
   const configuredAddress = (address, prefix, automatic) => address
     ? address + (Number.isInteger(prefix) ? `/${prefix}` : '')
@@ -380,12 +381,12 @@ export async function adminVmDetail(nodeId, vmid) {
           <div>
             <div class="z-res-chip"><span>${icon('pulse')} CPU</span><strong>${vcpus} vCPU</strong></div>
             <div class="z-res-row">${cpuPct !== null ? renderDonutSvg(cpuPct, 'CPU') : ''}
-              ${recentMetrics.length >= 2 ? renderSparklineSvg(recentMetrics.map(point => point.cpu), '#60a5fa', '%') : '<span class="muted">暂无采样数据</span>'}
+              ${recentCpu.length >= 2 ? renderSparklineSvg(recentCpu, '#60a5fa', '%') : '<span class="muted">暂无采样数据</span>'}
             </div>
             <div class="z-divider"></div>
             <div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${totalMemGB ? totalMemGB + ' GB' : '—'}</strong></div>
             <div class="z-res-row">${memPct !== null ? renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`) : ''}
-              ${recentMetrics.length >= 2 ? renderSparklineSvg(recentMetrics.map(point => point.memUsedGB), '#4ade80', ' GB') : '<span class="muted">暂无采样数据</span>'}
+              ${recentMemory.length >= 2 ? renderSparklineSvg(recentMemory, '#4ade80', ' GB') : '<span class="muted">暂无采样数据</span>'}
             </div>
           </div>
         </div>
@@ -463,6 +464,7 @@ export async function adminVmDetail(nodeId, vmid) {
   const body = heroHeader + navTabs + `<div class="z-tab-content">${pane[active]}</div>`;
 
   return view(`#${vmid} · ${displayName}`, body, async () => {
+    if (active === 'monitor') mountVmMonitorCharts(metrics);
     paginateDeviceTables();
     document.querySelectorAll('[data-vm-op-vnc]').forEach(button => button.addEventListener('click', () => openVncConsole({ node: nodeId, vmid })));
     document.querySelectorAll('[data-vm-op-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ node: nodeId, vmid })));

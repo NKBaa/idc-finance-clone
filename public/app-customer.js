@@ -1427,24 +1427,118 @@ export function renderSparklineSvg(values = [], color = 'var(--blue)', unit = ''
   const area = `${pad},${h - pad} ${coords.join(' ')} ${(w - pad).toFixed(1)},${h - pad}`;
   return `<div class="z-spark-wrap"><svg viewBox="0 0 ${w} ${h}" class="z-spark-svg" preserveAspectRatio="none" aria-hidden="true"><polygon points="${area}" fill="${color}" fill-opacity="0.14"></polygon><polyline points="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></polyline></svg><div class="z-spark-meta"><span>${e(String(Number(pts[pts.length - 1] || 0).toFixed(2)))}${e(unit)}</span></div></div>`;
 }
-export function renderMonitorChart(title, points, series, unit = '') {
-  const w = 720, h = 160, pad = 20;
-  const max = Math.max(1, ...series.flatMap(s => points.map(p => Number(s.pick(p) || 0))));
-  const lines = series.map(s => {
-    const pts = (points.length >= 2 ? points : [{}, {}]).map((p, i, arr) => `${(pad + (i / (arr.length - 1)) * (w - pad * 2)).toFixed(1)},${(h - pad - (Number(s.pick(p) || 0) / max) * (h - pad * 2)).toFixed(1)}`);
-    return `<polyline points="${pts.join(' ')}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline>`;
-  }).join('');
-  const legend = series.map(s => `<span class="z-legend-item"><i style="background:${s.color}"></i>${e(s.label)}：<strong>${points.length ? Number(s.pick(points[points.length - 1]) || 0).toFixed(2) : '0.00'}${e(unit)}</strong></span>`).join('');
-  return `<section class="tile z-monitor-card"><div class="tile-head"><strong>${e(title)}</strong><div class="z-legend">${legend}</div></div><svg viewBox="0 0 ${w} ${h}" class="z-chart-svg" preserveAspectRatio="none" aria-hidden="true"><line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="var(--line)" stroke-width="1"></line><line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--line)" stroke-dasharray="4 4" stroke-width="1"></line>${lines}</svg></section>`;
+const monitorPlot = { width: 720, height: 160, padding: 20 };
+const vmMonitorCharts = [
+  { id: 'cpu', title: 'CPU 占用率（%）', unit: '%', series: [{ label: 'CPU', color: '#60a5fa', field: 'cpu' }] },
+  { id: 'memory', title: '内存使用量（GB）', unit: ' GB', series: [
+    { label: '已用内存', color: '#4ade80', field: 'memUsedGB' },
+    { label: '总内存', color: '#94a3b8', field: 'memTotalGB' },
+  ] },
+  { id: 'network', title: '网络上下行速率（Mbps）', unit: ' Mbps', precision: 3, series: [
+    { label: '下行', color: '#38bdf8', field: 'netInMbps' },
+    { label: '上行', color: '#fbbf24', field: 'netOutMbps' },
+  ] },
+  { id: 'disk', title: '磁盘 I/O 速率（MB/s）', unit: ' MB/s', series: [
+    { label: '读取', color: '#a78bfa', field: 'diskReadMBps' },
+    { label: '写入', color: '#fb7185', field: 'diskWriteMBps' },
+  ] },
+];
+
+function monitorSamples(points) {
+  const ordered = points.filter(point => Number.isFinite(point?.time) && Math.abs(point.time) <= 8.64e15)
+    .sort((a, b) => a.time - b.time);
+  const first = ordered[0]?.time;
+  const duration = ordered.at(-1)?.time - first;
+  const { width, padding } = monitorPlot;
+  return ordered.map(point => ({ point, x: duration ? padding + (point.time - first) / duration * (width - 2 * padding) : width / 2 }));
 }
+
+function monitorValue(point, series, chart, precision = 2) {
+  const value = point?.[series.field];
+  return Number.isFinite(value) ? value.toFixed(precision) + chart.unit : '—';
+}
+
+function renderMonitorChart(chart, samples) {
+  const { width, height, padding } = monitorPlot;
+  const baseline = height - padding;
+  const max = Math.max(1, ...chart.series.flatMap(({ field }) => samples.map(({ point }) => point[field] ?? 0)));
+  const lines = chart.series.map(({ field, color }) => {
+    let connected = false;
+    const path = samples.map(({ point, x }) => {
+      const value = point[field];
+      if (!Number.isFinite(value)) {
+        connected = false;
+        return '';
+      }
+      const y = baseline - value / max * (height - 2 * padding);
+      const coords = `${x.toFixed(1)},${y.toFixed(1)}`;
+      const segment = connected ? `L${coords}` : `M${coords}h0`;
+      connected = true;
+      return segment;
+    }).join('');
+    return `<path d="${path}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>`;
+  }).join('');
+  const legend = chart.series.map(series => `<span class="z-legend-item"><i style="background:${series.color}"></i>${e(t(series.label))}：<strong>${e(monitorValue(samples.at(-1)?.point, series, chart))}</strong></span>`).join('');
+  return `<section class="tile z-monitor-card">
+    <div class="tile-head"><strong>${e(t(chart.title))}</strong><div class="z-legend">${legend}</div></div>
+    <div class="z-monitor-plot" data-vm-monitor-chart="${chart.id}">
+      <svg viewBox="0 0 ${width} ${height}" class="z-chart-svg" preserveAspectRatio="none" aria-hidden="true">
+        <line x1="${padding}" y1="${baseline}" x2="${width - padding}" y2="${baseline}" stroke="var(--line)" stroke-width="1"></line>
+        <line x1="${padding}" y1="${height / 2}" x2="${width - padding}" y2="${height / 2}" stroke="var(--line)" stroke-dasharray="4 4" stroke-width="1"></line>
+        ${lines}
+        <line data-monitor-guide y1="${padding}" y2="${baseline}" stroke="var(--muted)" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" visibility="hidden"></line>
+      </svg>
+      <div class="z-monitor-tooltip" data-monitor-tooltip hidden></div>
+    </div>
+  </section>`;
+}
+
 export function renderVmMonitorCharts(points) {
-  if (points.length < 2) return empty('暂无采样数据');
-  return `<div class="z-monitor-grid">
-    ${renderMonitorChart('CPU 占用率（%）', points, [{ label: 'CPU', color: '#60a5fa', pick: p => p.cpu }], '%')}
-    ${renderMonitorChart('内存使用量（GB）', points, [{ label: '已用内存', color: '#4ade80', pick: p => p.memUsedGB }, { label: '总内存', color: '#94a3b8', pick: p => p.memTotalGB }], ' GB')}
-    ${renderMonitorChart('网络上下行速率（Mbps）', points, [{ label: '下行', color: '#38bdf8', pick: p => p.netInMbps }, { label: '上行', color: '#fbbf24', pick: p => p.netOutMbps }], ' Mbps')}
-    ${renderMonitorChart('磁盘 I/O 速率（MB/s）', points, [{ label: '读取', color: '#a78bfa', pick: p => p.diskReadMBps }, { label: '写入', color: '#fb7185', pick: p => p.diskWriteMBps }], ' MB/s')}
-  </div>`;
+  const samples = monitorSamples(points);
+  if (!samples.length) return empty('暂无采样数据');
+  return `<div class="z-monitor-grid">${vmMonitorCharts.map(chart => renderMonitorChart(chart, samples)).join('')}</div>`;
+}
+
+export function mountVmMonitorCharts(points, root = document) {
+  const plots = root.querySelectorAll('[data-vm-monitor-chart]');
+  if (!plots.length) return;
+  const samples = monitorSamples(points);
+  if (!samples.length) return;
+  for (const plot of plots) {
+    const chart = vmMonitorCharts.find(chart => chart.id === plot.dataset.vmMonitorChart);
+    const guide = plot.querySelector('[data-monitor-guide]');
+    const tooltip = plot.querySelector('[data-monitor-tooltip]');
+    let selected = null;
+    plot.addEventListener('pointermove', event => {
+      if (event.pointerType === 'touch') return;
+      const rect = plot.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const position = x / rect.width * monitorPlot.width;
+      const nearest = samples.reduce((best, sample) => Math.abs(sample.x - position) < Math.abs(best.x - position) ? sample : best);
+      if (nearest !== selected) {
+        selected = nearest;
+        guide.setAttribute('x1', nearest.x);
+        guide.setAttribute('x2', nearest.x);
+        tooltip.innerHTML = `<time datetime="${new Date(nearest.point.time).toISOString()}">${e(date(nearest.point.time))} (UTC+8)</time><dl>
+          ${chart.series.map(series => `<dt class="z-legend-item"><i style="background:${series.color}"></i>${e(t(series.label))}</dt><dd>${e(monitorValue(nearest.point, series, chart, chart.precision))}</dd>`).join('')}
+        </dl>`;
+      }
+      guide.setAttribute('visibility', 'visible');
+      tooltip.hidden = false;
+      const gap = 12;
+      const left = x + gap + tooltip.offsetWidth <= rect.width ? x + gap : x - tooltip.offsetWidth - gap;
+      const top = y + gap + tooltip.offsetHeight <= rect.height ? y + gap : y - tooltip.offsetHeight - gap;
+      tooltip.style.transform = `translate(${Math.max(0, left)}px, ${Math.max(0, top)}px)`;
+    });
+    const hide = () => {
+      guide.setAttribute('visibility', 'hidden');
+      tooltip.hidden = true;
+    };
+    plot.addEventListener('pointerleave', hide);
+    plot.addEventListener('pointercancel', hide);
+  }
 }
 export async function serviceDetail(id) {
   const search = new URLSearchParams(location.search);
@@ -1578,7 +1672,7 @@ export async function serviceDetail(id) {
       <section class="tile z-card"><div class="z-card-head"><strong>帮助文档</strong><a class="z-card-jump" aria-label="帮助文档" href="/help">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-help-links">${helpDocsLinks.map(([t, href]) => `<a href="${e(href)}">${e(t)} ${icon('external')}</a>`).join('')}</div><p class="muted" style="margin:10px 0">如果问题仍然存在，请通过提交工单与我们联系。</p></div><div class="z-help-actions">${link(`/tickets/create?instance=${id}`, '提交工单', 'secondary', 'tickets')}${link('/help', '浏览文档', 'primary', 'book')}</div></div></section>
     </div>
   </div>`;
-  const tfBar = `<div class="z-tf-bar"><div class="segments">${[['hour','1小时'],['day','24小时'],['week','7天'],['month','1个月'],['year','1年']].map(([v, lbl]) => `<a class="btn segment${timeframe === v ? ' is-selected' : ''}" href="${e(instancesLink(item))}&tab=monitor&tf=${v}${detailContext}" aria-pressed="${timeframe === v}">${lbl}</a>`).join('')}</div>${statusBadge(metricsData?.source === 'pve' ? 'active' : 'pending', metricsData.error || (metricsData.source === 'pve' ? '实时监控数据' : metricsData.source === 'upstream' ? '上游仅提供实例状态' : '暂无采样数据'))}</div>`;
+  const tfBar = `<div class="z-tf-bar"><div class="segments">${[['hour','1小时'],['day','24小时'],['week','7天'],['month','1个月'],['year','1年']].map(([v, lbl]) => `<a class="btn segment${timeframe === v ? ' is-selected' : ''}" href="${e(instancesLink(item))}&tab=monitor&tf=${v}${detailContext}" aria-pressed="${timeframe === v}">${lbl}</a>`).join('')}</div>${statusBadge(metricsData?.source === 'pve' ? 'active' : 'pending', metricsData.error || (metricsData.source === 'pve' ? '历史监控数据' : metricsData.source === 'upstream' ? '上游仅提供实例状态' : '暂无采样数据'))}</div>`;
   const rawIpv4Prefix = item.networkProfile?.prefix ?? primaryNic?.prefix;
   const ipv4Prefix = /^\d{1,2}$/.test(String(rawIpv4Prefix)) ? Number(rawIpv4Prefix) : NaN;
   const ipv4Mask = ipv4Prefix >= 0 && ipv4Prefix <= 32
@@ -1798,6 +1892,7 @@ export async function serviceDetail(id) {
   };
   const body = heroHeader + navTabs + rescueBanner + `<div class="z-tab-content">${pane[active]}</div>`;
   return view(item.name, body, async () => {
+    if (active === 'monitor') mountVmMonitorCharts(pts);
     paginateDeviceTables();
     const activityRoot = document.querySelector('#instance-activity');
     if (activityRoot) {

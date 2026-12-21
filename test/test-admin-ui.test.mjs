@@ -1205,7 +1205,10 @@ test('administrator uses the same detail tabs and controls for unclaimed and inf
   const ui = await boot(path, admin, { fixtures: {
     [detailPath]: detail,
     [detailPath + '?timeframe=hour']: detail,
-    [detailPath + '?timeframe=day']: { ...detail, metrics: [{ cpu: 10, memUsedGB: 0.7 }, { cpu: 29, memUsedGB: 1.4 }] },
+    [detailPath + '?timeframe=day']: { ...detail, metrics: [
+      { time: 1700000000000, cpu: 10, memUsedGB: 0.7 },
+      { time: 1700000060000, cpu: 29, memUsedGB: 1.4 },
+    ] },
   } });
   assert.match(ui.html, /<h1[^>]*>待认领主机<\/h1>/);
   assert.match(ui.html, /返回虚拟机列表/);

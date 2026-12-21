@@ -263,6 +263,8 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
     metrics: async () => ([
       { time: 1700000000, cpu: 0.1, mem: 400 * 1024 ** 2, maxmem: 1024 ** 3, netin: 100000, netout: 200000, diskread: 1024, diskwrite: 2048 },
       { time: 1700000060, cpu: 0.12, mem: 512 * 1024 ** 2, maxmem: 1024 ** 3, netin: 150000, netout: 250000, diskread: 2048, diskwrite: 4096 },
+      { time: 1700000120 },
+      { time: 1700000180, cpu: 0, netout: 123456 },
     ]),
   };
   const app = createApp({ store, directPve, bootstrapAdmin: false });
@@ -300,8 +302,13 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
     const m = (await mRes.json()).data;
     assert.equal(m.source, 'pve');
     assert.equal(m.live.status, 'running');
-    assert.equal(m.points.length, 2);
+    assert.equal(m.points.length, 4);
     assert.equal(m.points[1].cpu, 12);
+    assert.equal(m.points[2].time, 1700000120000);
+    assert.equal(m.points[2].cpu, null);
+    assert.equal(m.points[3].cpu, 0);
+    assert.equal(m.points[3].memUsedGB, null);
+    assert.equal(m.points[3].netOutMbps, 0.988);
 
     const releaseMetricsLock = Promise.withResolvers();
     const heldLock = withInstanceLock(store, inst.id, () => releaseMetricsLock.promise);
