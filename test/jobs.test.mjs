@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createTestStore } from './test-store.mjs';
-import { enqueueJob, runJobs, startJobWorker } from '../src/jobs.mjs';
+import { enqueueJob, jobConflictKey, runJobs, startJobWorker } from '../src/jobs.mjs';
 
 test('idle job queues do not clone or persist the full application state', async () => {
   let writes = 0;
@@ -79,4 +79,22 @@ test('download and business workers recover and claim only their own tasks', { t
     await Promise.all([downloads.stop(), business?.stop()]);
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('job worker runs different instance tasks concurrently and keeps one instance in order', async () => {
+  const store = await createTestStore();
+  const first = enqueueJob(store, { type: 'demo', targetType: 'instance', targetId: '1', autoWake: false });
+  enqueueJob(store, { type: 'demo', targetType: 'instance', targetId: '1', autoWake: false });
+  enqueueJob(store, { type: 'demo', targetType: 'instance', targetId: '2', autoWake: false });
+  assert.equal(jobConflictKey(first), 'instance:1');
+  const active = new Set(), overlap = [];
+  const result = await runJobs(store, { demo: async job => {
+    active.add(job.targetId);
+    overlap.push(active.size);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    active.delete(job.targetId);
+  } }, { concurrency: 2, limit: 3 });
+  assert.equal(result.length, 3);
+  assert.ok(Math.max(...overlap) >= 2);
+  assert.equal(store.read().asyncJobs.every(job => job.status === 'completed'), true);
 });

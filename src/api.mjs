@@ -6575,7 +6575,9 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         && !backupAndSnapshotRoute.test(item.path);
       const adminVmOperation = writing && /^\/admin\/pve\/vms\/:nodeId\/:vmid\//.test(item.path);
       const removingIpv6 = item.method === 'DELETE' && item.path === '/instances/:id/ipv6';
-      const vmOperation = !removingIpv6 && vmOperationRoute.test(item.path) && (writing || item.path.endsWith('/metrics')) && !item.path.endsWith('/quote');
+      // Metrics are read-only and must remain available while a write operation is running.
+      // Other VM endpoints still use the instance lock to protect state-changing calls.
+      const vmOperation = !removingIpv6 && vmOperationRoute.test(item.path) && writing && !item.path.endsWith('/quote');
       const nodeForAdminVm = adminVmOperation && store.read().computeNodes.find(row => row.id === params.nodeId);
       const adminDriver = adminVmOperation && (nodeForAdminVm ? createNodeDriver(nodeForAdminVm, vault) : params.nodeId === 'direct' ? resolveDirectPve() : null);
       const adminBinding = adminVmOperation && store.read().instances.find(row => row.status !== 'deleted' && String(row.pve?.vmid) === String(params.vmid)

@@ -3,6 +3,12 @@ import { addRow, now } from './store.mjs';
 const WORKER_NOTIFY = new WeakMap();
 const anyJob = () => true;
 
+// Jobs for one instance share a lane. Different instances can run independently.
+export function jobConflictKey(job) {
+  const instanceId = job?.payload?.instanceId ?? (job?.targetType === 'instance' ? job.targetId : null);
+  return instanceId === null || instanceId === undefined || instanceId === '' ? null : `instance:${instanceId}`;
+}
+
 function registerJobNotifier(store, tickFn) {
   if (!store || typeof tickFn !== 'function') return;
   let set = WORKER_NOTIFY.get(store);
@@ -76,32 +82,18 @@ export function recoverJobs(store, matches = anyJob) {
   });
 }
 
-export async function runJobs(store, handlers = {}, { workerId = 'worker', limit = 10, shouldStop = () => false, matches = anyJob } = {}) {
+export async function runJobs(store, handlers = {}, { workerId = 'worker', limit = 10, concurrency = 1, shouldStop = () => false, matches = anyJob } = {}) {
   const results = [];
-  const findDue = () => {
+  const findDue = (blockedKeys = new Set()) => {
     const time = Date.now();
-    return store.read().asyncJobs?.findIndex(job =>
-      job.status === 'pending' && Date.parse(job.nextRunAt || 0) <= time && matches(job)) ?? -1;
+    return store.read().asyncJobs?.findIndex(job => {
+      const key = jobConflictKey(job);
+      return job.status === 'pending' && Date.parse(job.nextRunAt || 0) <= time && matches(job)
+        && (key === null || !blockedKeys.has(key));
+    }) ?? -1;
   };
-  for (let count = 0; count < limit && !shouldStop(); count++) {
-    if (findDue() < 0) break;
-    await store.persist?.();
-    if (shouldStop()) break;
-    // Another worker or a cancellation may have changed the queue while awaiting persistence.
-    const index = findDue();
-    if (index < 0) break;
-    const job = store.write((db) => {
-      const current = db.asyncJobs[index];
-      current.status = 'running';
-      current.attempts = Number(current.attempts || 0) + 1;
-      current.error = '';
-      current.lockedBy = workerId;
-      current.lockedAt = now();
-      current.updatedAt = now();
-      return { ...current };
-    });
+  const process = async job => {
     try {
-      await store.persist?.();
       const handler = handlers[job.type];
       if (!handler) throw new Error(`未注册任务处理器：${job.type}`);
       const result = await handler(job);
@@ -127,7 +119,7 @@ export async function runJobs(store, handlers = {}, { workerId = 'worker', limit
         current.updatedAt = now();
       });
       const completed = store.read().asyncJobs.find(row => row.id === job.id);
-      results.push({ id: job.id, status: completed?.status || 'completed', ...(completed?.status === 'pending' ? { nextRunAt: completed.nextRunAt } : {}) });
+      return { id: job.id, status: completed?.status || 'completed', ...(completed?.status === 'pending' ? { nextRunAt: completed.nextRunAt } : {}) };
     } catch (error) {
       store.write((db) => {
         const current = db.asyncJobs.find((row) => row.id === job.id);
@@ -141,14 +133,41 @@ export async function runJobs(store, handlers = {}, { workerId = 'worker', limit
         current.lockedAt = '';
         current.updatedAt = now();
       });
-      results.push({ id: job.id, status: 'failed', error: error.message });
+      return { id: job.id, status: 'failed', error: error.message };
     }
+  };
+  while (results.length < limit && !shouldStop()) {
+    if (findDue() < 0) break;
+    await store.persist?.();
+    if (shouldStop()) break;
+    const claimed = [], blockedKeys = new Set();
+    const batchLimit = Math.max(1, Math.min(Number(concurrency) || 1, limit - results.length));
+    while (claimed.length < batchLimit) {
+      const index = findDue(blockedKeys);
+      if (index < 0) break;
+      const job = store.write((db) => {
+        const current = db.asyncJobs[index];
+        current.status = 'running';
+        current.attempts = Number(current.attempts || 0) + 1;
+        current.error = '';
+        current.lockedBy = workerId;
+        current.lockedAt = now();
+        current.updatedAt = now();
+        return { ...current };
+      });
+      claimed.push(job);
+      const key = jobConflictKey(job);
+      if (key !== null) blockedKeys.add(key);
+    }
+    if (!claimed.length) break;
+    await store.persist?.();
+    results.push(...await Promise.all(claimed.map(process)));
     await store.persist?.();
   }
   return results;
 }
 
-export function startJobWorker(store, handlers, { intervalMs = 5000, workerId = `worker-${process.pid}`, matches = anyJob } = {}) {
+export function startJobWorker(store, handlers, { intervalMs = 5000, workerId = `worker-${process.pid}`, concurrency = 4, matches = anyJob } = {}) {
   try { recoverJobs(store, matches); } catch (error) { console.error('[jobs recover]', error.message); }
   let running = false;
   let stopped = false;
@@ -161,7 +180,7 @@ export function startJobWorker(store, handlers, { intervalMs = 5000, workerId = 
     activeTick = (async () => {
       do {
         rerunRequested = false;
-        await runJobs(store, handlers, { workerId, shouldStop: () => stopped, matches });
+        await runJobs(store, handlers, { workerId, concurrency, shouldStop: () => stopped, matches });
       } while (rerunRequested && !stopped);
     })()
       .catch((error) => console.error('[jobs]', error.message))

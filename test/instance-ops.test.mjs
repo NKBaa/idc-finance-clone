@@ -12,6 +12,7 @@ import { runJobs } from '../src/jobs.mjs';
 import { runLifecycle, processLifecycleActions } from '../src/lifecycle.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { PveDriver } from '../src/compute/pve-driver.mjs';
+import { withInstanceLock } from '../src/snapshot-backup.mjs';
 
 async function call(base, path, options = {}, state = {}) {
   const headers = { ...options.headers, ...(options.body === undefined ? {} : { 'content-type': 'application/json' }), ...(state.cookie ? { cookie: state.cookie } : {}), ...(state.csrf ? { 'x-csrf-token': state.csrf } : {}) };
@@ -301,6 +302,13 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
     assert.equal(m.live.status, 'running');
     assert.equal(m.points.length, 2);
     assert.equal(m.points[1].cpu, 12);
+
+    const releaseMetricsLock = Promise.withResolvers();
+    const heldLock = withInstanceLock(store, inst.id, () => releaseMetricsLock.promise);
+    const concurrentMetrics = await fetch(base + "/instances/" + inst.id + "/metrics?timeframe=hour", { headers: { cookie: cust.cookie } });
+    assert.equal(concurrentMetrics.status, 200);
+    releaseMetricsLock.resolve();
+    await heldLock;
 
     const pRes = await fetch(base + `/instances/${inst.id}`, {
       method: 'PATCH', headers: { cookie: cust.cookie, 'x-csrf-token': cust.csrf, 'content-type': 'application/json' },
