@@ -3851,6 +3851,21 @@ const nodeMetricsInfo = (node, identity = nodeMetricsIdentity(node)) => ({
     .update(JSON.stringify([identity, node.name, node.enabled, node.updatedAt]))
     .digest('base64url'),
 });
+const readNodeMetricsNetwork = async (node, driver, vault, { summary = false } = {}) => {
+  if (node.driverType !== 'pve') {
+    const raw = await readNodeNetwork(node, vault);
+    return summary ? nodeBandwidthSummary(raw, node.bandwidth) : raw;
+  }
+  try {
+    return await driver.nodeNetworkStatus(node.bandwidth);
+  } catch {
+    // Older nodes may not expose the PVE RRD endpoint yet. Keep the legacy
+    // collector as a compatibility fallback while PVE remains the primary source.
+    if (!node.ssh?.enabled) return { status: 'ssh_disabled' };
+    const raw = await readNodeNetwork(node, vault);
+    return summary ? nodeBandwidthSummary(raw, node.bandwidth) : raw;
+  }
+};
 addRoute('GET', '/admin/compute-nodes', 'admin', '?view=metrics 可选 → { nodes, bindings?, vmPreferencePreset? }', c => {
   const nodes = c.db.computeNodes || [];
   if (c.url.searchParams.get('view') === 'metrics') {
@@ -4262,24 +4277,31 @@ addRoute('GET', '/admin/compute-nodes/metrics', 'admin', '?nodeId= & view=networ
   pruneExpiringMap(cache, time, 5000);
   let entry = cache.get(node.id);
   if (entry?.identity !== identity) {
-    entry = { identity, driver: createNodeDriver(node, c.vault), pending: null };
+    entry = { identity, driver: createNodeDriver(node, c.vault), pending: null, networkPending: null, networkSample: null, networkSampleAt: 0 };
     cache.set(node.id, entry);
   }
   entry.expiresAt = time + 55 * 60_000;
-  // The network monitor shares in-flight SSH reads and caches the completed sample.
-  const probe = readNodeNetwork(node, c.vault).catch(() => ({ status: 'unavailable', interfaces: [] }));
+  const networkProbe = () => {
+    if (node.driverType !== 'pve') return readNodeMetricsNetwork(node, entry.driver, c.vault, { summary: true });
+    if (entry.networkSample && time - entry.networkSampleAt < 500) return Promise.resolve(entry.networkSample);
+    entry.networkPending ??= readNodeMetricsNetwork(node, entry.driver, c.vault, { summary: true })
+      .then(network => { entry.networkSample = network; entry.networkSampleAt = Date.now(); return network; })
+      .finally(() => { entry.networkPending = null; });
+    return entry.networkPending;
+  };
+  const probe = networkProbe().catch(() => ({ status: 'unavailable' }));
   try {
     if (c.url.searchParams.get('view') === 'network') {
-      return { ...result, network: nodeBandwidthSummary(await probe, node.bandwidth) };
+      return { ...result, network: await probe };
     }
     entry.pending ??= entry.driver.nodeHostStatus({ live: true }).then(({ status, storage, storageUnavailable }) => {
       if (!hasNodeMetrics(status)) throw fail(502, 'NODE_STATUS_UNAVAILABLE', '暂时无法读取节点状态');
       return { status, storage, ...(storageUnavailable && { storageUnavailable }), sampledAt: now() };
     }).finally(() => { entry.pending = null; });
     const sample = await entry.pending;
-    // Return host metrics immediately. Only the network-only request waits for slow SSH.
-    const network = await Promise.race([probe, { status: 'pending', interfaces: [] }]);
-    return { ...result, ...sample, network: nodeBandwidthSummary(network, node.bandwidth) };
+    // Return host metrics immediately. The network-only request waits for the PVE RRD sample.
+    const network = node.driverType === 'mock' ? await probe : await Promise.race([probe, { status: 'pending' }]);
+    return { ...result, ...sample, network };
   } finally {
     const current = c.store.read().computeNodes.find(row => row.id === node.id);
     if (!current || nodeMetricsInfo(current).configVersion !== result.configVersion) {
@@ -4291,7 +4313,7 @@ addRoute('GET', '/admin/compute-nodes/:id/control', 'admin', '?live=1 → NodeHo
   const node = get(c.db, 'computeNodes', c.params.id);
   const live = c.url.searchParams.get('live') === '1';
   const driver = createNodeDriver(node, c.vault);
-  const [host, network] = await Promise.all([driver.nodeHostStatus({ live }), readNodeNetwork(node, c.vault)]);
+  const [host, network] = await Promise.all([driver.nodeHostStatus({ live }), readNodeMetricsNetwork(node, driver, c.vault)]);
   const latestNode = get(c.store.read(), 'computeNodes', node.id);
   if (nodeNetworkIdentity(latestNode) !== nodeNetworkIdentity(node)) conflict('节点连接配置已变更，请刷新后重试');
   const interfaceNames = network.interfaces.map(({ name }) => name);
@@ -4316,11 +4338,12 @@ addRoute('PATCH', '/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth'
   const fields = ['totalMbps', 'totalInMbps'].filter((key) => Object.hasOwn(c.body || {}, key));
   if (!fields.length) invalid('bandwidth');
   const changes = Object.fromEntries(fields.map((key) => [key, c.body[key] === null ? null : integer(c.body[key], key, 1, 1000000)]));
-  const network = await readNodeNetwork(node, c.vault);
+  const driver = createNodeDriver(node, c.vault);
+  const network = await readNodeMetricsNetwork(node, driver, c.vault);
   if (!['ok', 'simulated', 'no_interfaces'].includes(network.status)) conflict('暂时无法确认物理网卡，请检查节点 SSH 后重试');
   const interfaceNames = network.interfaces.map((port) => port.name);
   if (!interfaceNames.includes(name)) throw fail(404, 'NODE_INTERFACE_NOT_FOUND', '该节点没有此物理网卡');
-  return c.write((db) => {
+  const saved = c.write((db) => {
     const row = get(db, 'computeNodes', node.id);
     if (nodeNetworkIdentity(row) !== nodeNetworkIdentity(node)) conflict('节点连接配置已变更，请刷新后重试');
     const limits = { ...networkInterfaceTotals(row.bandwidth, interfaceNames, name), ...changes };
@@ -4329,6 +4352,9 @@ addRoute('PATCH', '/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth'
     log(db, c.user, `设置节点 ${row.id} 网口 ${name} 总带宽（Mbps）：出口 ${limits.totalMbps ?? '未设置'} / 入口 ${limits.totalInMbps ?? '同出口'}`);
     return { name, ...limits };
   });
+  const metricsEntry = c.nodeMetricsCache?.get(node.id);
+  if (metricsEntry) { metricsEntry.networkSample = null; metricsEntry.networkSampleAt = 0; }
+  return saved;
 });
 addRoute('PATCH', '/admin/compute-nodes/:id/bandwidth-total', 'admin', 'Deprecated: { totalMbps?: number|null, totalInMbps?: number|null } → legacy node bandwidth totals', c => {
   const hasOut = Object.hasOwn(c.body || {}, 'totalMbps');

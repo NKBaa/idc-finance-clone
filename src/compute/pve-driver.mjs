@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { isPublicIpv4 } from '../ipam.mjs';
 import { PveClient, PveError } from './pve-client.mjs';
+import { pveNodeNetwork } from './pve-network.mjs';
 import { guestFamily, guestUsername, validWindowsPassword } from '../windows-release-templates.mjs';
 import { matchesVmIdentity, vmIdentityDescription } from '../instance-guard.mjs';
 import { normalizeVmPreferences } from '../vm-preferences.mjs';
@@ -1283,6 +1284,13 @@ export class PveDriver {
       storage: storageList,
       ...(storageUnavailable && { storageUnavailable }),
     };
+  }
+  async nodeNetworkStatus(bandwidth = {}) {
+    const [networks, rrd] = await Promise.all([
+      this.client.nodeNetwork(this.nodeName),
+      this.client.nodeRrdData(this.nodeName, 'hour'),
+    ]);
+    return pveNodeNetwork(networks, rrd, bandwidth);
   }
   async nodePower(command) {
     if (!['reboot', 'shutdown'].includes(command)) throw new PveError('不支持的节点电源命令', { status: 400, code: 'NODE_POWER_INVALID' });

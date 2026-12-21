@@ -3725,6 +3725,14 @@ export async function nodeControlModal(nodeId) {
   const patchNetwork = (content, network = {}) => {
     const wrap = content.querySelector('[data-ctrl-network]');
     if (!wrap) return;
+    const summary = wrap.querySelector('[data-network-summary]');
+    if (summary) {
+      const formatRate = value => value == null ? '—' : `${value > 0 && value < 0.005 ? '< 0.01' : value.toFixed(2)} Mbps`;
+      const text = network.source === 'pve' && (network.rxMbps != null || network.txMbps != null)
+        ? `PVE 汇总 · 入口 ${formatRate(network.rxMbps)} · 出口 ${formatRate(network.txMbps)}` : '';
+      summary.textContent = text;
+      summary.hidden = !text;
+    }
     const notice = wrap.querySelector('[data-network-notice]');
     // 读取失败时优先按接口给出的原因提示，处理方法更具体。
     const message = network.status === 'unavailable' && network.reason ? (networkNotice[network.reason] || networkNotice.unavailable) : (networkNotice[network.status] || '');
@@ -3811,6 +3819,7 @@ export async function nodeControlModal(nodeId) {
               ${btn('显示全部', 'text-btn', 'data-show-all-ports')}
             </div>
           </details>
+          <small class="muted" data-network-summary hidden></small>
           <small class="muted" data-network-notice role="status" hidden></small>
           <p class="node-nic-empty muted" data-no-visible-ports hidden>未选择显示的网卡</p>
           <div class="node-nic-list" data-port-cards hidden></div>
