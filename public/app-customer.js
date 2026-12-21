@@ -1620,13 +1620,13 @@ export async function serviceDetail(id) {
       ? btn('重装系统', type, 'disabled title="当前实例暂不支持安全重装"', 'hammer')
       : '';
   const moreActions = [
-    item.hasInitialPassword && btn('查看登录凭据', 'text-btn', 'data-show-credentials'),
-    cap.upgrade && btn('配置升降级', 'text-btn', 'data-upgrade-open'),
-    cap.resize && btn('扩容系统盘', 'text-btn', 'data-resize'),
-    cap.rescue && btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue'),
-    canEditConfig && !claimEdit && btn('编辑实例设置', 'text-btn', 'data-instance-edit'),
+    item.hasInitialPassword && btn('查看登录凭据', 'text-btn', 'data-show-credentials', 'key'),
+    cap.upgrade && btn('配置升降级', 'text-btn', 'data-upgrade-open', 'cog'),
+    cap.resize && btn('扩容系统盘', 'text-btn', 'data-resize', 'plus'),
+    cap.rescue && btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue', 'shield'),
+    canEditConfig && !claimEdit && btn('编辑实例设置', 'text-btn', 'data-instance-edit', 'pencil'),
     reinstallAction(),
-    cap.terminate && btn('删除实例', 'text-btn danger', 'data-terminate-instance'),
+    cap.terminate && btn('删除实例', 'text-btn danger', 'data-terminate-instance', 'trash'),
   ].filter(Boolean).join('');
   const adminActions = isAdmin(session.user) && !isOwner ? claimEdit
     + (item.resourceLimitsTarget ? resourceLimitsButton(item.resourceLimitsTarget, item.resourceLimitsVmid, item.name, item.diskIoAvailable ? item.id : '', 'text-btn', '编辑资源限制') : '') : '';
