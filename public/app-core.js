@@ -429,7 +429,7 @@ function operationsMenu() {
 export function sidebar() {
   const operations = Boolean(activeAdminPath());
   const switcher = isAdmin(session.user) ? `<div class="workspace-switch">
-    <a href="/" ${operations ? '' : 'aria-current="true"'}>控制台</a>
+    <a href="/console" ${operations ? '' : 'aria-current="true"'}>控制台</a>
     <a href="/admin" ${operations ? 'aria-current="true"' : ''}>运营${operations ? '' : navBadge('admin')}</a>
   </div>` : '';
   return `<aside class="sidebar" id="sidebar" data-workspace="${operations ? 'operations' : 'console'}"><nav aria-label="${operations ? '运营导航' : '控制台导航'}">
@@ -437,7 +437,7 @@ export function sidebar() {
   </nav></aside>`;
 }
 function consoleMenu() {
-  return `<div class="nav-list">${menuLink('/', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
+  return `<div class="nav-list">${menuLink('/console', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
     ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']]) + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']]) + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']]) + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
     ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order', false, 'orders') + menuLink('/logbook', '日志', 'file'))}
     ${navSection('支持', (brand().availabilityEnabled !== false ? menuLink('/status', '可用性监控', 'pulse') : '') + (brand().helpEnabled !== false ? menuLink('/help', '帮助文档', 'book') : '') + menuLink('/notices', '公告', 'notice'))}
@@ -468,10 +468,10 @@ export function shell(content, title, mode = 'console') {
   const withNav = activeUser && mode === 'console';
   const topbarHtml = '<header class="topbar"><div class="topbar-inner"><a class="brand" href="/products" aria-label="' + e(siteTitle) + ' 首页">' + brandMarkHtml(b) + '<span>' + e(siteTitle) + '</span></a>'
   + (withNav ? btn('', 'bare nav-toggle', 'data-toggle-nav aria-label="切换导航" aria-controls="sidebar" aria-expanded="false"', 'menu') : '')
-  + ((withNav && location.pathname !== '/') || mode === 'product' ? '<nav class="crumb" aria-label="面包屑"><a href="/" aria-label="首页">' + icon('home') + '</a>' + icon('next') + (location.pathname !== '/products' && (mode === 'product' || location.pathname.startsWith('/products')) ? link('/products', '产品与服务') + icon('next') : '') + '<span>' + e((mode === 'product' || location.pathname.startsWith('/products')) && title === '创建云服务器实例' ? '云服务器' : title === '订单' ? '订单列表' : title) + '</span></nav>' : '')
+  + ((withNav && location.pathname !== '/console') || mode === 'product' ? '<nav class="crumb" aria-label="面包屑"><a href="/console" aria-label="首页">' + icon('home') + '</a>' + icon('next') + (location.pathname !== '/products' && (mode === 'product' || location.pathname.startsWith('/products')) ? link('/products', '产品与服务') + icon('next') : '') + '<span>' + e((mode === 'product' || location.pathname.startsWith('/products')) && title === '创建云服务器实例' ? '云服务器' : title === '订单' ? '订单列表' : title) + '</span></nav>' : '')
   + '<div class="top-actions">' + (activeUser ? btn('', 'bare', 'data-notifications aria-label="打开事件通知"', 'bell') : '') + '<button type="button" class="btn bare lang-toggle" data-lang-toggle data-i18n-skip aria-label="' + (language() === 'en' ? '切换到中文' : 'Switch to English') + '" aria-pressed="' + (language() === 'en') + '"><span>' + (language() === 'en' ? '中文' : 'EN') + '</span></button>' + btn('', 'bare', 'data-theme-toggle aria-label="切换深色模式" aria-pressed="' + (theme() === 'dark') + '"', theme() === 'dark' ? 'sun' : 'moon')
   + (activeUser ? '<details class="user-menu"><summary aria-label="用户菜单">' + icon('user') + '</summary><div class="menu-panel"><strong>' + e(session.user.name) + '</strong>' + link('/account', '账户') + link('/wallet', '钱包') + (isAdmin(session.user) ? link('/admin', '平台管理') : '') + btn('退出登录', 'secondary', 'data-logout') + '</div></details>' : mode !== 'auth' ? link('/login', '登录', 'secondary', 'user') : '')
-  + (activeUser && mode === 'product' ? link('/', '控制台', 'primary console-shortcut', 'home') : '') + '</div></div></header>';
+  + (activeUser && mode === 'product' ? link('/console', '控制台', 'primary console-shortcut', 'home') : '') + '</div></div></header>';
   const mainHtml = content + siteFooterHtml(b);
   const existingMain = app.querySelector?.(':scope > .shell > main');
   const existingSidebar = app.querySelector?.(':scope > .shell > #sidebar');

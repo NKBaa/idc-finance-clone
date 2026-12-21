@@ -32,6 +32,12 @@ test('root navigation redirects to the public products hub', () => {
   assert.match(app, /else if \(path === '\/'\) \{[\s\S]*?history\.replaceState\(\{\}, '', '\/products'\);[\s\S]*?return render\(\{ preserveScroll, navigation \}\);/);
 });
 
+test('console shortcut uses the dedicated console route', () => {
+  assert.match(app, /if \(path === '\/console'\) page = await homePage\(\);/);
+  assert.match(app, /link\('\/console', '控制台'/);
+  assert.match(app, /menuLink\('\/console', '首页'/);
+});
+
 
 test('admin navigation and TOTP login challenge are available in the UI', () => {
   assert.match(app, /const isAdmin = user => user\?\.role === 'admin'/);

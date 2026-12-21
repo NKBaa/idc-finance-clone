@@ -48,7 +48,7 @@ export async function render({ preserveScroll = false, navigation = false } = {}
         return render();
       }
 
-      if (path === '/') page = await homePage();
+      if (path === '/console') page = await homePage();
       else if (path === '/tickets') page = await ticketsPage();
       else if (path === '/tickets/create') page = await ticketCreatePage();
       else if (path === '/cloud-servers') page = await serviceList('cloud');
