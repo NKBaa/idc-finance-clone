@@ -28,6 +28,10 @@ test('sidebar uses the reference accordion, dimensions and transition timing', (
   assert.match(app, /existingMain\.innerHTML = mainHtml;/);
 });
 
+test('root navigation redirects to the public products hub', () => {
+  assert.match(app, /else if \(path === '\/'\) \{[\s\S]*?history\.replaceState\(\{\}, '', '\/products'\);[\s\S]*?return render\(\{ preserveScroll, navigation \}\);/);
+});
+
 
 test('admin navigation and TOTP login challenge are available in the UI', () => {
   assert.match(app, /const isAdmin = user => user\?\.role === 'admin'/);

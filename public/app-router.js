@@ -28,6 +28,9 @@ export async function render({ preserveScroll = false, navigation = false } = {}
     } else if (path === '/change-password') {
       history.replaceState({}, '', isAdmin(session.user) ? '/admin' : session.user ? '/' : '/login');
       return render();
+    } else if (path === '/') {
+      history.replaceState({}, '', '/products');
+      return render({ preserveScroll, navigation });
     } else if (path === '/login') page = await authPage(false);
     else if (path === '/register') page = await authPage(true);
       else if (/^\/oauth\/(github|discord|oidc|telegram|linuxdo|wechat)$/.test(path)) page = await oauthCallbackPage(path.slice('/oauth/'.length), params);
