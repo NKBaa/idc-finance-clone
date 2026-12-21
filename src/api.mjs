@@ -3849,20 +3849,9 @@ const nodeMetricsInfo = (node, identity = nodeMetricsIdentity(node)) => ({
     .update(JSON.stringify([identity, node.name, node.enabled, node.updatedAt]))
     .digest('base64url'),
 });
-const readNodeMetricsNetwork = async (node, driver, vault, { summary = false } = {}) => {
-  if (node.driverType !== 'pve') {
-    const raw = await readNodeNetwork(node, vault);
-    return summary ? nodeBandwidthSummary(raw, node.bandwidth) : raw;
-  }
-  try {
-    return await driver.nodeNetworkStatus(node.bandwidth);
-  } catch {
-    // Older nodes may not expose the PVE RRD endpoint yet. Keep the legacy
-    // collector as a compatibility fallback while PVE remains the primary source.
-    if (!node.ssh?.enabled) return { status: 'ssh_disabled' };
-    const raw = await readNodeNetwork(node, vault);
-    return summary ? nodeBandwidthSummary(raw, node.bandwidth) : raw;
-  }
+const readNodeMetricsNetwork = async (node, vault, { summary = false } = {}) => {
+  const raw = await readNodeNetwork(node, vault);
+  return summary ? nodeBandwidthSummary(raw, node.bandwidth) : raw;
 };
 addRoute('GET', '/admin/compute-nodes', 'admin', '?view=metrics 可选 → { nodes, bindings?, vmPreferencePreset? }', c => {
   const nodes = c.db.computeNodes || [];
@@ -4280,9 +4269,8 @@ addRoute('GET', '/admin/compute-nodes/metrics', 'admin', '?nodeId= & view=networ
   }
   entry.expiresAt = time + 55 * 60_000;
   const networkProbe = () => {
-    if (node.driverType !== 'pve') return readNodeMetricsNetwork(node, entry.driver, c.vault, { summary: true });
     if (entry.networkSample && time - entry.networkSampleAt < 500) return Promise.resolve(entry.networkSample);
-    entry.networkPending ??= readNodeMetricsNetwork(node, entry.driver, c.vault, { summary: true })
+    entry.networkPending ??= readNodeMetricsNetwork(node, c.vault, { summary: true })
       .then(network => { entry.networkSample = network; entry.networkSampleAt = Date.now(); return network; })
       .finally(() => { entry.networkPending = null; });
     return entry.networkPending;
@@ -4297,7 +4285,7 @@ addRoute('GET', '/admin/compute-nodes/metrics', 'admin', '?nodeId= & view=networ
       return { status, storage, ...(storageUnavailable && { storageUnavailable }), sampledAt: now() };
     }).finally(() => { entry.pending = null; });
     const sample = await entry.pending;
-    // Return host metrics immediately. The network-only request waits for the PVE RRD sample.
+    // Return host metrics immediately. The network-only request waits for the SSH sample.
     const network = node.driverType === 'mock' ? await probe : await Promise.race([probe, { status: 'pending' }]);
     return { ...result, ...sample, network };
   } finally {
@@ -4311,7 +4299,7 @@ addRoute('GET', '/admin/compute-nodes/:id/control', 'admin', '?live=1 → NodeHo
   const node = get(c.db, 'computeNodes', c.params.id);
   const live = c.url.searchParams.get('live') === '1';
   const driver = createNodeDriver(node, c.vault);
-  const [host, network] = await Promise.all([driver.nodeHostStatus({ live }), readNodeMetricsNetwork(node, driver, c.vault)]);
+  const [host, network] = await Promise.all([driver.nodeHostStatus({ live }), readNodeMetricsNetwork(node, c.vault)]);
   const latestNode = get(c.store.read(), 'computeNodes', node.id);
   if (nodeNetworkIdentity(latestNode) !== nodeNetworkIdentity(node)) conflict('节点连接配置已变更，请刷新后重试');
   const interfaceNames = network.interfaces.map(({ name }) => name);
@@ -4336,8 +4324,7 @@ addRoute('PATCH', '/admin/compute-nodes/:id/network-interfaces/:iface/bandwidth'
   const fields = ['totalMbps', 'totalInMbps'].filter((key) => Object.hasOwn(c.body || {}, key));
   if (!fields.length) invalid('bandwidth');
   const changes = Object.fromEntries(fields.map((key) => [key, c.body[key] === null ? null : integer(c.body[key], key, 1, 1000000)]));
-  const driver = createNodeDriver(node, c.vault);
-  const network = await readNodeMetricsNetwork(node, driver, c.vault);
+  const network = await readNodeMetricsNetwork(node, c.vault);
   if (!['ok', 'simulated', 'no_interfaces'].includes(network.status)) conflict('暂时无法确认物理网卡，请检查节点 SSH 后重试');
   const interfaceNames = network.interfaces.map((port) => port.name);
   if (!interfaceNames.includes(name)) throw fail(404, 'NODE_INTERFACE_NOT_FOUND', '该节点没有此物理网卡');
