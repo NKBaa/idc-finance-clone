@@ -872,6 +872,7 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
   callback();
   await settle();
   assert.equal(nodeARequests, 3);
+  assert.equal(button.disabled, false);
   assert.equal(requests.filter(path => path.endsWith('?nodeId=node-b')).length, 1);
   assert.match(grid.cards[0].innerHTML, /采集失败，保留上次数据/);
   assert.match(grid.cards[0].innerHTML, /25\.0%[\s\S]*local-lvm/);
@@ -940,8 +941,8 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
 
   slowNetwork = Promise.withResolvers();
   await refresh({ configVersion: 'host-b', status: { cpu: 0.4 }, network: { status: 'pending' } });
-  assert.match(grid.cards[1].innerHTML, /正在读取带宽/);
-  assert.doesNotMatch(grid.cards[1].innerHTML, /Mbps/);
+  assert.match(grid.cards[1].innerHTML, /0.01 Mbps/);
+  assert.doesNotMatch(grid.cards[1].innerHTML, /等待采样|正在读取带宽/);
   const oldProbe = Promise.withResolvers();
   await refresh(oldProbe.promise);
   nodes[1] = { ...nodes[1], configVersion: 'replacement', name: '重新添加的节点' };

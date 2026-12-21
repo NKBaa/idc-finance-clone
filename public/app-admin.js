@@ -1002,9 +1002,8 @@ function mountNodeOverview(root) {
     }
     if (entry.networkRequest !== request || !root.isConnected || entries.get(node.id) !== entry) return;
     entry.networkRequest = null;
-    if (network) entry.sample.network = network;
-    else entry.sample = undefined;
-    paint(entry);
+    if (network && entry.sample) entry.sample.network = network;
+    if (entry.sample) paint(entry);
   }
   async function collect(entry) {
     const { node, sample: previous } = entry;
@@ -1014,9 +1013,12 @@ function mountNodeOverview(root) {
       const sample = await api(`/admin/compute-nodes/metrics?nodeId=${encodeURIComponent(node.id)}`);
       if (sample.configVersion !== node.configVersion) entry.sample = undefined;
       else {
+        const network = sample.network?.status === 'pending' && previous?.network
+          ? previous.network
+          : sample.network;
         entry.sample = sample.storageUnavailable
-          ? { ...sample, storage: previous?.storage, storageSampledAt: previous?.storageSampledAt }
-          : { ...sample, storageSampledAt: sample.sampledAt };
+          ? { ...sample, storage: previous?.storage, storageSampledAt: previous?.storageSampledAt, network }
+          : { ...sample, storageSampledAt: sample.sampledAt, network };
         if (sample.network?.status === 'pending') {
           void collectNetwork(entry);
         } else entry.networkRequest = null;
@@ -1031,9 +1033,9 @@ function mountNodeOverview(root) {
     }
     if (root.isConnected && entries.get(node.id) === entry) paint(entry);
   }
-  const refresh = createPollingRefresh(root, async () => {
+  const refresh = createPollingRefresh(root, async ({ manual = false } = {}) => {
     if (document.hidden) return false;
-    button.disabled = true;
+    if (manual) button.disabled = true;
     try {
       const { nodes } = await api('/admin/compute-nodes?view=metrics');
       if (!root.isConnected) return false;
@@ -1060,11 +1062,15 @@ function mountNodeOverview(root) {
         errorBox.innerHTML = alertBox(e(t(listError)), 'error');
       }
     } finally {
-      if (root.isConnected) button.disabled = false;
+      if (manual && root.isConnected) button.disabled = false;
     }
     return true;
   }, 500);
-  button.addEventListener('click', () => { if (!button.disabled) void refresh(); });
+  button.addEventListener('click', () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    void refresh({ manual: true });
+  });
   const onVisibilityChange = () => {
     if (!root.isConnected) {
       document.removeEventListener?.('visibilitychange', onVisibilityChange);
