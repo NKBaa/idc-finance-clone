@@ -1032,7 +1032,7 @@ function mountNodeOverview(root) {
     if (root.isConnected && entries.get(node.id) === entry) paint(entry);
   }
   const refresh = createPollingRefresh(root, async () => {
-    if (document.hidden) return true;
+    if (document.hidden) return false;
     button.disabled = true;
     try {
       const { nodes } = await api('/admin/compute-nodes?view=metrics');
@@ -1065,6 +1065,14 @@ function mountNodeOverview(root) {
     return true;
   }, 500);
   button.addEventListener('click', () => { if (!button.disabled) void refresh(); });
+  const onVisibilityChange = () => {
+    if (!root.isConnected) {
+      document.removeEventListener?.('visibilitychange', onVisibilityChange);
+      return;
+    }
+    if (!document.hidden) void refresh();
+  };
+  document.addEventListener?.('visibilitychange', onVisibilityChange);
   void refresh();
 }
 export const emailTypes = { ticket_reply: '工单回复', recharge_credited: '充值到账', instance_opened: '实例开通', deployment_failed: '部署失败', smtp_test: 'SMTP 测试', auto_renewed: '自动续费成功', auto_renew_skipped: '自动续费未执行', login_locked: '登录锁定', node_offline: '节点掉线', node_recovery: '节点恢复', daily_reconcile: '每日对账' };

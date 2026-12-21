@@ -816,7 +816,7 @@ test('live node cards keep refreshing past a slow node and retain stale storage 
     ${source.slice(start, end)}
     mountNodeOverview(root);
   `, {
-    root, document: { hidden: false },
+    root, document: { hidden: false, addEventListener() {}, removeEventListener() {} },
     setTimeout(callback, delay) { assert.equal(delay, 500); timers.set(++nextTimer, callback); return nextTimer; },
     clearTimeout(timer) { timers.delete(timer); },
     alertBox: message => message, empty: message => message,
