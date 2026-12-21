@@ -73,8 +73,10 @@ export class MockDriver {
     return { vmid: String(vmid), sizeGB, disk: 'scsi1', action: prev > 0 ? 'resized' : 'attached' };
   }
   async reinstall(vmid, options = {}) {
+    const existing = this.machines.get(String(vmid));
+    const preservedDataDiskGB = Number(existing?.options?.dataDiskGB || 0);
     await this.destroy(vmid);
-    return this.create({ ...options, vmid: String(vmid) });
+    return this.create({ ...options, ...(preservedDataDiskGB > 0 ? { dataDiskGB: preservedDataDiskGB } : {}), vmid: String(vmid) });
   }
   async vnc(vmid) { return { node: this.nodeId, vmid, ticket: 'mock-ticket', port: 5900 }; }
   async serial(vmid) { return { node: this.nodeId, vmid, ticket: 'mock-serial-ticket', port: 5901 }; }

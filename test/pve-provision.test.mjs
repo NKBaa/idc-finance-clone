@@ -197,7 +197,9 @@ test('checkout encrypts the template password, reserves attached disk space and 
     assert.equal(delivered.instances[0].options.dataDisk, 100);
     assert.equal(delivered.orderCredentials[orderId], undefined);
     assert.equal(nodeCapacity(delivered, 'checkout').used.diskGB, 120);
-    assert.equal((await call(base, `/instances/${delivered.instances[0].id}/reinstall`, { method: 'POST', body: {} }, customer)).data.error.code, 'INSTANCE_REINSTALL_DATA_DISK');
+    const reinstalled = await call(base, `/instances/${delivered.instances[0].id}/reinstall`, { method: 'POST', body: {} }, customer);
+    assert.equal(reinstalled.response.status, 200, JSON.stringify(reinstalled.data));
+    assert.equal(reinstalled.data.data.options.dataDisk, 100);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

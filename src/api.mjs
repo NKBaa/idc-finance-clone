@@ -423,7 +423,6 @@ const visibleInstance = async (c, instance) => {
         && instance.userId === user.id && typeof driver?.configure === 'function',
       rescue: canOperate && typeof driver?.rescue === 'function',
       reinstall: canOperate && canReinstall(driver) && !reinstallBusy(instance)
-        && !(Number(instance.options?.dataDisk) > 0) && (!hasLiveConfig || pveDataDisks(live).length <= 1)
         && (!productless || reinstallImages.length > 0),
       renew: hasTermBilling && !isLegacyUpstreamInstance(instance) && instance.userId === user.id && !instance.lifecycleAction && !instance.pendingBillingChange && !instance.pendingNetworkChange
         && !legacyDdosRenewalReview && ['active', 'running', 'stopped', 'expired', 'suspended'].includes(instance.status),
@@ -2815,7 +2814,6 @@ addRoute('POST', '/instances/:id/network-mode', 'customer', '{ networkMode: dedi
 addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, sshKeyId? } → Instance', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
   if (reinstallBusy(instance)) throw fail(409, 'INSTANCE_BUSY', '请先退出救援模式并完成待处理的配置变更，再重装系统');
-  if (Number(instance.options?.dataDisk) > 0) throw fail(409, 'INSTANCE_REINSTALL_DATA_DISK', '当前重装方式会删除附加数据盘。请先联系客服处理数据盘，避免数据丢失');
   if (!instance.pve?.vmid) throw fail(409, 'INSTANCE_REINSTALL_UNAVAILABLE', '当前实例没有可重装的 PVE 虚拟机');
   const driver = instanceDriverFor(c, instance);
   if (!driver) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属 PVE 驱动未配置');
@@ -2850,7 +2848,6 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
   const vmid = instance.pve.vmid;
   const live = typeof c.liveVmConfig === 'object' ? c.liveVmConfig : {};
   const specs = extractPveVmSpecs(live);
-  if (specs.dataDiskGB > 0 || Number(instance.options?.dataDisk || 0) > 0) throw fail(409, 'INSTANCE_REINSTALL_DATA_DISK', 'PVE 检测到附加数据盘，已阻止重装以免丢失数据');
   const profile = instance.networkProfile || {};
   const cloudUser = instance.initialUser || node?.pve?.cloudUser || 'root';
   let previousPassword;
@@ -2888,7 +2885,7 @@ addRoute('POST', '/instances/:id/reinstall', 'customer', '{ image?, password?, s
     });
   } catch (error) {
     if (['PVE_SAFE_REINSTALL_UNAVAILABLE', 'PVE_REINSTALL_TEMPLATE_INCOMPATIBLE', 'PVE_REINSTALL_SNAPSHOTS',
-      'PVE_REINSTALL_WINDOWS_SSH', 'INVALID_WINDOWS_PASSWORD', 'INSTANCE_REINSTALL_DATA_DISK'].includes(error.code)) throw error;
+      'PVE_REINSTALL_WINDOWS_SSH', 'INVALID_WINDOWS_PASSWORD'].includes(error.code)) throw error;
     throw fail(502, 'PVE_REINSTALL_FAILED', 'PVE 重装未完成，请检查节点任务与实例状态');
   }
   return c.write(db => {
@@ -4612,8 +4609,6 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/rescue', 'admin', '{ mode: enter|
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/reinstall', 'admin', '{ image?, cores?, memoryMB?, diskGB? } → { vmid, reinstalled }', async c => {
   const { nodeId, vmid, node, driver } = resolveAdminPveVm(c);
   if (!canReinstall(driver, true)) throw safeReinstallUnavailable();
-  const attachedDataDisk = c.db.instances.some(row => row.status !== 'deleted' && String(row.pve?.vmid) === String(vmid) && (row.pve?.nodeId || row.node) === nodeId && Number(row.options?.dataDisk) > 0);
-  if (attachedDataDisk) throw fail(409, 'INSTANCE_REINSTALL_DATA_DISK', '此实例有附加数据盘，当前重装方式会删除数据盘，已阻止重装');
   const cfg = await driver.config?.(vmid).catch(() => ({})) || {};
   const diskIoLimits = c.linkedInstanceId ? instanceDiskIoLimits(get(c.db, 'instances', c.linkedInstanceId)) : null;
   const image = text(c.body.image ?? '', 'image', 0, 80);

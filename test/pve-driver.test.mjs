@@ -122,6 +122,7 @@ function reinstallFixture({ failStart = false, snapshots = [], extraDisk = false
   const originalDisk = 'local-lvm:vm-106-disk-0';
   const newDisk = 'local-lvm:vm-106-disk-1';
   const source = 'local-lvm:base-9000-disk-0';
+  const stagingSlot = extraDisk ? 'scsi2' : 'scsi1';
   const hardware = windows ? { ostype: 'win11', citype: 'configdrive2', bios: 'ovmf', scsihw: 'virtio-scsi-single' } : {};
   const config = {
     digest: '1', description: 'idc-instance:reinstall-106', boot: 'order=scsi0;net0', ciuser: 'root',
@@ -157,14 +158,14 @@ function reinstallFixture({ failStart = false, snapshots = [], extraDisk = false
     assert.equal(String(vmid), '106');
     assert.equal(digest, config.digest);
     if (!remove?.startsWith('unused')) assert.equal(status, 'stopped');
-    if (patch.scsi1?.includes('import-from=')) {
-      assert.equal(patch.scsi1, 'local-lvm:0,import-from=' + source);
+    if (patch[stagingSlot]?.includes('import-from=')) {
+      assert.equal(patch[stagingSlot], 'local-lvm:0,import-from=' + source);
       assert.equal(config.scsi0, original.scsi0);
-      config.scsi1 = newDisk + ',size=8G';
+      config[stagingSlot] = newDisk + ',size=8G';
       events.push('import');
     } else {
       for (const key of (remove || '').split(',').filter(Boolean)) {
-        if (key === 'scsi1') retire(config[key]);
+        if (key === stagingSlot) retire(config[key]);
         delete config[key];
       }
       if (patch.scsi0 && volume(patch.scsi0) !== volume(config.scsi0)) {
@@ -178,10 +179,10 @@ function reinstallFixture({ failStart = false, snapshots = [], extraDisk = false
     return 'UPID:config';
   };
   client.resizeDisk = async (_node, _vmid, key, size, { digest }) => {
-    assert.equal(key, 'scsi1');
+    assert.equal(key, stagingSlot);
     assert.equal(size, '32G');
     assert.equal(digest, config.digest);
-    config.scsi1 = newDisk + ',size=' + size;
+    config[stagingSlot] = newDisk + ',size=' + size;
     updateDigest();
     events.push('resize');
     return 'UPID:resize';
@@ -258,10 +259,14 @@ test('PVE reinstall rejects oversized templates before shutdown', async () => {
   assert.deepEqual(events, []);
 });
 
-test('PVE reinstall blocks attached data disks and snapshots before making changes', async () => {
+test('PVE reinstall preserves attached data disks and still blocks snapshots', async () => {
   const dataDisk = reinstallFixture({ extraDisk: true });
-  await assert.rejects(dataDisk.reinstall, { code: 'INSTANCE_REINSTALL_DATA_DISK' });
-  assert.deepEqual(dataDisk.events, []);
+  assert.deepEqual(await dataDisk.reinstall(), { guestOsFamily: 'linux', username: 'root', previousSystemDiskRetained: true });
+  assert.deepEqual(dataDisk.events, ['shutdown', 'import', 'resize', 'switch', 'start']);
+  assert.equal(dataDisk.config.scsi1, dataDisk.original.scsi1);
+  assert.equal(dataDisk.config.scsi0, dataDisk.newDisk + ',iothread=1');
+  assert.equal(dataDisk.config.unused1, dataDisk.originalDisk);
+  assert.equal(dataDisk.config.scsi2, undefined);
   const snapshot = reinstallFixture({ snapshots: [{ name: 'before' }] });
   await assert.rejects(snapshot.reinstall, { code: 'PVE_REINSTALL_SNAPSHOTS' });
   assert.deepEqual(snapshot.events, []);
@@ -301,6 +306,9 @@ test('compute driver factory returns mock and pve drivers', async () => {
   const mock = createComputeDriver({ id: 'mock-1', driverType: 'mock' });
   const created = await mock.create({ name: 'demo', cores: 1, memoryMB: 512, diskGB: 5 });
   assert.equal(created.status, 'stopped');
+  await mock.create({ vmid: '107', diskGB: 10, dataDiskGB: 25 });
+  await mock.reinstall('107', { diskGB: 10 });
+  assert.equal((await mock.status('107')).options.dataDiskGB, 25);
   const pve = createComputeDriver({ id: 'pve-1', driverType: 'pve', endpoint: 'https://127.0.0.1:8006', password: 'x', tlsVerify: false });
   assert.equal(pve.nodeId, 'pve-1');
   assert.equal(pve.client.tlsVerify, false);

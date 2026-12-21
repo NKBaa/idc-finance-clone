@@ -185,6 +185,7 @@ test('customer reinstall uses the mapped template and keeps the real VM network,
   const liveConfig = {
     name: 'cloud-test-401', cores: 2, memory: 4096,
     scsi0: 'local-lvm:vm-401-disk-0,size=20G',
+    scsi1: 'local-lvm:vm-401-disk-1,size=100G',
     net0: 'virtio=BC:24:11:AA:BB:01,bridge=vmbr0,rate=125',
     net1: 'virtio=BC:24:11:AA:BB:02,bridge=vmbr1',
     ipconfig0: 'ip=192.0.2.41/24,gw=192.0.2.1',
@@ -203,6 +204,7 @@ test('customer reinstall uses the mapped template and keeps the real VM network,
       initialUser: 'root', initialPasswordEnc: vault.encrypt('OldRoot-Password123!'),
       dualNic: true, bridge1: 'vmbr1', networkProfile: { bridge: 'vmbr0', bridge1: 'vmbr1', gateway: '192.0.2.1', prefix: 24, ipv6Gateway: '2001:db8::1', ipv6Prefix: 64 },
       pve: { nodeId: 'direct', node: 'pve', vmid: '401', name: 'cloud-test-401' },
+      options: { dataDisk: 100, ipv4: 1, ipv6: 1, securityGroup: false, discountCode: '' },
     });
   });
   const app = createApp({ store, vault, directPve, bootstrapAdmin: false, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });

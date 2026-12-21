@@ -439,7 +439,7 @@ export async function adminVmDetail(nodeId, vmid) {
         <div class="z-section-head"><h2>系统修复</h2></div>
         <div class="z-setting-panel">
           ${zSettingRow('救援模式', `<div class="action-row" style="margin-top:0">${btn(detail.rescueMode ? '退出救援模式' : '进入救援模式', 'primary', 'data-vm-op-rescue', 'next')}</div>`)}
-          ${detail.capabilities?.reinstall ? zSettingRow('重装系统', btn('重装系统', 'primary', 'data-vm-op-reinstall', 'hammer'), '重装系统会清除系统盘上的数据。') : ''}
+          ${detail.capabilities?.reinstall ? zSettingRow('重装系统', btn('重装系统', 'primary', 'data-vm-op-reinstall', 'hammer'), '重装会清除系统盘上的数据，附加数据盘会在 PVE 中保留并重新挂载。') : ''}
         </div>
       </section>
     </div>`,

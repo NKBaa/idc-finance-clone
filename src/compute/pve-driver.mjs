@@ -864,9 +864,8 @@ export class PveDriver {
     const disk = primaryDisk(original);
     const { volume: oldVolume, parts } = pveDiskParts(disk.value);
     const storage = oldVolume.match(/^([\w.-]+):/)?.[1];
-    if (pveDataDisks(original).length > 1) {
-      throw blocked('INSTANCE_REINSTALL_DATA_DISK', 'PVE 检测到附加数据盘，已阻止重装以免丢失数据');
-    }
+    const preservedDataDisks = pveDataDisks(original).filter(([slot]) => slot !== disk.key);
+    const preservedDataDisksMatch = config => preservedDataDisks.every(([slot, value]) => config[slot] === value);
     if (!storage || !hasPveCloudInit(original)) {
       throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '重装需要 PVE 托管的系统盘和 Cloud-Init 盘');
     }
@@ -915,7 +914,8 @@ export class PveDriver {
     const preparedConfigMatches = config => config[disk.key] === original[disk.key]
       && (config.boot === original.boot || (original.boot?.startsWith('order=') && config.boot === original.boot + ';' + stagingSlot))
       && ['bootdisk', 'ciuser', 'sshkeys', 'cipassword'].every(key => config[key] === original[key])
-      && pveDataDisks(config).length === 2;
+      && preservedDataDisksMatch(config)
+      && pveDataDisks(config).length === preservedDataDisks.length + 2;
     let stagedVolume;
     let recoveryDigest = original.digest;
     try {
@@ -961,6 +961,7 @@ export class PveDriver {
       });
       const installed = await this.currentConfig(vmid);
       if (!installed.digest || volumeAt(installed, disk.key) !== stagedVolume || installed[stagingSlot]
+        || !preservedDataDisksMatch(installed) || pveDataDisks(installed).length !== preservedDataDisks.length + 1
         || (diskIoLimits && !matchesPveDiskIo(installed[disk.key], diskIoLimits))
         || !unattached(installed, oldVolume) || installed.boot !== 'order=' + disk.key) {
         throw new Error('PVE did not confirm the system disk switch');
