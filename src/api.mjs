@@ -787,7 +787,7 @@ addRoute('POST', '/account/totp/enable', 'customer', '{ code } → User', c => {
   if (!user.totpPendingEnc) throw fail(409, 'TOTP_SETUP_REQUIRED', '请先发起 TOTP 设置');
   const secretValue = c.vault.decrypt(user.totpPendingEnc);
   if (!verifyTotp(secretValue, c.body.code)) throw fail(400, 'TOTP_INVALID', 'TOTP 验证码错误');
-  return c.write(db => {
+  const saved = c.write(db => {
     const row = db.users.find((item) => item.id === c.user.id);
     row.totpSecretEnc = c.vault.encrypt(secretValue);
     row.totpPendingEnc = '';
@@ -4372,6 +4372,9 @@ addRoute('PATCH', '/admin/compute-nodes/:id/bandwidth-total', 'admin', 'Deprecat
     log(db, c.user, `更新节点 ${row.id} 旧版全节点带宽配置；多网卡请改用逐网口配置`);
     return { nodeId: row.id, totalBandwidthMbps: row.bandwidth.totalMbps ?? null, totalInboundBandwidthMbps: row.bandwidth.totalInMbps ?? null };
   });
+  const metricsEntry = c.nodeMetricsCache?.get(c.params.id);
+  if (metricsEntry) { metricsEntry.networkSample = null; metricsEntry.networkSampleAt = 0; }
+  return saved;
 });
 addRoute('POST', '/admin/compute-nodes/:id/control', 'admin', '{ action: reboot|shutdown|apt_refresh|pve_upgrade|restart_pve_services, async? } → { job }|{ result }', async c => {
   const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
