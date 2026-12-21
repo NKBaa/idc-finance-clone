@@ -1526,6 +1526,7 @@ export async function serviceDetail(id) {
     cap.upgrade && btn('配置升降级', 'text-btn', 'data-upgrade-open'),
     cap.resize && btn('扩容系统盘', 'text-btn', 'data-resize'),
     cap.rescue && btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue'),
+    cap.reinstall && btn('重装系统', 'text-btn danger', 'data-reinstall', 'hammer'),
     canEditConfig && !claimEdit && btn('编辑实例设置', 'text-btn', 'data-instance-edit'),
     cap.terminate && btn('删除实例', 'text-btn danger', 'data-terminate-instance'),
   ].filter(Boolean).join('');
@@ -1554,7 +1555,6 @@ export async function serviceDetail(id) {
       ${cap.power ? (isRunning ? btn('关机', 'danger-solid', 'data-power="stop"', 'power') + btn('重启', 'secondary', 'data-power="reboot"', 'refresh') : btn('开机', 'primary', 'data-power="start"', 'power')) : ''}
       ${remoteControlMenu}
       ${cap.renew ? btn('续费', 'secondary', 'data-renew', 'wallet') : ''}
-      ${cap.reinstall ? btn('重装系统', 'secondary danger', 'data-reinstall', 'hammer') : ''}
       ${moreActions ? `<details class="z-more-menu">
         <summary class="btn secondary">${icon('plus')}<span>更多</span></summary>
         <div class="z-more-dropdown">${moreActions}</div>

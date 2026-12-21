@@ -1459,12 +1459,14 @@ test('VM details separate administrator actions from the customer menu', async (
   instance.capabilities.reinstall = true;
   const customer = await boot(path, { user: { id: 7, name: '客户', role: 'user' }, csrf: 'customer' }, { fixtures });
   assert.match(customer.html, /data-password/);
-  assert.match(customer.html, /<div class="z-hero-actions">.*data-reinstall.*<span>更多<\/span>/s);
-  assert.doesNotMatch(customer.html.match(/<span>更多<\/span>.*?<\/details>/s)[0], /data-reinstall/);
+  const moreMenuWithReinstall = customer.html.match(/<span>更多<\/span><\/summary>([\s\S]*?)<\/details>/)?.[1];
+  assert.match(moreMenuWithReinstall, /data-reinstall/);
+  assert.match(moreMenuWithReinstall, /btn text-btn danger/);
+  assert.doesNotMatch(customer.html.match(/<div class="z-hero-actions">([\s\S]*?)<\/div>/)?.[1] || '', /data-reinstall/);
   instance.capabilities = { config: false, reinstall: true };
   await customer.visit(path);
-  assert.match(customer.html, /data-reinstall/);
-  assert.doesNotMatch(customer.html, /<span>更多<\/span>/);
+  assert.match(customer.html, /<span>更多<\/span>[\s\S]*data-reinstall/);
+  assert.match(customer.html, /btn text-btn danger[\s\S]*data-reinstall/);
   instance.capabilities.reinstall = false;
   await customer.visit(path);
   assert.doesNotMatch(customer.html, /data-reinstall/);
