@@ -298,7 +298,7 @@ export async function adminPage(section = 'overview') {
         : instanceManageMenu(`instance-manage-${row.id}`,
           btn(row.canEditClaim ? '编辑认领资料' : '实例设置', 'text-btn', `data-register-ip="${row.id}"`)
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
-          + (row.canRemoveIpv6 ? btn('移除 IPv6 并退款', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''));
+          + (row.canRemoveIpv6 ? btn('删除 IPv6', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''));
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
@@ -315,13 +315,15 @@ export async function adminPage(section = 'overview') {
           if (removeIpv6) {
             const row = rows.find(item => item.id === Number(removeIpv6.dataset.adminRemoveIpv6));
             if (!row) return;
-            modal('移除 IPv6 配置', `<p>${e(t('确认移除 {name} 的 IPv6 配置？', { name: row.name }))}</p>${zNoticeCard('移除 IPv6 并退款', [
+            const addresses = [...new Set([...(row.ipv6Addresses || []), row.ipv6].filter(address => address && address.includes(':')))];
+            if (!addresses.length) return flash('没有可单独删除的 IPv6 地址', true);
+            modal('删除 IPv6 地址', `<p>${e(t('选择要从 {name} 删除的 IPv6 地址。', { name: row.name }))}</p>${field('IPv6 地址', select('address', addresses.map(address => [address, address]), addresses[0]))}${zNoticeCard('确认删除所选 IPv6 地址？', [
               '运行中的服务器会自动关机，移除完成后自动开机；已关机的服务器保持关机。',
-              '系统会移除 IPv6 地址和专用网卡（如有），不影响 IPv4 与内网通信。',
-              '按剩余有效期将 IPv6 费用退回账户余额。无限期实例不产生按剩余期限退款。',
+              '系统只移除所选 IPv6 地址并释放对应地址资源。其他 IPv6、IPv4 与内网通信不受影响。',
+              '按所选地址的剩余有效期退回对应费用。无限期实例不产生按剩余期限退款。',
               '移除前的快照和备份不能恢复到此实例。',
-            ], 'warning')}`, '确认移除并退款', async () => {
-              const result = await api(`/admin/instances/${row.id}/ipv6`, 'DELETE');
+            ], 'warning')}`, '删除所选地址', async values => {
+              const result = await api(`/admin/instances/${row.id}/ipv6?address=${encodeURIComponent(values.address)}`, 'DELETE');
               let message = result.refundCents > 0
                 ? t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents) }) : t('IPv6 已移除');
               if (result.restartRequired) message += ' ' + t('自动开机未能确认，请检查电源状态。');

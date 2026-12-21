@@ -95,7 +95,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/instances/:id/nat-rules/:ruleId` | 路径 ruleId | `{ id }` |
 | POST | `/instances/:id/ipv4` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。仅独立公网模式允许，从节点公网池自动分配并写入 Cloud-Init。变更后电源状态为 `running`、`stopped` 或 `null`（无法确认）。 |
 | POST | `/instances/:id/ipv6` | `{ count? }` | `{ instance, added, chargedCents, powerStatus }`。从节点 IPv6 地址库自动分配并配置 PVE 双网卡/Cloud-Init。`powerStatus` 与 IPv4 接口相同。 |
-| DELETE | `/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`。运行中实例自动关机，移除完成后自动开机；已关闭实例保持关闭。移除托管的 IPv6 配置及专用网卡，释放地址，并将可核对的剩余费用退回实例所有者的钱包。无限期实例不产生按期退款。移除前的快照和备份不可恢复到该实例。关机或配置未确认时保留待核对操作，不释放地址、不退款；可重试以继续原流程。自动开机未确认时仍完成退款，返回 `restartRequired: true`，此时应核对电源或单独开机。`powerStatus` 为 `running`、`stopped` 或 `null`。 |
+| DELETE | `/instances/:id/ipv6?address=` | 查询参数 `address?` | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`。传入 `address` 时仅移除该 IPv6，省略时兼容旧客户端并移除全部。运行中实例自动关机，移除完成后自动开机；已关闭实例保持关闭。仅释放选中地址并退回可核对的剩余费用。其余重试、电源与快照语义不变。 |
 | GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。依据 PVE 中的网关、DNS、DHCP/SLAAC 和公网地址识别参与套餐限速的网卡。纯内网通信网卡不计入。PVE 无网卡地址配置时沿用现有分配规则。当前限速不符合套餐时，预填值改为均分。 |
 | PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交全部参与限速的网卡（单位 Mbps，最小 0.001，最多三位小数）；纯内网网卡不能提交，且重新下发限速时会清除其旧限速。合计不得超过套餐带宽。要求套餐含正数带宽且至少两块外网/NAT 网卡；不限 NAT/独立公网模式。 |
 | POST | `/instances/:id/network-mode` | `{ networkMode: 'dedicated' }` | `{ instance, releasedNatRules }`（需商品允许切换，自动分配独立 IPv4、切换网桥并清理 NAT） |
@@ -252,7 +252,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
 | GET | `/admin/instances/:id` | 路径 id | `AdminInstance`，含 `canEditClaim` 和 `hasInitialPassword` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim? }` | `Instance` |
-| DELETE | `/admin/instances/:id/ipv6` | 无 | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`（有权限的管理员可替用户移除 IPv6；重试、电源和退款语义同用户端接口） |
+| DELETE | `/admin/instances/:id/ipv6?address=` | 查询参数 `address?` | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`（传入 `address` 时仅移除该 IPv6；省略时兼容旧客户端并移除全部。重试、电源和退款语义同用户端接口） |
 | DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks, source }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |

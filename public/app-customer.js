@@ -1791,7 +1791,7 @@ export async function serviceDetail(id) {
           ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center"><strong>${e(t(networkModeLabel))}</strong>${canEditConfig && isNat && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`)}
           ${nicRows ? zSettingRow('网卡', `<div class="table-wrap" style="margin:0"><table><thead><tr><th>网卡</th><th>用途</th><th>IP 地址</th></tr></thead><tbody>${nicRows}</tbody></table></div>`) : ''}
           ${isDedicated ? zSettingRow('IPv4 地址', `${addressTable('子网掩码', v4Rows)}${canEditConfig && activeInstance && !v4List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv4) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
-          ${zSettingRow('IPv6 地址', `${addressTable('前缀', v6Rows)}${cap.removeIpv6 ? btn('移除 IPv6 并退款', 'secondary danger', 'data-remove-ipv6', 'trash') : canEditConfig && activeInstance && !v6List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv6) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
+          ${zSettingRow('IPv6 地址', `${addressTable('前缀', v6Rows)}${cap.removeIpv6 ? btn('删除 IPv6', 'secondary danger', 'data-remove-ipv6', 'trash') : canEditConfig && activeInstance && !v6List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv6) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
         </div>
       </section>
       ${!isNat || !activeInstance ? '' : `<section class="z-section-block">
@@ -2359,13 +2359,16 @@ export async function serviceDetail(id) {
     document.querySelector('[data-add-ipv6]')?.addEventListener('click', () => openAddIpModal('ipv6'));
     document.querySelector('[data-remove-ipv6]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
       const path = ownerId ? `/admin/instances/${id}/ipv6` : `/instances/${id}/ipv6`;
-      modal('移除 IPv6 配置', zNoticeCard('确认移除这台服务器的 IPv6 配置？', [
+      const removableIpv6 = [...new Set([...(item.ipv6Addresses || []), item.ipv6,
+        ...(item.networkNics || []).filter(nic => nic.purpose !== 'private' && nic.publicIpv6).map(nic => nic.ipv6)].filter(address => address?.includes(':')))];
+      if (!removableIpv6.length) throw new Error('没有可单独删除的 IPv6 地址');
+      modal('删除 IPv6 地址', field('选择要删除的 IPv6', select('address', removableIpv6.map(address => [address, address]), removableIpv6[0])) + zNoticeCard('确认删除所选 IPv6 地址？', [
         '运行中的服务器会自动关机，移除完成后自动开机；已关机的服务器保持关机。',
-        '系统会从虚拟机网卡移除 IPv6；如使用独立网卡，只移除 IPv6 专用网卡，不影响 IPv4 与内网通信网卡。',
-        '按剩余有效期将 IPv6 费用退回账户余额。无限期实例不产生按剩余期限退款。',
+        '系统只从虚拟机网卡移除所选地址，并释放对应地址资源。其他 IPv6、IPv4 与内网通信不受影响。',
+        '按所选地址的剩余有效期退回对应费用。无限期实例不产生按剩余期限退款。',
         '移除前的快照和备份不能恢复到此实例。',
-      ], 'warning'), '确认移除并退款', async () => {
-        const result = await api(path, 'DELETE');
+      ], 'warning'), '删除所选地址', async values => {
+        const result = await api(`${path}?address=${encodeURIComponent(values.address)}`, 'DELETE');
         let message = result.refundCents > 0
           ? t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents) }) : t('IPv6 已移除');
         if (result.restartRequired) message += ' ' + t('自动开机未能确认，请检查电源状态。');

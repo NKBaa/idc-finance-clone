@@ -37,11 +37,13 @@ function mount({ powerStatus = 'running', restartRequired = false, ownerId, powe
     querySelector(selector) { return selector === '.modal-footer [data-close-dialog]' ? later : null; },
   };
   const finish = bind({
-    id: 42, item: {}, liveStatus: 'running', ownerId, cap: { power }, dialog, routeVersion: { value: 0 },
+    id: 42, item: { ipv6: '2001:db8::10', ipv6Addresses: ['2001:db8::10', '2001:db8::11'] }, liveStatus: 'running', ownerId, cap: { power }, dialog, routeVersion: { value: 0 },
     document: { querySelector: selector => ({ addEventListener: (_type, handler) => { triggers[selector] = handler; } }) },
     runAction: (_trigger, action) => action(),
     zNoticeCard: () => '',
     formatMoney: amount => `¥${(amount / 100).toFixed(2)}`,
+    field: (_label, markup) => markup,
+    select: (name, choices, selected) => `<select name="${name}">${choices.map(([value]) => `<option value="${value}"${value === selected ? ' selected' : ''}></option>`).join('')}</select>`,
     e: String,
     t: (message, params = {}) => message.replace(/\{(\w+)\}/g, (_, key) => params[key]),
     modal(title, markup, button, submit) { confirm = { title, markup, button, submit }; },
@@ -50,12 +52,12 @@ function mount({ powerStatus = 'running', restartRequired = false, ownerId, powe
     async api(path, method, body) {
       requests.push([path, method, body]);
       if (method === failedMethod || (failedMethod === 'power' && path.endsWith('/power'))) throw new Error('PVE failed');
-      return { added: [path.endsWith('/ipv4') ? '192.0.2.10' : '2001:db8::10'], refundCents, powerStatus, restartRequired, alreadyRemoved };
+      return { added: [path.endsWith('/ipv4') ? '192.0.2.10' : '2001:db8::10'], removed: ['2001:db8::10'], refundCents, powerStatus, restartRequired, alreadyRemoved };
     },
   });
   const change = async selector => {
     await triggers[selector]({ currentTarget: {} });
-    await confirm.submit();
+    await confirm.submit({ address: '2001:db8::10' });
   };
   return { requests, refreshes, flashes, dialog, later, change, finish, get confirm() { return confirm; } };
 }
@@ -97,16 +99,18 @@ for (const ownerId of [undefined, 7]) {
   test(`IPv6 removal (${ownerId ? 'admin' : 'owner'}) refreshes after automatic restart without another power request`, async () => {
     const ui = mount({ ownerId });
     await ui.change('[data-remove-ipv6]');
+    assert.match(ui.confirm.markup, /2001:db8::10/);
+    assert.match(ui.confirm.markup, /2001:db8::11/);
     assert.deepEqual(ui.flashes, ['IPv6 已移除，已退回 ¥3.20']);
     assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
-    assert.deepEqual(ui.requests, [[`${ownerId ? '/admin' : ''}/instances/42/ipv6`, 'DELETE', undefined]]);
+    assert.deepEqual(ui.requests, [[`${ownerId ? '/admin' : ''}/instances/42/ipv6?address=2001%3Adb8%3A%3A10`, 'DELETE', undefined]]);
   });
 }
 
 test('failed IP changes do not prompt for power and power failures do not retry the IP change', async () => {
   const failedChange = mount({ failedMethod: 'DELETE' });
   await assert.rejects(failedChange.change('[data-remove-ipv6]'), /PVE failed/);
-  assert.equal(failedChange.confirm.button, '确认移除并退款');
+  assert.equal(failedChange.confirm.button, '删除所选地址');
 
   const failedPower = mount({ failedMethod: 'power', powerStatus: 'stopped', restartRequired: true });
   await failedPower.change('[data-remove-ipv6]');
@@ -116,14 +120,14 @@ test('failed IP changes do not prompt for power and power failures do not retry 
   assert.match(failedPower.confirm.markup, /自动开机未能确认/);
   await assert.rejects(failedPower.confirm.submit(), /PVE failed/);
   assert.deepEqual(failedPower.requests.map(([path]) => path), [
-    '/instances/42/ipv6', '/instances/42/power', '/instances/42/power',
+    '/instances/42/ipv6?address=2001%3Adb8%3A%3A10', '/instances/42/power', '/instances/42/power',
   ]);
 });
 
 test('when power management is unavailable the IP change still completes and refreshes', async () => {
   const ui = mount({ power: false });
   await ui.change('[data-remove-ipv6]');
-  assert.equal(ui.confirm.button, '确认移除并退款');
+  assert.equal(ui.confirm.button, '删除所选地址');
   assert.deepEqual(ui.flashes, ['IPv6 已移除，已退回 ¥3.20']);
   assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
   assert.equal(ui.requests.length, 1);
@@ -134,7 +138,7 @@ test('a repeated IPv6 removal refreshes without claiming another refund or promp
   await ui.change('[data-remove-ipv6]');
   assert.deepEqual(ui.flashes, ['IPv6 已移除']);
   assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
-  assert.deepEqual(ui.requests, [['/instances/42/ipv6', 'DELETE', undefined]]);
+  assert.deepEqual(ui.requests, [['/instances/42/ipv6?address=2001%3Adb8%3A%3A10', 'DELETE', undefined]]);
 });
 
 for (const alreadyRemoved of [false, true]) {
@@ -143,10 +147,12 @@ for (const alreadyRemoved of [false, true]) {
     let submit;
     const calls = [];
     const click = new Function('env', `with (env) { return event => { ${source} }; }`)({
-      rows: [{ id: 42, name: 'my-vm' }],
+      rows: [{ id: 42, name: 'my-vm', ipv6: '2001:db8::10' }],
       modal(_title, _markup, _label, callback) { submit = callback; },
-      api: async (path, method) => {
-        assert.deepEqual([path, method], ['/admin/instances/42/ipv6', 'DELETE']);
+      field: (_label, markup) => markup,
+      select: (name, choices, selected) => `<select name="${name}">${choices.map(([value]) => `<option value="${value}"></option>`).join('')}</select>`,
+      api: async (path, method, body) => {
+        assert.deepEqual([path, method, body], ['/admin/instances/42/ipv6?address=2001%3Adb8%3A%3A10', 'DELETE', undefined]);
         return { instance: { status: 'running' }, refundCents: alreadyRemoved ? 0 : 320, powerStatus: alreadyRemoved ? null : 'running', restartRequired: false, alreadyRemoved };
       },
       dialog: { querySelector: () => null },
@@ -157,7 +163,7 @@ for (const alreadyRemoved of [false, true]) {
       finishInstanceIpChange: (...args) => calls.push(args),
     });
     click({ target: { closest: () => ({ dataset: { adminRemoveIpv6: '42' } }) } });
-    await submit();
+    await submit({ address: '2001:db8::10' });
     assert.deepEqual(calls, [[42, alreadyRemoved ? 'IPv6 已移除' : 'IPv6 已移除，已退回 {amount}', null]]);
   });
 }

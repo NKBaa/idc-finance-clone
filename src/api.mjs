@@ -2317,7 +2317,7 @@ async function assignInstanceAddress(c, family) {
     row.networkProfile ||= {};
     clearSupersededNicAllocation(row, { ...live, ...patch });
     if (v6) {
-      row.ipv6Addon = { chargedCents: entry.chargeCents, monthlyCents: entry.monthlyDelta,
+      row.ipv6Addon = { ip: entry.ip, chargedCents: entry.chargeCents, monthlyCents: entry.monthlyDelta,
         startAt: requestedAt, endAt: row.expiresAt, userId: row.userId, slot: useDualNic ? ipv6SlotFor(entry) : null };
       if (!row.ip) row.ip = entry.ip;
       Object.assign(row.networkProfile, { ipv6Mode: 'pool', ipv6Prefix: entry.prefix || 64, ipv6Gateway: entry.gateway || '' });
@@ -2414,11 +2414,21 @@ async function removeInstanceIpv6(c) {
     const entries = c.db.ipAddresses.filter(row => row.instanceId === instance.id && isAllocatedIpv6(row));
     const byAddress = new Map([instance.ipv6, ...(instance.ipv6Addresses || []), instance.ip, ...entries.map(row => row.ip)]
       .filter(value => isIP(value || '') === 6).map(value => [canonicalIpAddress(value), value]));
-    const targets = ipv6RemovalTargets(instance, live, new Set(byAddress.keys()));
-    const billing = ipv6RemovalBilling(c.db, instance);
+    const requestedAddress = c.url.searchParams.get('address') || (c.body.address == null ? '' : text(c.body.address, 'address', 2, 64));
+    const selectedAddress = requestedAddress ? canonicalIpAddress(requestedAddress) : '';
+    if (selectedAddress && !byAddress.has(selectedAddress)) throw fail(400, 'IPV6_NOT_ASSIGNED', '所选 IPv6 地址不属于此实例');
+    const addresses = selectedAddress ? [byAddress.get(selectedAddress)] : [...byAddress.values()];
+    const selectedEntryIds = entries.filter(entry => !selectedAddress || canonicalIpAddress(entry.ip) === selectedAddress).map(entry => entry.id);
+    const targets = ipv6RemovalTargets(instance, live, new Set(addresses.map(canonicalIpAddress)));
+    const billing = selectedAddress
+      ? ipv6RemovalBilling(c.db, instance, Date.now(), { address: byAddress.get(selectedAddress), remainingCount: byAddress.size - 1 })
+      : ipv6RemovalBilling(c.db, instance);
     const owner = get(c.db, 'users', instance.userId);
     if (!Number.isSafeInteger(owner.balance + billing.refundCents)) conflict('退款金额超出账户余额支持范围，请联系管理员核对');
-    change = { operation: ipv6RemovalOperation, addresses: [...byAddress.values()], entryIds: entries.map(row => row.id), targets, ...billing };
+    change = { operation: ipv6RemovalOperation, addresses, entryIds: selectedEntryIds, targets, selectedAddress, ...billing };
+  } else if ((c.url.searchParams.get('address') || c.body.address) && change.selectedAddress
+    && canonicalIpAddress(c.url.searchParams.get('address') || c.body.address) !== change.selectedAddress) {
+    conflict('上次 IPv6 删除任务尚未核对，请重试原地址');
   }
   if (change.restartAfterRemoval == null || vmStatus === 'running') {
     change = { ...change, restartAfterRemoval: change.restartAfterRemoval || vmStatus === 'running' };
@@ -2479,9 +2489,14 @@ async function removeInstanceIpv6(c) {
     for (const entry of db.ipAddresses) {
       if (change.entryIds.includes(entry.id) && entry.instanceId === row.id && entry.poolType === 'ipv6') releaseAddress(db, entry);
     }
-    row.ipv6 = '';
-    delete row.ipv6Addresses;
-    if (isIP(row.ip || '') === 6) row.ip = row.ipv4 || row.ipv4Addresses?.[0] || '';
+    const removedAddresses = new Set(change.addresses.map(canonicalIpAddress));
+    const remainingAddresses = [...new Set([...(row.ipv6Addresses || []), row.ipv6, row.ip,
+      ...db.ipAddresses.filter(entry => entry.instanceId === row.id && isAllocatedIpv6(entry)).map(entry => entry.ip)]
+      .filter(value => isIP(value || '') === 6 && !removedAddresses.has(canonicalIpAddress(value))))];
+    row.ipv6 = remainingAddresses[0] || '';
+    if (remainingAddresses.length) row.ipv6Addresses = remainingAddresses;
+    else delete row.ipv6Addresses;
+    if (isIP(row.ip || '') === 6 && removedAddresses.has(canonicalIpAddress(row.ip))) row.ip = row.ipv4 || row.ipv4Addresses?.[0] || '';
     const sshIpv6 = row.sshEndpoint?.match(/^\[([^\]]+)\]/)?.[1];
     if (sshIpv6 && change.addresses.some(ip => canonicalIpAddress(ip) === canonicalIpAddress(sshIpv6))) {
       row.sshEndpoint = row.ip ? `${row.ip}:22` : '';
@@ -2490,16 +2505,20 @@ async function removeInstanceIpv6(c) {
     row.dualNic = row.networkNics.length > 1;
     row.bridge1 = row.networkNics[1]?.bridge || '';
     row.networkProfile ||= {};
-    Object.assign(row.networkProfile, { ipv6Mode: 'none', bridge1: row.bridge1, vlanTag1: row.networkNics[1]?.vlanTag ?? null });
-    delete row.networkProfile.ipv6Prefix;
-    delete row.networkProfile.ipv6Gateway;
+    Object.assign(row.networkProfile, { ipv6Mode: remainingAddresses.length ? (row.networkProfile.ipv6Mode || 'pool') : 'none', bridge1: row.bridge1, vlanTag1: row.networkNics[1]?.vlanTag ?? null });
+    if (!remainingAddresses.length) {
+      delete row.networkProfile.ipv6Prefix;
+      delete row.networkProfile.ipv6Gateway;
+    }
     clearSupersededNicAllocation(row, configured);
     row.monthlyPrice = Math.max(0, Number(row.monthlyPrice || 0) - Number(change.monthlyDelta || 0));
     if (row.product) row.product = { ...row.product, monthlyPrice: row.monthlyPrice };
-    row.options = { ...row.options, ipv6: 0 };
-    row.ipv6RemovedAt = row.updatedAt = now();
+    const removedCount = change.addresses.length || (remainingAddresses.length ? 0 : Number(row.options?.ipv6 || 0));
+    row.options = { ...row.options, ipv6: Math.max(0, Number(row.options?.ipv6 || 0) - removedCount) };
+    if (!remainingAddresses.length) row.ipv6RemovedAt = now();
+    row.updatedAt = now();
     if (change.offsets.length) (row.ipv6RefundOffsets ||= []).push(...change.offsets);
-    delete row.ipv6Addon;
+    if (!remainingAddresses.length) delete row.ipv6Addon;
     delete row.pendingNetworkChange;
     const { refundCents, addresses } = change;
     const txn = refundCents ? money(db, get(db, 'users', row.userId), refundCents, '退款', `移除实例 #${row.id} 的 IPv6，退回剩余费用`, null, c.user.id) : null;

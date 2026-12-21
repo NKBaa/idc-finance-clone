@@ -1,4 +1,5 @@
 import { BILLING_MONTH, hasWalletDebit, isLegacyUpstreamOrder } from './refunds.mjs';
+import { canonicalIpAddress } from './ipam.mjs';
 
 const cents = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
 const date = value => {
@@ -49,12 +50,46 @@ function unused(cash, start, end, time) {
   return Number(BigInt(cash) * BigInt(end - Math.max(start, time)) / BigInt(end - start));
 }
 
-export function ipv6RemovalBilling(db, instance, time = Date.now()) {
+export function ipv6RemovalBilling(db, instance, time = Date.now(), selected = null) {
   const origin = originFor(db, instance);
   const renewals = renewalsFor(db, instance);
   const addon = addonFor(db, instance, origin, renewals);
   const original = instance.ipv6RemovedAt ? 0 : originalIpv6Monthly(instance, origin);
   const monthlyDelta = Math.min(cents(instance.monthlyPrice), cents(addon?.monthlyCents) || original);
+  if (selected?.address) {
+    const addonSelected = addon && (addon.ip ? canonicalIpAddress(addon.ip) === canonicalIpAddress(selected.address) : selected.remainingCount === 0);
+    const selectedMonthlyDelta = addonSelected ? Math.min(cents(instance.monthlyPrice), cents(addon.monthlyCents)) : original;
+    if (instance.expiresAt === '') return { monthlyDelta: selectedMonthlyDelta, refundCents: 0, offsets: [] };
+    const offsets = [];
+    let refundCents = addonSelected && addon.userId === instance.userId
+      ? unused(cents(addon.chargedCents), date(addon.startAt), date(addon.endAt), time) : 0;
+    let end = started(instance);
+    for (const order of [origin, ...renewals].filter(Boolean)) {
+      if (!Number.isSafeInteger(order.months) || order.months < 1 || order.months > 36) continue;
+      const start = date(order.servicePeriod?.startAt) ?? (order === origin ? end : Math.max(end ?? -Infinity, date(order.createdAt) ?? -Infinity));
+      if (!Number.isFinite(start)) continue;
+      const periodEnd = date(order.servicePeriod?.endAt) ?? start + order.months * BILLING_MONTH;
+      if ((end !== null && start < end) || periodEnd - start !== order.months * BILLING_MONTH) continue;
+      end = periodEnd;
+      if (order.userId !== instance.userId || order.payment !== '钱包' || order.status !== 'fulfilled'
+        || order.refundedInstanceIds?.includes(instance.id) || !order.instanceIds?.includes(instance.id)
+        || order.refundStatus === 'processing' || isLegacyUpstreamOrder(db, order) || !hasWalletDebit(db, order)) continue;
+      const unitMonthly = order === origin ? original
+        : order.ipv6MonthlyCents === undefined && !instance.ipv6RemovedAt ? original : cents(order.ipv6MonthlyCents);
+      const quantity = order.instanceIds.length;
+      if (!Number.isSafeInteger(order.total) || order.total < 0 || quantity !== order.quantity
+        || new Set(order.instanceIds).size !== quantity) continue;
+      const share = Math.floor(order.total / quantity) + (order.instanceIds.indexOf(instance.id) < order.total % quantity ? 1 : 0);
+      const priorPaid = (instance.ipv6RefundOffsets || []).filter(offset => offset.orderId === order.id)
+        .reduce((sum, offset) => sum + cents(offset.paidCents), 0);
+      const paidCents = Math.min(Math.max(0, share - priorPaid), unitMonthly * order.months);
+      const amount = unused(paidCents, start, periodEnd, time);
+      if (!amount) continue;
+      offsets.push({ orderId: order.id, amount, paidCents });
+      refundCents += amount;
+    }
+    return { monthlyDelta: selectedMonthlyDelta, refundCents, offsets };
+  }
   if (instance.expiresAt === '') return { monthlyDelta, refundCents: 0, offsets: [] };
   const offsets = [];
   let refundCents = addon?.userId === instance.userId

@@ -26,6 +26,58 @@ test('IP release honors a node cooldown of zero and expired cooldowns can be all
   assert.equal(cooled.cooldownUntil, '');
 });
 
+test('IPv6 removal deletes only the selected address and preserves the remaining IPv6', async () => {
+  const store = await createTestStore();
+  const node = { id: 'ipv6-select-node', driverType: 'mock', createdAt: new Date().toISOString() };
+  const driver = createNodeDriver(node);
+  const vmid = '239';
+  const identity = 'ipv6-select-identity';
+  await driver.create({ vmid, vmIdentity: identity });
+  await driver.configure(vmid, {
+    net0: 'virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0', ipconfig0: 'ip=192.0.2.39/24,ip6=2001:db8::39/64,gw6=2001:db8::1',
+    net1: 'virtio=AA:BB:CC:DD:EE:02,bridge=vmbr1', ipconfig1: 'ip6=2001:db8::40/64,gw6=2001:db8::1',
+  });
+  store.write(db => {
+    const owner = addUser(db, { email: 'ipv6-select@test.example', name: 'User', password: 'customer-password-123' });
+    db.computeNodes.push(node);
+    const instance = addRow(db, 'instances', {
+      userId: owner.id, kind: 'cloud', status: 'stopped', name: 'IPv6 select',
+      expiresAt: new Date(Date.now() + 15 * 86400000).toISOString(), options: { ipv6: 2 },
+      monthlyPrice: 400, product: { addonPrices: { ipv6: 200 } },
+      ip: '192.0.2.39', ipv6: '2001:db8::39', ipv6Addresses: ['2001:db8::39', '2001:db8::40'],
+      networkMode: 'dedicated', networkProfile: { ipv6Mode: 'pool', ipv6Prefix: 64, ipv6Gateway: '2001:db8::1', bridge1: 'vmbr1' },
+      node: node.id, pve: { nodeId: node.id, vmid, identity },
+    });
+    for (const ip of instance.ipv6Addresses) db.ipAddresses.push(normalizeIpEntry({
+      nodeId: node.id, poolType: 'ipv6', ip, status: 'allocated', instanceId: instance.id,
+    }));
+  });
+  const server = createServer(createApp({ store, epay: { options: { enabled: false } }, email: { enabled: false, configured: false } }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const customer = {};
+    await call(`http://127.0.0.1:${server.address().port}`, '/login', { method: 'POST', body: { email: 'ipv6-select@test.example', password: 'customer-password-123' } }, customer);
+    const instance = store.read().instances[0];
+    const removed = await call(`http://127.0.0.1:${server.address().port}`, `/instances/${instance.id}/ipv6?address=${encodeURIComponent('2001:db8::40')}`, {
+      method: 'DELETE',
+    }, customer);
+    assert.equal(removed.response.status, 200, JSON.stringify(removed.data));
+    assert.deepEqual(removed.data.data.removed, ['2001:db8::40']);
+    assert.equal(removed.data.data.instance.ipv6, '2001:db8::39');
+    assert.deepEqual(removed.data.data.instance.ipv6Addresses, ['2001:db8::39']);
+    assert.equal(removed.data.data.instance.options.ipv6, 1);
+    assert.equal(store.read().ipAddresses.find(row => row.ip === '2001:db8::39').status, 'allocated');
+    assert.equal(store.read().ipAddresses.find(row => row.ip === '2001:db8::40').status, 'cooldown');
+    const config = await driver.config(vmid);
+    assert.match(config.ipconfig0, /ip6=2001:db8::39/);
+    assert.equal(config.ipconfig1, undefined);
+    assert.equal(config.net1, undefined);
+  } finally {
+    server.close();
+  }
+});
+
 async function call(base, path, options = {}, state = {}) {
   const headers = { ...options.headers, ...(options.body === undefined ? {} : { 'content-type': 'application/json' }), ...(state.cookie ? { cookie: state.cookie } : {}), ...(state.csrf ? { 'x-csrf-token': state.csrf } : {}) };
   const response = await fetch(base + '/api/v1' + path, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
