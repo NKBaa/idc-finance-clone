@@ -6,7 +6,11 @@ const anyJob = () => true;
 // Jobs for one instance share a lane. Different instances can run independently.
 export function jobConflictKey(job) {
   const instanceId = job?.payload?.instanceId ?? (job?.targetType === 'instance' ? job.targetId : null);
-  return instanceId === null || instanceId === undefined || instanceId === '' ? null : `instance:${instanceId}`;
+  if (instanceId !== null && instanceId !== undefined && instanceId !== '') return `instance:${instanceId}`;
+  if (job?.targetType && job?.targetId !== null && job?.targetId !== undefined && job.targetId !== '') {
+    return `target:${job.targetType}:${job.targetId}`;
+  }
+  return `type:${job?.type || 'unknown'}`;
 }
 
 function registerJobNotifier(store, tickFn) {

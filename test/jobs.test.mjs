@@ -87,8 +87,11 @@ test('job worker runs different instance tasks concurrently and keeps one instan
   enqueueJob(store, { type: 'demo', targetType: 'instance', targetId: '1', autoWake: false });
   enqueueJob(store, { type: 'demo', targetType: 'instance', targetId: '2', autoWake: false });
   assert.equal(jobConflictKey(first), 'instance:1');
+  assert.equal(jobConflictKey({ type: 'epay_reconcile' }), 'type:epay_reconcile');
   const active = new Set(), overlap = [];
+  let sameInstanceOverlap = false;
   const result = await runJobs(store, { demo: async job => {
+    if (active.has(job.targetId)) sameInstanceOverlap = true;
     active.add(job.targetId);
     overlap.push(active.size);
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -96,5 +99,6 @@ test('job worker runs different instance tasks concurrently and keeps one instan
   } }, { concurrency: 2, limit: 3 });
   assert.equal(result.length, 3);
   assert.ok(Math.max(...overlap) >= 2);
+  assert.equal(sameInstanceOverlap, false);
   assert.equal(store.read().asyncJobs.every(job => job.status === 'completed'), true);
 });
