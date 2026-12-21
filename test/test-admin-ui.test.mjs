@@ -1470,7 +1470,7 @@ test('VM details separate administrator actions from the customer menu', async (
     assert.match(adminMenu, /data-resource-limits-instance="1002"/);
     assert.equal((ui.html.match(/data-resource-limits=/g) || []).length, 1);
     const moreMenu = ui.html.match(/<span>更多<\/span><\/summary>([\s\S]*?)<\/details>/)?.[1];
-    assert.match(moreMenu, /data-password[\s\S]*data-resize/);
+    assert.match(moreMenu, /disabled[\s\S]*重装系统[\s\S]*data-resize/);
     assert.doesNotMatch(moreMenu, /data-user-vm-edit|data-resource-limits/);
     assert.match(ui.html, /<\/details><details class="z-more-menu" data-admin-options>/);
   }
@@ -1481,7 +1481,8 @@ test('VM details separate administrator actions from the customer menu', async (
   instance.canEditClaim = true;
   instance.capabilities.reinstall = true;
   const customer = await boot(path, { user: { id: 7, name: '客户', role: 'user' }, csrf: 'customer' }, { fixtures });
-  assert.match(customer.html, /data-password/);
+  assert.match(customer.html, /重装系统/);
+  assert.doesNotMatch(customer.html, /data-password/);
   const moreMenuWithReinstall = customer.html.match(/<span>更多<\/span><\/summary>([\s\S]*?)<\/details>/)?.[1];
   assert.match(moreMenuWithReinstall, /data-reinstall/);
   assert.match(moreMenuWithReinstall, /btn text-btn danger/);
