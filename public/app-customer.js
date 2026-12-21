@@ -503,15 +503,13 @@ export async function accountPage() {
     });
     document.querySelector('[data-telegram]')?.addEventListener('click', () => {
       if (user.telegram) {
-        modal('取消 Telegram 关联', '<p>取消后需要重新关联才能使用快捷登录。</p>', '取消关联', async () => {
+        modal('取消 Telegram 关联', '<p>取消后需要重新关联才能使用快捷登录。</p>', '取消关联', () => submitBackgroundTask(async () => {
           session.user = await api('/account', 'PATCH', { telegram: '' });
-          dialog.close(); flash('Telegram 已取消关联'); await rerender();
-        });
+        }, { success: 'Telegram 已取消关联', failure: 'Telegram 取消关联失败，请检查账户设置' }));
       } else {
-        modal('关联 Telegram', field('Telegram 用户名', input('telegram', { placeholder: '@username', required: true, maxlength: 64 })), '保存', async values => {
+        modal('关联 Telegram', field('Telegram 用户名', input('telegram', { placeholder: '@username', required: true, maxlength: 64 })), '保存', values => submitBackgroundTask(async () => {
           session.user = await api('/account', 'PATCH', { telegram: values.telegram });
-          dialog.close(); flash('Telegram 已关联'); await rerender();
-        });
+        }, { success: 'Telegram 已关联', failure: 'Telegram 关联失败，请检查账户设置' }));
       }
     });
   });
@@ -566,10 +564,9 @@ async function accountEmailPage(user) {
       flash('通知偏好已保存'); await rerender();
     });
     document.querySelector('[data-manage-email]')?.addEventListener('click', () => accountEmailModal(user, { ...smtp, enabled: verificationRequired }));
-    document.querySelector('[data-unbind-email]')?.addEventListener('click', () => modal('解绑邮箱', alertBox('解绑后请使用用户名登录，邮件通知将暂停。') + emailPasswordField(), '确认解绑', async values => {
+    document.querySelector('[data-unbind-email]')?.addEventListener('click', () => modal('解绑邮箱', alertBox('解绑后请使用用户名登录，邮件通知将暂停。') + emailPasswordField(), '确认解绑', values => submitBackgroundTask(async () => {
       session.user = await api('/account', 'PATCH', { email: '', currentPassword: values.currentPassword });
-      dialog.close(); flash('邮箱已解绑'); await rerender();
-    }));
+    }, { success: '邮箱已解绑', failure: '邮箱解绑失败，请检查账户设置' })));
   });
 }
 function accountEmailModal(user, smtp) {
@@ -2902,12 +2899,10 @@ export async function adminIpPoolPage(section) {
         }
         const deleteButton = event.target.closest('[data-delete-ip]');
         if (!deleteButton) return;
-        localAction('删除 IP 地址', '仅未分配地址可以删除。', async () => {
+        localAction('删除 IP 地址', '仅未分配地址可以删除。', () => submitBackgroundTask(async () => {
           const { id } = await api('/admin/ip-addresses/' + deleteButton.dataset.deleteIp, 'DELETE');
-          dialog.close();
           replaceAddressRows(root, replaceRows, addresses.filter(row => row.id !== id));
-          flash('IP 地址已删除');
-        });
+        }, { success: 'IP 地址已删除', failure: 'IP 地址删除失败，请检查地址状态', refresh: null }));
       });
     }
   });

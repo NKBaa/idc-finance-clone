@@ -280,22 +280,21 @@ document.addEventListener('click', async event => {
       + alertBox('接收方确认后，系统会重建虚拟机并永久删除原系统、快照和平台管理的备份。', 'warning')
       + `<div class="z-modal-field"><span class="z-modal-label">接收方转移码</span>${input('code',{required:true,minlength:24,maxlength:24,placeholder:'请输入接收方的 24 位转移码',autocomplete:'off'})}</div>`,
       '确认并发起转移',
-      async v=>{await api('/transfers','POST',{instanceId:Number(el.dataset.startTransfer),code:String(v.code || '').trim(),confirmRebuild:true});dialog.close();flash('转移申请已发起，等待对方确认接收');await navigate('/transfer?tab=history');},
+      v => submitBackgroundTask(() => api('/transfers', 'POST', { instanceId: Number(el.dataset.startTransfer), code: String(v.code || '').trim(), confirmRebuild: true }), {
+        pending: '转移任务已提交，正在后台执行', success: '转移申请已发起，等待对方确认接收', failure: '转移申请失败，请检查转移码和实例状态', refresh: () => navigate('/transfer?tab=history'),
+      }),
       { draft: false }
     );
     if (el.matches('[data-decision]')) {
       const action = el.dataset.decision;
       localAction(action === 'accept' ? '接收实例套餐' : '处理转移', action === 'accept'
         ? '接收后会重建系统并生成新密码。原系统、快照和平台管理的备份会永久删除，套餐规格、有效期和已用流量随实例转移。'
-        : '确认提交当前转移操作。', async () => {
-        await api(`/transfers/${el.dataset.transferId}/decision`, 'POST', { action, ...(action === 'accept' && { confirmRebuild: true }) });
-        dialog.close();
-        if (action === 'accept') await navigate('/transfer?tab=history');
-        else await render();
-      });
+        : '确认提交当前转移操作。', () => submitBackgroundTask(() => api(`/transfers/${el.dataset.transferId}/decision`, 'POST', { action, ...(action === 'accept' && { confirmRebuild: true }) }), {
+          pending: '转移任务已提交，正在后台执行', success: action === 'accept' ? '已接受实例转移' : '转移操作已提交', failure: '转移操作失败，请检查转移状态', refresh: action === 'accept' ? () => navigate('/transfer?tab=history') : render,
+        }));
     }
-    if (el.matches('[data-realname-approve]')) localAction('通过实名认证','确认该用户提交的实名资料真实有效？',async()=>{await api(`/admin/realnames/${el.dataset.realnameApprove}`,'PATCH',{action:'approve'});dialog.close();flash('实名认证已通过');await render();});
-    if (el.matches('[data-realname-reject]')) modal('拒绝实名认证',field('拒绝原因',area('reason','说明需要重新提交的原因')),'确认拒绝',async values=>{await api(`/admin/realnames/${el.dataset.realnameReject}`,'PATCH',{action:'reject',reason:values.reason});dialog.close();flash('实名认证已拒绝');await render();});
+    if (el.matches('[data-realname-approve]')) localAction('通过实名认证', '确认该用户提交的实名资料真实有效？', () => submitBackgroundTask(() => api(`/admin/realnames/${el.dataset.realnameApprove}`, 'PATCH', { action: 'approve' }), { success: '实名认证已通过', failure: '实名认证通过失败，请检查资料状态' }));
+    if (el.matches('[data-realname-reject]')) modal('拒绝实名认证', field('拒绝原因', area('reason', '说明需要重新提交的原因')), '确认拒绝', values => submitBackgroundTask(() => api(`/admin/realnames/${el.dataset.realnameReject}`, 'PATCH', { action: 'reject', reason: values.reason }), { success: '实名认证已拒绝', failure: '实名认证拒绝失败，请检查资料状态' }));
     if (el.matches('[data-notifications]')) await notifications();
     if (el.matches('[data-admin-ticket]')) {
       const [ticket, users] = await Promise.all([api('/admin/tickets/' + el.dataset.adminTicket), api('/admin/users')]);
@@ -531,15 +530,15 @@ document.addEventListener('click', async event => {
         + field('退款金额（元）', input('amountYuan', { type: 'number', min: 0.01, max: (maximum / 100).toFixed(2), step: 0.01, required: true, value: (maximum / 100).toFixed(2) }))
         + field('退款备注', input('note', { required: true, maxlength: 200, value: `历史防护费用人工退款（订单 #${order.id}）` }));
       const refundRequestIds = new Map();
-      modal(`历史防护费用 · 订单 #${order.id}`, fields, '确认退款到余额', async values => {
+      modal(`历史防护费用 · 订单 #${order.id}`, fields, '确认退款到余额', values => {
         const amount = Math.round(Number(values.amountYuan) * 100);
         if (!Number.isSafeInteger(amount) || amount < 1 || amount > maximum) throw new Error('金额超过当前可退款上限，请刷新订单');
         const payloadKey = JSON.stringify([amount, values.note]);
         if (!refundRequestIds.has(payloadKey)) refundRequestIds.set(payloadKey, requestId());
-        const result = await api(`/admin/orders/${order.id}/manual-ddos-refund`, 'POST', { amount, note: values.note, requestId: refundRequestIds.get(payloadKey) });
-        dialog.close();
-        flash(`已退回 ${formatMoney(result.transaction.amount)}，关联订单 #${order.id}`);
-        await render();
+        submitBackgroundTask(() => api(`/admin/orders/${order.id}/manual-ddos-refund`, 'POST', { amount, note: values.note, requestId: refundRequestIds.get(payloadKey) }), {
+          success: result => `已退回 ${formatMoney(result.transaction.amount)}，关联订单 #${order.id}`,
+          failure: '历史防护费用退款失败，请检查订单状态',
+        });
       }, { draft: false });
       return;
     }

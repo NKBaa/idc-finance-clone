@@ -609,12 +609,10 @@ export async function adminPage(section = 'overview') {
             if (coupon) couponModal(coupon, save);
           }
           const button = event.target.closest('[data-delete-coupon]');
-          if (button) localAction('删除优惠码', '已有使用记录的优惠码不能删除。', async () => {
+          if (button) localAction('删除优惠码', '已有使用记录的优惠码不能删除。', () => submitBackgroundTask(async () => {
             const { id } = await api(`/admin/coupons/${button.dataset.deleteCoupon}`, 'DELETE');
-            dialog.close();
             if (root.isConnected) replaceRows(rows = rows.filter(row => row.id !== id));
-            flash('优惠码已删除');
-          });
+          }, { success: '优惠码已删除', failure: '优惠码删除失败，请检查使用记录', refresh: null }));
         });
       },
     });
@@ -772,12 +770,10 @@ export async function adminPage(section = 'overview') {
             if (notice) noticesAdminModal(notice, save);
           }
           const button = event.target.closest('[data-delete-notice]');
-          if (button) localAction('删除公告', '公告会从客户入口隐藏。', async () => {
+          if (button) localAction('删除公告', '公告会从客户入口隐藏。', () => submitBackgroundTask(async () => {
             const { id } = await api(`/admin/notices/${button.dataset.deleteNotice}`, 'DELETE');
-            dialog.close();
             if (root.isConnected) replaceRows(rows = rows.filter(row => row.id !== id));
-            flash('公告已删除');
-          });
+          }, { success: '公告已删除', failure: '公告删除失败，请检查公告状态', refresh: null }));
         });
       },
     });
@@ -5031,11 +5027,9 @@ export async function adminBrandingPage(section) {
       };
       reader.readAsDataURL(file);
     });
-    form.querySelector('[data-brand-reset]')?.addEventListener('click', () => localAction('恢复默认品牌配置', '确定将站点名称、徽标、页脚与协议文案全部恢复为默认设置吗？', async () => {
-      const saved = await api('/admin/branding', 'PUT', defaultBranding);
-      session.branding = saved;
-      dialog.close(); flash('已重置为默认站点与品牌配置'); await rerender();
-    }));
+    form.querySelector('[data-brand-reset]')?.addEventListener('click', () => localAction('恢复默认品牌配置', '确定将站点名称、徽标、页脚与协议文案全部恢复为默认设置吗？', () => submitBackgroundTask(async () => {
+      session.branding = await api('/admin/branding', 'PUT', defaultBranding);
+    }, { success: '已重置为默认站点与品牌配置', failure: '品牌配置重置失败，请检查站点设置' })));
     setupForm('#branding-form', async values => {
       const payload = {
         siteName: values.siteName,
@@ -5174,10 +5168,9 @@ async function adminAssistantPage(section) {
       flash('大模型接入设置已保存');
       await rerender();
     });
-    document.querySelector('[data-clear-llm-key]')?.addEventListener('click', () => localAction('清除大模型 API Key', '确定清除已保存的大模型 API Key 并关闭 AI 配置助手吗？', async () => {
-      await api('/admin/llm-settings', 'PUT', { clearApiKey: true, enabled: false });
-      dialog.close(); flash('已清除大模型 API Key'); await rerender();
-    }));
+    document.querySelector('[data-clear-llm-key]')?.addEventListener('click', () => localAction('清除大模型 API Key', '确定清除已保存的大模型 API Key 并关闭 AI 配置助手吗？', () => submitBackgroundTask(() => api('/admin/llm-settings', 'PUT', { clearApiKey: true, enabled: false }), {
+      success: '已清除大模型 API Key', failure: '大模型 API Key 清除失败，请检查配置'
+    })));
     document.querySelector('[data-clear-chat]')?.addEventListener('click', async () => {
       assistantHistory.length = 0;
       await rerender();
@@ -5742,11 +5735,10 @@ async function adminAuthSettingsPage(section) {
       tabsEl.forEach(t => { const on = t.dataset.oauthTab === activeProvider; t.classList.toggle('is-active', on); t.setAttribute('aria-selected', String(on)); });
       panesEl.forEach(p => { p.hidden = p.dataset.oauthPane !== activeProvider; });
     }));
-    document.querySelector('[data-oauth-reset]')?.addEventListener('click', () => localAction('重置 OAuth 配置', `确定清空并停用 ${activeProvider.toUpperCase()} 的 OAuth 配置和密钥吗？`, async () => {
+    document.querySelector('[data-oauth-reset]')?.addEventListener('click', () => localAction('重置 OAuth 配置', `确定清空并停用 ${activeProvider.toUpperCase()} 的 OAuth 配置和密钥吗？`, () => submitBackgroundTask(() => {
       const clearPayload = { oauth: { [activeProvider]: { enabled: false, clientId: '', appId: '', botUsername: '', authorizationEndpoint: '', tokenEndpoint: '', userinfoEndpoint: '', clearSecret: true } } };
-      await api('/admin/auth-settings', 'PUT', clearPayload);
-      dialog.close(); flash(`已重置 ${activeProvider.toUpperCase()} OAuth 配置`); await rerender();
-    }));
+      return api('/admin/auth-settings', 'PUT', clearPayload);
+    }, { success: () => t('已重置 {provider} OAuth 配置', { provider: activeProvider.toUpperCase() }), failure: 'OAuth 配置重置失败，请检查配置' })));
     setupForm('#auth-basic-form', async (values, form) => {
       await api('/admin/auth-settings', 'PUT', {
         passwordLoginEnabled: form.elements.passwordLoginEnabled.checked,
