@@ -145,6 +145,18 @@ export function flash(message, err = false) {
   clearTimeout(statusTimer);
   statusTimer = setTimeout(() => { status.textContent = ''; status.className = ''; }, 4200);
 }
+export function submitBackgroundTask(task, { pending = '任务已提交，正在后台执行', success = '任务已完成', failure = '任务执行失败，请检查实例状态', refresh = rerender } = {}) {
+  dialog.close();
+  flash(pending);
+  void Promise.resolve().then(task).then(async result => {
+    try {
+      flash(typeof success === 'function' ? success(result) : success);
+      if (refresh) await refresh();
+    } catch (error) {
+      flash(error?.message || failure, true);
+    }
+  }, error => flash(error?.message || failure, true));
+}
 export function fallbackExecCopy(str) {
   try {
     const host = dialog?.open ? dialog : document.body;
@@ -648,13 +660,11 @@ export function vmDeletionModal({ nodeId, vmid, name, instanceId, template = fal
   '确认删除', async values => {
     if (String(values.confirmText || '').trim().toUpperCase() !== 'DELETE') throw new Error(`请输入 DELETE 确认删除${label}`);
     const path = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`;
-    await api(path + (template ? '?templateOnly=1' : ''), 'DELETE');
-    if (onDeleted) await onDeleted();
-    else {
-      dialog.close();
-      flash(`${label} #${vmid} 已删除`);
-      await rerender();
-    }
+    submitBackgroundTask(() => api(path + (template ? '?templateOnly=1' : ''), 'DELETE'), {
+      success: `${label} #${vmid} 已删除`,
+      failure: `${label} 删除失败，请检查节点任务与虚拟机状态`,
+      refresh: onDeleted || rerender,
+    });
   }, { draft: false });
   const submit = dialog.querySelector('[type="submit"]');
   submit.classList.replace('primary', 'danger-solid');

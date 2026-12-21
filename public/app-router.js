@@ -1,4 +1,4 @@
-import { activeModalDraftKey, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, submitBackgroundTask, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, isAdmin, registerRouter, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
 import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
@@ -358,7 +358,12 @@ document.addEventListener('click', async event => {
       const [nodeId, vmid, action] = el.dataset.vmPower.split(':');
       const runPower = async () => { await api(`/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}/power`, 'POST', { action }); flash(`已对 VM #${vmid} 发送 ${action} 指令`); await render(); };
       if (action === 'start') await runPower();
-      else localAction(action === 'stop' ? '确认关机' : '确认重启', action === 'stop' ? `确认强制关闭虚拟机 #${vmid} 吗？未保存数据可能丢失。` : `确认立即重启虚拟机 #${vmid} 吗？`, async () => { dialog.close(); await runPower(); });
+      else localAction(action === 'stop' ? '确认关机' : '确认重启', action === 'stop' ? `确认强制关闭虚拟机 #${vmid} 吗？未保存数据可能丢失。` : `确认立即重启虚拟机 #${vmid} 吗？`, () => submitBackgroundTask(() => api(`/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}/power`, 'POST', { action }), {
+        pending: action === 'stop' ? '关机任务已提交，正在后台执行' : '重启任务已提交，正在后台执行',
+        success: `已对 VM #${vmid} 发送 ${action} 指令`,
+        failure: '电源操作失败，请检查虚拟机状态',
+        refresh: render,
+      }));
     }
     if (el.matches('[data-new-node], [data-edit-node]')) {
       const data = await api('/admin/compute-nodes');
@@ -418,14 +423,12 @@ document.addEventListener('click', async event => {
       };
       await runAction(el, runSuite, '测试中...');
     }
-    if (el.matches('[data-sync-storage]')) localAction('同步备份存储', '将注册本节点专用的备份存储，或更新同一存储的凭据与备份权限。', async () => {
-      const result = await api('/admin/compute-nodes/' + el.dataset.syncStorage + '/backup-storage/sync', 'POST', {});
-      dialog.close(); flash(result.updated ? '节点备份存储已更新' : '节点备份存储已注册');
-    });
-    if (el.matches('[data-delete-node]')) localAction('删除计算节点', '仅未关联实例的节点可以删除。', async () => {
-      await api('/admin/compute-nodes/' + el.dataset.deleteNode, 'DELETE');
-      dialog.close(); flash('计算节点已删除'); await render();
-    });
+    if (el.matches('[data-sync-storage]')) localAction('同步备份存储', '将注册本节点专用的备份存储，或更新同一存储的凭据与备份权限。', () => submitBackgroundTask(() => api('/admin/compute-nodes/' + el.dataset.syncStorage + '/backup-storage/sync', 'POST', {}), {
+      success: result => result.updated ? '节点备份存储已更新' : '节点备份存储已注册', failure: '备份存储同步失败，请检查节点状态', refresh: null,
+    }));
+    if (el.matches('[data-delete-node]')) localAction('删除计算节点', '仅未关联实例的节点可以删除。', () => submitBackgroundTask(() => api('/admin/compute-nodes/' + el.dataset.deleteNode, 'DELETE'), {
+      success: '计算节点已删除', failure: '计算节点删除失败，请检查关联实例',
+    }));
     if (el.matches('[data-admin-backup-pause]')) {
       await api(`/admin/backups/${el.dataset.adminBackupPause}/pause`, 'POST', {});
       flash('已请求暂停上传'); await render();
@@ -434,10 +437,9 @@ document.addEventListener('click', async event => {
       const result = await api(`/admin/backups/${el.dataset.adminBackupRetry}/retry`, 'POST', {});
       flash(`备份已重新排队（任务 #${result.job?.id || '—'}）`); await render();
     }
-    if (el.matches('[data-admin-backup-delete]')) localAction('删除备份', '将同步清理本地暂存和云端文件。', async () => {
-      const result = await api(`/admin/backups/${el.dataset.adminBackupDelete}`, 'DELETE');
-      dialog.close(); flash(result.job ? `删除任务已排队（任务 #${result.job.id}）` : '备份已删除'); await render();
-    });
+    if (el.matches('[data-admin-backup-delete]')) localAction('删除备份', '将同步清理本地暂存和云端文件。', () => submitBackgroundTask(() => api(`/admin/backups/${el.dataset.adminBackupDelete}`, 'DELETE'), {
+      success: result => result.job ? `删除任务已排队（任务 #${result.job.id}）` : '备份已删除', failure: '备份删除失败，请检查任务状态',
+    }));
     if (el.matches('[data-job-lifecycle]')) { await api('/admin/jobs/enqueue-lifecycle', 'POST', {}); flash('生命周期任务已入队'); await render(); }
     if (el.matches('[data-job-traffic]')) { await api('/admin/jobs/enqueue-traffic', 'POST', {}); flash('流量采集任务已入队'); await render(); }
     if (el.matches('[data-retry-template], [data-clean-template], [data-cancel-template]')) {
@@ -468,7 +470,9 @@ document.addEventListener('click', async event => {
       if (reviewMessage) localAction('复核实例转移', reviewMessage, retry);
       else await retry();
     }
-    if (el.matches('[data-cancel-admin-job]')) localAction('取消排队任务', `确定取消尚未执行的任务 #${el.dataset.cancelAdminJob} 吗？`, async () => { await api('/admin/jobs/' + el.dataset.cancelAdminJob + '/cancel', 'POST', {}); dialog.close(); flash('任务已取消'); await render(); });
+    if (el.matches('[data-cancel-admin-job]')) localAction('取消排队任务', `确定取消尚未执行的任务 #${el.dataset.cancelAdminJob} 吗？`, () => submitBackgroundTask(() => api('/admin/jobs/' + el.dataset.cancelAdminJob + '/cancel', 'POST', {}), {
+      success: '任务已取消', failure: '任务取消失败，请检查任务状态',
+    }));
     if (el.matches('[data-export-products-json]')) {
       const products = (await api('/admin/products')).filter(row => !legacyUpstreamProduct(row));
       const jsonStr = JSON.stringify({ products }, null, 2);
@@ -482,12 +486,13 @@ document.addEventListener('click', async event => {
     }
     if (el.matches('[data-reconcile-hardware]')) {
       const orderId = el.dataset.reconcileHardware;
-      localAction('核对节点配置', '核对节点配置后结算；待应用的升降级可在节点配置未被改动时继续执行，并按原电源状态恢复。', async () => {
-        await api('/admin/orders/' + orderId + '/reconcile-hardware', 'POST', { confirmed: true });
-        dialog.close(); flash('节点配置已核对，订单已结算'); await render();
-      });
+      localAction('核对节点配置', '核对节点配置后结算；待应用的升降级可在节点配置未被改动时继续执行，并按原电源状态恢复。', () => submitBackgroundTask(() => api('/admin/orders/' + orderId + '/reconcile-hardware', 'POST', { confirmed: true }), {
+        success: '节点配置已核对，订单已结算', failure: '节点配置核对失败，请检查节点状态',
+      }));
     }
-    if (el.matches('[data-deployment-failure]')) localAction('登记部署失败','订单会保留为待处理，不会自动退款或释放库存。可继续交付或按现有退款流程处理；客户和运营会在通知启用时收到邮件。',async()=>{await api(`/admin/orders/${el.dataset.deploymentFailure}/deployment-failure`,'POST',{});dialog.close();flash('已登记部署失败');await render();});
+    if (el.matches('[data-deployment-failure]')) localAction('登记部署失败', '订单会保留为待处理，不会自动退款或释放库存。可继续交付或按现有退款流程处理；客户和运营会在通知启用时收到邮件。', () => submitBackgroundTask(() => api(`/admin/orders/${el.dataset.deploymentFailure}/deployment-failure`, 'POST', {}), {
+      success: '已登记部署失败', failure: '登记部署失败失败，请检查订单状态',
+    }));
     if (el.matches('[data-email-refresh]')) await render();
     if (el.matches('[data-login-email-toggle]')) {
       const enabled = el.dataset.loginEmailToggle === 'true';
@@ -510,12 +515,13 @@ document.addEventListener('click', async event => {
     }
     if (el.matches('[data-retry-email]')) {
       const uncertain = el.dataset.emailState === 'uncertain';
-      localAction(uncertain ? '确认重试邮件' : '重试邮件', uncertain ? '上次发送结果未知。请先确认 SMTP 服务商没有接收该邮件，再手动重试，避免重复投递。' : '将此邮件重新加入发送队列。收件人邮箱和通知授权状态会重新检查。', async () => {
-        await api(`/admin/email-logs/${el.dataset.retryEmail}/retry`, 'POST', uncertain ? {confirmUncertain:true} : {});
-        dialog.close(); flash('邮件已重新排队'); await render();
-      });
+      localAction(uncertain ? '确认重试邮件' : '重试邮件', uncertain ? '上次发送结果未知。请先确认 SMTP 服务商没有接收该邮件，再手动重试，避免重复投递。' : '将此邮件重新加入发送队列。收件人邮箱和通知授权状态会重新检查。', () => submitBackgroundTask(() => api(`/admin/email-logs/${el.dataset.retryEmail}/retry`, 'POST', uncertain ? { confirmUncertain: true } : {}), {
+        success: '邮件已重新排队', failure: '邮件重试失败，请检查投递状态',
+      }));
     }
-    if (el.matches('[data-fulfill],[data-refund]')) { const action=el.dataset.fulfill?'fulfill':'refund'; localAction(action==='fulfill'?'确认交付':'确认退款',action==='fulfill'?'仅登记已人工交付的服务，不在计算节点创建虚拟机。':'退款会增加用户钱包余额并恢复库存。',async()=>{await api(`/admin/orders/${el.dataset[action]}/decision`,'POST',{action});dialog.close();flash(action==='fulfill'?'已登记交付':'已退款至用户钱包');await render();}); }
+    if (el.matches('[data-fulfill],[data-refund]')) { const action = el.dataset.fulfill ? 'fulfill' : 'refund'; localAction(action === 'fulfill' ? '确认交付' : '确认退款', action === 'fulfill' ? '仅登记已人工交付的服务，不在计算节点创建虚拟机。' : '退款会增加用户钱包余额并恢复库存。', () => submitBackgroundTask(() => api(`/admin/orders/${el.dataset[action]}/decision`, 'POST', { action }), {
+      success: action === 'fulfill' ? '已登记交付' : '已退款至用户钱包', failure: action === 'fulfill' ? '登记交付失败，请检查订单状态' : '退款失败，请检查订单状态',
+    })); }
     if (el.matches('[data-manual-ddos-refund]')) {
       const orders = await api('/admin/orders');
       const order = orders.find(row => row.id === Number(el.dataset.manualDdosRefund));
@@ -571,17 +577,20 @@ document.addEventListener('click', async event => {
       const target = users.find(u => u.id === Number(el.dataset.editUser));
       if (target) userAdminModal(target);
     }
-    if (el.matches('[data-credit]')) modal('人工充值',field('金额（元）',input('amount',{type:'number',min:0.01,step:0.01,required:true}))+field('备注',input('note',{required:true}))+field('请求编号',input('requestId',{value:requestId(),required:true,minlength:12})), '入账',async v=>{await api(`/admin/users/${el.dataset.credit}/credit`,'POST',{...v,amount:Math.round(Number(v.amount) * 100)});dialog.close();flash('已入账');await render();});
+    if (el.matches('[data-credit]')) modal('人工充值', field('金额（元）', input('amount', { type: 'number', min: 0.01, step: 0.01, required: true })) + field('备注', input('note', { required: true })) + field('请求编号', input('requestId', { value: requestId(), required: true, minlength: 12 })), '入账', v => submitBackgroundTask(() => api(`/admin/users/${el.dataset.credit}/credit`, 'POST', { ...v, amount: Math.round(Number(v.amount) * 100) }), {
+      success: '已入账', failure: '人工充值失败，请检查账户状态',
+    }));
     if (el.matches('[data-withdrawal-action]')) {
       const { withdrawalId,withdrawalAction:action } = el.dataset;
-      localAction(action === 'reject' ? '拒绝提现' : '登记已付款',action === 'reject' ? '拒绝后将释放本地预留金额。' : '确认已经通过平台外部流程完成付款。',async()=>{await api(`/admin/withdrawals/${withdrawalId}/decision`,'POST',{action});dialog.close();await render();});
+      localAction(action === 'reject' ? '拒绝提现' : '登记已付款', action === 'reject' ? '拒绝后将释放本地预留金额。' : '确认已经通过平台外部流程完成付款。', () => submitBackgroundTask(() => api(`/admin/withdrawals/${withdrawalId}/decision`, 'POST', { action }), {
+        success: action === 'reject' ? '提现已拒绝' : '已登记付款', failure: '提现处理失败，请检查提现状态',
+      }));
     }
     if (el.matches('[data-ip-change]')) {
       const { ipChange, ipAction } = el.dataset;
-      const complete = async values => {
-        await api(`/admin/ip-changes/${ipChange}/decision`, 'POST', { action: ipAction, ...values });
-        dialog.close(); flash('申请已处理'); await render();
-      };
+      const complete = values => submitBackgroundTask(() => api(`/admin/ip-changes/${ipChange}/decision`, 'POST', { action: ipAction, ...values }), {
+        success: '申请已处理', failure: 'IP 更换申请处理失败，请检查申请状态',
+      });
       if (ipAction === 'approve') {
         await runAction(el, async () => {
           const { addresses } = await api(`/admin/ip-changes/${ipChange}/addresses`);
@@ -619,12 +628,11 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-view-operation]')) {
       const notice = (await api('/admin/operations-notices')).find(row => row.id === Number(el.dataset.viewOperation));
       if (!el.isConnected || !notice) return;
-      modal(notice.title, `<div class="thread"><article><small>${notice.userId ? `用户 #${notice.userId}` : '全部用户'} · ${date(notice.createdAt)}</small><p>${e(notice.content)}</p></article></div>`,'关闭',async () => dialog.close());
+      modal(notice.title, `<div class="thread"><article><small>${notice.userId ? `用户 #${notice.userId}` : '全部用户'} · ${date(notice.createdAt)}</small><p>${e(notice.content)}</p></article></div>`, '关闭', async () => dialog.close());
     }
-    if (el.matches('[data-withdraw-operation]')) localAction('撤回运维通知','撤回后客户不再看到该通知，已确认记录保留在后台。', async () => {
-      await api(`/admin/operations-notices/${el.dataset.withdrawOperation}/withdraw`, 'POST', {});
-      dialog.close(); flash('通知已撤回'); await render();
-    });
+    if (el.matches('[data-withdraw-operation]')) localAction('撤回运维通知', '撤回后客户不再看到该通知，已确认记录保留在后台。', () => submitBackgroundTask(() => api(`/admin/operations-notices/${el.dataset.withdrawOperation}/withdraw`, 'POST', {}), {
+      success: '通知已撤回', failure: '通知撤回失败，请检查通知状态',
+    }));
   } catch (error) { flash(error.status === 404 && error.endpoint ? `${error.message} (${error.endpoint})` : error.message, true); }
 });
 window.addEventListener('popstate', () => render({ navigation: true }));

@@ -1,4 +1,4 @@
-import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, finishInstanceIpChange, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, finishInstanceIpChange, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
 import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
 import { withdrawModal } from './app-home.js';
@@ -1351,16 +1351,12 @@ export async function orderDetail(id, { operator = false } = {}) {
     if (shouldPoll(order)) void refresh().catch(() => {});
     if (operator) {
       section.addEventListener('click', event => {
-        if (event.target.closest('[data-checkout-retry]')) localAction('继续节点开通', '只排队尚未交付的虚拟机。', async () => {
-          await api(`${endpoint}/pve-provision`, 'POST', {});
-          dialog.close();
-          await rerender();
-        });
-        if (event.target.closest('[data-checkout-cancel]')) localAction('取消开通', '取消后会释放预留的商品库存。', async () => {
-          await api(`${endpoint}/decision`, 'POST', { action: 'cancel' });
-          dialog.close();
-          await rerender();
-        });
+        if (event.target.closest('[data-checkout-retry]')) localAction('继续节点开通', '只排队尚未交付的虚拟机。', () => submitBackgroundTask(() => api(`${endpoint}/pve-provision`, 'POST', {}), {
+          success: '节点开通任务已重新排队', failure: '节点开通失败，请检查订单和节点状态',
+        }));
+        if (event.target.closest('[data-checkout-cancel]')) localAction('取消开通', '取消后会释放预留的商品库存。', () => submitBackgroundTask(() => api(`${endpoint}/decision`, 'POST', { action: 'cancel' }), {
+          success: '开通任务已取消', failure: '取消开通失败，请检查订单状态',
+        }));
       });
       return;
     }
@@ -1377,9 +1373,9 @@ export async function orderDetail(id, { operator = false } = {}) {
       }
       await rerender();
     }, upgrade ? '正在应用配置…' : '支付中…'));
-    document.querySelector('[data-cancel-order]')?.addEventListener('click', () => localAction('取消订单', upgrade ? '确认取消本次配置变更订单？' : '取消后会释放库存和优惠码占用。', async () => {
-      await api(`/orders/${order.id}/cancel`, 'POST', {}); dialog.close(); flash('订单已取消'); await rerender();
-    }));
+    document.querySelector('[data-cancel-order]')?.addEventListener('click', () => localAction('取消订单', upgrade ? '确认取消本次配置变更订单？' : '取消后会释放库存和优惠码占用。', () => submitBackgroundTask(() => api(`/orders/${order.id}/cancel`, 'POST', {}), {
+      success: '订单已取消', failure: '取消订单失败，请检查订单状态',
+    })));
     section.addEventListener('click', event => {
       const button = event.target.closest('[data-refund-order]');
       if (!button) return;
@@ -1399,16 +1395,11 @@ export async function orderDetail(id, { operator = false } = {}) {
               ...(quote.entries || []).map(line => [`订单 #${e(line.orderId)}`, formatMoney(line.amount)]),
               ['预计退回余额', `<strong>${formatMoney(quote.amount)}</strong>`, '按提交时的剩余有效期结算。']])
           : zPanel([['退回余额', `<strong>${formatMoney(quote.amount)}</strong>`]]);
-        modal('退款至余额', details, prorated ? '确认销毁并退款' : '确认退款', async () => {
-          const result = await api(`/orders/${order.id}/refund`, 'POST', prorated ? { quoteKey: quote.key } : {});
-          dialog.close();
-          if (!section.isConnected) return;
-          updateDetail(result);
-          if (result.refundStatus === 'processing') {
-            flash('退款已受理，正在终止服务');
-            void refresh().catch(() => {});
-          } else flash('退款已退回余额');
-        }, { draft: false });
+        modal('退款至余额', details, prorated ? '确认销毁并退款' : '确认退款', () => submitBackgroundTask(() => api(`/orders/${order.id}/refund`, 'POST', prorated ? { quoteKey: quote.key } : {}), {
+          success: result => result.refundStatus === 'processing' ? '退款已受理，正在终止服务' : '退款已退回余额',
+          failure: '退款失败，请检查订单和实例状态',
+          refresh: async () => { if (section.isConnected) { const latest = await readOrder(); updateDetail(latest); if (shouldPoll(latest)) void refresh().catch(() => {}); } },
+        }), { draft: false });
         dialog.querySelector('button[type="submit"]')?.classList.add('danger');
       }, '查询中…');
     });
@@ -2035,7 +2026,11 @@ export async function serviceDetail(id) {
         await rerender();
       });
       if (act === 'start') void execPower();
-      else localAction(act === 'stop' ? '确认关机' : '确认重启', act === 'stop' ? `确认关闭服务器「${item.name}」吗？未保存的内存数据将会丢失。` : `确认立即重启服务器「${item.name}」吗？`, async () => { dialog.close(); await execPower(); });
+      else localAction(act === 'stop' ? '确认关机' : '确认重启', act === 'stop' ? `确认关闭服务器「${item.name}」吗？未保存的内存数据将会丢失。` : `确认立即重启服务器「${item.name}」吗？`, () => submitBackgroundTask(() => api(`/instances/${id}/power`, 'POST', { action: act }), {
+        pending: act === 'stop' ? '关机任务已提交，正在后台执行' : '重启任务已提交，正在后台执行',
+        success: act === 'stop' ? '已关机' : '已发送重启指令',
+        failure: '电源操作失败，请检查实例状态',
+      }));
     }));
     document.querySelectorAll('[data-show-credentials]').forEach(btnEl => btnEl.addEventListener('click', () => runAction(btnEl, async () => {
       const cred = await api(`/instances/${id}/credentials`);
@@ -2052,8 +2047,11 @@ export async function serviceDetail(id) {
       const passwordHint = windows ? '10-128 位字符，至少包含大写字母、小写字母、数字、符号中的三类' : '10-128 位字符，建议包含大小写字母、数字与特殊符号';
       const body = warn + `<div class="z-modal-field"><span class="z-modal-label">登录用户</span><code>${e(item.initialUser || 'root')}</code></div><div class="z-modal-field"><span class="z-modal-label">登录密码 ${zTipIcon(passwordHint)}</span>${zPwdInputGroup('password', '输入密码')}</div>`;
       modal('重置密码', body, '确认', async values => {
-        const result = await api(`/instances/${id}/password`, 'POST', { password: values.password });
-        dialog.close(); flash(passwordChangeMessage(result.passwordMethod)); await rerender();
+        submitBackgroundTask(() => api(`/instances/${id}/password`, 'POST', { password: values.password }), {
+          pending: '密码重置任务已提交，正在后台执行',
+          success: result => passwordChangeMessage(result.passwordMethod),
+          failure: '密码重置失败，请检查实例状态',
+        });
       }, { draft: false });
     }));
     document.querySelectorAll('[data-upgrade-open]').forEach(elBtn => elBtn.addEventListener('click', () => runAction(elBtn, async () => {
@@ -2189,8 +2187,12 @@ export async function serviceDetail(id) {
         + zNoticeCard('操作前请确认已做好重要数据快照或备份。', [], 'danger')
         + `<div class="z-box" style="margin:12px 0 4px"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>类型</th><th>当前容量</th><th>目标容量 (GB)</th></tr></thead><tbody><tr><td><strong>system (SSD)</strong></td><td>${curDisk} GB</td><td><div class="z-kv-inline"><input name="sizeGB" type="number" min="${curDisk + 1}" max="4096" value="${curDisk + 10}" required style="width:120px"> <span>GB</span></div></td></tr></tbody></table></div></div></div>`;
       modal('扩容系统盘', body, '确认', async values => {
-        await api(`/instances/${id}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB) });
-        dialog.close(); flash('系统盘扩容已完成'); await rerender({ preserveScroll: true });
+        submitBackgroundTask(() => api(`/instances/${id}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB) }), {
+          pending: '系统盘扩容任务已提交，正在后台执行',
+          success: '系统盘扩容已完成',
+          failure: '系统盘扩容失败，请检查实例状态',
+          refresh: () => rerender({ preserveScroll: true }),
+        });
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
     }));
@@ -2214,11 +2216,13 @@ export async function serviceDetail(id) {
         if (!Number.isInteger(sizeGB) || sizeGB < minTarget || sizeGB > 4096 || sizeGB % 100 !== 0) {
           throw new Error(`目标容量需为 100 的整数倍，且在 ${minTarget}–4096 GB 之间`);
         }
-        const res = await api(`/instances/${id}/data-disk`, 'POST', { sizeGB, requestId: reqKey });
-        dialog.close();
-        flash(res.diskIoStatus === 'pending' ? '数据盘配置已保存，完整关机再开机后生效' :
-          res.action === 'resized' ? `数据盘已扩容至 ${sizeGB}GB` : `已挂载 ${sizeGB}GB 数据盘（请在系统内初始化挂载）`);
-        await rerender({ preserveScroll: true });
+        submitBackgroundTask(() => api(`/instances/${id}/data-disk`, 'POST', { sizeGB, requestId: reqKey }), {
+          pending: '数据盘任务已提交，正在后台执行',
+          success: res => res.diskIoStatus === 'pending' ? '数据盘配置已保存，完整关机再开机后生效'
+            : res.action === 'resized' ? `数据盘已扩容至 ${sizeGB}GB` : `已挂载 ${sizeGB}GB 数据盘（请在系统内初始化挂载）`,
+          failure: '数据盘操作失败，请检查实例状态',
+          refresh: () => rerender({ preserveScroll: true }),
+        });
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
       const sizeInput = dialog.querySelector('[name="sizeGB"]');
@@ -2306,18 +2310,25 @@ export async function serviceDetail(id) {
       if (!gid) { flash('请先选择要加入的安全组', true); return; }
       const targetName = sgList.find(g => Number(g.id) === gid)?.name || `#${gid}`;
       localAction('提示', `您确定将实例加入安全组 ${targetName} 吗？`, async () => {
-        const updated = await api(`/instances/${id}/security-group`, 'POST', { groupId: gid });
-        const synced = updated.firewallSyncStatus === 'synced';
-        dialog.close();
-        flash(synced ? '安全组已绑定并同步' : (updated.firewallSyncError || '安全组已绑定，等待节点同步'), !synced);
-        await rerender({ preserveScroll: true });
+        submitBackgroundTask(() => api(`/instances/${id}/security-group`, 'POST', { groupId: gid }), {
+          pending: '安全组绑定任务已提交，正在后台同步',
+          success: updated => {
+            const synced = updated.firewallSyncStatus === 'synced';
+            return synced ? '安全组已绑定并同步' : (updated.firewallSyncError || '安全组已绑定，等待节点同步');
+          },
+          failure: '安全组绑定失败，请检查实例状态',
+          refresh: () => rerender({ preserveScroll: true }),
+        });
       });
     });
     document.querySelector('[data-sg-unbind]')?.addEventListener('click', () => localAction(
       '提示', '确定从安全组中移除该实例吗？',
       async () => {
-        await api(`/instances/${id}/security-group`, 'POST', { groupId: null });
-        dialog.close(); flash('已解除安全组关联'); await rerender();
+        submitBackgroundTask(() => api(`/instances/${id}/security-group`, 'POST', { groupId: null }), {
+          pending: '安全组解绑任务已提交，正在后台执行',
+          success: '已解除安全组关联',
+          failure: '安全组解绑失败，请检查实例状态',
+        });
       }
     ));
     document.querySelectorAll('[data-firewall-sync]').forEach(btnEl => btnEl.addEventListener('click', () => runAction(btnEl, async () => {
@@ -2373,12 +2384,10 @@ export async function serviceDetail(id) {
       if (!quote.eligible) throw new Error(quote.reason);
       modal('删除实例', zNoticeCard('确认后将停机并销毁此实例，磁盘与快照无法恢复。备份按节点策略处理。', [], 'danger')
         + zPanel([['实例', e(item.name)], ['预计退回余额', `<strong>${formatMoney(quote.amount)}</strong>`]]),
-      '确认销毁并退款', async () => {
+      '确认销毁并退款', () => submitBackgroundTask(async () => {
         const order = await api(path, 'POST', { quoteKey: quote.key });
-        dialog.close();
-        flash('删除请求已受理，正在终止服务');
         await goTo(`/orders/order?id=${order.id}`);
-      }, { draft: false });
+      }, { pending: '删除请求已提交，正在后台终止服务', success: '删除请求已受理，正在终止服务', failure: '删除实例失败，请检查实例状态', refresh: null }), { draft: false });
       dialog.querySelector('button[type="submit"]')?.classList.add('danger');
     }, '查询中…'));
     document.querySelector('[data-nic-bandwidth]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
@@ -2390,10 +2399,13 @@ export async function serviceDetail(id) {
         const allocation = Object.fromEntries(nics.map(({ slot }) => [slot, Number(values[slot])]));
         const problem = nicAllocationProblem(allocation, totalMbps, { requirePositive: true });
         if (problem) throw new Error(t(nicAllocationMessages[problem]));
-        await api(path, 'PATCH', { allocation });
         dialog.close();
-        flash('网卡带宽分配已更新');
-        await rerender({ preserveScroll: true });
+        flash('网卡带宽配置任务已提交，正在后台执行');
+        void api(path, 'PATCH', { allocation }).then(async () => {
+          flash('网卡带宽分配已更新');
+          try { await rerender({ preserveScroll: true }); }
+          catch { flash('任务已完成，但页面刷新失败，请手动刷新', true); }
+        }, error => flash(error?.message || '网卡带宽配置失败，请检查实例状态', true));
       }, { draft: false });
       const controls = nics.map(({ slot }) => ({ slot, slider: dialog.querySelector(`[data-nic-bandwidth-slider="${slot}"]`), number: dialog.querySelector(`[name="${slot}"]`) }));
       const totalLabel = dialog.querySelector('[data-nic-bandwidth-total]');
@@ -2429,10 +2441,10 @@ export async function serviceDetail(id) {
     document.querySelector('[data-switch-dedicated]')?.addEventListener('click', () => localAction(
       '切换为独立公网 IP 模式',
       '切换后将从节点公网池自动分配独立 IPv4、切换网卡至公网直连，并自动清理该实例现有的 NAT 端口映射规则。是否确认切换？',
-      async () => {
-        const res = await api(`/instances/${id}/network-mode`, 'POST', { networkMode: 'dedicated' });
-        dialog.close(); flash(`已切换为独立 IP 模式（${res.instance?.ipv4 || ''}）`); await rerender();
-      }
+      () => submitBackgroundTask(() => api(`/instances/${id}/network-mode`, 'POST', { networkMode: 'dedicated' }), {
+        success: res => `已切换为独立 IP 模式（${res.instance?.ipv4 || ''}）`,
+        failure: '切换网络模式失败，请检查实例状态',
+      })
     ));
     const natRoot = document.querySelector('#instance-nat');
     if (natRoot) {
@@ -2484,12 +2496,9 @@ export async function serviceDetail(id) {
       natRoot.addEventListener('click', event => {
         const delBtn = event.target.closest?.('[data-nat-delete]');
         if (!delBtn) return;
-        localAction('删除端口映射', '删除后公网端口将立即释放。', async () => {
-          await api(`/instances/${id}/nat-rules/${delBtn.dataset.natDelete}`, 'DELETE');
-          dialog.close();
-          flash('端口映射已删除');
-          await renderNatTable();
-        });
+        localAction('删除端口映射', '删除后公网端口将立即释放。', () => submitBackgroundTask(() => api(`/instances/${id}/nat-rules/${delBtn.dataset.natDelete}`, 'DELETE'), {
+          success: '端口映射已删除', failure: '端口映射删除失败，请检查实例状态', refresh: renderNatTable,
+        }));
       });
       natAddBtn?.addEventListener('click', () => modal('新增端口映射', field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '留空自动分配' })) + field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true })) + field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP+UDP']], 'tcp')), '保存', async values => {
         await api(`/instances/${id}/nat-rules`, 'POST', { publicPort: values.publicPort ? Number(values.publicPort) : null, privatePort: Number(values.privatePort), protocol: values.protocol });
@@ -2598,22 +2607,24 @@ export async function serviceDetail(id) {
         const rbBtn = event.target.closest?.('[data-snapshot-rollback]');
         if (rbBtn) {
           localAction('提示', `确认恢复到快照 ${rbBtn.dataset.snapshotRollback} 吗？恢复到选定的快照将会覆盖您云服务器上的现有数据，请确保在操作前已经保存所有重要信息。`, async () => {
-            const res = await api(`/instances/${id}/snapshots/${encodeURIComponent(rbBtn.dataset.snapshotRollback)}/rollback`, 'POST', {});
-            dialog.close();
-            flash(res?.queued ? `快照回滚已自动排队（任务 #${res.job?.id || '—'}）` : '快照回滚已完成');
-            await renderSnapshotTable();
-            await renderTaskTable();
+            submitBackgroundTask(() => api(`/instances/${id}/snapshots/${encodeURIComponent(rbBtn.dataset.snapshotRollback)}/rollback`, 'POST', {}), {
+              pending: '快照回滚任务已提交，正在后台执行',
+              success: res => res?.queued ? `快照回滚已自动排队（任务 #${res.job?.id || '—'}）` : '快照回滚已完成',
+              failure: '快照回滚失败，请检查实例状态',
+              refresh: async () => { await renderSnapshotTable(); await renderTaskTable(); },
+            });
           });
           return;
         }
         const delBtn = event.target.closest?.('[data-snapshot-delete]');
         if (delBtn) {
           localAction('提示', `确认要删除快照 ${delBtn.dataset.snapshotDelete} 吗？删除后，该快照将被永久移除且无法恢复，请谨慎操作。`, async () => {
-            const res = await api(`/instances/${id}/snapshots/${encodeURIComponent(delBtn.dataset.snapshotDelete)}`, 'DELETE');
-            dialog.close();
-            flash(res?.queued ? `快照删除已自动排队（任务 #${res.job?.id || '—'}）` : '快照已删除');
-            await renderSnapshotTable();
-            await renderTaskTable();
+            submitBackgroundTask(() => api(`/instances/${id}/snapshots/${encodeURIComponent(delBtn.dataset.snapshotDelete)}`, 'DELETE'), {
+              pending: '快照删除任务已提交，正在后台执行',
+              success: res => res?.queued ? `快照删除已自动排队（任务 #${res.job?.id || '—'}）` : '快照已删除',
+              failure: '快照删除失败，请检查实例状态',
+              refresh: async () => { await renderSnapshotTable(); await renderTaskTable(); },
+            });
           });
         }
       });
@@ -2623,12 +2634,9 @@ export async function serviceDetail(id) {
         const cancelBtn = event.target.closest?.('[data-cancel-task]');
         if (!cancelBtn) return;
         const jobId = cancelBtn.dataset.cancelTask;
-        localAction('取消排队任务', `确定取消尚未执行的任务 #${jobId} 吗？`, async () => {
-          await api(`/instances/${id}/tasks/${jobId}/cancel`, 'POST', {});
-          dialog.close();
-          flash(`任务 #${jobId} 已取消`);
-          await renderTaskTable();
-        });
+        localAction('取消排队任务', `确定取消尚未执行的任务 #${jobId} 吗？`, () => submitBackgroundTask(() => api(`/instances/${id}/tasks/${jobId}/cancel`, 'POST', {}), {
+          success: `任务 #${jobId} 已取消`, failure: `任务 #${jobId} 取消失败`, refresh: renderTaskTable,
+        }));
       });
     }
     const renderBackupTable = (backupData, activeTasks) => {
@@ -2688,21 +2696,24 @@ export async function serviceDetail(id) {
         const restoreBtn = event.target.closest?.('[data-backup-restore]');
         if (restoreBtn) {
           localAction('提示', '确认恢复到选定的备份副本吗？恢复到选定的备份副本将会覆盖您云服务器上的现有数据和现有快照，无法恢复，请确保在操作前已经保存所有重要信息。', async () => {
-            const result = await api(`/instances/${id}/backups/${restoreBtn.dataset.backupRestore}/restore`, 'POST', {});
-            dialog.close();
-            flash(`恢复任务已排队（任务 #${result.job?.id || '—'}）`);
-            snapshotTaskRevision = undefined;
-            await renderTaskTable();
+            submitBackgroundTask(() => api(`/instances/${id}/backups/${restoreBtn.dataset.backupRestore}/restore`, 'POST', {}), {
+              pending: '备份恢复任务已提交，正在后台执行',
+              success: result => `恢复任务已排队（任务 #${result.job?.id || '—'}）`,
+              failure: '备份恢复失败，请检查实例状态',
+              refresh: async () => { snapshotTaskRevision = undefined; await renderTaskTable(); },
+            });
           });
           return;
         }
         const delBtn = event.target.closest?.('[data-backup-delete]');
         if (delBtn) {
           localAction('提示', '确认要删除该备份副本吗？删除后，该备份将被永久移除（含本地暂存与云端文件）且无法恢复，请谨慎操作。', async () => {
-            const result = await api(`/instances/${id}/backups/${delBtn.dataset.backupDelete}`, 'DELETE');
-            dialog.close();
-            flash(`删除任务已排队（任务 #${result.job?.id || '—'}）`);
-            await renderTaskTable();
+            submitBackgroundTask(() => api(`/instances/${id}/backups/${delBtn.dataset.backupDelete}`, 'DELETE'), {
+              pending: '备份删除任务已提交，正在后台执行',
+              success: result => `删除任务已排队（任务 #${result.job?.id || '—'}）`,
+              failure: '备份删除失败，请检查实例状态',
+              refresh: renderTaskTable,
+            });
           });
         }
       });
@@ -2720,10 +2731,11 @@ export async function serviceDetail(id) {
           '将卸载救援光盘、恢复原引导设置并自动启动实例。',
         ], 'info');
         modal('退出救援模式', exitNotice, '确认退出并重启', async (_values, form) => {
-          const sub = form?.querySelector?.('[type="submit"]');
-          if (sub) sub.dataset.loadingText = '正在退出并重启...';
-          await api(`/instances/${id}/rescue`, 'POST', { mode: 'exit' });
-          dialog.close(); flash('已退出救援模式，实例已重启恢复正常引导'); await rerender();
+          submitBackgroundTask(() => api(`/instances/${id}/rescue`, 'POST', { mode: 'exit' }), {
+            pending: '退出救援模式任务已提交，正在后台执行',
+            success: '已退出救援模式，实例已重启恢复正常引导',
+            failure: '退出救援模式失败，请检查实例状态',
+          });
         }, { draft: false });
         dialog.classList.add('wizard-dialog');
         return;
@@ -2739,10 +2751,11 @@ export async function serviceDetail(id) {
       const winGraphic = osIconImage('Windows', 20, 'os-opt-img');
       const osPickerHtml = `<div class="z-modal-field"><span class="z-modal-label">救援模式镜像</span><select name="osType" class="os-select z-full-select" aria-label="救援模式镜像"><button type="button"><selectedcontent></selectedcontent></button><option value="linux" ${defaultOs === 'linux' ? 'selected' : ''}>${linuxGraphic}<span>Linux 救援镜像（SystemRescue / Alpine）</span></option><option value="windows" ${defaultOs === 'windows' ? 'selected' : ''}>${winGraphic}<span>Windows PE 救援镜像（WePE）</span></option></select></div>`;
       modal('进入救援模式', notice + osPickerHtml, '确认进入并重启', async (values, form) => {
-        const sub = form?.querySelector?.('[type="submit"]');
-        if (sub) sub.dataset.loadingText = '正在挂载并重启...';
-        await api(`/instances/${id}/rescue`, 'POST', { mode: 'enter', osType: values.osType || defaultOs });
-        dialog.close(); flash('已进入救援模式并自动重启，请通过 VNC 控制台连接'); await rerender();
+        submitBackgroundTask(() => api(`/instances/${id}/rescue`, 'POST', { mode: 'enter', osType: values.osType || defaultOs }), {
+          pending: '进入救援模式任务已提交，正在后台挂载镜像并重启',
+          success: '已进入救援模式并自动重启，请通过 VNC 控制台连接',
+          failure: '进入救援模式失败，请检查实例状态',
+        });
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
     }));
@@ -2758,7 +2771,9 @@ export async function ticketDetail(id) {
     ...(item.instanceId ? [['关联产品', aId(`/cloud-servers/server?id=${item.instanceId}`, item.instanceId)]] : [])
   ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
     setupForm('#reply-form',async values=>{await api(`/tickets/${id}/replies`,'POST',values); await rerender();});
-    document.querySelector('[data-ticket-close]')?.addEventListener('click',()=>localAction('关闭工单','关闭后的工单将停止接收回复。', async()=>{await api(`/tickets/${id}/close`,'POST',{});dialog.close();await rerender();}));
+    document.querySelector('[data-ticket-close]')?.addEventListener('click', () => localAction('关闭工单', '关闭后的工单将停止接收回复。', () => submitBackgroundTask(() => api(`/tickets/${id}/close`, 'POST', {}), {
+      success: '工单已关闭', failure: '关闭工单失败，请检查工单状态',
+    })));
   });
 }
 export async function noticeDetail(id) {

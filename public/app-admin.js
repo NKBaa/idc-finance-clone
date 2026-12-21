@@ -1,4 +1,4 @@
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, submitBackgroundTask, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
@@ -148,11 +148,12 @@ export async function adminPage(section = 'overview') {
             const sub = form?.querySelector?.('[type="submit"]');
             if (sub) sub.dataset.loadingText = '正在批量销毁...';
             if (String(values.confirmText || '').trim().toUpperCase() !== 'DELETE') throw new Error('请输入 DELETE 确认批量删除');
-            const res = await api('/admin/pve/vms/batch-delete', 'POST', { targets });
-            dialog.close();
-            const errors = res.results.filter(row => !row.ok).map(row => `#${row.vmid} ${row.error}`);
-            flash([`已销毁 ${res.count} / ${targets.length} 台虚拟机`, skipped ? `已跳过 ${skipped} 台受保护或基础设施虚拟机` : '', ...errors].filter(Boolean).join(' · '), errors.length > 0);
-            await rerender();
+            submitBackgroundTask(async () => {
+              const res = await api('/admin/pve/vms/batch-delete', 'POST', { targets });
+              const errors = res.results.filter(row => !row.ok).map(row => `#${row.vmid} ${row.error}`);
+              if (errors.length) throw new Error([`已销毁 ${res.count} / ${targets.length} 台虚拟机`, skipped ? `已跳过 ${skipped} 台受保护或基础设施虚拟机` : '', ...errors].filter(Boolean).join(' · '));
+              return res;
+            }, { success: res => [`已销毁 ${res.count} / ${targets.length} 台虚拟机`, skipped ? `已跳过 ${skipped} 台受保护或基础设施虚拟机` : ''].filter(Boolean).join(' · '), failure: '批量销毁失败，请检查节点任务与虚拟机状态' });
           }, { draft: false });
           return;
         }
@@ -278,12 +279,11 @@ export async function adminPage(section = 'overview') {
           }, refresh), '加载中…');
           const button = event.target.closest('[data-delete-nat]');
           if (!button) return;
-          localAction('删除 NAT 规则', '将同步清理节点上的端口映射。', async () => {
-            await api('/admin/nat-rules/' + button.dataset.deleteNat, 'DELETE');
-            dialog.close();
-            if (root.isConnected) replaceRows(rows = rows.filter(row => row.id !== button.dataset.deleteNat));
-            flash('NAT 规则已删除');
-          });
+          localAction('删除 NAT 规则', '将同步清理节点上的端口映射。', () => submitBackgroundTask(() => api('/admin/nat-rules/' + button.dataset.deleteNat, 'DELETE'), {
+            success: 'NAT 规则已删除', failure: 'NAT 规则删除失败，请检查节点状态', refresh: async () => {
+              if (root.isConnected) replaceRows(rows = rows.filter(row => row.id !== button.dataset.deleteNat));
+            },
+          }));
         });
       },
     });

@@ -1,4 +1,4 @@
-import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
 import { instanceBillingBadge, mountVmMonitorCharts, rechargeModal, renderDonutSvg, renderSparklineSvg, renderVmMonitorCharts, serviceDetail, serviceState } from './app-customer.js';
@@ -475,24 +475,37 @@ export async function adminVmDetail(nodeId, vmid) {
         flash('电源操作已完成'); await rerender();
       });
       if (act === 'start') void execPower();
-      else localAction(act === 'stop' ? '确认关机' : '确认重启', act === 'stop' ? `确认对虚拟机 #${vmid} 执行强制关机吗？未保存的数据可能会丢失。` : `确认立即重启虚拟机 #${vmid} 吗？`, async () => { dialog.close(); await execPower(); });
+      else localAction(act === 'stop' ? '确认关机' : '确认重启', act === 'stop' ? `确认对虚拟机 #${vmid} 执行强制关机吗？未保存的数据可能会丢失。` : `确认立即重启虚拟机 #${vmid} 吗？`, () => submitBackgroundTask(() => api(`${vmBase}/power`, 'POST', { action: act }), {
+        pending: act === 'stop' ? '关机任务已提交，正在后台执行' : '重启任务已提交，正在后台执行',
+        success: '电源操作已完成',
+        failure: '电源操作失败，请检查虚拟机状态',
+      }));
     }));
     document.querySelectorAll('[data-vm-op-password]').forEach(btnEl => btnEl.addEventListener('click', () => modal('重置系统密码', alertBox('请先启动虚拟机并确认来宾代理可用。') + field('用户名', input('username', { value: cfg.ciuser || detail.cloudUser || 'root', required: true })) + field('新密码（至少 10 位）', input('password', { type: 'password', required: true, minlength: 10, maxlength: 128 })), '确认重置', async values => {
-      const result = await api(`${vmBase}/password`, 'POST', { username: values.username, password: values.password });
-      dialog.close(); flash(passwordChangeMessage(result.method)); await rerender();
+      submitBackgroundTask(() => api(`${vmBase}/password`, 'POST', { username: values.username, password: values.password }), {
+        pending: '密码重置任务已提交，正在后台执行',
+        success: result => passwordChangeMessage(result.method),
+        failure: '密码重置失败，请检查虚拟机状态',
+      });
     }, { draft: false })));
     const minDiskGB = Math.floor(currentDiskGB ?? 0) + 1;
     document.querySelectorAll('[data-vm-op-resize]').forEach(btnEl => btnEl.addEventListener('click', () => modal('扩容系统盘', alertBox('系统盘扩容后容量不可缩减，请确认目标容量无误。', 'warning') + field('目标容量（GB）', input('sizeGB', { type: 'number', min: minDiskGB, max: 4096, value: currentDiskGB == null ? '' : Math.min(minDiskGB + 9, 4096), required: true })), '确认扩容', async values => {
-      await api(`${vmBase}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB) });
-      dialog.close(); flash('系统盘扩容已完成'); await rerender();
+      submitBackgroundTask(() => api(`${vmBase}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB) }), {
+        pending: '系统盘扩容任务已提交，正在后台执行',
+        success: '系统盘扩容已完成',
+        failure: '系统盘扩容失败，请检查虚拟机状态',
+      });
     }, { draft: false })));
     document.querySelectorAll('[data-vm-op-rescue]').forEach(btnEl => btnEl.addEventListener('click', () => {
       const mode = detail.rescueMode ? 'exit' : 'enter';
       const title = mode === 'exit' ? '退出救援模式' : '进入救援模式';
       const notice = detail.rescueRecoveryPending ? '上次切换未完成，将尝试恢复原引导并启动。' : '此操作将改变引导顺序并自动重启虚拟机。';
       modal(title, alertBox(notice, 'warning') + (mode === 'enter' ? field('救援镜像', select('osType', [['auto','自动识别'],['linux','Linux'],['windows','Windows PE']], 'auto')) : ''), '确认并重启', async values => {
-        await api(`${vmBase}/rescue`, 'POST', { mode, ...(values.osType && { osType: values.osType }) });
-        dialog.close(); flash(mode === 'enter' ? '已挂载救援镜像并重启' : '已恢复原引导并重启'); await rerender();
+        submitBackgroundTask(() => api(`${vmBase}/rescue`, 'POST', { mode, ...(values.osType && { osType: values.osType }) }), {
+          pending: mode === 'enter' ? '进入救援模式任务已提交，正在后台挂载镜像并重启' : '退出救援模式任务已提交，正在后台执行',
+          success: mode === 'enter' ? '已挂载救援镜像并重启' : '已恢复原引导并重启',
+          failure: mode === 'enter' ? '进入救援模式失败，请检查虚拟机状态' : '退出救援模式失败，请检查虚拟机状态',
+        });
       }, { draft: false });
     }));
     document.querySelectorAll('[data-vm-op-reinstall]').forEach(btnEl => btnEl.addEventListener('click', () => {
@@ -527,16 +540,20 @@ export async function adminVmDetail(nodeId, vmid) {
         const rollback = event.target.closest('[data-vm-snap-rb]')?.dataset.vmSnapRb;
         const remove = event.target.closest('[data-vm-snap-del]')?.dataset.vmSnapDel;
         if (rollback) localAction('回滚快照', `确认回滚到快照 ${rollback}？服务器当前的数据将被覆盖。`, async () => {
-          await api(`${vmBase}/snapshots/${encodeURIComponent(rollback)}/rollback`, 'POST', {});
-          dialog.close();
-          flash('快照回滚已完成');
-          await refreshSnapshots();
+          submitBackgroundTask(() => api(`${vmBase}/snapshots/${encodeURIComponent(rollback)}/rollback`, 'POST', {}), {
+            pending: '快照回滚任务已提交，正在后台执行',
+            success: '快照回滚已完成',
+            failure: '快照回滚失败，请检查虚拟机状态',
+            refresh: refreshSnapshots,
+          });
         });
         if (remove) localAction('删除快照', `确认删除快照 ${remove}？删除后无法恢复。`, async () => {
-          await api(`${vmBase}/snapshots/${encodeURIComponent(remove)}`, 'DELETE');
-          dialog.close();
-          flash('快照已删除');
-          await refreshSnapshots();
+          submitBackgroundTask(() => api(`${vmBase}/snapshots/${encodeURIComponent(remove)}`, 'DELETE'), {
+            pending: '快照删除任务已提交，正在后台执行',
+            success: '快照已删除',
+            failure: '快照删除失败，请检查虚拟机状态',
+            refresh: refreshSnapshots,
+          });
         });
       });
     }
@@ -574,7 +591,9 @@ export async function groupDetail(id) {
       protocol.addEventListener('change', updatePort);
       updatePort();
     });
-    document.querySelector('[data-delete-group]').addEventListener('click',()=>localAction('删除安全组','该安全组及其本地规则将被删除。',async()=>{await api(`/security/groups/${id}`,'DELETE');dialog.close();await goTo('/security/groups');}));
+    document.querySelector('[data-delete-group]').addEventListener('click', () => localAction('删除安全组', '该安全组及其本地规则将被删除。', () => submitBackgroundTask(() => api(`/security/groups/${id}`, 'DELETE'), {
+      success: '安全组已删除', failure: '安全组删除失败，请检查关联实例状态', refresh: () => goTo('/security/groups'),
+    })));
   });
 }
 export async function keysPage() {
@@ -593,12 +612,10 @@ export async function keysPage() {
       });
       root.addEventListener('click', event => {
         const button = event.target.closest('[data-delete-key]');
-        if (button) localAction('删除密钥', '删除后将无法使用该密钥关联新实例。', async () => {
+        if (button) localAction('删除密钥', '删除后将无法使用该密钥关联新实例。', () => submitBackgroundTask(async () => {
           const { id } = await api(`/security/ssh-keys/${button.dataset.deleteKey}`, 'DELETE');
-          dialog.close();
           if (root.isConnected) replaceRows(rows = rows.filter(row => row.id !== id));
-          flash('SSH 密钥已删除');
-        });
+        }, { success: 'SSH 密钥已删除', failure: 'SSH 密钥删除失败，请检查关联实例状态', refresh: null }));
       });
     },
   });
