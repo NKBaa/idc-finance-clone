@@ -795,6 +795,7 @@ addRoute('POST', '/account/totp/enable', 'customer', '{ code } → User', c => {
     log(db, row, '启用 TOTP');
     return asUser(row);
   });
+  return saved;
 });
 addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => {
   if (!c.vault) throw fail(503, 'VAULT_NOT_CONFIGURED', '配置加密密钥未配置');
