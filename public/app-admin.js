@@ -1063,7 +1063,7 @@ function mountNodeOverview(root) {
       if (root.isConnected) button.disabled = false;
     }
     return true;
-  }, 3000);
+  }, 500);
   button.addEventListener('click', () => { if (!button.disabled) void refresh(); });
   void refresh();
 }
