@@ -1620,12 +1620,12 @@ export async function serviceDetail(id) {
       ? btn('重装系统', type, 'disabled title="当前实例暂不支持安全重装"', 'hammer')
       : '';
   const moreActions = [
-    reinstallAction(),
     item.hasInitialPassword && btn('查看登录凭据', 'text-btn', 'data-show-credentials'),
     cap.upgrade && btn('配置升降级', 'text-btn', 'data-upgrade-open'),
     cap.resize && btn('扩容系统盘', 'text-btn', 'data-resize'),
     cap.rescue && btn(item.rescueMode ? '退出救援模式' : '救援模式', 'text-btn', 'data-rescue'),
     canEditConfig && !claimEdit && btn('编辑实例设置', 'text-btn', 'data-instance-edit'),
+    reinstallAction(),
     cap.terminate && btn('删除实例', 'text-btn danger', 'data-terminate-instance'),
   ].filter(Boolean).join('');
   const adminActions = isAdmin(session.user) && !isOwner ? claimEdit

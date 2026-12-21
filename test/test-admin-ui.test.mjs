@@ -1451,7 +1451,8 @@ test('VM details separate administrator actions from the customer menu', async (
   const instance = {
     id: 1002, userId: 7, name: '客户主机', kind: 'cloud', status: 'active',
     product: { cpu: 2, memory: 4, disk: 40, bandwidth: 100 },
-    capabilities: { nodeControls: true, config: true, password: true, console: true, resize: true },
+    capabilities: { nodeControls: true, config: true, password: true, console: true, resize: true, upgrade: true, rescue: true, terminate: true },
+    hasInitialPassword: true,
     canEditClaim: true, resourceLimitsTarget: 'pve-main', resourceLimitsVmid: 100, diskIoAvailable: true,
   };
   const fixtures = {
@@ -1470,7 +1471,7 @@ test('VM details separate administrator actions from the customer menu', async (
     assert.match(adminMenu, /data-resource-limits-instance="1002"/);
     assert.equal((ui.html.match(/data-resource-limits=/g) || []).length, 1);
     const moreMenu = ui.html.match(/<span>更多<\/span><\/summary>([\s\S]*?)<\/details>/)?.[1];
-    assert.match(moreMenu, /disabled[\s\S]*重装系统[\s\S]*data-resize/);
+    assert.match(moreMenu, /data-resize[\s\S]*disabled[\s\S]*重装系统/);
     assert.doesNotMatch(moreMenu, /data-user-vm-edit|data-resource-limits/);
     assert.match(ui.html, /<\/details><details class="z-more-menu" data-admin-options>/);
   }
@@ -1486,6 +1487,11 @@ test('VM details separate administrator actions from the customer menu', async (
   const moreMenuWithReinstall = customer.html.match(/<span>更多<\/span><\/summary>([\s\S]*?)<\/details>/)?.[1];
   assert.match(moreMenuWithReinstall, /data-reinstall/);
   assert.match(moreMenuWithReinstall, /btn text-btn danger/);
+  assert.ok(moreMenuWithReinstall.indexOf('data-show-credentials') < moreMenuWithReinstall.indexOf('data-upgrade-open'));
+  assert.ok(moreMenuWithReinstall.indexOf('data-upgrade-open') < moreMenuWithReinstall.indexOf('data-resize'));
+  assert.ok(moreMenuWithReinstall.indexOf('data-resize') < moreMenuWithReinstall.indexOf('data-rescue'));
+  assert.ok(moreMenuWithReinstall.indexOf('data-rescue') < moreMenuWithReinstall.indexOf('data-reinstall'));
+  assert.ok(moreMenuWithReinstall.indexOf('data-reinstall') < moreMenuWithReinstall.indexOf('data-terminate-instance'));
   assert.doesNotMatch(customer.html.match(/<div class="z-hero-actions">([\s\S]*?)<\/div>/)?.[1] || '', /data-reinstall/);
   instance.capabilities = { config: false, reinstall: true };
   await customer.visit(path);
