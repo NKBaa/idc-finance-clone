@@ -497,10 +497,15 @@ export async function adminVmDetail(nodeId, vmid) {
     }));
     document.querySelectorAll('[data-vm-op-reinstall]').forEach(btnEl => btnEl.addEventListener('click', () => {
       const choices = detail.imageChoices || [];
-      modal('重装系统（高危操作）', alertBox('高危警告：重装系统将彻底清空系统盘所有数据并重建虚拟机，无法撤销！', 'warning') + (choices.length ? field('目标模板系统', osSelectHtml('image', choices, choices[0])) : '') + field('请输入 REINSTALL 以确认', input('confirmText', { required: true, placeholder: '输入 REINSTALL 确认重装' })), '确认重装', async values => {
+      modal('重装系统（高危操作）', alertBox('高危警告：重装系统将彻底清空系统盘所有数据，附加数据盘会保留并重新挂载，无法撤销！', 'warning') + (choices.length ? field('目标模板系统', osSelectHtml('image', choices, choices[0])) : '') + field('请输入 REINSTALL 以确认', input('confirmText', { required: true, placeholder: '输入 REINSTALL 确认重装' })), '确认重装', async values => {
         if (String(values.confirmText || '').trim().toUpperCase() !== 'REINSTALL') throw new Error('请输入 REINSTALL 确认重装系统');
-        await api(`${vmBase}/reinstall`, 'POST', { image: values.image || '' });
-        dialog.close(); flash('系统重装已完成'); await rerender();
+        const request = api(`${vmBase}/reinstall`, 'POST', { image: values.image || '' });
+        dialog.close();
+        flash('重装任务已提交，正在后台执行');
+        void request.then(() => {
+          flash('系统重装已完成');
+          return rerender();
+        }).catch(error => flash(error.message || '系统重装失败，请检查节点任务与实例状态', true));
       }, { draft: false });
     }));
     const snapRoot = document.querySelector('#vm-snapshot-list');

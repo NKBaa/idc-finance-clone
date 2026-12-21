@@ -2253,7 +2253,7 @@ export async function serviceDetail(id) {
       const currentImage = choices.includes(item.image) ? item.image : (choices[0] || '');
       const curGroup = imageGroup(currentImage);
       const notice = zNoticeCard('重装系统注意事项', [
-        '重装会更换系统盘。原有操作系统、软件和数据将无法从实例访问，旧系统盘会保留在节点上以便恢复。',
+        '重装会更换系统盘。原有操作系统、软件和数据将无法从实例访问，重装完成后旧系统盘会从节点删除。',
         '重装只替换系统盘，附加数据盘会在 PVE 中原样保留并重新挂载。',
       ], 'info');
       const snapWarn = zNoticeCard('请先备份重要数据。有快照的实例需要删除快照后才能重装。', [], 'danger');
@@ -2273,8 +2273,13 @@ export async function serviceDetail(id) {
         const payload = { image: values.image || item.image };
         if (values.reinstallAuth === 'ssh' && values.sshKeyId) payload.sshKeyId = Number(values.sshKeyId);
         else if (values.reinstallPassword) payload.password = values.reinstallPassword;
-        await api(`/instances/${id}/reinstall`, 'POST', payload);
-        dialog.close(); flash('系统重装已完成'); await rerender();
+        const request = api(`/instances/${id}/reinstall`, 'POST', payload);
+        dialog.close();
+        flash('重装任务已提交，正在后台执行');
+        void request.then(() => {
+          flash('系统重装已完成');
+          return rerender();
+        }).catch(error => flash(error.message || '系统重装失败，请检查节点任务与实例状态', true));
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
 

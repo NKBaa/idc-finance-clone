@@ -906,6 +906,7 @@ export class PveDriver {
     const power = (await this.status(vmid)).status;
     if (!['running', 'stopped'].includes(power)) throw blocked('PVE_SAFE_REINSTALL_UNAVAILABLE', '当前虚拟机电源状态无法重装');
     const wasRunning = power === 'running';
+    let oldDiskDeleted = false;
     const unattached = (config, volume) => Object.keys(config).find(key => /^unused\d+$/.test(key) && volumeAt(config, key) === volume);
     const change = async (config, patch, taskOptions) => {
       const task = await this.client.configureVm(this.nodeName, vmid, { ...patch, digest: config.digest });
@@ -968,13 +969,33 @@ export class PveDriver {
       }
       recoveryDigest = installed.digest;
       if (wasRunning && (await this.start(vmid)).status !== 'running') throw new Error('Reinstalled PVE VM did not start');
-      return { guestOsFamily: family, username, previousSystemDiskRetained: true };
+
+      // The old system disk is now detached as an unused volume. Remove its
+      // configuration entry first, then delete the storage volume itself.
+      // Keep this after the replacement has started so the rollback path still
+      // has the original disk available if the new system cannot boot.
+      const cleanupConfig = await read();
+      const oldDiskSlot = unattached(cleanupConfig, oldVolume);
+      if (!oldDiskSlot || pveDataDisks(cleanupConfig).some(([slot, value]) => slot !== oldDiskSlot && pveDiskParts(value).volume === oldVolume)) {
+        throw new Error('PVE did not expose the previous system disk as an unused volume');
+      }
+      await change(cleanupConfig, { delete: oldDiskSlot });
+      const detached = await read();
+      if (unattached(detached, oldVolume) || pveDataDisks(detached).some(([, value]) => pveDiskParts(value).volume === oldVolume)) {
+        throw new Error('PVE did not detach the previous system disk');
+      }
+      const deleteTask = await this.client.deleteStorageVolume(this.nodeName, storage, oldVolume);
+      if (typeof deleteTask === 'string' && deleteTask.startsWith('UPID:')) {
+        await this.client.waitForTask(this.nodeName, deleteTask, { timeoutMs: 600000 });
+      }
+      oldDiskDeleted = true;
+      return { guestOsFamily: family, username, previousSystemDiskDeleted: true };
     } catch (error) {
       // Recover only while the VM is stopped and its disks still match this attempt.
       // An uncertain PVE task may still be running. Keep its volumes for inspection.
       if (!['PVE_TASK_TIMEOUT', 'PVE_TIMEOUT', 'PVE_CONNECT_FAILED', 'PVE_RESPONSE_INTERRUPTED'].includes(error.code)) {
         try {
-          if ((await this.status(vmid)).status === 'stopped') {
+          if (!oldDiskDeleted && (await this.status(vmid)).status === 'stopped') {
             const failed = await read();
             // Do not undo a concurrent change or an unconfirmed partial switch.
             if (failed.digest !== recoveryDigest) throw error;

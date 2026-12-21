@@ -154,6 +154,12 @@ function reinstallFixture({ failStart = false, snapshots = [], extraDisk = false
     return 'UPID:start';
   };
   client.deleteVm = async () => assert.fail('reinstallation must preserve the VM');
+  client.deleteStorageVolume = async (_node, storage, volid) => {
+    assert.equal(storage, 'local-lvm');
+    assert.equal(volid, originalDisk);
+    events.push('delete-old-disk');
+    return 'UPID:delete-old-disk';
+  };
   client.configureVm = async (_node, vmid, { digest, delete: remove, ...patch }) => {
     assert.equal(String(vmid), '106');
     assert.equal(digest, config.digest);
@@ -197,11 +203,11 @@ function reinstallFixture({ failStart = false, snapshots = [], extraDisk = false
 test('PVE reinstall imports and resizes a replacement before switching the original VM', async () => {
   const { reinstall, config, original, originalDisk, newDisk, events } = reinstallFixture();
   assert.equal(PveDriver.capabilities.reinstall, true);
-  assert.deepEqual(await reinstall(), { guestOsFamily: 'linux', username: 'root', previousSystemDiskRetained: true });
-  assert.deepEqual(events, ['shutdown', 'import', 'resize', 'switch', 'start']);
+  assert.deepEqual(await reinstall(), { guestOsFamily: 'linux', username: 'root', previousSystemDiskDeleted: true });
+  assert.deepEqual(events, ['shutdown', 'import', 'resize', 'switch', 'start', 'delete-old-disk']);
   assert.equal(config.scsi0, newDisk + ',iothread=1');
   assert.equal(config.cipassword, 'Next-Password123!');
-  assert.equal(config.unused1, originalDisk);
+  assert.equal(config.unused1, undefined);
   assert.equal(config.scsi1, undefined);
   for (const key of ['description', 'net0', 'ipconfig0', 'ide2', 'memory', 'cores']) assert.equal(config[key], original[key]);
 });
@@ -261,11 +267,11 @@ test('PVE reinstall rejects oversized templates before shutdown', async () => {
 
 test('PVE reinstall preserves attached data disks and still blocks snapshots', async () => {
   const dataDisk = reinstallFixture({ extraDisk: true });
-  assert.deepEqual(await dataDisk.reinstall(), { guestOsFamily: 'linux', username: 'root', previousSystemDiskRetained: true });
-  assert.deepEqual(dataDisk.events, ['shutdown', 'import', 'resize', 'switch', 'start']);
+  assert.deepEqual(await dataDisk.reinstall(), { guestOsFamily: 'linux', username: 'root', previousSystemDiskDeleted: true });
+  assert.deepEqual(dataDisk.events, ['shutdown', 'import', 'resize', 'switch', 'start', 'delete-old-disk']);
   assert.equal(dataDisk.config.scsi1, dataDisk.original.scsi1);
   assert.equal(dataDisk.config.scsi0, dataDisk.newDisk + ',iothread=1');
-  assert.equal(dataDisk.config.unused1, dataDisk.originalDisk);
+  assert.equal(dataDisk.config.unused1, undefined);
   assert.equal(dataDisk.config.scsi2, undefined);
   const snapshot = reinstallFixture({ snapshots: [{ name: 'before' }] });
   await assert.rejects(snapshot.reinstall, { code: 'PVE_REINSTALL_SNAPSHOTS' });
@@ -278,6 +284,7 @@ test('PVE reinstall uses the Windows administrator login and preserves ConfigDri
   assert.deepEqual(events, []);
   const result = await reinstall();
   assert.equal(result.guestOsFamily, 'windows');
+  assert.equal(result.previousSystemDiskDeleted, true);
   assert.equal(config.ciuser, 'Administrator');
   assert.equal(config.citype, 'configdrive2');
   assert.equal(config.bios, 'ovmf');
