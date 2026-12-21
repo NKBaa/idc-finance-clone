@@ -76,25 +76,27 @@ function mount({ powerStatus = 'running', restartRequired = false, ownerId, powe
 }
 
 for (const kind of ['ipv4', 'ipv6']) {
-  test(`adding ${kind} waits for confirmation before restarting the VM`, async () => {
+  test(`adding ${kind} closes immediately and reports background completion`, async () => {
     const ui = mount();
     await ui.change(`[data-add-${kind}]`);
-    assert.equal(ui.confirm.button, '立即重启');
-    assert.equal(ui.later.textContent, '稍后');
-    assert.equal(ui.later.focused, true);
-    assert.match(ui.confirm.markup, kind === 'ipv4' ? /192\.0\.2\.10/ : /2001:db8::10/);
+    assert.equal(ui.isClosed(), true);
+    assert.deepEqual(ui.flashes, ['IP 添加任务已提交，正在后台执行']);
+    await ui.waitForTasks();
+    assert.deepEqual(ui.flashes, [
+      'IP 添加任务已提交，正在后台执行',
+      `${kind === 'ipv4' ? '已自动分配 IPv4：192.0.2.10' : '已自动分配 IPv6：2001:db8::10'} 请重启服务器以应用新的网络配置。`,
+    ]);
     assert.deepEqual(ui.requests, [[`/instances/42/${kind}`, 'POST', { count: 1 }]]);
-    await ui.confirm.submit();
-    assert.deepEqual(ui.requests[1], ['/instances/42/power', 'POST', { action: 'reboot' }]);
     assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
   });
 }
 
-test('deferring a power action still refreshes the IP list', async () => {
+test('adding an IP to a stopped server reports that it must be started', async () => {
   const ui = mount({ powerStatus: 'stopped' });
   await ui.change('[data-add-ipv6]');
-  assert.equal(ui.confirm.button, '立即开机');
-  ui.dialog.close();
+  await ui.waitForTasks();
+  assert.equal(ui.isClosed(), true);
+  assert.match(ui.flashes[1], /请开机以应用新的网络配置/);
   assert.equal(ui.requests.length, 1);
   assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
 });
@@ -102,10 +104,19 @@ test('deferring a power action still refreshes the IP list', async () => {
 test('an unverified power state still reports a successful IP assignment without offering a power action', async () => {
   const ui = mount({ powerStatus: null });
   await ui.change('[data-add-ipv6]');
-  assert.equal(ui.confirm.button, '确认');
-  assert.deepEqual(ui.flashes, ['已自动分配 IPv6：2001:db8::10']);
+  await ui.waitForTasks();
+  assert.deepEqual(ui.flashes, ['IP 添加任务已提交，正在后台执行', '已自动分配 IPv6：2001:db8::10']);
   assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
   assert.equal(ui.requests.length, 1);
+});
+
+test('failed IP addition closes immediately and reports the failure', async () => {
+  const ui = mount({ failedMethod: 'POST' });
+  await ui.change('[data-add-ipv4]');
+  assert.equal(ui.isClosed(), true);
+  await ui.waitForTasks();
+  assert.deepEqual(ui.flashes, ['IP 添加任务已提交，正在后台执行', 'PVE failed']);
+  assert.deepEqual(ui.refreshes, []);
 });
 
 for (const ownerId of [undefined, 7]) {

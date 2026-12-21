@@ -89,6 +89,9 @@ test('claim without a product preserves customer access and enforces deletion pr
   const single = await call(base, deletePath, { method: 'DELETE' }, admin);
   assert.equal(single.response.status, 409);
   assert.equal(single.data.error.code, 'VM_DELETION_LOCKED');
+  const forcedLocked = await call(base, `${deletePath}?forcePendingChanges=1`, { method: 'DELETE' }, admin);
+  assert.equal(forcedLocked.response.status, 409);
+  assert.equal(forcedLocked.data.error.code, 'VM_DELETION_LOCKED');
   const batch = await call(base, '/admin/pve/vms/batch-delete', { method: 'POST', body: { targets: [{ nodeId: 'direct', vmid: '103' }] } }, admin);
   assert.equal(batch.data.data.count, 0);
   assert.equal(batch.data.data.results[0].code, 'VM_DELETION_LOCKED');
@@ -96,8 +99,15 @@ test('claim without a product preserves customer access and enforces deletion pr
 
   const cleared = await call(base, adminPath, { method: 'PATCH', body: { deletionLocked: false } }, admin);
   assert.equal(cleared.data.data.deletionLocked, false);
-  const deleted = await call(base, deletePath, { method: 'DELETE' }, admin);
+  store.write(db => { db.instances.find(row => row.id === instance.id).pendingNetworkChange = { operation: 'assign_ipv6' }; });
+  const blocked = await call(base, deletePath, { method: 'DELETE' }, admin);
+  assert.equal(blocked.response.status, 409);
+  assert.equal(blocked.data.error.code, 'INSTANCE_BUSY');
+  const deleted = await call(base, `${deletePath}?forcePendingChanges=1`, { method: 'DELETE' }, admin);
   assert.equal(deleted.response.status, 200, JSON.stringify(deleted.data));
+  const deletedInstance = store.read().instances.find(row => row.id === instance.id);
+  assert.equal(deletedInstance.status, 'deleted');
+  assert.equal(deletedInstance.pendingNetworkChange, undefined);
   assert.deepEqual(destroyed, ['103']);
 });
 

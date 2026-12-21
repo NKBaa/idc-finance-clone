@@ -2343,10 +2343,17 @@ export async function serviceDetail(id) {
       ], 'info');
       const summary = `<div class="z-ip-price-line"><span>所需费用：<strong id="ip-charge-now">—</strong></span><span class="muted">|</span><span>下周期续费：<strong id="ip-next-monthly">—</strong></span></div>`;
       modal('添加 IP 地址', notice + summary, '确认', async () => {
-        const res = await api(`/instances/${id}/${ipKind}`, 'POST', { count: 1 });
-        const message = t('已自动分配 {kind}：{addresses}', { kind: isV6 ? 'IPv6' : 'IPv4', addresses: (res.added || []).join(', ') });
-        const action = res.powerStatus === 'stopped' ? 'start' : res.powerStatus === 'running' ? 'reboot' : null;
-        await finishInstanceIpChange(id, message, cap.power ? action : null);
+        submitBackgroundTask(() => api(`/instances/${id}/${ipKind}`, 'POST', { count: 1 }), {
+          pending: 'IP 添加任务已提交，正在后台执行',
+          success: res => {
+            let message = t('已自动分配 {kind}：{addresses}', { kind: isV6 ? 'IPv6' : 'IPv4', addresses: (res.added || []).join(', ') });
+            if (res.powerStatus === 'stopped') message += ' ' + t('请开机以应用新的网络配置。');
+            else if (res.powerStatus === 'running') message += ' ' + t('请重启服务器以应用新的网络配置。');
+            return message;
+          },
+          failure: 'IP 添加失败，请检查实例状态',
+          refresh: () => rerender({ preserveScroll: true }),
+        });
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
       const charge = unitMonthly > 0 ? Math.max(1, Math.round(unitMonthly * ratio)) : 0;

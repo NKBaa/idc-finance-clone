@@ -240,7 +240,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/pve/vms/:nodeId/:vmid/snapshots/:snapName/rollback` | 无 | `{ rolledBack }`（未认领 VM 快照回滚） |
 | DELETE | `/admin/pve/vms/:nodeId/:vmid/snapshots/:snapName` | 无 | `{ deleted }`（未认领 VM 删除快照） |
 | POST | `/admin/pve/vms/:nodeId/:vmid/power` | `{ action }` | `{ vmid, status }`（管理员直接对 PVE VM 执行启停/重启） |
-| DELETE | `/admin/pve/vms/:nodeId/:vmid` | 路径 nodeId, vmid，可选查询参数 `templateOnly=1` | `{ nodeId, vmid, deleted, instanceId }`（销毁虚拟机并清理关联实例、NAT 与 IP。模板模式额外校验模板状态和实例、基础设施关联，删除成功后清理节点镜像映射及默认模板引用） |
+| DELETE | `/admin/pve/vms/:nodeId/:vmid` | 路径 nodeId, vmid，可选查询参数 `templateOnly=1`、`forcePendingChanges=1` | `{ nodeId, vmid, deleted, instanceId }`（销毁虚拟机并清理关联实例、NAT 与 IP。已关联实例存在待核对计费或网络变更时，管理员指定 `forcePendingChanges=1` 可放弃待核对变更并继续销毁。模板模式额外校验模板状态和实例、基础设施关联，删除成功后清理节点镜像映射及默认模板引用） |
 | POST | `/admin/pve/vms/batch-delete` | `{ targets: [{ nodeId, vmid }] }` | `{ count, results }`（批量销毁虚拟机） |
 | GET | `/admin/pve/claim-options` | `?nodeId=&vmid=` | `{ ikuaiConfigured, addresses, dnatRules, detectedSpecs }`（读取爱快在线 IP、NAT 规则，以及 PVE 识别的规格、网卡和网络模式） |
 | GET | `/admin/infra-vms` | 无 | `InfraVm[]`（已认领的基础设施虚拟机列表，如爱快软路由/网关等） |

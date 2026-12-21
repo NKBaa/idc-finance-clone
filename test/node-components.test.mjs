@@ -108,7 +108,8 @@ test('template management exposes a destructive delete action with typed confirm
   assert.match(source, /btn\('删除模板', 'text-btn danger', `data-delete-node-template=/);
   assert.match(source, /nodeId, vmid: tpl\.vmid, name: tpl\.name, template: true/);
   assert.match(source, /请输入 DELETE 以确认销毁/);
-  assert.match(source, /template \? '\?templateOnly=1' : ''/);
+  assert.match(source, /query\.set\('templateOnly', '1'\)/);
+  assert.match(source, /query\.set\('forcePendingChanges', '1'\)/);
 });
 
 test('runNodeMaintenance supports node reboot, apt_refresh and pve_upgrade with async job', async () => {

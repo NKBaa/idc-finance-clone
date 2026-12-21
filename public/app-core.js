@@ -656,11 +656,17 @@ export function vmDeletionModal({ nodeId, vmid, name, instanceId, template = fal
     ? `将永久删除模板 ${target} 及其磁盘与快照，并清除该节点的关联镜像映射和默认模板引用。依赖此模板的开通或重装需要重新绑定。`
     : `将永久删除虚拟机 ${target} 及其磁盘与快照。${instanceId ? `关联实例 #${instanceId} 将同步注销，并释放其 NAT 端口映射与 IP 地址。` : ''}`;
   modal(`删除${label}（高危操作）`, alertBox(e(warning), 'warning')
+    + (instanceId && !template ? field('强制删除', `<label><input type="checkbox" name="forcePendingChanges" value="1"> 放弃待核对的计费或网络配置并继续销毁</label>`) : '')
     + field('请输入 DELETE 以确认销毁', input('confirmText', { required: true, placeholder: '输入 DELETE 确认' })),
   '确认删除', async values => {
     if (String(values.confirmText || '').trim().toUpperCase() !== 'DELETE') throw new Error(`请输入 DELETE 确认删除${label}`);
     const path = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`;
-    submitBackgroundTask(() => api(path + (template ? '?templateOnly=1' : ''), 'DELETE'), {
+    const query = new URLSearchParams();
+    if (template) query.set('templateOnly', '1');
+    if (instanceId && values.forcePendingChanges === '1') query.set('forcePendingChanges', '1');
+    const queryString = query.toString();
+    const suffix = queryString ? `?${queryString}` : '';
+    submitBackgroundTask(() => api(path + suffix, 'DELETE'), {
       success: `${label} #${vmid} 已删除`,
       failure: `${label} 删除失败，请检查节点任务与虚拟机状态`,
       refresh: onDeleted || rerender,

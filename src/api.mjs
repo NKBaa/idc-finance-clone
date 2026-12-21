@@ -4833,7 +4833,7 @@ function unlinkInfraVm(db, infra, keepNodeId) {
   }
 }
 
-async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templateOnly = false }) {
+async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templateOnly = false, forcePendingChanges = false }) {
   c = { ...c, db: c.store.read() };
   if (c.db.asyncJobs.some(job => job.type === VM_CREATE_JOB && job.targetId === nodeId
       && job.payload?.vmid === vmid && ['pending', 'running'].includes(job.status))) {
@@ -4869,7 +4869,9 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
       if (current.status === 'deleted') return { nodeId, vmid, deleted: true, instanceId: linkedInst.id };
       if (current.lifecycleAction === TRANSFER_LIFECYCLE) conflict('实例转移正在处理或待核对');
       if (current.deletionLocked === true) throw fail(409, 'VM_DELETION_LOCKED', '虚拟机已锁定，请先解除销毁保护');
-      if (current.pendingBillingChange || current.pendingNetworkChange) throw fail(409, 'INSTANCE_BUSY', '仍有需要核对的配置变更，暂不能销毁');
+      if (!forcePendingChanges && (current.pendingBillingChange || current.pendingNetworkChange)) {
+        throw fail(409, 'INSTANCE_BUSY', '仍有需要核对的配置变更，暂不能销毁');
+      }
       await verifyVmBinding(c.store.read(), current, driver);
     }
     if (templateOnly) {
@@ -4944,6 +4946,8 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
           row.deletedAt = now();
           row.lifecycleAction = '';
           row.lifecycleActionAt = '';
+          delete row.pendingBillingChange;
+          delete row.pendingNetworkChange;
           row.updatedAt = now();
           returnInstanceStock(db, row);
         }
@@ -4969,7 +4973,8 @@ addRoute('DELETE', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid
   const nodeId = text(c.params.nodeId, 'nodeId', 1, 64);
   const vmid = String(c.params.vmid || '');
   if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
-  return withRawVmLock(c.store, nodeId, vmid, () => destroyAdminPveVm(c, { nodeId, vmid, templateOnly: c.url.searchParams.get('templateOnly') === '1' }));
+  return withRawVmLock(c.store, nodeId, vmid, () => destroyAdminPveVm(c, { nodeId, vmid,
+    templateOnly: c.url.searchParams.get('templateOnly') === '1', forcePendingChanges: c.url.searchParams.get('forcePendingChanges') === '1' }));
 });
 
 addRoute('POST', '/admin/pve/vms/batch-delete', 'admin', '{ targets: [{ nodeId, vmid }] } → { count, results }', async c => {
