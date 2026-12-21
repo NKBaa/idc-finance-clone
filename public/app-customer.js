@@ -2276,10 +2276,11 @@ export async function serviceDetail(id) {
         const request = api(`/instances/${id}/reinstall`, 'POST', payload);
         dialog.close();
         flash('重装任务已提交，正在后台执行');
-        void request.then(() => {
+        void request.then(async () => {
           flash('系统重装已完成');
-          return rerender();
-        }).catch(error => flash(error.message || '系统重装失败，请检查节点任务与实例状态', true));
+          try { await rerender(); }
+          catch { flash('重装已完成，但页面刷新失败，请手动刷新', true); }
+        }, error => flash(error.message || '系统重装失败，请检查节点任务与实例状态', true));
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
 
