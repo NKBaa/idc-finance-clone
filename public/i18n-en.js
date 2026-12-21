@@ -205,6 +205,8 @@ export const en = {
   '选择要从 {name} 删除的 IPv6 地址。': 'Select the IPv6 address to delete from {name}.',
   '确认删除所选 IPv6 地址？': 'Delete the selected IPv6 address?',
   '删除所选地址': 'Delete selected address',
+  'IPv6 删除任务已提交，正在后台执行': 'IPv6 deletion submitted and running in the background',
+  'IPv6 删除失败，请检查实例状态': 'IPv6 deletion failed. Check the server status.',
   '系统只从虚拟机网卡移除所选地址，并释放对应地址资源。其他 IPv6、IPv4 与内网通信不受影响。': 'Only the selected address will be removed from the VM and released. Other IPv6 addresses, IPv4, and private networking are unaffected.',
   '系统只移除所选 IPv6 地址并释放对应地址资源。其他 IPv6、IPv4 与内网通信不受影响。': 'Only the selected IPv6 address will be removed and released. Other IPv6 addresses, IPv4, and private networking are unaffected.',
   '按所选地址的剩余有效期退回对应费用。无限期实例不产生按剩余期限退款。': 'The selected address is refunded for its remaining term. Servers without an expiration do not receive a remaining-term refund.',

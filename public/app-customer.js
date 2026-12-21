@@ -2368,11 +2368,17 @@ export async function serviceDetail(id) {
         '按所选地址的剩余有效期退回对应费用。无限期实例不产生按剩余期限退款。',
         '移除前的快照和备份不能恢复到此实例。',
       ], 'warning'), '删除所选地址', async values => {
-        const result = await api(`${path}?address=${encodeURIComponent(values.address)}`, 'DELETE');
-        let message = result.refundCents > 0
-          ? t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents) }) : t('IPv6 已移除');
-        if (result.restartRequired) message += ' ' + t('自动开机未能确认，请检查电源状态。');
-        await finishInstanceIpChange(id, message, cap.power && result.restartRequired && result.powerStatus === 'stopped' ? 'start' : null);
+        submitBackgroundTask(() => api(`${path}?address=${encodeURIComponent(values.address)}`, 'DELETE'), {
+          pending: 'IPv6 删除任务已提交，正在后台执行',
+          success: result => {
+            let message = result.refundCents > 0
+              ? t('IPv6 已移除，已退回 {amount}', { amount: formatMoney(result.refundCents) }) : t('IPv6 已移除');
+            if (result.restartRequired) message += ' ' + t('自动开机未能确认，请检查电源状态。');
+            return message;
+          },
+          failure: 'IPv6 删除失败，请检查实例状态',
+          refresh: () => rerender({ preserveScroll: true }),
+        });
       }, { draft: false });
       dialog.querySelector('button[type="submit"]')?.classList.add('danger');
     }));
