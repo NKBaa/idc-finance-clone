@@ -545,6 +545,15 @@ test('node storage meters stay in name order when PVE changes the order and usag
   assert.equal(buildLiveMetrics({ storage: [{ ...local, used: 8 }, lvm] }).storageHtml, 'local (dir): 8 / 100\nlocal-lvm (lvmthin): 93 / 800\n');
 });
 
+test('console home omits the standalone account shortcut', () => {
+  const start = source.indexOf('async function homePage()');
+  const end = source.indexOf('async function withdrawModal()', start);
+  const body = source.slice(start, end);
+  assert.ok(start >= 0 && end > start);
+  assert.ok(body.includes('${pageHead(`欢迎回来，${data.user.name}`)}'));
+  assert.ok(!body.includes("link('/account', '查看账户'"));
+});
+
 test('node control modal polls live metrics every half second only while visible', () => {
   const start = source.indexOf('async function nodeControlModal(');
   const end = source.indexOf('async function nodeComponentsModal(', start);

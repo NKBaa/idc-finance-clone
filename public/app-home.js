@@ -76,7 +76,7 @@ export async function homePage() {
     </a>`).join('')}</div>`, 'expiry-card') : '';
   const customHome = brand().homeContent ? tile('站点公告与介绍', '<div class="prose">' + e(brand().homeContent) + '</div>', 'home-custom-card') : '';
   const body = `<div class="customer-home">
-    ${pageHead(`欢迎回来，${data.user.name}`, link('/account', '查看账户', 'secondary', 'user'))}
+    ${pageHead(`欢迎回来，${data.user.name}`)}
     ${customHome}${overview}
     <div class="home-grid">
       <div class="home-main">${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div>
