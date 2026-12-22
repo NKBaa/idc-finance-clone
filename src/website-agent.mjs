@@ -2,7 +2,7 @@ import { X509Certificate } from 'node:crypto';
 import { runSshCommand } from './node-ssh.mjs';
 import { nodeSshCredentials } from './node-management.mjs';
 import { templateNodeScope } from './template-delivery.mjs';
-import { checkGatewayNetwork, gatewayComponent } from './web-gateway.mjs';
+import { checkGatewayNetwork, supportedGatewayVersion } from './web-gateway.mjs';
 
 // All requests originate inside the isolated gateway. Never follow redirects or resolve an origin by name.
 const probe = String.raw`import http.client, json, random, signal, socket, ssl, sys
@@ -72,7 +72,7 @@ if request['mode'] == 'root':
     sys.exit(0)
 domain = request['domain']
 if request['mode'] == 'certificate':
-    ca = ssl.create_default_context(cafile=root)
+    ca = ssl.create_default_context(cafile=root) if request.get('tlsMode') == 'internal' else ssl.create_default_context()
     with socket.create_connection(('127.0.0.1',443),3) as conn, ca.wrap_socket(conn,server_hostname=domain) as secure:
         print(json.dumps({'expires':ssl.cert_time_to_seconds(secure.getpeercert()['notAfter'])}))
 else:
@@ -89,8 +89,13 @@ else:
     print(json.dumps({'pages':pages},ensure_ascii=False))`;
 
 // Run alongside the agent so installed 0.1.0 images also attest the live Caddy config.
-const attest = String.raw`import hashlib, http.client, json, pathlib, subprocess, sys
+const attest = String.raw`import fcntl, hashlib, http.client, json, pathlib, subprocess, sys
 operation = sys.argv[1]
+maintenance = open('/run/idc-gateway-maintenance.lock', 'a')
+fcntl.flock(maintenance, fcntl.LOCK_EX)
+journal = pathlib.Path('/usr/local/bin/.idc-gateway-upgrade.json')
+if journal.exists() and json.loads(journal.read_text()).get('phase') == 'installing':
+    sys.exit('Gateway upgrade recovery required')
 result = json.loads(subprocess.check_output(['/usr/local/bin/idc-gateway', operation], stdin=sys.stdin))
 path = '/etc/caddy/Caddyfile'
 disk = pathlib.Path(path).read_bytes()
@@ -135,17 +140,18 @@ if result.get('exitcode') != 0 or result.get('out-truncated'):
 print(result['out-data'])`;
 
 export function websiteAgent(node, gateway, vault, sshRunner = runSshCommand) {
-  if (gateway.gatewayMode !== 'isolated' || gateway.gatewayScope !== templateNodeScope(node)
+  if (!['isolated', 'public'].includes(gateway.gatewayMode) || gateway.gatewayScope !== templateNodeScope(node)
       || !node.enabled || gateway.nodeId !== node.id || !/^[1-9]\d{2,8}$/.test(gateway.vmid)
       || !/^[a-f0-9]{64}$/.test(gateway.gatewayIdentity)) throw new Error('隔离网关身份待核对');
   const command = 'python3 -c "import base64;exec(base64.b64decode(\'' + Buffer.from(nodeCommand).toString('base64') + '\'))"';
   async function request(operation, data) {
     const input = JSON.stringify({ node: node.pve.nodeName, vmid: String(gateway.vmid), identity: gateway.gatewayIdentity,
-      operation, data, network: gateway.gatewayNetwork, program: operation === 'probe' ? probe : attest });
+      operation, data: operation === 'probe' ? { ...data, tlsMode: gateway.gatewayMode === 'isolated' ? 'internal' : 'public' } : data,
+      network: gateway.gatewayNetwork, program: operation === 'probe' ? probe : attest });
     if (Buffer.byteLength(input) > 900000) throw new Error('网关配置超出容量');
     const result = await sshRunner(nodeSshCredentials(node, vault), command, { input, timeoutMs: 35000, deadlineMs: 40000 });
     const report = JSON.parse(result.stdout);
-    if (operation !== 'probe' && (!report.active || report.version !== gatewayComponent.version
+    if (operation !== 'probe' && (!report.active || !supportedGatewayVersion(report.version)
         || !Number.isSafeInteger(report.revision))) throw new Error('网关服务状态异常');
     return report;
   }

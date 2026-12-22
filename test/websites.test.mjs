@@ -5,7 +5,7 @@ import { X509Certificate } from 'node:crypto';
 import { rootCertificates } from 'node:tls';
 import { createEmptyState, now } from '../src/store.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
-import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, siteDomains, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
+import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, siteDomains, websiteOrigin, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
 import { scheduleWebsites, websiteHandlers, reviewWebsite } from '../src/website-sync.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
 import { releaseAddress, isAddressAvailable } from '../src/ipam.mjs';
@@ -103,6 +103,59 @@ test('isolated sites enforce tenant ownership, canonical names, origin selection
   const panel = routes.get('GET/admin/websites').handler({ db, user: admin });
   assert.equal(panel.websites.length, 3);
   assert.equal(panel.settings.apiKeyEnc, undefined);
+});
+
+test('server detail limits websites to the selected instance and its current owner', async () => {
+  const { db, vm, activate } = fixture();
+  await activate();
+  const [owner, other, admin] = db.users;
+  db.instances.push({ ...vm, id: 102, ip: '192.168.9.12' });
+  db.websites.push({ ...db.websites[0], id: 999, instanceId: 102, domains: ['other.test'] });
+  const routes = new Map();
+  registerWebsiteRoutes((method, path, access, description, handler) => routes.set(method + path, handler));
+  const url = new URL('https://example.test/websites?instance=101');
+  const read = user => routes.get('GET/websites')({ db, user, url });
+  const panel = read(owner);
+  assert.deepEqual(panel.instances.map(row => row.id), [vm.id]);
+  assert.deepEqual(panel.websites.map(row => row.domains), [['example.test', 'www.example.test']]);
+  assert.equal(panel.websites[0].gatewayIp, '192.168.9.5');
+  assert.equal(panel.websites[0].originIp, vm.ip);
+  assert.deepEqual(read(other).websites, []);
+  assert.deepEqual(read(admin).websites, []);
+  const managed = routes.get('GET/admin/websites')({ db, user: admin, url });
+  assert.deepEqual(managed.websites.map(row => row.instanceId), [vm.id]);
+  vm.userId = other.id;
+  assert.deepEqual(read(owner).websites, []);
+  assert.deepEqual(read(other).websites, []);
+});
+
+test('production gateways accept public domains and expose public ingress without a local root certificate', async () => {
+  const { db, change, create, vm } = fixture();
+  const gateway = db.infraVms[0];
+  gateway.gatewayMode = 'public';
+  gateway.gatewayIdentity = 'a'.repeat(64);
+  gateway.gatewayNetwork.publicIngress = 'gateway.example.com';
+  assert.deepEqual(siteDomains(['Example.COM.'], 'public'), ['example.com']);
+  assert.throws(() => siteDomains(['example.test'], 'public'), /正式域名/);
+  const { ids } = change({ ...create, domains: ['example.com'] });
+  const site = db.websites.find(row => row.id === ids[0]);
+  Object.assign(site, { status: 'active', enabled: true });
+  const routes = new Map();
+  registerWebsiteRoutes((method, path, access, _description, handler) => routes.set(method + path, { access, handler }));
+  const panel = routes.get('GET/websites').handler({ db, user: db.users[0] });
+  assert.equal(panel.websites[0].gatewayMode, 'public');
+  assert.equal(panel.websites[0].publicIngress, 'gateway.example.com');
+  assert.equal(panel.instances.find(row => row.id === vm.id).gatewayMode, 'public');
+  let publicProbe;
+  const gatewayNode = db.computeNodes[0];
+  const agent = websiteAgent(gatewayNode, gateway, null, async (_credentials, _command, options) => {
+    publicProbe = JSON.parse(options.input);
+    return { stdout: JSON.stringify({ expires: Date.UTC(2030, 0, 1) / 1000 }) };
+  });
+  await agent.certificate('example.com');
+  assert.deepEqual(publicProbe.data, { domain: 'example.com', mode: 'certificate', tlsMode: 'public' });
+  const root = routes.get('GET/websites/:id/root-certificate');
+  await assert.rejects(root.handler({ db, user: db.users[0], params: { id: site.id } }), /本地根证书暂不可用/);
 });
 
 test('a gateway selected for removal cannot receive new websites even after failed-job history is cleared', () => {
@@ -262,6 +315,8 @@ test('only the linked owner and administrators can retrieve the canonical public
   const { activate, db, vm } = fixture();
   await activate();
   db.infraVms[0].gatewayIdentity = 'a'.repeat(64);
+  assert.equal(db.infraVms[0].gatewayMode, 'isolated');
+  assert.ok(websiteOrigin(db, vm, db.infraVms[0]));
   const cert = rootCertificates.map(pem => new X509Certificate(pem)).find(row => row.ca && row.checkIssued(row)
     && row.verify(row.publicKey) && Date.parse(row.validFrom) <= Date.now() && Date.parse(row.validTo) > Date.now());
   const routes = new Map();
@@ -269,7 +324,7 @@ test('only the linked owner and administrators can retrieve the canonical public
   const factory = (node, gateway) => websiteAgent(node, gateway, null, async (_, command, options) => {
     calls++;
     assert.equal(gateway.id, 8);
-    assert.deepEqual(JSON.parse(options.input).data, { mode: 'root' });
+    assert.deepEqual(JSON.parse(options.input).data, { mode: 'root', tlsMode: 'internal' });
     return { stdout: JSON.stringify({ pem: cert.toString() + '\nPRIVATE DATA', key: 'private' }) };
   });
   registerWebsiteRoutes((method, path, access, desc, handler) => routes.set(method + path, { access, handler }), factory);
@@ -545,7 +600,9 @@ test('guest verifies Caddy runtime against the adapted file before acknowledging
   const { db } = fixture();
   const gateway = { ...db.infraVms[0], gatewayIdentity: 'a'.repeat(64) };
   const harness = String.raw`import http.client, io, json, pathlib, subprocess, sys
-from unittest.mock import patch
+from unittest.mock import patch, mock_open
+import types
+sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=2, flock=lambda *args: None)
 operation, program, runtime, *flags = sys.argv[1:]
 sys.argv = [sys.argv[0], operation, *flags]
 def agent(args, **options):
@@ -563,7 +620,7 @@ class Connection:
         response = io.BytesIO(runtime.encode())
         response.status = 200
         return response
-with patch.object(http.client,'HTTPConnection',Connection), patch.object(pathlib.Path,'read_bytes',return_value=b'unchanged'), patch.object(subprocess,'check_output',agent):
+with patch('builtins.open',mock_open()), patch.object(pathlib.Path,'exists',return_value=False), patch.object(http.client,'HTTPConnection',Connection), patch.object(pathlib.Path,'read_bytes',return_value=b'unchanged'), patch.object(subprocess,'check_output',agent):
     exec(program,{})`;
   let runtime = '{"apps":{}}';
   const agent = websiteAgent(db.computeNodes[0], gateway, null, async (_, command, options) => {

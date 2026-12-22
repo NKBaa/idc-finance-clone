@@ -31,6 +31,24 @@ func TestSnapshot(t *testing.T) {
 	}
 }
 
+func TestAdvancedProxyOptions(t *testing.T) {
+	input := "{\"revision\":9,\"routes\":[{\"domain\":\"app.example.org\",\"address\":\"10.0.0.2\",\"port\":443,\"https\":true,\"proxy\":{\"forceHttps\":true,\"compression\":\"gzip zstd\",\"upstreamHost\":\"origin.example.org\",\"upstreamSni\":\"origin.example.org\",\"requestHeaders\":[{\"name\":\"X-Forwarded-Proto\",\"value\":\"https\"}],\"responseHeaders\":[{\"name\":\"X-Frame-Options\",\"value\":\"DENY\"}],\"accessLog\":true,\"websocket\":true}}]}"
+	cfg, err := decodeSnapshot(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := cfg.render(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := string(data)
+	for _, part := range []string{"redir @http https://{host}{uri} permanent", "encode gzip zstd", "log", "header_up Host origin.example.org", "header_up X-Forwarded-Proto https", "header_down X-Frame-Options DENY", "tls_server_name origin.example.org"} {
+		if !strings.Contains(rendered, part) {
+			t.Errorf("missing %q in %s", part, rendered)
+		}
+	}
+}
+
 func TestInvalidSnapshot(t *testing.T) {
 	for _, input := range []string{`{}`, `{"revision":2}`, `{"revision":1,"routes":null}`, `{"revision":1,"routes":[]}{}`, `{"revision":1,"routes":[],"raw":true}`} {
 		if _, err := decodeSnapshot(strings.NewReader(input)); err == nil {
@@ -39,9 +57,9 @@ func TestInvalidSnapshot(t *testing.T) {
 	}
 	own := map[netip.Addr]bool{netip.MustParseAddr("10.0.0.2"): true}
 	for _, r := range []route{
-		{"site.test", "10.0.0.2", 2019, false}, {"site.test", "127.0.0.1", 443, false},
-		{"site.test", "169.254.169.254", 80, false}, {"site.test", "192.168.1.4", 0, false},
-		{"*.test", "10.0.0.1", 80, false}, {"x.test\n}", "10.0.0.1", 80, false},
+		{Domain: "site.test", Address: "10.0.0.2", Port: 2019, HTTPS: false}, {Domain: "site.test", Address: "127.0.0.1", Port: 443, HTTPS: false},
+		{Domain: "site.test", Address: "169.254.169.254", Port: 80, HTTPS: false}, {Domain: "site.test", Address: "192.168.1.4", Port: 0, HTTPS: false},
+		{Domain: "*.test", Address: "10.0.0.1", Port: 80, HTTPS: false}, {Domain: "x.test\n}", Address: "10.0.0.1", Port: 80, HTTPS: false},
 	} {
 		if _, err := (snapshot{1, []route{r}}).render(own); err == nil {
 			t.Errorf("accepted %+v", r)

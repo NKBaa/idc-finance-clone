@@ -57,6 +57,51 @@ export function adminLlmSettingsView(raw) {
   };
 }
 
+function endpointFor(baseUrl, provider) {
+  const base = String(baseUrl || '').replace(/\/+$/, '');
+  if (provider === 'anthropic') return base.endsWith('/messages') ? base : `${base.endsWith('/v1') ? base : `${base}/v1`}/messages`;
+  return base.endsWith('/chat/completions') ? base : `${base.endsWith('/v1') ? base : `${base}/v1`}/chat/completions`;
+}
+
+function upstreamMessage(json, provider) {
+  return provider === 'anthropic'
+    ? (json?.content || []).map(item => item?.text || '').join('').trim()
+    : String(json?.choices?.[0]?.message?.content || '').trim();
+}
+
+export async function testLlmConnection({ settings, vault = null, fetchImpl = fetch } = {}) {
+  const s = normalizeLlmSettings({}, settings);
+  if (!s.apiKeyEnc || !vault) throw Object.assign(new Error('请先填写 API Key'), { status: 400, code: 'LLM_API_KEY_REQUIRED' });
+  let apiKey;
+  try { apiKey = vault.decrypt(s.apiKeyEnc); } catch {
+    throw Object.assign(new Error('API Key 无法解密，请重新填写'), { status: 503, code: 'LLM_API_KEY_INVALID' });
+  }
+  const started = Date.now();
+  const endpoint = endpointFor(s.baseUrl, s.provider);
+  const headers = s.provider === 'anthropic'
+    ? { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+    : { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` };
+  const body = s.provider === 'anthropic'
+    ? { model: s.model, max_tokens: 32, temperature: 0, messages: [{ role: 'user', content: 'Reply with OK.' }] }
+    : { model: s.model, temperature: 0, max_tokens: 32, messages: [{ role: 'user', content: 'Reply with OK.' }] };
+  let response;
+  try {
+    response = await fetchImpl(endpoint, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000), headers, body: JSON.stringify(body),
+    });
+  } catch (error) {
+    throw Object.assign(new Error(`无法连接大模型接口：${error?.message || '网络错误'}`), { status: 502, code: 'LLM_CONNECTION_FAILED', cause: error });
+  }
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = json?.error?.message || json?.message || `HTTP ${response.status}`;
+    throw Object.assign(new Error(`大模型接口返回错误：${detail}`), { status: 502, code: 'LLM_UPSTREAM_ERROR' });
+  }
+  const message = upstreamMessage(json, s.provider);
+  if (!message) throw Object.assign(new Error('接口已响应，但返回格式不包含模型内容'), { status: 502, code: 'LLM_INVALID_RESPONSE' });
+  return { ok: true, provider: s.provider, model: s.model, endpoint, latencyMs: Date.now() - started, preview: message.slice(0, 120) };
+}
+
 function summarizeContext(db, inventory = []) {
   const nodes = (db.computeNodes || []).map((n) => ({
     id: n.id, name: n.name, driverType: n.driverType, enabled: n.enabled,
@@ -297,8 +342,7 @@ export async function runLlmAssistantChat({
   let rawText = '';
 
   if (s.provider === 'anthropic') {
-    const base = s.baseUrl.endsWith('/v1') ? s.baseUrl : `${s.baseUrl}/v1`;
-    const res = await fetchImpl(`${base}/messages`, {
+    const res = await fetchImpl(endpointFor(s.baseUrl, s.provider), {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000),
       headers: {
         'content-type': 'application/json',
@@ -317,10 +361,9 @@ export async function runLlmAssistantChat({
     if (!res.ok) {
       throw Object.assign(new Error(json?.error?.message || `大模型接口返回 HTTP ${res.status}`), { status: 502, code: 'LLM_UPSTREAM_ERROR' });
     }
-    rawText = (json?.content || []).map((c) => c?.text || '').join('');
+    rawText = upstreamMessage(json, s.provider);
   } else {
-    const endpoint = s.baseUrl.endsWith('/chat/completions') ? s.baseUrl : `${s.baseUrl}/chat/completions`;
-    const res = await fetchImpl(endpoint, {
+    const res = await fetchImpl(endpointFor(s.baseUrl, s.provider), {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000),
       headers: {
         'content-type': 'application/json',
@@ -337,7 +380,7 @@ export async function runLlmAssistantChat({
     if (!res.ok) {
       throw Object.assign(new Error(json?.error?.message || `大模型接口返回 HTTP ${res.status}`), { status: 502, code: 'LLM_UPSTREAM_ERROR' });
     }
-    rawText = json?.choices?.[0]?.message?.content || '';
+    rawText = upstreamMessage(json, s.provider);
   }
 
   const parsed = extractJsonProposal(rawText);

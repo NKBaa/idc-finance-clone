@@ -4195,15 +4195,22 @@ export async function nodeComponentsModal(nodeId) {
     const winCompRows = renderCompRows((data.components || []).filter(item => item.osFamily === 'windows'));
     const jobsList = data.jobs || [];
     const gateway = data.gateway;
+    const gatewayNetworkOptions = gateway?.networkOptions?.length ? gateway.networkOptions : gateway?.network ? [gateway.network] : [];
+    const gatewayAddressOptions = gatewayNetworkOptions.map(network => [network.addressId, `${network.bridge} · ${network.ip}/${network.prefix}${network.vlanTag ? ` · VLAN ${network.vlanTag}` : ''}`]);
     const gatewayJob = gateway && jobsList.find(job => job.type === 'node_component_install' && job.payload?.componentId === gateway.id);
     const gatewayDownloadJob = gateway && jobsList.find(job => job.type === 'node_component_install' && job.payload?.componentId === gateway.downloadId);
+    const gatewayUpgradeJob = gateway && jobsList.find(job => job.type === 'node_gateway_upgrade');
     const gatewayRemovals = jobsList.filter(job => job.type === 'node_component_delete');
+    const visibleGatewayJob = job => job && !['completed', 'cancelled'].includes(job.status) ? job : null;
+    const visibleJobs = jobsList.filter(job => !['completed', 'cancelled'].includes(job.status));
     const removingGateway = gatewayRemovals.some(job => ['pending', 'running'].includes(job.status));
     const downloadingGateway = ['pending', 'running'].includes(gatewayDownloadJob?.status);
     const deploying = ['pending', 'running'].includes(gatewayJob?.status);
+    const upgrading = ['pending', 'running'].includes(gatewayUpgradeJob?.status);
     const activeJobCount = jobsList.filter(j => ['pending', 'running'].includes(j.status)).length;
-    const jobsHtml = jobsList.slice(0, 12).map(j => {
+    const jobsHtml = visibleJobs.slice(0, 12).map(j => {
       const title = j.type === 'node_component_delete' ? t(j.payload?.gateway ? '删除已部署网关' : '删除网关模板')
+        : j.type === 'node_gateway_upgrade' ? t('升级网关')
         : j.type === 'node_template_import'
         ? `GitHub 模板导入 · ${e(j.payload?.alias || j.payload?.filename || '')}${j.result?.vmid ? ` (#${e(j.result.vmid)})` : ''}`
         : j.type === 'node_image_download'
@@ -4213,6 +4220,21 @@ export async function nodeComponentsModal(nodeId) {
       const bar = jobProgressHtml(j);
       return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(jobErrorText(j))}</small>` : ''}</div><div class="comp-actions">${multipartJobActions(j)}</div></div>`;
     }).join('');
+    const gatewayDeploymentFields = `<div class="comp-custom nc-gateway-deployment-fields">
+      <h4>部署配置</h4>
+      <p class="muted">${e(t('填写网关网络、公网入口和虚拟机资源。域名需解析到公网入口，并将 TCP 80/443 转发到网关。'))}</p>
+      ${field('网关内网地址', select('gatewayAddressId', gatewayAddressOptions, gatewayAddressOptions[0]?.[0] || ''))}
+      <div class="modal-grid">
+        ${field('默认网关', input('gatewayDefaultGateway', { type: 'text', inputmode: 'decimal', required: true, placeholder: '192.168.9.1' }))}
+        ${field('DNS 服务器', input('gatewayDnsServers', { type: 'text', required: true, placeholder: '1.1.1.1, 8.8.8.8' }))}
+        ${field('公网入口（IPv4 或域名）', input('gatewayPublicIngress', { type: 'text', required: true, placeholder: '203.0.113.10 或 gateway.example.com' }))}
+      </div>
+      <div class="modal-grid">
+        ${field('CPU 核心', input('gatewayCpus', { type: 'number', min: 1, max: 16, step: 1, required: true, placeholder: '1–16' }))}
+        ${field('内存（GiB）', input('gatewayMemoryGB', { type: 'number', min: 1, max: 64, step: 1, required: true, placeholder: '1–64' }))}
+        ${field('系统盘（GiB）', input('gatewayDiskGB', { type: 'number', min: 8, max: 512, step: 1, required: true, placeholder: '8–512' }))}
+      </div>
+    </div>`;
 
     const templatesPanel = `<div class="nc-panel" ${activeTab === 'templates' ? '' : 'hidden'}>
       <div class="nc-card-block">
@@ -4268,7 +4290,7 @@ export async function nodeComponentsModal(nodeId) {
         <header class="nc-gateway-head">
           <div>
             <div class="nc-gateway-title"><h3>反向代理网关</h3><span>v${e(gateway.version)}</span></div>
-            <p>Debian 13 · Caddy · NAT · Cloud-Init</p>
+            <p>Debian 13 · Caddy · Cloud-Init</p>
           </div>
           ${downloadingGateway ? statusBadge('warning', '下载中...') : gateway.installed ? statusBadge('active', '网关模板已就绪') : statusBadge('pending', '未下载网关模板')}
         </header>
@@ -4283,29 +4305,32 @@ export async function nodeComponentsModal(nodeId) {
           <div><dt>网络</dt><dd>${gateway.network ? `${e(gateway.network.bridge)} · ${e(gateway.network.ip)}/${e(gateway.network.prefix)}${gateway.network.vlanTag ? ' · VLAN ' + e(gateway.network.vlanTag) : ''}` : '—'}</dd></div>
           <div class="nc-gateway-path"><dt>模板路径</dt><dd><code>${e(gateway.path)}</code></dd></div>
         </dl>
-        ${!gateway.network ? alertBox(t('请核对隔离 NAT 网桥和可用内网地址'), 'warning') : ''}
+        ${!gatewayNetworkOptions.length ? alertBox(t('请先配置可用的网关内网地址'), 'warning') : ''}
         ${!gateway.canDownload ? alertBox(t('请先启用节点并确认 SSH 连接、curl 和 python3 可用。'), 'warning') : ''}
         ${!gateway.ready && gateway.installed ? alertBox(t('请检查节点 SSH、PVE 连接和恢复工具。'), 'warning') : ''}
-        ${gatewayDownloadJob ? `<div class="comp-job" role="status">${t('下载网关模板')} · #${e(gatewayDownloadJob.id)} · ${e(jobStateLabel(gatewayDownloadJob.status))}
+        ${gatewayDeploymentFields}
+        ${visibleGatewayJob(gatewayDownloadJob) ? `<div class="comp-job" role="status">${t('下载网关模板')} · #${e(gatewayDownloadJob.id)} · ${e(jobStateLabel(gatewayDownloadJob.status))}
           ${jobProgressHtml(gatewayDownloadJob)}${gatewayDownloadJob.error ? `<small class="negative">${e(gatewayDownloadJob.error)}</small>` : ''}</div>` : ''}
-        ${gatewayJob ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob))}
+        ${visibleGatewayJob(gatewayUpgradeJob) ? `<div class="comp-job" role="status">升级网关 · #${e(gatewayUpgradeJob.id)} · ${e(jobStateLabel(gatewayUpgradeJob))}
+          ${jobProgressHtml(gatewayUpgradeJob)}${gatewayUpgradeJob.error ? `<small class="negative">${e(jobErrorText(gatewayUpgradeJob))}</small>` : ''}</div>` : ''}
+        ${visibleGatewayJob(gatewayJob) ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob))}
           ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(jobErrorText(gatewayJob))}</small>` : ''}
           ${gatewayJob.status === 'failed' && gatewayJob.payload?.vmid ? `<div class="comp-actions">${btn('查看虚拟机', 'secondary', 'data-inspect-gateway')}</div>` : ''}</div>` : ''}
-        ${gatewayRemovals.slice(0, 3).map(job => `<div class="comp-job" role="status"><span>${e(t(job.payload?.gateway ? '删除已部署网关' : '删除网关模板'))} · #${e(job.id)} · ${e(jobStateLabel(job.status))}</span>${job.error ? `<small class="negative">${e(job.error)}</small>` : ''}</div>`).join('')}
-        ${(gateway.instances || []).map(vm => `<div class="comp-row"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}</small></div><div class="comp-actions">${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (removingGateway || deploying || downloadingGateway ? ' disabled' : ''))}</div></div>`).join('')}
+        ${gatewayRemovals.filter(job => !['completed', 'cancelled'].includes(job.status)).slice(0, 3).map(job => `<div class="comp-job" role="status"><span>${e(t(job.payload?.gateway ? '删除已部署网关' : '删除网关模板'))} · #${e(job.id)} · ${e(jobStateLabel(job.status))}</span>${job.error ? `<small class="negative">${e(job.error)}</small>` : ''}</div>`).join('')}
+        ${(gateway.instances || []).map(vm => `<div class="comp-row"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}${vm.needsUpgrade ? ' · 有可用升级' : ''}${vm.upgradeRecovery === 'verified' ? ' · 旧版本恢复校验通过' : vm.upgradeRecovery === 'unconfirmed' ? ' · 上次升级未确认，请查看任务' : ''}</small></div><div class="comp-actions">${vm.needsUpgrade ? btn(upgrading ? '升级中...' : '升级网关', 'secondary', `data-upgrade-gateway="${e(vm.id)}"` + (removingGateway || deploying || downloadingGateway || upgrading ? ' disabled' : ''), 'refresh') : ''}${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (removingGateway || deploying || downloadingGateway || upgrading ? ' disabled' : ''))}</div></div>`).join('')}
         <footer class="nc-gateway-footer">
           ${!gateway.installed && !downloadingGateway ? `<p>${e(t('模板下载并校验完成后即可部署。'))}</p>` : ''}
           <div class="nc-gateway-actions">
-            ${gateway.present || gateway.installed ? btn('删除网关模板', 'secondary danger', 'data-delete-gateway-template' + (removingGateway || downloadingGateway || deploying || !data.ssh?.ok ? ' disabled' : '')) : ''}
-            ${btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (removingGateway || downloadingGateway || deploying || !gateway.canDownload ? ' disabled' : ''), 'cloud')}
-            ${btn(deploying ? '部署中' : '部署隔离网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (removingGateway || deploying || downloadingGateway || !gateway.ready || !gateway.network ? ' disabled' : ''), 'plus')}
+            ${gateway.present || gateway.installed ? btn('删除网关模板', 'secondary danger', 'data-delete-gateway-template' + (removingGateway || downloadingGateway || deploying || upgrading || !data.ssh?.ok ? ' disabled' : '')) : ''}
+            ${btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (removingGateway || downloadingGateway || deploying || upgrading || !gateway.canDownload ? ' disabled' : ''), 'cloud')}
+            ${btn(deploying ? '部署中' : '部署生产网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (removingGateway || deploying || downloadingGateway || upgrading || !gateway.ready || !gatewayNetworkOptions.length ? ' disabled' : ''), 'plus')}
           </div>
         </footer>
       </section>
     </div>` : '';
     const jobsPanel = `<div class="nc-panel" ${activeTab === 'jobs' ? '' : 'hidden'}>
       <div class="nc-card-block">
-        <div class="nc-block-head"><h3>最近下载与导入任务（${jobsList.length}）</h3></div>
+        <div class="nc-block-head"><h3>最近下载与导入任务（${visibleJobs.length}）</h3></div>
         ${jobsHtml ? `<div class="comp-jobs">${jobsHtml}</div>` : '<p class="muted">暂无下载或导入任务记录。</p>'}
       </div>
     </div>`;
@@ -4725,6 +4750,26 @@ export async function nodeComponentsModal(nodeId) {
       const vm = gateway.instances?.find(row => String(row.id) === button.dataset.deleteGateway);
       if (vm) return removeGateway(button, vm);
     }));
+    content.querySelectorAll('[data-upgrade-gateway]').forEach(button => button.addEventListener('click', async () => {
+      const vm = gateway.instances?.find(row => String(row.id) === button.dataset.upgradeGateway);
+      if (!vm) return;
+      if (!await confirmAction(`将升级网关虚拟机 #${vm.vmid}，保留当前路由、证书和配置。升级失败会自动恢复旧版本并校验服务状态。`, { title: '升级反向代理网关', confirmTitle: '确认升级' })) return;
+      submitBackgroundTask(async () => {
+        const result = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/gateways/' + encodeURIComponent(vm.id) + '/upgrade', 'POST', {});
+        if (result.upToDate) return;
+        const jobId = result.job.id;
+        flash('网关升级任务已提交 #' + jobId);
+        while (true) {
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          const { jobs } = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/jobs');
+          const job = jobs.find(row => row.id === jobId);
+          if (!job) throw new Error('网关升级任务状态暂不可用，请查看任务列表');
+          if (job.status === 'completed') return;
+          if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error || '网关升级失败，请查看恢复结果');
+        }
+      }, { pending: '正在提交网关升级任务', success: '网关升级已完成，服务校验通过',
+        failure: '网关升级状态暂不可用，请查看任务列表' });
+    }));
     content.querySelector('[data-download-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
       const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
         componentId: gateway.downloadId, applyToNode: false, async: true,
@@ -4737,11 +4782,30 @@ export async function nodeComponentsModal(nodeId) {
       goTo(`/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(gatewayJob.payload.vmid)}&from=vms`);
     });
     content.querySelector('[data-deploy-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
-      if (!await confirmAction(t('将新建一台独立 NAT 虚拟机，自动分配 VMID 并启用销毁保护。公网接入由管理员另行配置。') + ' ' + gateway.network.bridge + ' · ' + gateway.network.ip, {
+      const addressId = content.querySelector('[name="gatewayAddressId"]')?.value;
+      const selectedNetwork = gatewayNetworkOptions.find(network => String(network.addressId) === String(addressId));
+      const gatewayAddress = content.querySelector('[name="gatewayDefaultGateway"]')?.value?.trim() || '';
+      const dnsServers = (content.querySelector('[name="gatewayDnsServers"]')?.value || '').split(/[\s,，]+/).filter(Boolean);
+      const publicIngress = content.querySelector('[name="gatewayPublicIngress"]')?.value?.trim() || '';
+      const resources = {
+        cpus: Number(content.querySelector('[name="gatewayCpus"]')?.value),
+        memoryGB: Number(content.querySelector('[name="gatewayMemoryGB"]')?.value),
+        diskGB: Number(content.querySelector('[name="gatewayDiskGB"]')?.value),
+      };
+      if (!selectedNetwork || !gatewayAddress || !dnsServers.length || !publicIngress
+          || !Number.isInteger(resources.cpus) || resources.cpus < 1 || resources.cpus > 16
+          || !Number.isInteger(resources.memoryGB) || resources.memoryGB < 1 || resources.memoryGB > 64
+          || !Number.isInteger(resources.diskGB) || resources.diskGB < 8 || resources.diskGB > 512) {
+        flash('请填写完整且有效的网关部署配置', true);
+        return;
+      }
+      const network = { ...selectedNetwork, gateway: gatewayAddress, dnsServers, publicIngress };
+      if (!await confirmAction(t('将新建一台生产反向代理网关虚拟机，并启用销毁保护。请确认公网入口、DNS 和资源配置正确。') + ' '
+          + `${network.bridge} · ${network.ip}/${network.prefix} · ${network.publicIngress} · ${resources.cpus} vCPU · ${resources.memoryGB} GiB · ${resources.diskGB} GiB`, {
         title: '部署反向代理网关', confirmTitle: '确认部署',
       })) return;
       const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
-        componentId: gateway.id, isolated: true, sha256: gateway.sha256, network: gateway.network,
+        componentId: gateway.id, mode: 'public', sha256: gateway.sha256, network, resources,
       });
       flash(t('网关部署任务已提交') + ' #' + result.job.id);
       if (content.isConnected && dialog.open) await renderModal();
@@ -4773,6 +4837,10 @@ export async function nodeComponentsModal(nodeId) {
             if (job.type === 'node_component_delete' && ['completed', 'failed'].includes(job.status)
                 && previousJobs.some(previous => previous.id === job.id && ['pending', 'running'].includes(previous.status))) {
               flash(job.status === 'completed' ? '服务组件已删除' : job.error || '服务组件删除失败', job.status === 'failed');
+            }
+            if (job.type === 'node_gateway_upgrade' && ['completed', 'failed'].includes(job.status)
+                && previousJobs.some(previous => previous.id === job.id && ['pending', 'running'].includes(previous.status))) {
+              flash(job.status === 'completed' ? '网关升级已完成，服务校验通过' : job.error || '网关升级失败，已反馈恢复结果', job.status === 'failed');
             }
           }
           const prevActive = previousJobs.some(j => ['pending', 'running'].includes(j.status));
@@ -5262,9 +5330,13 @@ async function adminAssistantPage(section) {
         ${field('Temperature', input('temperature', { type: 'number', step: '0.1', min: 0, max: 2, value: llm.temperature ?? 0.2 }))}
         ${field('Max Tokens', input('maxTokens', { type: 'number', step: 64, min: 256, max: 16384, value: llm.maxTokens ?? 2048 }))}
       </div>
-      <div class="action-row" style="margin-top:0;justify-content:flex-end">
-        ${llm.hasApiKey ? btn('清除 API Key', 'secondary danger', 'data-clear-llm-key') : ''}
-        <button class="btn primary" type="submit">保存大模型设置</button>
+      <div class="llm-settings-actions">
+        <span class="llm-test-status muted" data-llm-test-status role="status" aria-live="polite">填写后可直接测试接口连通性</span>
+        <div class="action-row" style="margin-top:0;justify-content:flex-end">
+          ${llm.hasApiKey ? btn('清除 API Key', 'secondary danger', 'data-clear-llm-key') : ''}
+          <button class="btn secondary" type="button" data-test-llm>测试连接</button>
+          <button class="btn primary" type="submit">保存设置</button>
+        </div>
       </div>
       <p class="form-error" role="alert"></p>
     </form>
@@ -5345,6 +5417,28 @@ async function adminAssistantPage(section) {
       });
       flash('大模型接入设置已保存');
       await rerender();
+    });
+    document.querySelector('[data-test-llm]')?.addEventListener('click', async event => {
+      const button = event.currentTarget;
+      const form = document.querySelector('#llm-settings-form');
+      const status = document.querySelector('[data-llm-test-status]');
+      if (!form || !status || button.disabled) return;
+      button.disabled = true;
+      status.textContent = '正在连接接口…';
+      status.className = 'llm-test-status muted';
+      try {
+        const payload = {
+          enabled: true, provider: form.elements.provider.value, baseUrl: form.elements.baseUrl.value,
+          model: form.elements.model.value, temperature: Number(form.elements.temperature.value),
+          maxTokens: Number(form.elements.maxTokens.value), ...(form.elements.apiKey.value ? { apiKey: form.elements.apiKey.value } : {}),
+        };
+        const result = await api('/admin/llm-settings/test', 'POST', payload);
+        status.textContent = '连接成功 · ' + result.model + ' · ' + result.latencyMs + 'ms';
+        status.className = 'llm-test-status positive';
+      } catch (error) {
+        status.textContent = error.message || '连接失败';
+        status.className = 'llm-test-status negative';
+      } finally { button.disabled = false; }
     });
     document.querySelector('[data-clear-llm-key]')?.addEventListener('click', () => localAction('清除大模型 API Key', '确定清除已保存的大模型 API Key 并关闭 AI 配置助手吗？', () => submitBackgroundTask(() => api('/admin/llm-settings', 'PUT', { clearApiKey: true, enabled: false }), {
       success: '已清除大模型 API Key', failure: '大模型 API Key 清除失败，请检查配置'

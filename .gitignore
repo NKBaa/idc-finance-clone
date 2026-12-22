@@ -6,6 +6,7 @@
 !/.env.example
 /coverage/
 /preview-shots/
+tools/web-gateway/idc-gateway-linux-amd64
 __pycache__/
 *.py[cod]
 *.sqlite

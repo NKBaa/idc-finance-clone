@@ -14,7 +14,7 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeBandwidthSummary, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, gatewayImageComponent, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
+import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayNetwork, gatewayNetworkChoices, gatewayReleaseTarget, productionGatewayNetwork, productionGatewayResources, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
 import { websiteAgent } from './website-agent.mjs';
 import { registerWebsiteRoutes } from './website-routes.mjs';
 import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
@@ -36,7 +36,7 @@ import { nodeCapacity, canFitNode } from './capacity.mjs';
 import { addRow, addUser, asUser, DEFAULT_BRANDING, hashPassword, INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME, log, normalizeBranding, normalizeUsername, now, secret, verifyPassword } from './store.mjs';
 import { adminAuthSettingsView, buildOAuthAuthorizeUrl, DEFAULT_AUTH_SETTINGS, exchangeOAuthUser, findOrCreateOAuthUser, normalizeAuthSettings, OAUTH_PROVIDERS, publicAuthOptions, validateRegistrationPolicy, verifyTurnstileToken } from './auth-settings.mjs';
 import { adminBillingSettingsView, billingDiscountForAmount, DEFAULT_BILLING_SETTINGS, normalizeBillingSettings, publicRechargeOptions } from './billing-settings.mjs';
-import { adminLlmSettingsView, DEFAULT_LLM_SETTINGS, executeAssistantActions, normalizeLlmSettings, runLlmAssistantChat } from './llm-assistant.mjs';
+import { adminLlmSettingsView, DEFAULT_LLM_SETTINGS, executeAssistantActions, normalizeLlmSettings, runLlmAssistantChat, testLlmConnection } from './llm-assistant.mjs';
 import { registerBackupRoutes } from './backup-routes.mjs';
 import { assignableOwner, isAdminVmAddressReserved, publicAdminVmJob, registerAdminVmCreationRoutes, releaseAdminVmAddresses, VM_CREATE_JOB } from './admin-vm-creation.mjs';
 import { cancelPendingInstanceOperations, cleanupInstanceBackups, instanceBusy, resolveBackupLimit, resolveSnapshotLimit, withInstanceLock } from './snapshot-backup.mjs';
@@ -511,6 +511,17 @@ addRoute('PUT', '/admin/llm-settings', 'admin', 'LlmSettingsInput → LlmSetting
   log(db, c.user, '更新大模型配置助手设置');
   return adminLlmSettingsView(db.llmSettings);
 }));
+addRoute('POST', '/admin/llm-settings/test', 'admin', 'LlmSettingsInput → LlmConnectionTest', async c => {
+  const settings = normalizeLlmSettings(c.body || {}, c.db.llmSettings || DEFAULT_LLM_SETTINGS, { vault: c.vault });
+  let url;
+  try { url = new URL(settings.baseUrl); } catch {
+    throw Object.assign(new Error('请检查大模型接口地址'), { status: 400, code: 'LLM_INVALID_URL' });
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw Object.assign(new Error('大模型接口必须使用 HTTPS 地址，且不能包含账号、密码或查询参数'), { status: 400, code: 'LLM_INVALID_URL' });
+  }
+  return await testLlmConnection({ settings, vault: c.vault });
+});
 addRoute('POST', '/admin/assistant/chat', 'admin', '{ messages } → { reply, actions, mode, model }', async c => {
   const messages = Array.isArray(c.body.messages) ? c.body.messages : [];
   if (!messages.length) invalid('messages');
@@ -3829,6 +3840,13 @@ addRoute('POST', '/admin/jobs/:id/retry', 'admin', '{} → AsyncJob', async c =>
       conflict('创建结果待核对，请在 PVE 检查该 VMID');
     }
     if (row.status !== 'failed' && !(row.status === 'cancelled' && row.payload?.archiveKind === 'multipart')) conflict('仅失败或已取消的分卷任务可以重试');
+    if (row.type === 'node_gateway_upgrade') {
+      if (db.asyncJobs.some(other => other.id !== row.id && other.targetId === row.targetId
+          && other.payload?.componentId?.startsWith(gatewayComponent.id) && ['pending', 'running'].includes(other.status))) {
+        conflict('请等待网关任务结束后再升级');
+      }
+      return addPendingJob(db, { type: row.type, targetType: row.targetType, targetId: row.targetId, payload: { ...row.payload } });
+    }
     if (row.payload?.archiveKind === 'multipart') {
       if (db.asyncJobs.some(other => other.id !== row.id && other.payload?.cacheKey === row.payload.cacheKey && ['pending','running'].includes(other.status))) conflict('相同版本已有导入任务');
       if (row.status === 'cancelled') {
@@ -4229,8 +4247,8 @@ addRoute('POST', '/admin/compute-nodes/:id/test', 'admin', '{} → NodeTestResul
   }
 });
 const nodeJobs = (db, id, includeMaintenance = false) => (db.asyncJobs || [])
-  .filter(job => job.targetId === id && (NODE_DOWNLOAD_TYPES.has(job.type) || (includeMaintenance && job.type === 'node_maintenance')))
-  .sort((a, b) => Number(isActiveNodeDownload(b)) - Number(isActiveNodeDownload(a)) || b.id - a.id)
+  .filter(job => job.targetId === id && (NODE_DOWNLOAD_TYPES.has(job.type) || ['node_component_install', 'node_component_delete', 'node_gateway_upgrade'].includes(job.type) || (includeMaintenance && job.type === 'node_maintenance')))
+  .sort((a, b) => Number(['pending', 'running'].includes(b.status)) - Number(['pending', 'running'].includes(a.status)) || b.id - a.id)
   .slice(0, 20);
 addRoute('GET', '/admin/compute-nodes/:id/images', 'admin', '无 → { images, storages, sshEnabled, warnings }', c => {
   const node = (c.db.computeNodes || []).find(row => row.id === c.params.id);
@@ -4273,8 +4291,12 @@ addRoute('GET', '/admin/compute-nodes/:id/components', 'admin', '无 → NodeCom
   const jobs = nodeJobs(db, node.id);
   if (status.gateway) {
     status.gateway.network = gatewayNetwork(db, current, { interfaces: status.pve.bridges });
+    status.gateway.networkOptions = gatewayNetworkChoices(db, current, { interfaces: status.pve.bridges });
     status.gateway.instances = db.infraVms.filter(row => row.nodeId === node.id && row.gatewayIdentity)
-      .map(({ id, vmid, name, gatewayVersion, gatewayNetwork }) => ({ id, vmid, name, version: gatewayVersion, ip: gatewayNetwork?.ip }));
+      .map(({ id, vmid, name, gatewayVersion, gatewayNetwork, gatewayUpgradeRecovery }) => ({
+        id, vmid, name, version: gatewayVersion, ip: gatewayNetwork?.ip,
+        needsUpgrade: gatewayVersion !== gatewayComponent.version, upgradeRecovery: gatewayUpgradeRecovery || '',
+      }));
   }
   const aliases = new Map(Object.entries(db.nodeTemplateCache || {})
     .filter(([key, cache]) => cache.nodeId === node.id && status.templates?.some(vm =>
@@ -4294,6 +4316,26 @@ addRoute('GET', '/admin/compute-nodes/:id/jobs', 'admin', '无 → { jobs }', c 
   if (!node) notFound();
   const jobs = nodeJobs(c.db, node.id, true);
   return { jobs };
+});
+addRoute('POST', '/admin/compute-nodes/:id/gateways/:gatewayId/upgrade', 'admin', '无 → { job }', c => {
+  const db = c.store.read();
+  const node = get(db, 'computeNodes', c.params.id);
+  const gateway = get(db, 'infraVms', Number(c.params.gatewayId));
+  if (gateway.role !== 'gateway' || gateway.nodeId !== node.id) notFound();
+  if (!node.enabled || node.driverType !== 'pve' || !node.ssh?.enabled) conflict('请先启用节点并确认 SSH 连接');
+  if (gateway.gatewayScope !== templateNodeScope(node) || !gateway.gatewayIdentity) conflict('网关虚拟机身份未确认，请先核对上次恢复结果');
+  if (gateway.gatewayVersion === gatewayComponent.version) return { job: null, upToDate: true, version: gateway.gatewayVersion };
+  const active = db.asyncJobs.find(job => job.targetId === node.id && ['pending', 'running'].includes(job.status)
+    && job.payload?.componentId?.startsWith(gatewayComponent.id)
+    && (job.type === 'node_gateway_upgrade' || job.type === 'node_component_install' || job.type === 'node_component_delete'));
+  if (active?.type === 'node_gateway_upgrade' && active.payload?.gatewayId === gateway.id) return { job: active };
+  if (active) conflict('请等待网关任务结束后再升级');
+  const job = enqueueJob(c.store, { type: 'node_gateway_upgrade', targetType: 'node', targetId: node.id,
+    payload: { nodeId: node.id, gatewayId: gateway.id, componentId: gatewayComponent.id,
+      identity: gateway.gatewayIdentity, vmid: String(gateway.vmid), nodeScope: templateNodeScope(node),
+      actorId: c.user.id, fromVersion: gateway.gatewayVersion, toVersion: gatewayComponent.version } });
+  c.write(state => log(state, c.user, `提交网关升级任务 #${job.id} (${node.id}/${gateway.vmid})`));
+  return { job };
 });
 addRoute('DELETE', '/admin/compute-nodes/:id/components/:componentId', 'admin', '?gatewayId= 可选 → { job }', c => {
   const db = c.store.read();
@@ -4322,6 +4364,8 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   const componentId = text(c.body.componentId || 'custom', 'componentId', 1, 80);
   const gateway = componentId === gatewayComponent.id;
   const gatewayDownload = componentId === gatewayImageComponent.id;
+  if ((gateway || gatewayDownload) && c.db.asyncJobs.some(job => job.type === 'node_gateway_upgrade'
+      && job.targetId === node.id && ['pending', 'running'].includes(job.status))) conflict('请等待网关升级结束后再操作');
   if ((gateway || gatewayDownload) && c.db.asyncJobs.some(job => job.type === 'node_component_delete'
       && job.targetId === node.id && ['pending', 'running'].includes(job.status))) conflict('网关删除任务正在执行，请稍后重试');
   if (gatewayDownload && (node.driverType !== 'pve' || !node.enabled || c.body.async === false
@@ -4329,8 +4373,8 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
     throw fail(409, 'GATEWAY_DOWNLOAD_INVALID', '请核对节点及隔离网关模板版本');
   }
   if (gateway && (node.driverType !== 'pve' || !node.enabled || c.body.async === false || c.body.customUrl
-      || c.body.isolated !== true || c.body.sha256 !== gatewayComponent.sha256)) {
-    throw fail(409, 'GATEWAY_DEPLOY_INVALID', '请核对节点及隔离网关模板版本');
+      || c.body.mode !== 'public' || c.body.sha256 !== gatewayComponent.sha256)) {
+    throw fail(409, 'GATEWAY_DEPLOY_INVALID', '请核对节点及生产网关模板版本');
   }
   const customUrl = text(c.body.customUrl ?? '', 'customUrl', 0, 500);
   const filename = text(c.body.filename ?? '', 'filename', 0, 120);
@@ -4343,16 +4387,15 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   }
   const duplicate = (c.db.asyncJobs || []).find((j) => j.type === 'node_component_install' && j.targetId === node.id && j.payload?.componentId === componentId && ['pending', 'running'].includes(j.status));
   if (duplicate) return { job: duplicate };
-  const network = gateway && gatewayNetwork(c.db, node, { addressId: c.body.network?.addressId });
-  if (gateway && (!network || Object.keys(network).some(key => network[key] !== c.body.network?.[key]))) {
-    conflict('请核对隔离 NAT 网桥和可用内网地址');
-  }
+  const network = gateway && productionGatewayNetwork(c.db, node, c.body.network);
+  const resources = gateway && productionGatewayResources(c.body.resources);
+  if (gateway && (!network || !resources)) conflict('请填写有效的生产网关网络、默认网关、DNS、公网入口和资源配置');
   const job = enqueueJob(c.store, {
     type: 'node_component_install',
     targetType: 'node',
     targetId: node.id,
     payload: gateway
-      ? { nodeId: node.id, componentId, network, nodeScope: templateNodeScope(node), storage: node.pve.storage, sha256: gatewayComponent.sha256, actorId: c.user.id }
+      ? { nodeId: node.id, componentId, gatewayMode: 'public', network, resources, nodeScope: templateNodeScope(node), storage: node.pve.storage, sha256: gatewayComponent.sha256, actorId: c.user.id }
       : { nodeId: node.id, componentId, customUrl, filename, kind, applyToNode, actorId: c.user.id,
         ...(gatewayDownload && { nodeScope: templateNodeScope(node) }) },
   });

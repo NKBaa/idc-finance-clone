@@ -7,6 +7,7 @@ import { adminNav, periods } from './admin-nav.js';
 import { t } from './i18n.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal } from './nic-allocation.js';
 import { ipImportModalWithPool, resourceLimitsButton } from './app-admin.js';
+import { mountInstanceWebsites } from './websites.js';
 export async function ordersPage() {
   let orders = await api('/orders');
   const orderRow = row => record(row, [date(row.createdAt), aId(`/orders/order?id=${row.id}`, row.id), e(row.type),
@@ -1729,6 +1730,7 @@ export async function serviceDetail(id) {
     <thead><tr><th scope="col">IP 地址</th><th scope="col">${maskLabel}</th><th scope="col">网关</th></tr></thead>
     <tbody>${rows}</tbody></table></div>`;
   const sysDiskType = item.product?.ssd ? 'SSD' : 'NVMe / SSD';
+  const websitePath = (!isOwner ? '/admin/websites' : '/websites') + '?instance=' + id;
 
   const zSettingRow = (label, rightHtml, desc = '', rowClass = '') => `<div class="z-setting-row${rowClass ? ' ' + e(rowClass) : ''}">
     <div class="z-setting-label"><strong>${e(label)}</strong>${desc ? zTipIcon(t(desc)) : ''}</div>
@@ -1820,14 +1822,23 @@ export async function serviceDetail(id) {
         </div>
       </section>
       ${!isNat || !activeInstance ? '' : `<section class="z-section-block">
-        <div class="z-section-head z-nat-head">
+        <div class="z-section-head">
           <h2>NAT 端口映射</h2>
-          ${link('/websites?instance=' + id, '网站管理', 'secondary', 'network')}
           ${item.natSyncStatus === 'pending' ? '<p class="muted">正在同步 NAT 映射</p>' : item.natSyncStatus === 'failed' ? '<p class="muted">NAT 映射尚未确认</p>' : ''}
         </div>
         <div class="z-setting-panel">
           ${zSettingRow('计数 / 上限', '<strong id="nat-quota-text">—</strong>')}
           ${zSettingRow('访问控制', `<div id="nat-load-status" aria-live="polite">加载端口映射…</div><div id="instance-nat" hidden></div>${canManageNatRules && !item.networkChangePending ? `<div class="action-row">${btn('新增端口映射', 'primary', 'data-nat-add disabled', 'plus')}</div>` : ''}`)}
+        </div>
+      </section>`}
+      ${!isNat ? '' : `<section class="z-section-block" aria-labelledby="instance-websites-title">
+        <div class="z-section-head z-websites-head">
+          <h2 id="instance-websites-title">网站管理</h2>
+          ${link(websitePath, '管理网站', 'secondary', 'network')}
+        </div>
+        <div id="instance-websites">
+          <div data-sites-feedback role="status" class="muted">正在加载网站…</div>
+          <div data-sites-table hidden></div>
         </div>
       </section>`}
       ${securityGroupPane}
@@ -1912,6 +1923,8 @@ export async function serviceDetail(id) {
   const body = heroHeader + navTabs + rescueBanner + `<div class="z-tab-content">${pane[active]}</div>`;
   return view(item.name, body, async () => {
     if (active === 'monitor') mountVmMonitorCharts(pts);
+    const websiteRoot = document.querySelector('#instance-websites');
+    if (websiteRoot) mountInstanceWebsites(websiteRoot, websitePath, id);
     paginateDeviceTables();
     const activityRoot = document.querySelector('#instance-activity');
     if (activityRoot) {

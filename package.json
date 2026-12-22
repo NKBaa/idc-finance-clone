@@ -14,6 +14,7 @@
     "test": "node scripts/run-tests.mjs",
     "verify": "npm run check && npm run docs && npm test",
     "smoke": "node --test test/api.test.mjs",
+    "gateway:build": "node scripts/build-gateway.mjs",
     "db:migrate": "node src/db/cli-migrate.mjs",
     "pve:smoke": "node scripts/pve-smoke.mjs",
     "clean:runtime": "node scripts/clean-runtime.mjs"

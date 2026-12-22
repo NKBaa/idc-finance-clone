@@ -6,7 +6,7 @@ import { downloadNodeImage } from './node-images.mjs';
 import { cacheKeyFor, confirmedTemplate, importedTemplateName, rememberTemplateCatalog, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
 import { WINDOWS_RELEASE_TEMPLATES, registeredMultipartAsset } from './windows-release-templates.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
-import { deployGateway, gatewayComponent, removeGatewayComponent } from './web-gateway.mjs';
+import { deployGateway, gatewayComponent, gatewayOperationLocks, removeGatewayComponent, upgradeGateway } from './web-gateway.mjs';
 
 const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   {
@@ -935,6 +935,51 @@ export async function importGitHubTemplate({
 
 export function createNodeComponentJobHandlers({ store, vault = null, sshRunner = runSshCommand, driverFactory = createNodeDriver } = {}) {
   return {
+    node_gateway_upgrade: async (job) => {
+      const db = store.read();
+      const node = (db.computeNodes || []).find(row => row.id === job.targetId || row.id === job.payload?.nodeId);
+      const gateway = (db.infraVms || []).find(row => row.id === Number(job.payload?.gatewayId));
+      if (!node || !gateway || gateway.role !== 'gateway' || gateway.nodeId !== node.id) {
+        throw Object.assign(new Error('网关升级目标不存在'), { status: 404, code: 'GATEWAY_NOT_FOUND', retryable: false });
+      }
+      const unchanged = (currentNode, current) => currentNode && current && currentNode.id === job.payload.nodeId
+        && job.targetId === currentNode.id && templateNodeScope(currentNode) === job.payload.nodeScope
+        && current.nodeId === currentNode.id && current.gatewayIdentity === job.payload.identity
+        && String(current.vmid) === job.payload.vmid && current.gatewayScope === job.payload.nodeScope
+        && job.payload.toVersion === gatewayComponent.version
+        && [job.payload.fromVersion, job.payload.toVersion].includes(current.gatewayVersion);
+      if (!unchanged(node, gateway)) throw Object.assign(new Error('网关升级目标已变更'), { retryable: false });
+      const locks = gatewayOperationLocks(store);
+      if (locks.has(gateway.id)) return { deferred: true, retryAfterMs: 5000 };
+      locks.add(gateway.id);
+      const onProgress = createJobProgressUpdater(store, job.id);
+      try {
+        const result = await upgradeGateway({ vault, node, gateway, onProgress, sshRunner, jobId: job.id });
+        store.write(state => {
+          const current = state.infraVms.find(row => row.id === gateway.id);
+          if (!unchanged(state.computeNodes.find(row => row.id === node.id), current)) {
+            throw Object.assign(new Error('网关身份在升级期间发生变化'), { retryable: false });
+          }
+          current.gatewayVersion = result.version;
+          current.gatewayUpgradeAt = now();
+          current.gatewayUpgradeRecovery = '';
+          const actor = (state.users || []).find(user => user.id === Number(job.payload?.actorId));
+          if (actor) addRow(state, 'logs', { userId: actor.id, description: `网关 ${node.id}/${gateway.vmid} 升级到 ${result.version}，服务与配置校验通过` });
+        });
+        onProgress(normalizeProgressState('completed', 100, 100));
+        return result;
+      } catch (error) {
+        store.write(state => {
+          const current = state.infraVms.find(row => row.id === gateway.id);
+          if (unchanged(state.computeNodes.find(row => row.id === node.id), current)) {
+            current.gatewayUpgradeRecovery = error.code === 'GATEWAY_UPGRADE_FAILED' ? 'verified' : 'unconfirmed';
+          }
+        });
+        throw error;
+      } finally {
+        locks.delete(gateway.id);
+      }
+    },
     node_maintenance: async (job) => {
       const node = (store.read().computeNodes || []).find((row) => row.id === job.targetId || row.id === job.payload?.nodeId);
       if (!node) throw Object.assign(new Error('计算节点不存在'), { status: 404, code: 'NODE_NOT_FOUND' });

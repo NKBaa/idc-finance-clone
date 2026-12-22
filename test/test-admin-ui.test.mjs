@@ -9,6 +9,12 @@ const instanceManageSource = source.slice(source.indexOf('function instanceManag
 const guest = { user: null, csrf: null };
 const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin', role: 'admin', mustChangePassword: true }, csrf: 'initial-csrf' };
 const admin = { user: { ...restricted.user, mustChangePassword: false }, csrf: 'changed-csrf' };
+const componentFormHelpers = {
+  t: value => value,
+  field: (label, html) => `${label}${html}`,
+  input: name => `<input name="${name}">`,
+  select: (name, choices) => `<select name="${name}">${choices.map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select>`,
+};
 const explicitLimitTestHelpers = {
   explicitLimitField: (name, label) => `<label>${label}<select name="${name}Mode"></select><input name="${name}Value"></label>`,
   bindExplicitLimitFields() {},
@@ -43,6 +49,8 @@ test('website review settings show selectable categories and submit only selecte
   assert.equal((displayed.html.match(/data-review-category=/g) || []).length, 7);
   assert.match(displayed.html, /data-review-category="adult" checked/);
   assert.doesNotMatch(displayed.html, /data-review-category="gambling" checked/);
+  assert.match(displayed.html, /data-review-test/);
+  assert.match(displayed.html, /data-review-test-status/);
   displayed.submit({ baseUrl: 'https://review.test/v1', model: 'test-model', apiKey: '', blockedCategoryAdult: 'on' }, {
     querySelectorAll: () => [{ dataset: { reviewCategory: 'adult' } }, { dataset: { reviewCategory: 'spam' } }],
   });
@@ -202,7 +210,7 @@ test('the template bind prompt opens with the standard name and confirms replaci
   const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
   const mappingHelpers = source.slice(source.indexOf('const OS_FAMILIES = ['), source.indexOf('\nconst osIconImage ='));
   await vm.runInNewContext(helpers + mappingHelpers + modalSource + 'nodeComponentsModal("pve-test")', {
-    dialog, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
+    dialog, ...componentFormHelpers, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
     alertBox: message => message, flash() {}, templateOsLabel: label => label, pveGiB: () => '1',
     modal(_title, html) {
       const buttons = Array.from(html.matchAll(/data-bind-template="([^"]+)" data-bind-name="([^"]*)"/g), ([, bindTemplate, bindName]) => ({
@@ -514,7 +522,7 @@ test('cloud template names can be set at binding and edited from the downloaded 
   const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
   const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
   await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("pve-test")', {
-    dialog, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
+    dialog, ...componentFormHelpers, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
     alertBox: message => message, flash: message => messages.push(message), templateOsLabel: label => label, pveGiB: () => '1',
     t: (message, params = {}) => Object.entries(params).reduce((text, [key, value]) => text.replaceAll(`{${key}}`, value), message),
     modal(_title, html) {
@@ -563,19 +571,21 @@ test('cloud template names can be set at binding and edited from the downloaded 
 
 test('gateway services enable deployment after downloading and link failed restores to the reserved VM', async () => {
   const gateway = { id: 'idc-web-gateway', downloadId: 'idc-web-gateway-image', version: '0.1.0',
-    canDownload: true, installed: false, ready: false, size: 100, path: '/gateway.vma.zst', storage: 'local-lvm',
-    network: { bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24 } };
+    sha256: 'gateway-hash', canDownload: true, installed: false, ready: false, size: 100, path: '/gateway.vma.zst', storage: 'local-lvm',
+    network: { addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33 },
+    networkOptions: [{ addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33 }] };
   const requests = [];
-  let job, content, markup, tick, destination;
+  let job, extraJobs = [], content, markup, tick, destination;
   const dialog = { open: true, close() { this.open = false; }, classList: { add() {} }, addEventListener() {},
     querySelector: selector => selector === '.modal-content' ? content : null };
   const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
   const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
   await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("edge")', {
-    dialog, document: { activeElement: null }, btn: (label, _style, attrs) => '<button ' + attrs + '>' + label + '</button>',
+    dialog, ...componentFormHelpers, document: { activeElement: null }, btn: (label, _style, attrs) => '<button ' + attrs + '>' + label + '</button>',
     t: message => message, alertBox: message => message, flash() {},
     goTo: path => { destination = path; },
-    runAction: (_button, action) => action(), setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
+    runAction: (_button, action) => action(), async confirmAction() { return true; },
+    setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
     modal(_title, html) {
       markup = html;
       if (content) content.isConnected = false;
@@ -583,16 +593,20 @@ test('gateway services enable deployment after downloading and link failed resto
       for (const selector of ['[data-download-gateway]', '[data-deploy-gateway]', '[data-inspect-gateway]', '[data-nc-tab="jobs"]']) {
         nodes.set(selector, { addEventListener(_type, listener) { this.click = () => listener({ currentTarget: this }); } });
       }
+      for (const [name, value] of Object.entries({
+        gatewayAddressId: 'edge-ip', gatewayDefaultGateway: '192.168.9.1', gatewayDnsServers: '1.1.1.1, 8.8.8.8',
+        gatewayPublicIngress: 'gateway.example.com', gatewayCpus: '2', gatewayMemoryGB: '4', gatewayDiskGB: '20',
+      })) nodes.set(`[name="${name}"]`, { value });
       nodes.set('.nc-modal-body', {});
       content = { isConnected: true, querySelector: selector => nodes.get(selector), querySelectorAll: () => [], contains: () => false };
     },
     async api(path, method, body) {
-      if (path.endsWith('/components')) return { gateway: { ...gateway }, jobs: job ? [structuredClone(job)] : [] };
-      if (path.endsWith('/jobs')) return { jobs: [structuredClone(job)] };
+      if (path.endsWith('/components')) return { gateway: { ...gateway }, jobs: [...extraJobs, ...(job ? [structuredClone(job)] : [])] };
+      if (path.endsWith('/jobs')) return { jobs: [...extraJobs, structuredClone(job)] };
       if (path.includes('/github-templates?')) return { templates: [] };
       assert.equal(path, '/admin/compute-nodes/edge/components/install');
       requests.push({ method, body: JSON.parse(JSON.stringify(body)) });
-      job = { id: 12, type: 'node_component_install', status: 'pending', payload: { componentId: gateway.downloadId } };
+      job = { id: 12, type: 'node_component_install', status: 'pending', payload: { componentId: body.componentId } };
       return { job };
     },
   });
@@ -618,6 +632,11 @@ test('gateway services enable deployment after downloading and link failed resto
   assert.match(markup, /网关模板已就绪/);
   assert.match(markup, /data-deploy-gateway>/);
   assert.match(markup, /重新下载网关模板/);
+  assert.doesNotMatch(markup, /#12 · 已完成/);
+  await content.querySelector('[data-deploy-gateway]').click();
+  assert.deepEqual(requests[1], { method: 'POST', body: { componentId: gateway.id, mode: 'public', sha256: 'gateway-hash',
+    network: { addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33, gateway: '192.168.9.1',
+      dnsServers: ['1.1.1.1', '8.8.8.8'], publicIngress: 'gateway.example.com' }, resources: { cpus: 2, memoryGB: 4, diskGB: 20 } } });
   job = { id: 13, type: 'node_component_install', status: 'running', payload: { componentId: gateway.id, vmid: '108' } };
   await tick();
   assert.doesNotMatch(markup, /data-inspect-gateway/);
@@ -632,9 +651,47 @@ test('gateway services enable deployment after downloading and link failed resto
   await tick();
   assert.match(markup, /网关虚拟机身份未确认，请先核对上次恢复结果/);
   assert.match(markup, /data-inspect-gateway>查看虚拟机/);
+  extraJobs = [{ id: 1606, type: 'node_component_delete', status: 'completed', payload: { componentId: gateway.downloadId } }];
+  await tick();
+  assert.doesNotMatch(markup, /#1606/);
   await content.querySelector('[data-inspect-gateway]').click();
   assert.equal(destination, '/cloud-servers/server?nodeId=edge&vmid=108&from=vms');
   assert.equal(dialog.open, false);
+});
+
+test('gateway upgrade closes the modal immediately and reports background completion or verified rollback', async () => {
+  const start = source.indexOf("    content.querySelectorAll('[data-upgrade-gateway]')");
+  const end = source.indexOf("    content.querySelector('[data-download-gateway]')", start);
+  const background = source.slice(source.indexOf('function submitBackgroundTask('), source.indexOf('function fallbackExecCopy('));
+  for (const terminal of ['completed', 'failed']) {
+    const messages = [];
+    let listener, polls = 0;
+    const dialog = { open: true, close() { this.open = false; } };
+    const button = { dataset: { upgradeGateway: '9' }, addEventListener(_event, handler) { listener = handler; } };
+    vm.runInNewContext(background + source.slice(start, end), {
+      dialog, nodeId: 'edge', gateway: { instances: [{ id: 9, vmid: '301' }] },
+      content: { querySelectorAll: () => [button] },
+      confirmAction: async () => true, rerender() {},
+      flash: (message, error = false) => messages.push({ message, error }),
+      setTimeout: resolve => resolve(),
+      async api(path, method) {
+        assert.equal(dialog.open, false);
+        if (method === 'POST') {
+          assert.equal(path, '/admin/compute-nodes/edge/gateways/9/upgrade');
+          return { job: { id: 77 } };
+        }
+        polls++;
+        return { jobs: [{ id: 77, status: polls === 1 ? 'running' : terminal,
+          error: terminal === 'failed' ? '网关升级失败，旧版本已恢复' : '' }] };
+      },
+    });
+    await listener();
+    assert.equal(dialog.open, false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(polls, 2);
+    assert.equal(messages.at(-1).error, terminal === 'failed');
+    assert.match(messages.at(-1).message, terminal === 'failed' ? /旧版本已恢复/ : /服务校验通过/);
+  }
 });
 
 test('node storage meters stay in name order when PVE changes the order and usage values', () => {
@@ -1109,7 +1166,7 @@ test('image download progress and inventory update without rebuilding the focuse
   const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
   await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("pve-test")', {
     dialog, document, URL, btn, icon: () => '', alertBox: message => message, field: (label, body) => label + body,
-    input: () => '', select: () => '',
+    input: () => '', select: () => '', t: value => value,
     runAction: (_el, action) => action(), setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
     modal() {
       rendered += 1;

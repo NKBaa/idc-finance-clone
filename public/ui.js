@@ -85,7 +85,8 @@ export function multipartJobActions(job) {
 export function jobProgressHtml(job, { note = '' } = {}) {
   const p = job.progress;
   if (job.payload?.componentId === 'idc-web-gateway') {
-    const stage = job.status === 'running' ? '部署反向代理网关' : jobStateLabel(job);
+    const operation = job.type === 'node_gateway_upgrade' ? '升级反向代理网关' : '部署反向代理网关';
+    const stage = job.status === 'running' ? operation : jobStateLabel(job);
     return progressBar({ stage, percent: p?.percent, showTransfer: false, indeterminate: !p && job.status !== 'failed',
       tone: job.status === 'completed' ? 'done' : job.status === 'failed' ? 'failed' : '' });
   }

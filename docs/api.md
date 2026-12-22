@@ -60,7 +60,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | --- | --- | --- | --- |
 | POST | `/logout` | `{}` | `{ ok: true }` |
 | GET | `/dashboard` | 无 | 首页摘要 |
-| GET | `/websites` | 无 | `{ websites, instances }`，当前账户的网站和实例 |
+| GET | `/websites` | `instance?` | `{ websites, instances }`，当前账户的网站和实例。按实例 ID 筛选时返回该实例的回源 IP `originIp` |
 | GET | `/websites/:id/root-certificate` | 本人已启用且在线的网站 ID | `{ pem, fingerprint }`，隔离网关本地根证书及指纹 |
 | POST | `/websites` | `{ action, ids?, instanceId?, domains?, protocol?, port?, group?, notes?, appeal? }`。`create` 指定实例、1 至 5 个 `.test` 域名、回源协议及端口，每台实例最多 3 个网站。`edit` 和 `appeal` 指定单个网站，`start`、`stop`、`check`、`delete` 每次最多 100 个 | `{ ids }`，网关在后台同步 |
 | GET | `/nav-counts` | 无 | 侧边栏角标：客户的待支付订单、未关闭工单、待审提现、待处理 IP 更换；管理员为全平台并含待审核实名 |
@@ -182,11 +182,12 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/admin/compute-nodes/:id` | 路径 ID | `{ id }` |
 | POST | `/admin/compute-nodes/:id/test` | `{}` | `NodeTestResult` |
 | GET | `/admin/compute-nodes/:id/components` | 无 | `NodeComponentsStatus`（节点组件运行状态、缺失检查与任务列表） |
+| POST | `/admin/compute-nodes/:id/gateways/:gatewayId/upgrade` | `{}` | `{ job }` 或 `{ upToDate: true, job: null, version }`。管理员提交已部署网关升级，重复提交返回同一活动任务。后台核验节点、虚拟机身份与网络，升级失败后恢复旧程序并核对 Caddy 服务及运行配置。 |
 | DELETE | `/admin/compute-nodes/:id/components/:componentId` | `idc-web-gateway-image` 删除模板，`idc-web-gateway?gatewayId=<id>` 删除已登记网关 | `{ job }`，后台执行。删除网关前核验虚拟机身份，阻止删除关联网站的网关，确认虚拟机移除后清除登记并释放预留地址。 |
 | GET | `/admin/compute-nodes/:id/images` | 无 | `{ images, storages, sshEnabled, warnings }`（当前节点存储中的 ISO 与模板源文件） |
 | POST | `/admin/compute-nodes/:id/images` | `{ url, filename?, storage? }` | `{ job }`（由节点下载公网 HTTPS 镜像，ISO 必须指定存储） |
 | DELETE | `/admin/compute-nodes/:id/images` | 查询参数 `group, filename, storage?`，使用列表返回值 | `{ deleted, filename }`（删除镜像文件，校验救援设置及虚拟机引用） |
-| GET | `/admin/compute-nodes/:id/jobs` | 无 | `{ jobs }`（镜像下载、组件安装与模板导入实时进度） |
+| GET | `/admin/compute-nodes/:id/jobs` | 无 | `{ jobs }`（镜像下载、组件安装、网关升级与模板导入实时进度） |
 | DELETE | `/admin/compute-nodes/:id/jobs` | 无 | `{ deleted }`（清理当前节点已结束的下载与导入任务记录） |
 | POST | `/admin/compute-nodes/:id/components/install` | `{ componentId, customUrl?, filename?, kind?, applyToNode?, async? }` | `{ job }` 或 `{ result }`。网关模板下载使用 `componentId=idc-web-gateway-image`，始终异步下载固定版本至节点并校验大小及 SHA-256。网关部署继续使用 `componentId=idc-web-gateway`，另传 `isolated=true, sha256, network`。 |
 | POST | `/admin/compute-nodes/:id/rescue-iso` | `{ osType: linux|windows, volid }` | `ComputeNode`（立即启用节点上已就绪的 Linux / Windows PE 救援 ISO） |
@@ -257,10 +258,11 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, ikuaiRuleIds?, managementUrl?, ... }` | `{ instance?, order?, natRule?, natRules?, natJobId?, infra? }`。认领业务实例会占用地址池内匹配的 IPv4 和 IPv6。基础设施的管理入口省略协议时使用 `http://`，带端口的 IPv6 需加方括号。 |
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
-| GET | `/admin/websites` | 无 | `{ websites, instances, gateways, settings }`，全平台网站、实例、网关及审核配置 |
+| GET | `/admin/websites` | `instance?` | `{ websites, instances, gateways, settings }`，按实例 ID 筛选网站和实例时返回回源 IP `originIp`，网关和审核配置为全平台数据 |
 | GET | `/admin/websites/:id/root-certificate` | 已启用且在线的网站 ID | `{ pem, fingerprint }`，隔离网关本地根证书及指纹 |
 | POST | `/admin/websites` | 同客户网站操作，另支持 `block`、`recheck` 和 `approve`。`approve` 需提交单个网站的 `ids`、审核时间 `reviewedAt` 和复审意见 `reason` | `{ ids }`，网关在后台同步 |
-| PATCH | `/admin/websites/review` | `{ baseUrl, model, apiKey? }`，使用 HTTPS，首次配置或更换地址时需提供密钥 | 脱敏的 AI 审核配置 |
+| POST | `/admin/websites/review/test` | `{provider?, baseUrl, model, apiKey?}` | 测试 AI 审核接口连通性、模型响应格式和延迟 |
+| PATCH | `/admin/websites/review` | `{provider?, baseUrl, model, apiKey?, blockedCategories?}`，使用 HTTPS，首次配置或更换地址时需提供密钥 | 脱敏的 AI 审核配置 |
 | GET | `/admin/instances/:id` | 路径 id | `AdminInstance`，含 `canEditClaim` 和 `hasInitialPassword` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim? }` | `Instance` |
 | DELETE | `/admin/instances/:id/ipv6?address=` | 查询参数 `address?` | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`（传入 `address` 时仅移除该 IPv6；省略时兼容旧客户端并移除全部。重试、电源和退款语义同用户端接口） |
@@ -291,6 +293,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | PUT | `/admin/billing-settings` | `BillingSettingsInput` | `BillingSettingsView`（保存并同步更新易支付配置与密钥） |
 | GET | `/admin/llm-settings` | 无 | `LlmSettingsView`（读取大模型配置助手设置，API Key 脱敏） |
 | PUT | `/admin/llm-settings` | `LlmSettingsInput` | `LlmSettingsView`（加密保存大模型 API Key 与模型参数） |
+| POST | `/admin/llm-settings/test` | `LlmSettingsInput` | `{ok, provider, model, endpoint, latencyMs, preview}`，测试真实大模型接口 |
 | POST | `/admin/assistant/chat` | `{ messages }` | `{ reply, actions, mode, model }`（通过大模型或本地引导生成商品/用户/虚拟机方案） |
 | POST | `/admin/assistant/execute` | `{ actions }` | `{ results }`（确认执行商品、明确选中的普通用户或虚拟机操作。批量用户操作支持启停和赠送余额） |
 | POST | `/admin/users/batch` | `{ userIds, disabled?, creditYuan?, note? }` | `{ count, ids }`（批量启停、赠送余额） |

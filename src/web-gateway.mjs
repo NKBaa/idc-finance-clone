@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import { isIPv4 } from 'node:net';
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { isIP, isIPv4 } from 'node:net';
+import { domainToASCII } from 'node:url';
 import { isAddressAvailable, releaseAddress } from './ipam.mjs';
 import { runSshCommand } from './node-ssh.mjs';
 import { nodeSshCredentials } from './node-management.mjs';
@@ -7,11 +11,85 @@ import { addRow, log } from './store.mjs';
 import { templateNodeScope } from './template-delivery.mjs';
 
 export const gatewayComponent = Object.freeze({
-  id: 'idc-web-gateway', version: '0.1.0',
-  path: '/var/lib/vz/idc-gateway/idc-web-gateway-0.1.0.vma.zst',
-  sha256: '38709e046c63fbddd5a6ea0e0651a3848bc852b8ac0f2f1fac5a29f0e830a8d7',
-  size: 249692372,
+  id: 'idc-web-gateway', version: '0.2.0',
+  path: '/var/lib/vz/idc-gateway/idc-web-gateway-0.2.0.vma.zst',
+  sha256: '8f38f097043e948df0dbf218086a896033942ca9e9c58944fe478f9a1d26c79c',
+  size: 227789165,
 });
+
+export function supportedGatewayVersion(value) {
+  return ['0.1.0', '0.1.1', gatewayComponent.version].includes(value);
+}
+
+const gatewayBinaryPath = fileURLToPath(new URL('../tools/web-gateway/idc-gateway-linux-amd64', import.meta.url));
+
+async function gatewayUpgradeBinary() {
+  try {
+    return await readFile(gatewayBinaryPath);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const response = await fetch('https://github.com/NKBaa/pve-vm-templates/releases/download/idc-web-gateway-v0.2.0/idc-gateway',
+    { signal: AbortSignal.timeout(30000) });
+  if (!response.ok) throw new Error('网关升级程序下载失败，请稍后重试');
+  const binary = Buffer.from(await response.arrayBuffer());
+  if (binary.length !== 2597016 || createHash('sha256').update(binary).digest('hex') !== '6f00c7e3efe95401aaff36948d212c544842565efd6f6f95007e3dc5db70ed0f') {
+    throw Object.assign(new Error('网关升级程序校验失败，请重新发布模板'), { retryable: false });
+  }
+  return binary;
+}
+
+const operationLocks = new WeakMap();
+export function gatewayOperationLocks(store) {
+  if (!operationLocks.has(store)) operationLocks.set(store, new Set());
+  return operationLocks.get(store);
+}
+
+export function gatewayUpgradeCommand({ nodeName, vmid, identity, version, binarySha256, network, jobId }) {
+  const guestProgram = readFileSync(new URL("../tools/web-gateway/upgrade.py", import.meta.url), "utf8");
+  const hostProgram = readFileSync(new URL("../tools/web-gateway/upgrade-host.py", import.meta.url), "utf8");
+  const spec = Buffer.from(JSON.stringify({ node: nodeName, vmid: String(vmid), identity, version, binarySha256,
+    network, jobId: String(jobId), supportedVersions: ["0.1.0", "0.1.1", gatewayComponent.version],
+    networkProgram: checkGatewayNetwork, guestProgram })).toString("base64");
+  const encodedHost = Buffer.from(hostProgram).toString("base64");
+  return `python3 -c "import base64;exec(base64.b64decode('${encodedHost}'))" ${spec}`;
+}
+
+export async function upgradeGateway({ node, gateway, vault, sshRunner = runSshCommand, binary = null, onProgress = null, jobId }) {
+  if (!node?.enabled || node.driverType !== 'pve' || !node.ssh?.enabled || gateway?.nodeId !== node.id
+      || gateway.gatewayScope !== templateNodeScope(node) || !/^[1-9]\d{2,8}$/.test(String(gateway.vmid))
+      || !/^[a-f0-9]{64}$/.test(gateway.gatewayIdentity)) {
+    throw Object.assign(new Error('网关升级目标未确认'), { code: 'GATEWAY_UPGRADE_TARGET_INVALID', retryable: false });
+  }
+  const payload = binary || await gatewayUpgradeBinary();
+  const digest = createHash('sha256').update(payload).digest('hex');
+  onProgress?.({ phase: 'uploading', bytes: 0, total: payload.length });
+  const result = await sshRunner(nodeSshCredentials(node, vault), gatewayUpgradeCommand({
+    nodeName: node.pve.nodeName, vmid: gateway.vmid, identity: gateway.gatewayIdentity,
+    version: gatewayComponent.version, binarySha256: digest, network: gateway.gatewayNetwork, jobId,
+  }), { input: payload.toString('base64'), timeoutMs: 180000, deadlineMs: 240000, onLine: event => {
+    if (event?.type === 'progress') onProgress?.(event);
+  } }).catch(error => {
+    const messages = {
+      GATEWAY_VM_UNCONFIRMED: '网关虚拟机身份未确认，请先核对上次恢复结果',
+      GATEWAY_BINARY_MISMATCH: '网关升级程序校验失败，请重新发布模板',
+      GATEWAY_UPGRADE_RECOVERY_FAILED: '网关升级失败且自动恢复未通过，请立即核对网关虚拟机',
+      GATEWAY_UPGRADE_FAILED: '网关升级失败，旧版本已恢复',
+      GATEWAY_UPGRADE_PRECONDITION_FAILED: '网关升级前检查未通过，请检查已安装版本和服务状态',
+      GATEWAY_UPGRADE_UNCONFIRMED: '网关升级结果尚未确认',
+    };
+    if (messages[error.code]) throw Object.assign(new Error(messages[error.code]), { code: error.code, retryable: false, cause: error });
+    throw error;
+  });
+  const report = JSON.parse(String(result.stdout || '').trim().split(/\r?\n/).pop());
+  if (report.version !== gatewayComponent.version || report.active !== true || !supportedGatewayVersion(report.oldVersion)
+      || !Number.isSafeInteger(report.revision) || !Number.isSafeInteger(report.routes)
+      || !/^[a-f0-9]{64}$/.test(report.configDigest)) {
+    throw Object.assign(new Error('网关升级结果尚未确认'), { code: 'GATEWAY_UPGRADE_UNCONFIRMED', retryable: false });
+  }
+  onProgress?.({ phase: 'completed', bytes: payload.length, total: payload.length });
+  return report;
+}
 
 export function privateGatewayIp(ip) {
   return isIPv4(ip || '') && /^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
@@ -51,13 +129,44 @@ export function gatewayNetwork(db, node, { reservation, interfaces, addressId } 
   return entry && { bridge, vlanTag: binding.natVlanTag ?? null, addressId: entry.id, ip: entry.ip, prefix: entry.prefix };
 }
 
+export function gatewayNetworkChoices(db, node, options = {}) {
+  return db.ipAddresses.filter(entry => entry.nodeId === node.id && entry.poolType === 'nat')
+    .map(entry => gatewayNetwork(db, node, { ...options, addressId: entry.id })).filter(Boolean);
+}
+
+export function productionGatewayNetwork(db, node, input, options = {}) {
+  const base = gatewayNetwork(db, node, { ...options, addressId: input?.addressId });
+  if (!base || input?.bridge !== base.bridge || input?.ip !== base.ip || input?.prefix !== base.prefix
+      || (input?.vlanTag ?? null) !== base.vlanTag) return null;
+  const gateway = String(input.gateway || '').trim();
+  const dnsServers = Array.isArray(input.dnsServers) ? [...new Set(input.dnsServers.map(value => String(value).trim()))] : [];
+  const publicIngress = String(input.publicIngress || '').trim().toLowerCase();
+  const ingressDomain = domainToASCII(publicIngress);
+  const validIngressDomain = ingressDomain && !isIP(publicIngress) && ingressDomain.length <= 253 && !ingressDomain.endsWith('.test')
+    && ingressDomain.split('.').length >= 2
+    && ingressDomain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  if (!gatewaySubnetContains(base, gateway) || dnsServers.length < 1 || dnsServers.length > 3
+      || dnsServers.some(address => !isIP(address))
+      || !(isIPv4(publicIngress) && !privateGatewayIp(publicIngress) || validIngressDomain)) return null;
+  return { ...base, gateway, dnsServers, publicIngress: ingressDomain || publicIngress };
+}
+
+export function productionGatewayResources(input) {
+  const cpus = Number(input?.cpus);
+  const memoryGB = Number(input?.memoryGB);
+  const diskGB = Number(input?.diskGB);
+  if (!Number.isInteger(cpus) || cpus < 1 || cpus > 16 || !Number.isInteger(memoryGB) || memoryGB < 1 || memoryGB > 64
+      || !Number.isInteger(diskGB) || diskGB < 8 || diskGB > 512) return null;
+  return { cpus, memoryGB, diskGB };
+}
+
 export const checkGatewayNetwork = String.raw`def check_network(node, network):
     bridge = network['bridge']
     info = json.loads(subprocess.check_output(['pvesh','get','/nodes/'+node+'/network/'+bridge,'--output-format','json']))
     if (info.get('type') != 'bridge' or not info.get('active') or info.get('bridge_ports','') not in ('', 'none', None)
             or info.get('address') == network['ip']
             or (network.get('vlanTag') and not (info.get('bridge_vlan_aware') or info.get('vlan-aware')))):
-        sys.exit('Expected an active isolated Linux bridge without physical ports: ' + bridge)
+        sys.exit('Expected an active Linux bridge without physical ports: ' + bridge)
 
 def matches_network(row, network):
     nic = row.get('net0','').split(',')
@@ -70,11 +179,16 @@ def matches_network(row, network):
     expected = ['bridge='+network['bridge']]
     if network.get('vlanTag'):
         expected.append('tag='+str(network['vlanTag']))
-    return sorted(nic[1:]) == sorted(expected) and row.get('ipconfig0') == 'ip='+network['ip']+'/'+str(network['prefix'])`;
+    ipconfig = 'ip=' + network['ip'] + '/' + str(network['prefix'])
+    if network.get('gateway'):
+        ipconfig += ',gw=' + network['gateway']
+    nameservers = ' '.join(network.get('dnsServers') or [])
+    return (sorted(nic[1:]) == sorted(expected) and row.get('ipconfig0') == ipconfig
+            and row.get('nameserver','') == nameservers)`;
 
 // A job always retries the same VMID. Only the VM carrying its own receipt may resume.
-export function gatewayDeploymentCommand({ nodeName, storage, vmid, identity, network }) {
-  const settings = { nodeName, storage, vmid, identity, network, ...gatewayComponent };
+export function gatewayDeploymentCommand({ nodeName, storage, vmid, identity, network, resources = { cpus: 2, memoryGB: 1, diskGB: 8 } }) {
+  const settings = { nodeName, storage, vmid, identity, network, resources, ...gatewayComponent };
   const encoded = Buffer.from(JSON.stringify(settings)).toString('base64');
   return String.raw`python3 - ${encoded} <<'PY'
 import base64, fcntl, hashlib, http.client, json, os, pathlib, signal, socket, struct, subprocess, sys, tempfile, time
@@ -86,10 +200,14 @@ vmid, storage = spec['vmid'], spec['storage']
 name = 'idc-web-gateway-' + vmid
 marker = 'idc-infrastructure:' + spec['identity']
 network = spec['network']
+resources = spec.get('resources') or {'cpus': 2, 'memoryGB': 1, 'diskGB': 8}
 nic = 'virtio,bridge=' + network['bridge']
 if network.get('vlanTag'):
     nic += ',tag=' + str(network['vlanTag'])
 ipconfig = 'ip=' + network['ip'] + '/' + str(network['prefix'])
+if network.get('gateway'):
+    ipconfig += ',gw=' + network['gateway']
+nameservers = ' '.join(network.get('dnsServers') or [])
 
 def run(*args):
     return subprocess.check_output(args, text=True).strip()
@@ -111,14 +229,27 @@ def prepare_restore(source, target):
     try:
         subprocess.check_output(['zstd','-q','-d','--sparse','-o',str(target),'-'], stdin=source)
         with target.open('r+b') as image:
-            header = bytearray(image.read(12800))
-            if hashlib.sha256(header).hexdigest() != '61267d9e71e578646d11b12b9fba01652328ae96c1e05a1b0705a2ea34090fe3':
+            prefix = image.read(64)
+            if len(prefix) != 64 or prefix[:8] != b'VMA' + bytes([0, 0, 0, 0, 1]):
                 restore_error('GATEWAY_VMA_INVALID')
+            header_size = struct.unpack_from('>I', prefix, 56)[0]
+            if header_size < 12288 or header_size > 1048576:
+                restore_error('GATEWAY_VMA_INVALID')
+            header = bytearray(prefix + image.read(header_size - 64))
+            original_checksum = bytes(header[32:48])
+            header[32:48] = bytes(16)
+            if len(header) != header_size or hashlib.md5(header, usedforsecurity=False).digest() != original_checksum:
+                restore_error('GATEWAY_VMA_INVALID')
+            header[32:48] = original_checksum
             # Append a replacement config in the VMA header padding. Device offsets stay valid.
             base, used = struct.unpack_from('>II', header, 48)
             config_offset = base + struct.unpack_from('>I', header, 3068)[0]
             length = struct.unpack_from('<H', header, config_offset)[0]
             config = header[config_offset+2:config_offset+2+length]
+            if b'#qmdump#map:scsi0:drive-scsi0:' in config:
+                return
+            if hashlib.sha256(header).hexdigest() != '61267d9e71e578646d11b12b9fba01652328ae96c1e05a1b0705a2ea34090fe3':
+                restore_error('GATEWAY_VMA_INVALID')
             config += b'#qmdump#map:scsi0:drive-scsi0:local-lvm:raw:\n'
             blob = struct.pack('<H', len(config)) + config
             if base + used + len(blob) > len(header):
@@ -141,13 +272,14 @@ def checked_config():
         print(json.dumps({'type':'error','code':'GATEWAY_VM_UNCONFIRMED','message':message}), flush=True)
         sys.exit(message)
     if (not matches_network(row, network)
-            or 'cloudinit' not in row.get('ide2','') or not row.get('scsi0','').startswith(storage + ':')):
-        sys.exit('Gateway isolation or disk configuration changed. Check VM ' + vmid)
+            or 'cloudinit' not in row.get('ide2','') or not row.get('scsi0','').startswith(storage + ':')
+            or int(row.get('cores', 0)) != resources['cpus'] or int(row.get('memory', 0)) != resources['memoryGB'] * 1024):
+        sys.exit('Gateway network or resource configuration changed. Check VM ' + vmid)
     return row
 
 def check_boot_disk(row):
-    if 'size=8G' not in row['scsi0'].split(','):
-        sys.exit('Gateway boot disk must be 8 GiB. Check VM ' + vmid)
+    if 'size=' + str(resources['diskGB']) + 'G' not in row['scsi0'].split(','):
+        sys.exit('Gateway boot disk size differs from deployment settings. Check VM ' + vmid)
 
 def check_ingress():
     # An unnumbered private bridge may have no route from the host. Never probe via its default route.
@@ -216,6 +348,7 @@ with archive.with_name('.deployment.lock').open('a') as lock, archive.open('rb')
             sys.exit('Unexpected gateway image configuration')
         run('qm','set',vmid,'--digest',row['digest'],'--description',marker,'--name',name,
             '--net0',nic,'--ide2',storage+':cloudinit','--ipconfig0',ipconfig,
+            '--nameserver',nameservers,'--cores',str(resources['cpus']),'--memory',str(resources['memoryGB']*1024),
             '--onboot','1','--protection','1')
     row = checked_config()
     receipt.unlink(missing_ok=True)
@@ -223,6 +356,9 @@ with archive.with_name('.deployment.lock').open('a') as lock, archive.open('rb')
     if run('qm','status',vmid) == 'status: stopped':
         if 'size=3G' in row['scsi0'].split(','):
             run('qm','resize',vmid,'scsi0','8G','--digest',row['digest'])
+        row = checked_config()
+        if resources['diskGB'] > 8 and 'size=8G' in row['scsi0'].split(','):
+            run('qm','resize',vmid,'scsi0',str(resources['diskGB'])+'G','--digest',row['digest'])
         check_boot_disk(checked_config())
         run('qm','start',vmid)
     check_boot_disk(checked_config())
@@ -317,14 +453,14 @@ export function releaseGatewayAddress(db, entry) {
   releaseAddress(db, entry);
 }
 
-function registerGateway(db, node, report, network, actorId) {
+function registerGateway(db, node, report, network, actorId, mode = 'isolated', resources = { cpus: 2, memoryGB: 1, diskGB: 8 }) {
   const { vmid, name, identity, version, ingress } = report;
   return addRow(db, 'infraVms', {
     nodeId: node.id, pveNode: node.pve.nodeName, vmid, name, role: 'gateway',
     gatewayIdentity: identity, gatewayVersion: version, gatewayScope: templateNodeScope(node),
-    gatewayMode: 'isolated', protected: true, claimedBy: actorId,
+    gatewayMode: mode, protected: true, claimedBy: actorId,
     gatewayNetwork: network, gatewayIngress: ingress, managementIp: network.ip, managementUrl: '', notes: '', boundNodeId: node.id,
-    cpus: 2, memoryGB: 1, diskGB: 8, bridge: network.bridge,
+    cpus: resources.cpus, memoryGB: resources.memoryGB, diskGB: resources.diskGB, bridge: network.bridge,
   });
 }
 
@@ -336,26 +472,32 @@ export async function recoverGateway({ store, addressId, reservation, actor, ver
     const entry = db.ipAddresses.find(row => row.id === addressId);
     const target = gatewayReleaseTarget(db, entry);
     if (!target || entry.gatewayReservation !== reservation || checkBinding(db, target.node, target.vmid, target.identity)) throw unavailable();
-    const network = gatewayNetwork(db, target.node, { reservation, addressId });
     const job = db.asyncJobs.find(row => row.id === reservation);
+    const mode = job?.payload?.gatewayMode || 'isolated';
+    const network = mode === 'public'
+      ? productionGatewayNetwork(db, target.node, job.payload.network, { reservation })
+      : gatewayNetwork(db, target.node, { reservation, addressId });
+    const resources = mode === 'public' ? productionGatewayResources(job?.payload?.resources) : { cpus: 2, memoryGB: 1, diskGB: 8 };
+    if (!resources) throw unavailable();
     if (!network || (job && Object.keys(network).some(key => network[key] !== job.payload.network[key]))) throw unavailable();
-    return { ...target, network, job };
+    return { ...target, network, job, mode, resources };
   }
-  const { node, vmid, identity, scope, network } = readTarget(store.read());
-  const gateway = { nodeId: node.id, vmid, gatewayIdentity: identity, gatewayScope: scope, gatewayMode: 'isolated', gatewayNetwork: network };
+  const { node, vmid, identity, scope, network, mode, resources } = readTarget(store.read());
+  const gateway = { nodeId: node.id, vmid, gatewayIdentity: identity, gatewayScope: scope, gatewayMode: mode,
+    gatewayNetwork: network, ...resources };
   const status = await verify(node, gateway).catch(() => null);
-  if (!status?.active || status.version !== gatewayComponent.version || status.routes !== 0 || !status.configDigest) throw unavailable();
+  if (!status?.active || !supportedGatewayVersion(status.version) || status.routes !== 0 || !status.configDigest) throw unavailable();
   return store.write(db => {
     const latest = readTarget(db);
     if (latest.identity !== identity || latest.scope !== scope || latest.vmid !== vmid || latest.node.pve.storage !== node.pve.storage
         || Object.keys(network).some(key => network[key] !== latest.network[key])) throw unavailable();
     const result = { vmid, name: 'idc-web-gateway-' + vmid, version: status.version };
-    const row = registerGateway(db, latest.node, { ...result, identity, ingress: 'recovered' }, network, actor.id);
+    const row = registerGateway(db, latest.node, { ...result, identity, ingress: 'recovered' }, network, actor.id, mode, resources);
     if (latest.job) {
       Object.assign(latest.job, { status: 'completed', result, error: '', updatedAt: row.createdAt,
         progress: { phase: 'completed', percent: 100, bytes: 100, total: 100 } });
     }
-    log(db, actor, '核验并接管隔离反向代理网关 ' + node.id + '/' + vmid);
+    log(db, actor, '核验并接管反向代理网关 ' + node.id + '/' + vmid);
     return { id: row.id, vmid };
   });
 }
@@ -367,12 +509,20 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
     throw Object.assign(new Error('网关部署参数无效'), { retryable: false });
   }
   const identity = deploymentIdentity(job);
+  const mode = job.payload.gatewayMode || 'isolated';
+  const resources = mode === 'public' ? productionGatewayResources(job.payload.resources) : { cpus: 2, memoryGB: 1, diskGB: 8 };
+  if (!resources) throw Object.assign(new Error('生产网关资源配置无效'), { retryable: false });
   const network = store.write(db => {
     if (checkBinding(db, node, vmid, identity)) return null;
     const payload = db.asyncJobs.find(row => row.id === job.id).payload;
-    const selected = gatewayNetwork(db, node, { reservation: payload.vmid ? job.id : null, addressId: payload.network?.addressId });
-    if (!selected || !payload.network || Object.keys(selected).some(key => selected[key] !== payload.network[key])) {
-      throw Object.assign(new Error('请核对隔离 NAT 网桥和可用内网地址'), { retryable: false });
+    const selected = mode === 'public'
+      ? productionGatewayNetwork(db, node, payload.network, { reservation: payload.vmid ? job.id : null })
+      : gatewayNetwork(db, node, { reservation: payload.vmid ? job.id : null, addressId: payload.network?.addressId });
+    if (!selected || !payload.network || Object.keys(selected).some(key =>
+      JSON.stringify(selected[key]) !== JSON.stringify(payload.network[key]))) {
+      throw Object.assign(new Error(mode === 'public'
+        ? '请核对生产网关网络、默认网关、DNS 和公网入口配置'
+        : '请核对隔离 NAT 网桥和可用内网地址'), { retryable: false });
     }
     const entry = db.ipAddresses.find(row => row.id === selected.addressId);
     Object.assign(entry, { status: 'reserved', gatewayReservation: job.id, cooldownUntil: '',
@@ -383,7 +533,7 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
   if (!network) return { vmid, name: 'idc-web-gateway-' + vmid, version: gatewayComponent.version };
   await store.persist?.();
   checkNode(store.read().computeNodes.find(row => row.id === node.id), job);
-  const command = gatewayDeploymentCommand({ nodeName: node.pve.nodeName, storage: node.pve.storage, vmid, identity, network });
+  const command = gatewayDeploymentCommand({ nodeName: node.pve.nodeName, storage: node.pve.storage, vmid, identity, network, resources });
   const result = await sshRunner(nodeSshCredentials(node, vault), command, {
     timeoutMs: 600000, deadlineMs: 900000,
     onLine(event) {
@@ -408,8 +558,8 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
   store.write(db => {
     checkNode(db.computeNodes.find(row => row.id === node.id), job);
     if (checkBinding(db, node, vmid, identity)) return;
-    registerGateway(db, node, report, network, job.payload.actorId);
-    log(db, { id: job.payload.actorId }, '部署隔离反向代理网关 ' + node.id + '/' + vmid);
+    registerGateway(db, node, report, network, job.payload.actorId, mode, resources);
+    log(db, { id: job.payload.actorId }, '部署反向代理网关 ' + node.id + '/' + vmid);
   });
   onProgress({ phase: 'completed', bytes: 100, total: 100 });
   return { vmid, name: report.name, version: report.version };

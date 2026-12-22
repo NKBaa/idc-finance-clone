@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayDeploymentCommand, gatewayRemovalCommand, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from '../src/web-gateway.mjs';
+import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayDeploymentCommand, gatewayRemovalCommand, gatewayNetwork, gatewayReleaseTarget, productionGatewayNetwork, productionGatewayResources, recoverGateway, releaseGatewayAddress } from '../src/web-gateway.mjs';
 import { previewLogCleanup } from '../src/log-cleanup.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
 import { isAddressAvailable, releaseAddress } from '../src/ipam.mjs';
@@ -32,6 +32,35 @@ function fixture() {
   }).node_component_install;
   return { node, db, store, job, requests, deploy: () => handler(structuredClone(job)) };
 }
+
+test('production gateway deployment validates and records administrator network and VM settings', async () => {
+  const { node, db, job } = fixture();
+  const base = gatewayNetwork(db, node);
+  const network = { ...base, gateway: '192.168.9.1', dnsServers: ['1.1.1.1', '2001:4860:4860::8888'], publicIngress: 'gateway.example.com' };
+  const resources = { cpus: 4, memoryGB: 8, diskGB: 32 };
+  assert.deepEqual(productionGatewayNetwork(db, node, network), network);
+  assert.equal(productionGatewayNetwork(db, node, { ...network, gateway: '192.168.10.1' }), null);
+  assert.equal(productionGatewayNetwork(db, node, { ...network, publicIngress: '192.168.9.10' }), null);
+  assert.deepEqual(productionGatewayResources(resources), resources);
+  assert.equal(productionGatewayResources({ ...resources, diskGB: 7 }), null);
+  Object.assign(job.payload, { gatewayMode: 'public', network, resources });
+  const commandSettings = [];
+  const handler = createNodeComponentJobHandlers({ store: { read: () => db, write: fn => fn(db) },
+    driverFactory: () => ({ nextVmId: async () => '301' }),
+    sshRunner: async (_credentials, command) => {
+      commandSettings.push(JSON.parse(Buffer.from(command.split(' ')[2], 'base64')));
+      return { stdout: JSON.stringify({ vmid: '301', name: 'idc-web-gateway-301', version: gatewayComponent.version,
+        identity: commandSettings[0].identity, ingress: 'guest' }) };
+    },
+  }).node_component_install;
+  await handler(structuredClone(job));
+  assert.equal(commandSettings[0].resources.cpus, 4);
+  assert.equal(commandSettings[0].resources.memoryGB, 8);
+  assert.equal(commandSettings[0].network.publicIngress, 'gateway.example.com');
+  assert.equal(db.infraVms[0].gatewayMode, 'public');
+  assert.equal(db.infraVms[0].cpus, 4);
+  assert.equal(db.infraVms[0].diskGB, 32);
+});
 
 test('gateway retries use one VMID and register exactly one protected infrastructure VM', async () => {
   const { deploy, job, db, requests } = fixture();
@@ -499,7 +528,8 @@ def fake(args, **kwargs):
         assert values['--ipconfig0'] == 'ip=192.168.9.8/24'
         row.update(description=values['--description'], name=values['--name'], net0='virtio=aa:bb:cc:dd:ee:ff,bridge=vmbr7,tag=33',
                    protection=int(values['--protection']), onboot=int(values['--onboot']), ipconfig0=values['--ipconfig0'],
-                   ide2=values['--ide2'], digest='B')
+                   ide2=values['--ide2'], nameserver=values['--nameserver'], cores=int(values['--cores']),
+                   memory=int(values['--memory']), digest='B')
     elif op == 'resize':
         assert args[3:] == ('scsi0','8G','--digest','B')
         row['scsi0'] = row['scsi0'].replace('3G','8G')
@@ -519,7 +549,7 @@ marker.touch()
 deploy('reservation released')
 assert not calls
 marker.unlink()
-deploy('isolated Linux bridge')
+deploy('active Linux bridge without physical ports')
 assert not calls
 ports = ''
 restore_fails = True
@@ -546,11 +576,11 @@ with patch.object(http.client, 'HTTPConnection') as connect:
 assert not calls
 power = 'stopped'
 row['net1'] = 'virtio=00,bridge=vmbr0'
-deploy('isolation')
+deploy('Gateway network or resource configuration changed')
 assert not calls
 del row['net1']
 row['scsi0'] = 'local-lvm:wrong,size=4G'
-deploy('8 GiB')
+deploy('Gateway boot disk size differs from deployment settings')
 assert not calls
 del row['description']
 deploy('identity mismatch')
