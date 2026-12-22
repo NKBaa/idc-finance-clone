@@ -86,8 +86,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/instances/:id/vnc` | `{}` | `{ token, wsUrl, expiresIn }` |
 | POST | `/instances/:id/password` | `{ password }` | `Instance`，`passwordMethod` 标记来宾代理或待验证的 Cloud-Init 写入 |
 | GET | `/instances/:id/credentials` | 无 | `{ username, password }`（客户查看本人实例初始/最新密码） |
-| POST | `/instances/:id/resize-disk` | `{ sizeGB }` | `Instance` |
-| POST | `/instances/:id/data-disk` | `{ sizeGB, requestId? }` | `{ instance, order, chargedCents, monthlyDelta, action, disk }`。按 100 GB 档新增或扩容数据盘，购买实例与认领实例均可使用。关联商品的固定期限实例按剩余周期折算，并调整续费月价。无限期或未关联商品的认领实例按档一次性收费。 |
+| POST | `/instances/:id/resize-disk` | `{ sizeGB, restartConfirmed? }` | `Instance`。确认重启后，运行中实例重启，关机实例开机。返回 `restartStatus`（`restarted`、`started`、`unknown` 或 `failed`）。 |
+| POST | `/instances/:id/data-disk` | `{ sizeGB, requestId?, restartConfirmed? }` | `{ instance, order, chargedCents, monthlyDelta, action, disk, restartStatus? }`。重启行为同系统盘。按 100 GB 档新增或扩容数据盘，购买实例与认领实例均可使用。关联商品的固定期限实例按剩余周期折算，并调整续费月价。无限期或未关联商品的认领实例按档一次性收费。 |
 | POST | `/instances/:id/rescue` | `{ mode: enter\|exit }` | `Instance` |
 | POST | `/instances/:id/reinstall` | `{ image?, password?, sshKeyId? }` | `Instance`，未缓存云端模板时返回 `{ queued, job, instance }` 并在后台下载后继续重装，仅支持声明安全重装能力的驱动 |
 | GET | `/instances/:id/nat-rules` | 无 | `{ maxRules, rules }`（上限为 `null` 表示未配置，为 `0` 表示不限） |
@@ -99,6 +99,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/instances/:id/network-bandwidth` | 无 | `{ totalMbps, nics: [{ slot, bandwidthMbps, currentMbps }] }`。依据 PVE 中的网关、DNS、DHCP/SLAAC 和公网地址识别参与套餐限速的网卡。纯内网通信网卡不计入。PVE 无网卡地址配置时沿用现有分配规则。当前限速不符合套餐时，预填值改为均分。 |
 | PATCH | `/instances/:id/network-bandwidth` | `{ allocation: { net0: 60, net1: 40 } }` | `{ totalMbps, allocation }`。实例所有者提交全部参与限速的网卡（单位 Mbps，最小 0.001，最多三位小数）；纯内网网卡不能提交，且重新下发限速时会清除其旧限速。合计不得超过套餐带宽。要求套餐含正数带宽且至少两块外网/NAT 网卡；不限 NAT/独立公网模式。 |
 | POST | `/instances/:id/network-mode` | `{ networkMode: 'dedicated' }` | `{ instance, releasedNatRules }`（需商品允许切换，自动分配独立 IPv4、切换网桥并清理 NAT） |
+| POST | `/instances/:id/traffic-packages` | `{ packageGB, totalCents, resetAt, requestId }` | `{ instance, order }`。购买 1–10000 GB 本周期流量包，核对金额（分）和重置时间后从钱包一次扣款。无需重启，重置时清零。 |
 | GET | `/instances/:id/upgrade-options` | 无 | `{ current, options, currentMonthlyPrice, expiresAt }`（获取当前实例可用升降级规格选项） |
 | POST | `/instances/:id/upgrade/quote` | `{ cpu?, memory?, bandwidth?, traffic? }` | `UpgradeQuote`（计算实时月费及折算差价/退款） |
 | POST | `/instances/:id/upgrade` | `{ cpu?, memory?, bandwidth?, traffic?, requestId? }` | `{ instance, order, quote }`。仅创建待支付差价单，不扣款或修改实例。报价有效期由 `UNPAID_ORDER_LOCK_MINUTES` 控制；每实例仅一张有效待支付配置升降级单。正差价为应付金额，降配订单 `total` 为 0，退款金额见 `upgradeQuote.proratedCents` 的绝对值。付款时重新检查归属、规格、有效期与节点容量，实例基线已变化须取消重下；取消和超时不归还商品库存。 |

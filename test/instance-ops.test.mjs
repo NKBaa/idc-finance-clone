@@ -121,6 +121,7 @@ test('customers can power, reset password, resize and rescue their cloud instanc
   const calls = [];
   const directPve = {
     nodeName: 'pve',
+    status: async () => ({ status: 'running' }),
     nextVmId: async () => '200',
     create: async (options) => ({ vmid: options.vmid, name: options.name }),
     setDiskIoLimits: async () => ({ status: 'applied' }),
@@ -164,7 +165,9 @@ test('customers can power, reset password, resize and rescue their cloud instanc
     assert.ok(calls.some(call => call[0] === 'password' && call[2] === 'Administrator' && call[3] === 'Windows#Pass55'));
     const credentials = await call(base, `/instances/${id}/credentials`, {}, customer);
     assert.equal(credentials.data.data.username, 'Administrator');
-    await call(base, `/instances/${id}/resize-disk`, { method: 'POST', body: { sizeGB: 20 } }, customer);
+    const resize = await call(base, `/instances/${id}/resize-disk`, { method: 'POST', body: { sizeGB: 20, restartConfirmed: true } }, customer);
+    assert.equal(resize.data.data.restartStatus, 'restarted');
+    assert.deepEqual(calls.slice(-2).map(row => row[0]), ['resize', 'reboot']);
     await call(base, `/instances/${id}/rescue`, { method: 'POST', body: { mode: 'enter' } }, customer);
     assert.ok(calls.some((call) => call[0] === 'start'));
     assert.ok(calls.some((call) => call[0] === 'password'));
@@ -337,6 +340,24 @@ test('GET /instances/:id/metrics and PATCH remark/autoTrafficPurchase work for Z
     assert.equal(disabled.data.data.autoTrafficPackageGB, 10);
     assert.equal(disabled.data.data.autoTrafficCycleLimitCents, 500);
     assert.equal(disabled.data.data.trafficPurchaseError, undefined);
+
+    const path = '/instances/' + inst.id + '/traffic-packages';
+    const before = (await call(base.replace(/\/api\/v1$/, ''), '/wallet', {}, cust)).data.data.balance;
+    const body = { packageGB: 50, totalCents: 50, resetAt: inst.trafficResetAt, requestId: 'manual-traffic-1' };
+    const buy = changes => call(base.replace(/\/api\/v1$/, ''), path, { method: 'POST', body: { ...body, ...changes } }, cust);
+    assert.equal((await buy({ totalCents: 1 })).response.status, 409);
+    assert.equal((await buy({ resetAt: new Date().toISOString() })).response.status, 409);
+    const purchase = await buy();
+    assert.equal(purchase.response.status, 200, JSON.stringify(purchase.data));
+    assert.equal(purchase.data.data.order.type, '流量包订单');
+    assert.equal(purchase.data.data.instance.trafficLimitBytes, (2048 + 50) * 1024 ** 3);
+    assert.equal(purchase.data.data.instance.monthlyPrice, inst.monthlyPrice);
+    assert.equal(purchase.data.data.instance.trafficPurchaseSpentCents || 0, 0);
+    assert.equal((await buy()).data.data.order.id, purchase.data.data.order.id);
+    assert.equal((await call(base.replace(/\/api\/v1$/, ''), '/wallet', {}, cust)).data.data.balance, before - 50);
+    store.write(db => { db.instances.find(row => row.id === inst.id).trafficResetAt = new Date().toISOString(); });
+    runLifecycle(store);
+    assert.equal(store.read().instances.find(row => row.id === inst.id).trafficLimitBytes, 2048 * 1024 ** 3);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });
@@ -636,7 +657,12 @@ test('customer can attach and upgrade data disk with prorated wallet billing and
   const calls = [];
   const vmConfig = { scsi0: 'local-lvm:vm-501-disk-0,size=20G' };
   let failResize = false;
+  let power = 'stopped';
+  const powerEvents = [];
   const directPve = {
+    status: async () => ({ status: power }),
+    start: async () => { powerEvents.push('start'); power = 'running'; },
+    reboot: async () => { powerEvents.push('reboot'); throw Error('reboot failed'); },
     nodeName: 'pve',
     config: async () => ({ ...vmConfig }),
     resizeOrAttachDataDisk: async (vmid, opts) => {
@@ -681,7 +707,7 @@ test('customer can attach and upgrade data disk with prorated wallet billing and
     // 2. Attach first 100GB data disk
     const attachRes = await call(base, `/instances/${inst.id}/data-disk`, {
       method: 'POST',
-      body: { sizeGB: 100, requestId: 'dd-attach-100gb' },
+      body: { sizeGB: 100, requestId: 'dd-attach-100gb', restartConfirmed: true },
     }, customer);
     assert.equal(attachRes.response.status, 200, JSON.stringify(attachRes.data));
     assert.equal(attachRes.data.data.action, 'attached');
@@ -695,19 +721,24 @@ test('customer can attach and upgrade data disk with prorated wallet billing and
     const walletAfterAttach = (await call(base, '/wallet', {}, customer)).data.data.balance;
     const replayRes = await call(base, `/instances/${inst.id}/data-disk`, {
       method: 'POST',
-      body: { sizeGB: 100, requestId: 'dd-attach-100gb' },
+      body: { sizeGB: 100, requestId: 'dd-attach-100gb', restartConfirmed: true },
     }, customer);
     assert.equal(replayRes.response.status, 200);
+    assert.equal(attachRes.data.data.restartStatus, 'started');
+    assert.equal(replayRes.data.data.restartStatus, 'started');
+    assert.deepEqual(powerEvents, ['start']);
     assert.equal(replayRes.data.data.order.id, attachRes.data.data.order.id);
     assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, walletAfterAttach);
 
     // 4. Upgrade from 100GB to 300GB (+200GB -> +1600 cents/month)
     const resizeRes = await call(base, `/instances/${inst.id}/data-disk`, {
       method: 'POST',
-      body: { sizeGB: 300, requestId: 'dd-resize-300gb' },
+      body: { sizeGB: 300, requestId: 'dd-resize-300gb', restartConfirmed: true },
     }, customer);
     assert.equal(resizeRes.response.status, 200, JSON.stringify(resizeRes.data));
     assert.equal(resizeRes.data.data.action, 'resized');
+    assert.equal(resizeRes.data.data.restartStatus, 'failed');
+    assert.deepEqual(powerEvents, ['start', 'reboot']);
     assert.equal(resizeRes.data.data.monthlyDelta, 1600);
     assert.equal(resizeRes.data.data.instance.options.dataDisk, 300);
     assert.equal(resizeRes.data.data.instance.monthlyPrice, 3400);

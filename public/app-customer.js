@@ -11,7 +11,7 @@ export async function ordersPage() {
   let orders = await api('/orders');
   const orderRow = row => record(row, [date(row.createdAt), aId(`/orders/order?id=${row.id}`, row.id), e(row.type),
     e(row.product.name), e(row.payment), deliveryProgressHtml(row) || orderBadge(row), formatMoney(row.total)], {
-    choice: ({ '新订单': 'new', '续费订单': 'renew', '升降级订单': 'upgrade', '充值订单': 'recharge' }[row.type] || 'manual'),
+    choice: ({ '新订单': 'new', '续费订单': 'renew', '升降级订单': 'upgrade', '流量包订单': 'traffic', '充值订单': 'recharge' }[row.type] || 'manual'),
     search: `${row.id} ${row.product.name} ${row.type}`,
   });
   const isTracking = row => deliveryIsActive(row) || deliveryAwaitsScheduling(row);
@@ -20,7 +20,7 @@ export async function ordersPage() {
     orderBy: { 0: row => Date.parse(row.createdAt), 1: row => row.id, 6: row => row.total },
     columns: ['下单时间','ID','类型','商品','支付方式','状态','总价'],
     compactColumns: ['time','id','detail','title','detail','status','amount'],
-    choices: [['all','全部'],['new','新订单'],['renew','续费订单'],['upgrade','升降级订单'],['manual','人工订单'],['recharge','充值订单']],
+    choices: [['all','全部'],['new','新订单'],['renew','续费订单'],['upgrade','升降级订单'],['traffic','流量包订单'],['manual','人工订单'],['recharge','充值订单']],
     defaultChoice: 'all', rows: orders.map(orderRow), placeholder: '输入关键字',
     filters: [filters('status', '选择状态', [['unpaid','待支付'],['pending','待处理'],['provisioning','开通中'],['fulfilled','已开通'],['cancelled','已取消'],['refunded','已退款'],['awaiting_payment','待支付'],['credited','已到账']])],
     emptyMarkup: '暂无数据',
@@ -143,7 +143,7 @@ export async function walletPage() {
         columns: balanceTab ? ['变动时间','ID','类型','说明','金额','余额'] : ['交易时间','交易 ID','订单 ID','类型','支付方式','交易流水号','金额'],
         compactColumns: balanceTab ? ['time','id','title','detail','amount','detail']
           : ['time','id','detail','title','detail','detail','amount'],
-        choices: balanceTab ? [] : [['all','全部'],['新订单','新订单'],['续费订单','续费订单'],['升降级订单','升降级订单'],['充值','充值订单']],
+        choices: balanceTab ? [] : [['all','全部'],['新订单','新订单'],['续费订单','续费订单'],['升降级订单','升降级订单'],['流量包订单','流量包订单'],['充值','充值订单']],
         defaultChoice: 'all',
         rows: data.transactions.map(row => record(row, balanceTab
           ? [date(row.createdAt),`#${row.id}`,e(row.type),e(row.note),amountCell(row),formatMoney(row.balance)]
@@ -1276,6 +1276,9 @@ export async function orderDetail(id, { operator = false } = {}) {
     .map(instanceId => aId(`/${row.product.kind === 'cloud' ? 'cloud' : 'dedicated'}-servers/server?id=${instanceId}${operator ? `&owner=${row.userId}` : ''}`, instanceId)).join('　') || '—';
   const deliveryStatus = row => deliveryIsActive(row) ? '<span class="badge info">开通中</span>' : orderBadge(row);
   const upgrade = order.type === '升降级订单' && Boolean(order.upgradeQuote);
+  const trafficPackage = order.type === '流量包订单' && order.trafficPurchase;
+  const restartRequired = upgrade && ['cpu', 'memory', 'bandwidth'].some(key =>
+    order.upgradeQuote.current[key] !== order.upgradeQuote.target[key]);
   const deliveryNotice = row => deploymentFailed(row) || row.provisionStatus === 'reconciliation_required'
     ? alertBox(`${e(row.provisionError || '订单部署失败，仍待处理。')} ${operator ? '' : link('/tickets/create', '提交工单', 'text-btn')}`) : '';
   const refundRow = row => {
@@ -1298,7 +1301,8 @@ export async function orderDetail(id, { operator = false } = {}) {
   };
   const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn(upgrade && order.total === 0 ? '确认变更' : '立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
   return view('订单详情', pageHead(`订单 #${order.id}`, operator ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
-    ['商品', `<strong>${e(order.product.name)}</strong>`], ['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格'],
+    ['商品', `<strong>${e(order.product.name)}</strong>`],
+    ...(trafficPackage ? [] : [['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格']]),
     ...(operator ? [['归属用户', `${e(order.ownerName)} #${order.userId}`]] : []),
     ...(order.product.cpuModel ? [['CPU 型号', e(order.product.cpuModel)]] : []),
     ['订单类型', e(order.type)],
@@ -1306,7 +1310,9 @@ export async function orderDetail(id, { operator = false } = {}) {
       <div data-delivery-status role="status">${deliveryStatus(order)}</div>
       <div data-template-progress>${deliveryProgressHtml(order)}</div>
     </div>`],
-    ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)], ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
+    ...(order.deliveryMode === 'pve' ? [['交付方式', '云节点自动开通']] : []), ['支付方式', e(order.payment)],
+    ...(trafficPackage ? [['重置时间', trafficPackage.resetAt ? date(trafficPackage.resetAt) : '—']] : [
+    ['镜像', e(order.product.providerId ? upstreamSystemLabel : order.image)],
     ...resourceFields.map(([key,label,unit]) => {
       const value = order.config?.[key] ?? order.product[key];
       return [label, key === 'traffic' && Number(value) === 0 ? '不限流量' : e(`${value} ${unit}`)];
@@ -1315,8 +1321,9 @@ export async function orderDetail(id, { operator = false } = {}) {
     ...ddosGradeRow(ddosGradeFromSnapshot(order), order.legacyDdosRefundRequired),
     ...(upgrade ? [['当前月费', formatMoney(order.upgradeQuote.currentMonthlyPrice)], ['变更后月费', formatMoney(order.upgradeQuote.newMonthlyPrice)],
       [order.upgradeQuote.proratedCents < 0 ? '退回差价' : '应补差价', `<strong>${formatMoney(Math.abs(order.upgradeQuote.proratedCents))}</strong>`],
-      ['配置应用', '支付或确认变更后应用配置，运行中的虚拟机会自动重启。']]
+      ['配置应用', restartRequired ? '支付或确认变更后应用配置，运行中的虚拟机会自动重启。' : '流量配额即时生效，无需重启。']]
       : [[operator ? '有效期' : '购买时长', order.permanent || (order.type === '人工订单' && order.months === 0) ? t('无限期') : `${order.months}个月`], [operator ? '开通数量' : '购买数量', String(order.quantity)], ['每台月价', formatMoney(order.product.monthlyPrice)]]),
+    ]),
     ['创建时间', date(order.createdAt)], ...(!upgrade ? [[operator ? '实付金额' : '总价', `<strong style="font-size:18px;color:var(--blue)">${formatMoney(order.total)}</strong>`]] : []),
     ['关联服务', `<span data-delivery-instances>${instanceLinks(order)}</span>`],
     ...(unpaidActions ? [['操作', unpaidActions]] : [])
@@ -1360,7 +1367,7 @@ export async function orderDetail(id, { operator = false } = {}) {
       return;
     }
     const payButton = section.querySelector('[data-pay-order]');
-    payButton?.addEventListener('click', () => runAction(payButton, async () => {
+    const payOrder = () => runAction(payButton, async () => {
       try {
         const paid = await api(`/orders/${order.id}/pay`, 'POST', {});
         if (!upgrade) flash('订单已支付');
@@ -1371,7 +1378,18 @@ export async function orderDetail(id, { operator = false } = {}) {
         flash(error.message, true);
       }
       await rerender();
-    }, upgrade ? '正在应用配置…' : '支付中…'));
+    }, upgrade ? '正在应用配置…' : '支付中…');
+    payButton?.addEventListener('click', () => {
+      if (!restartRequired) return payOrder();
+      const warning = zNoticeCard('配置变更将重启运行中的服务器', [
+        '服务会短暂中断，请先保存工作。已关机的服务器保持关机。',
+        t('关联服务') + ' #' + order.instanceIds.join(', #') + ' · ' + t(order.upgradeQuote.proratedCents < 0 ? '退回差价' : '应补差价') + ' ' + formatMoney(Math.abs(order.upgradeQuote.proratedCents)),
+      ], 'warning');
+      modal('确认配置变更', warning, order.total > 0 ? '确认支付并应用' : '确认应用配置', () => {
+        dialog.close();
+        void payOrder();
+      });
+    });
     document.querySelector('[data-cancel-order]')?.addEventListener('click', () => localAction('取消订单', upgrade ? '确认取消本次配置变更订单？' : '取消后会释放库存和优惠码占用。', () => submitBackgroundTask(() => api(`/orders/${order.id}/cancel`, 'POST', {}), {
       success: '订单已取消', failure: '取消订单失败，请检查订单状态',
     })));
@@ -1566,6 +1584,12 @@ export async function serviceDetail(id) {
   const activeInstance = cap.nodeControls;
   const liveStatus = metricsData?.live?.status || (item.status === 'active' ? 'running' : item.status);
   const isRunning = liveStatus === 'running';
+  const diskChangeMessage = (message, status) => {
+    const powerMessage = {
+      restarted: '服务器已重启', started: '服务器已开机', failed: '自动重启失败，请检查服务器',
+    }[status] || '无法确认电源状态，请检查服务器';
+    return message + ' · ' + t(powerMessage);
+  };
   const { totalGB: totalTrafficGB, usedGB: usedTrafficGB } = instanceTraffic(item);
   const remainTrafficGB = Math.max(0, totalTrafficGB - usedTrafficGB);
   const trafficPct = totalTrafficGB > 0 ? Math.min(100, (usedTrafficGB / totalTrafficGB) * 100) : 0;
@@ -1656,11 +1680,11 @@ export async function serviceDetail(id) {
   const helpDocsLinks = (helpData.enabled ? helpData.docs || [] : []).slice(0, 5)
     .map(doc => [doc.title, `/help#help-doc-${encodeURIComponent(doc.id)}`]);
   const overviewBento = `<div class="z-bento-grid">
-    <section class="tile z-card"><div class="z-card-head"><strong>流量</strong><a class="z-card-jump" aria-label="流量" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-meter"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${icon('transfer')} 已用流量 ${usedTrafficGB.toFixed(2)}GB (${totalTrafficGB > 0 ? trafficPct.toFixed(0) + '%' : '不限'})</span></div></div><div class="z-kv-list"><div class="z-kv"><span>总流量</span><div>${totalTrafficGB > 0 ? totalTrafficGB + 'GB' : '不限'}</div></div><div class="z-kv"><span>剩余流量</span><div><strong>${totalTrafficGB > 0 ? remainTrafficGB.toFixed(2) + 'GB' : '不限'}</strong></div></div><div class="z-kv"><span>重置时间</span><div>${e(resetText)}</div></div><div class="z-kv"><span>自动购流</span><div>${item.autoTrafficPurchase ? '已开启' : '已关闭'}</div></div></div></div>${cap.upgrade ? btn('购买流量 / 升级配额', 'primary w-full', 'data-upgrade-open', 'plus') : ''}</div></section>
+    <section class="tile z-card"><div class="z-card-head"><strong>流量</strong><a class="z-card-jump" aria-label="流量" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-meter"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${icon('transfer')} 已用流量 ${usedTrafficGB.toFixed(2)}GB (${totalTrafficGB > 0 ? trafficPct.toFixed(0) + '%' : '不限'})</span></div></div><div class="z-kv-list"><div class="z-kv"><span>总流量</span><div>${totalTrafficGB > 0 ? totalTrafficGB + 'GB' : '不限'}</div></div><div class="z-kv"><span>剩余流量</span><div><strong>${totalTrafficGB > 0 ? remainTrafficGB.toFixed(2) + 'GB' : '不限'}</strong></div></div><div class="z-kv"><span>重置时间</span><div>${e(resetText)}</div></div><div class="z-kv"><span>自动购流</span><div>${item.autoTrafficPurchase ? '已开启' : '已关闭'}</div></div></div></div>${cap.buyTraffic ? btn('购买流量', 'primary w-full', 'data-buy-traffic', 'plus') : ''}</div></section>
     <section class="tile z-card"><div class="z-card-head"><strong>访问</strong><a class="z-card-jump" aria-label="访问控制" href="${e(instancesLink(item))}&tab=access${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-access-image"><div class="z-hero-icon-wrap compact"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 30) : icon('server')}</div></div><strong>${e(imageLabel)}</strong></div><div class="z-kv-list"><div class="z-kv"><span>IP 地址</span><div class="z-kv-inline"><span>${e(ipDisplay)}</span><button type="button" class="z-inline-icon-btn" data-copy-text="${e(ipDisplay)}" aria-label="复制 IP">${icon('copy')}</button></div></div><div class="z-kv"><span>用户名</span><div class="z-kv-inline"><span>${e(loginUser || '未同步')}</span>${loginUser ? `<button type="button" class="z-inline-icon-btn" data-copy-text="${e(loginUser)}" aria-label="复制用户名">${icon('copy')}</button>` : ''}</div></div><div class="z-kv"><span>密码</span><div class="z-kv-inline">${item.hasInitialPassword ? `<span data-ov-pwd>********</span><button type="button" class="z-inline-icon-btn" data-ov-toggle-pwd aria-label="显示或隐藏密码">${icon('eye')}</button><button type="button" class="z-inline-icon-btn" data-ov-copy-pwd aria-label="复制密码">${icon('copy')}</button>` : '未保存'}</div></div></div></div><div class="z-help-actions">${cap.rescue ? btn(item.rescueMode ? '退出救援模式' : '救援模式', item.rescueMode ? 'primary' : 'secondary', 'data-rescue') : ''}${reinstallAction('secondary danger')}</div></div></section>
     <section class="tile z-card"><div class="z-card-head"><strong>计费</strong><a class="z-card-jump" aria-label="计费" href="${e(instancesLink(item))}&tab=billing${detailContext}">${icon('next')}</a></div><div class="z-card-body">${!fixedBilling ? `<p>${expiryDate(item.expiresAt)}</p>` : `<div class="z-kv-list"><div class="z-kv"><span>计费方式</span><div>${totalTrafficGB > 0 ? '按流量配额计费' : '按月固定计费'}</div></div><div class="z-kv"><span>计费状态</span><div>${instanceBillingBadge(item)}</div></div><div class="z-kv"><span>续费金额</span><div><strong>${formatMoney(item.monthlyPrice)}</strong></div></div><div class="z-kv"><span>到期时间</span><div>${expiryDate(item.expiresAt)}</div></div><div class="z-kv"><span>自动续费</span><div><label class="check switch-check" style="margin:0;min-height:auto" title="${e(autoRenewHint())}"><input type="checkbox" data-toggle-auto-renew aria-label="${e(autoRenewLabel())}" ${item.autoRenew ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label></div></div></div>${cap.renew ? btn('续费', 'primary w-full', 'data-renew', 'wallet') : ''}`}</div></section>
     <section class="tile z-card"><div class="z-card-head"><strong>网络</strong><a class="z-card-jump" aria-label="网络与安全" href="${e(instancesLink(item))}&tab=network${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-kv-list"><div class="z-kv"><span>带宽上限</span><div>${item.product.bandwidth}Mbps</div></div><div class="z-kv"><span>${isDedicated ? (primaryIpv4 ? 'IPv4 地址' : 'IP 地址') : '内网 / 入口'}</span><div><span class="z-value-text">${e(ipDisplay)}</span></div></div>${item.sshEndpoint ? `<div class="z-kv"><span>SSH 入口</span><div><span class="z-value-text">${e(item.sshEndpoint)}</span></div></div>` : ''}${v6List[0] && v6List[0] !== ipDisplay ? `<div class="z-kv"><span>IPv6 地址</span><div><span class="z-value-text">${e(v6List[0])}</span></div></div>` : ''}</div><div class="z-divider"></div><div class="z-mini-chart-title"><span>实时网络吞吐</span><small class="muted">Mbps</small></div>${renderSparklineSvg(netSeries, '#38bdf8', ' Mbps')}</div>${link(`${instancesLink(item)}&tab=network${detailContext}`, '网络管理', 'secondary w-full', 'next')}</div></section>
-    <section class="tile z-card"><div class="z-card-head"><strong>资源</strong><a class="z-card-jump" aria-label="监控" href="${e(instancesLink(item))}&tab=monitor${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-res-chip"><span>${icon('pulse')} CPU</span><strong>${item.product.cpu}核</strong></div><div class="z-res-row">${renderDonutSvg(cpuPct, 'CPU')}${renderSparklineSvg(cpuSeries, '#60a5fa', '%')}</div><div class="z-divider"></div><div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${item.product.memory}GB</strong></div><div class="z-res-row">${renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`)}${renderSparklineSvg(memSeries, '#4ade80', ' GB')}</div></div>${cap.upgrade ? btn('升降级', 'primary w-full', 'data-upgrade-open') : ''}</div></section>
+    <section class="tile z-card"><div class="z-card-head"><strong>资源</strong><a class="z-card-jump" aria-label="监控" href="${e(instancesLink(item))}&tab=monitor${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-res-chip"><span>${icon('pulse')} CPU</span><strong>${item.product.cpu}核</strong></div><div class="z-res-row">${renderDonutSvg(cpuPct, 'CPU')}${renderSparklineSvg(cpuSeries, '#60a5fa', '%')}</div><div class="z-divider"></div><div class="z-res-chip"><span>${icon('server')} 内存</span><strong>${item.product.memory}GB</strong></div><div class="z-res-row">${renderDonutSvg(memPct, 'RAM', `${usedMemGB}/${totalMemGB}G`)}${renderSparklineSvg(memSeries, '#4ade80', ' GB')}</div></div>${cap.upgrade ? btn('配置升降级', 'primary w-full', 'data-upgrade-open') : ''}</div></section>
     <div class="z-side-cards">
       <section class="tile z-card"><div class="z-card-head"><strong>硬盘</strong><a class="z-card-jump" aria-label="硬盘" href="${e(instancesLink(item))}&tab=disks${detailContext}">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-res-chip"><span>${icon('server')} 系统盘</span><strong>${item.product.disk}GB</strong></div>${item.options?.dataDisk ? `<div class="z-res-chip" style="margin-top:8px"><span>${icon('server')} 数据盘</span><strong>${item.options.dataDisk}GB</strong></div>` : ''}</div>${link(`${instancesLink(item)}&tab=disks${detailContext}`, '硬盘管理', 'secondary w-full', 'next')}</div></section>
       <section class="tile z-card"><div class="z-card-head"><strong>帮助文档</strong><a class="z-card-jump" aria-label="帮助文档" href="/help">${icon('next')}</a></div><div class="z-card-body"><div><div class="z-help-links">${helpDocsLinks.map(([t, href]) => `<a href="${e(href)}">${e(t)} ${icon('external')}</a>`).join('')}</div><p class="muted" style="margin:10px 0">如果问题仍然存在，请通过提交工单与我们联系。</p></div><div class="z-help-actions">${link(`/tickets/create?instance=${id}`, '提交工单', 'secondary', 'tickets')}${link('/help', '浏览文档', 'primary', 'book')}</div></div></section>
@@ -1783,7 +1807,6 @@ export async function serviceDetail(id) {
       <section class="z-section-block">
         <div class="z-section-head">
           <h2>公共网络</h2>
-          ${cap.upgrade ? `<p class="muted">如需调整带宽上限或流量配额，请 <button type="button" class="btn text-btn" style="padding:0 2px;min-height:auto;vertical-align:baseline" data-upgrade-open>前往升降级</button>。</p>` : ''}
         </div>
         <div class="z-setting-panel">
           ${zSettingRow('带宽上限', `<strong>${item.product.bandwidth}Mbps</strong>`)}
@@ -1811,6 +1834,7 @@ export async function serviceDetail(id) {
         <div class="z-section-head"><h2>网络流量</h2><p class="muted">当前周期已用流量 <strong>${usedTrafficGB.toFixed(2)} GB</strong> / 总配额 <strong>${totalTrafficGB} GB</strong>（剩余 ${remainTrafficGB.toFixed(0)} GB）。</p></div>
         <div class="z-setting-panel">
           ${zSettingRow('流量进度', `<div class="z-meter" style="margin:0"><div class="z-meter-bar"><span style="width:${trafficPct.toFixed(1)}%"></span></div><div class="z-meter-label"><span>${totalTrafficGB > 0 ? `已用 ${trafficPct.toFixed(1)}%` : `已用流量 ${usedTrafficGB.toFixed(2)}GB (不限)`} · 重置时间：${e(resetText)}</span></div></div>`)}
+          ${cap.buyTraffic ? zSettingRow('流量包', btn('购买流量', 'primary', 'data-buy-traffic', 'plus')) : ''}
           ${zSettingRow('超额处理', e(t('流量用尽后不停机，对外带宽合计限速 5 Mbps；额度恢复后还原带宽。')))}
           ${!item.productless ? `<form data-auto-traffic-form class="z-auto-traffic-form" aria-labelledby="auto-traffic-title">
             <div class="z-auto-traffic-head">
@@ -2058,11 +2082,41 @@ export async function serviceDetail(id) {
         });
       }, { draft: false });
     }));
+    document.querySelectorAll('[data-buy-traffic]').forEach(button => button.addEventListener('click', () => {
+      const unitPrice = item.autoTrafficUnitPriceCents;
+      if (!Number.isSafeInteger(unitPrice)) return flash('商品未配置流量单价，请联系管理员', true);
+      if (!(Date.parse(item.trafficResetAt) > Date.now())) return flash('流量周期已变化，请刷新后重试', true);
+      const reqKey = 'traffic-' + id + '-' + requestId();
+      const body = zNoticeCard('本周期流量包', [
+        '从钱包一次性扣款，立即生效，无需重启。',
+        '剩余流量在重置时清零，续费月价不变。',
+      ]) + field('购买流量（GB）', input('packageGB', { type: 'number', min: 1, max: 10000, step: 1, value: 10, required: true }))
+        + zPanel([
+          ['流量单价', formatMoney(unitPrice) + ' / GB'],
+          ['重置时间', e(resetText)],
+          ['钱包扣款', '<strong data-traffic-total aria-live="polite"></strong>'],
+        ]);
+      modal('购买流量', body, '确认购买', values => {
+        const packageGB = Number(values.packageGB);
+        const payload = { packageGB, totalCents: packageGB * unitPrice, resetAt: item.trafficResetAt, requestId: reqKey };
+        submitBackgroundTask(() => api('/instances/' + id + '/traffic-packages', 'POST', payload), {
+          pending: '正在购买流量包', success: '流量包已生效', failure: '购买流量包失败',
+          refresh: () => rerender({ preserveScroll: true }),
+        });
+      }, { draft: false });
+      const size = dialog.querySelector('[name="packageGB"]');
+      const total = dialog.querySelector('[data-traffic-total]');
+      const updatePrice = () => {
+        total.textContent = size.validity.valid ? formatMoney(Number(size.value) * unitPrice) : '—';
+      };
+      size.addEventListener('input', updatePrice);
+      updatePrice();
+    }));
     document.querySelectorAll('[data-upgrade-open]').forEach(elBtn => elBtn.addEventListener('click', () => runAction(elBtn, async () => {
       const upData = await api(`/instances/${id}/upgrade-options`);
       const cur = upData.current;
       const opts = upData.options;
-      const sel = { cpu: cur.cpu, memory: cur.memory, bandwidth: cur.bandwidth, traffic: cur.traffic };
+      const sel = { cpu: cur.cpu, memory: cur.memory, bandwidth: cur.bandwidth };
       const reqKey = `upg-${id}-${requestId()}`;
       const bwRule = opts.bandwidth || { type: 'step', min: 10, max: 1000, step: 10 };
       const bwMin = Number(bwRule.min);
@@ -2084,14 +2138,12 @@ export async function serviceDetail(id) {
         return Math.min(bwMax, Math.max(bwMin, stepped));
       };
 
-      const fmtUpgVal = (key, v, unit) => key === 'traffic' && Number(v) === 0 ? '无限' : `${v}${unit}`;
-      const changeTag = (key, oldV, newV, unit = '') => {
+      const changeTag = (oldV, newV, unit) => {
         if (newV === oldV) return '';
-        const isUp = key === 'traffic' ? (newV === 0 || (oldV !== 0 && newV > oldV)) : newV > oldV;
-        const cls = isUp ? 'success' : 'danger';
-        return `<span class="badge ${cls}">${fmtUpgVal(key, oldV, unit)} → ${fmtUpgVal(key, newV, unit)}</span>`;
+        const cls = newV > oldV ? 'success' : 'danger';
+        return `<span class="badge ${cls}">${oldV}${unit} → ${newV}${unit}</span>`;
       };
-      const optBtns = (key, list, unit) => list.map(v => btn(fmtUpgVal(key, v, unit), `option ${sel[key] === v ? 'selected' : ''}`, `data-upg-key="${key}" data-upg-val="${v}"`)).join('');
+      const optBtns = (key, list, unit) => list.map(v => btn(v + unit, `option ${sel[key] === v ? 'selected' : ''}`, `data-upg-key="${key}" data-upg-val="${v}"`)).join('');
       const bwControl = bwRule.choices
         ? `<div class="option-row">${optBtns('bandwidth', bwRule.choices, 'Mbps')}</div>`
         : `<div class="z-upg-bw-wrap"><div class="z-kv-inline"><input type="number" name="upgBandwidthNum" value="${sel.bandwidth}" step="1" style="width:130px"> <strong>Mbps</strong></div><input type="range" name="upgBandwidthRange" min="${bwLogScale ? 0 : bwMin}" max="${bwLogScale ? 1000 : bwMax}" step="${bwLogScale ? 1 : bwStep}" value="${bandwidthToSlider(sel.bandwidth)}" style="width:100%;accent-color:var(--blue)" aria-label="带宽上限"><small class="muted">可调整至 ${bwRule.min}–${bwRule.max} Mbps，每档 ${bwRule.step} Mbps</small></div>`;
@@ -2099,14 +2151,13 @@ export async function serviceDetail(id) {
       const bodyHtml = `
         ${zNoticeCard('升降级配置计费说明', [
           '先创建差价订单，支付或确认变更后应用配置。',
-          '硬件变更会自动关机并恢复开机；原本关机的实例保持关机。仅调整流量配额时即时生效。',
+          '运行中的服务器将自动重启，服务会短暂中断。已关机的服务器保持关机。',
           '中途变更按当前计费周期剩余天数折算差价；降级差价在配置应用成功后退回钱包余额。',
-        ], 'info')}
+        ], 'warning')}
         <div class="z-upg-body">
           <div class="z-upg-group"><div class="z-upg-head"><strong>CPU</strong><span data-upg-badge="cpu"></span></div><div class="option-row">${optBtns('cpu', opts.cpu, '核')}</div></div>
           <div class="z-upg-group"><div class="z-upg-head"><strong>内存</strong><span data-upg-badge="memory"></span></div><div class="option-row">${optBtns('memory', opts.memory, 'GB')}</div></div>
           <div class="z-upg-group"><div class="z-upg-head"><strong>带宽上限</strong><span data-upg-badge="bandwidth"></span></div>${bwControl}</div>
-          <div class="z-upg-group"><div class="z-upg-head"><strong>流量配额</strong><span data-upg-badge="traffic"></span></div><div class="option-row">${optBtns('traffic', opts.traffic, 'GB')}</div></div>
           <div class="z-setting-panel">
             ${zSettingRow('当前月费', `<strong>${formatMoney(upData.currentMonthlyPrice)} / 月</strong>`)}
             ${zSettingRow('变更后月费', '<strong id="upg-new-monthly">—</strong>')}
@@ -2125,10 +2176,10 @@ export async function serviceDetail(id) {
       let quoteVersion = 0;
       const refreshQuote = async () => {
         const version = ++quoteVersion;
-        const unitMap = { cpu: '核', memory: 'GB', bandwidth: 'Mbps', traffic: 'GB' };
+        const unitMap = { cpu: '核', memory: 'GB', bandwidth: 'Mbps' };
         for (const k of Object.keys(unitMap)) {
           const b = dialog.querySelector(`[data-upg-badge="${k}"]`);
-          if (b) b.innerHTML = changeTag(k, cur[k], sel[k], unitMap[k]);
+          if (b) b.innerHTML = changeTag(cur[k], sel[k], unitMap[k]);
         }
         const submitBtn = dialog.querySelector('.modal-footer [type="submit"]');
         if (submitBtn) submitBtn.disabled = true;
@@ -2185,15 +2236,16 @@ export async function serviceDetail(id) {
       const curDisk = Number(item.product.disk || 10);
       const notice = zNoticeCard('扩容说明', [
         '系统盘容量仅支持扩容，扩容后不可缩减。',
-        '执行后将自动调整虚拟磁盘大小，部分系统需重启或在线扩展分区生效。',
-      ], 'info');
+        '磁盘扩容完成后，运行中的服务器会自动重启，服务将短暂中断；已关机服务器会自动开机。',
+        '部分系统仍需在重启后在线扩展分区。',
+      ], 'warning');
       const body = notice
         + zNoticeCard('操作前请确认已做好重要数据快照或备份。', [], 'danger')
         + `<div class="z-box" style="margin:12px 0 4px"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>类型</th><th>当前容量</th><th>目标容量 (GB)</th></tr></thead><tbody><tr><td><strong>system (SSD)</strong></td><td>${curDisk} GB</td><td><div class="z-kv-inline"><input name="sizeGB" type="number" min="${curDisk + 1}" max="4096" value="${curDisk + 10}" required style="width:120px"> <span>GB</span></div></td></tr></tbody></table></div></div></div>`;
-      modal('扩容系统盘', body, '确认', async values => {
-        submitBackgroundTask(() => api(`/instances/${id}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB) }), {
+      modal('扩容系统盘', body, '确认扩容并重启', async values => {
+        submitBackgroundTask(() => api(`/instances/${id}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB), restartConfirmed: true }), {
           pending: '系统盘扩容任务已提交，正在后台执行',
-          success: '系统盘扩容已完成',
+          success: result => diskChangeMessage(t('系统盘扩容已完成'), result.restartStatus),
           failure: '系统盘扩容失败，请检查实例状态',
           refresh: () => rerender({ preserveScroll: true }),
         });
@@ -2211,19 +2263,21 @@ export async function serviceDetail(id) {
       const notice = zNoticeCard('添加 / 升级数据盘说明', [
         '数据盘以 100GB 为一档增购或扩容，支持挂载新盘及在线扩容已有数据盘。',
         !fixedBilling ? '数据盘按增购档位一次性收费。' : '新增费用按当前计费周期剩余天数折算；下周期续费按调整后总月价计算。',
-      ], 'info');
+        '磁盘操作完成后，运行中的服务器会自动重启，服务将短暂中断；已关机服务器会自动开机。',
+      ], 'warning');
       const warn = zNoticeCard('扩容后容量不可缩减。新增数据盘挂载后需在系统内执行分区、格式化与挂载，操作前请做好重要数据备份。', [], 'danger');
       const tableHtml = `<div class="z-box" style="margin:12px 0 4px"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>磁盘</th><th>当前容量</th><th>目标容量 (GB)</th></tr></thead><tbody><tr><td><strong>data (${e(sysDiskType)})</strong></td><td>${curData ? `${curData} GB` : '未挂载'}</td><td><div class="quantity-stepper" style="width:190px"><button class="btn secondary" type="button" data-dd-step="-100">−</button><input name="sizeGB" type="number" min="${minTarget}" max="4096" step="100" value="${minTarget}" required><button class="btn secondary" type="button" data-dd-step="100">+</button></div></td></tr></tbody></table></div></div></div>`;
       const summaryHtml = `<div class="z-ip-price-line"><span>所需费用：<strong id="dd-charge-now">—</strong></span>${!fixedBilling ? '' : '<span class="muted">|</span><span>下周期续费：<strong id="dd-next-monthly">—</strong></span><span class="muted">|</span><span>较当前多付：<strong id="dd-monthly-delta">—</strong></span>'}</div>`;
-      modal(curData > 0 ? '升级数据盘' : '添加数据盘', notice + warn + tableHtml + summaryHtml, '确认', async values => {
+      modal(curData > 0 ? '升级数据盘' : '添加数据盘', notice + warn + tableHtml + summaryHtml, '确认变更并重启', async values => {
         const sizeGB = Number(values.sizeGB);
         if (!Number.isInteger(sizeGB) || sizeGB < minTarget || sizeGB > 4096 || sizeGB % 100 !== 0) {
           throw new Error(`目标容量需为 100 的整数倍，且在 ${minTarget}–4096 GB 之间`);
         }
-        submitBackgroundTask(() => api(`/instances/${id}/data-disk`, 'POST', { sizeGB, requestId: reqKey }), {
+        submitBackgroundTask(() => api(`/instances/${id}/data-disk`, 'POST', { sizeGB, requestId: reqKey, restartConfirmed: true }), {
           pending: '数据盘任务已提交，正在后台执行',
-          success: res => res.diskIoStatus === 'pending' ? '数据盘配置已保存，完整关机再开机后生效'
-            : res.action === 'resized' ? `数据盘已扩容至 ${sizeGB}GB` : `已挂载 ${sizeGB}GB 数据盘（请在系统内初始化挂载）`,
+          success: result => diskChangeMessage(result.action === 'resized'
+            ? t('数据盘已扩容至 {size}GB', { size: sizeGB })
+            : t('已挂载 {size}GB 数据盘（请在系统内初始化挂载）', { size: sizeGB }), result.restartStatus),
           failure: '数据盘操作失败，请检查实例状态',
           refresh: () => rerender({ preserveScroll: true }),
         });

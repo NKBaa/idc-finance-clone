@@ -38,6 +38,40 @@ export function reconcileTrafficSuspension(instance) {
   }
 }
 
+// Both purchase paths share the base quota and reset date. Only automatic purchases use the spending cap.
+export function settleTrafficPackage(db, instance, user, packageGB, price, automatic) {
+  const packageBytes = packageGB * 1024 ** 3;
+  if (!Number.isSafeInteger(packageBytes) || packageBytes <= 0 || !Number.isSafeInteger(instance.trafficLimitBytes + packageBytes)
+    || !Number.isSafeInteger(Number(instance.autoTrafficAddedBytes || 0) + packageBytes) || !(instance.trafficLimitBytes > 0)
+    || !Number.isSafeInteger(price) || price < 0 || !Number.isSafeInteger(user?.balance) || user.balance < price) return null;
+  user.balance -= price;
+  const order = addRow(db, 'orders', {
+    userId: user.id, type: '流量包订单', status: 'fulfilled', productId: instance.productId,
+    product: { name: `${packageGB}GB 流量包`, traffic: packageGB, kind: instance.kind },
+    quantity: 1, months: 0, total: price, payment: '钱包', instanceIds: [instance.id],
+    trafficPurchase: { instanceId: instance.id, packageGB, resetAt: instance.trafficResetAt },
+    createdAt: now(), deliveredAt: now(),
+  });
+  addRow(db, 'transactions', {
+    userId: user.id, amount: -price, balance: user.balance, type: '流量包订单',
+    note: `实例 #${instance.id} ${automatic ? '自动购买' : '购买'} ${packageGB}GB 流量包`, orderId: order.id, actorId: user.id,
+  });
+  if (!Number.isSafeInteger(Number(instance.autoTrafficAddedBytes || 0)) || !Number(instance.autoTrafficAddedBytes || 0)) {
+    instance.autoTrafficBaseLimitBytes = instance.trafficLimitBytes;
+  }
+  instance.trafficLimitBytes += packageBytes;
+  instance.autoTrafficAddedBytes = Number(instance.autoTrafficAddedBytes || 0) + packageBytes;
+  if (automatic) {
+    instance.trafficPurchaseSpentCents = Number(instance.trafficPurchaseSpentCents || 0) + price;
+    instance.trafficPurchaseError = '';
+    instance.trafficWarningAt = now();
+  }
+  instance.updatedAt = now();
+  reconcileTrafficSuspension(instance);
+  log(db, user, `实例 #${instance.id} ${automatic ? '自动购买' : '购买'} ${packageGB}GB 流量包`, { instanceId: instance.id, orderId: order.id, source: automatic ? 'lifecycle' : 'customer' });
+  return order;
+}
+
 export function runLifecycle(store, opts = {}) {
   const currentTime = opts.currentTime ?? Date.now();
   const envWarn = Number(process.env.LIFECYCLE_WARNING_DAYS);
@@ -143,34 +177,8 @@ export function runLifecycle(store, opts = {}) {
         const price = unitPrice === null ? null : unitPrice * instance.autoTrafficPackageGB;
         const spent = Number(instance.trafficPurchaseSpentCents || 0);
         const user = db.users.find(row => row.id === instance.userId);
-        const packageBytes = instance.autoTrafficPackageGB * 1024 ** 3;
-        if (Number.isSafeInteger(price) && price >= 0 && Number.isSafeInteger(instance.trafficLimitBytes + packageBytes)
-          && Number.isSafeInteger(Number(instance.autoTrafficAddedBytes || 0) + packageBytes)
-          && spent + price <= instance.autoTrafficCycleLimitCents
-          && user && Number.isSafeInteger(user.balance) && user.balance >= price) {
-          user.balance -= price;
-          const order = addRow(db, 'orders', {
-            userId: user.id, type: '流量包订单', status: 'fulfilled', productId: instance.productId,
-            product: { name: `${instance.autoTrafficPackageGB}GB 流量包`, traffic: instance.autoTrafficPackageGB },
-            quantity: 1, months: 0, total: price, payment: '钱包', instanceIds: [instance.id],
-            trafficPurchase: { instanceId: instance.id, packageGB: instance.autoTrafficPackageGB },
-            createdAt: now(), deliveredAt: now(),
-          });
-          addRow(db, 'transactions', {
-            userId: user.id, amount: -price, balance: user.balance, type: '流量包订单',
-            note: `实例 #${instance.id} 自动购买 ${instance.autoTrafficPackageGB}GB 流量包`, orderId: order.id, actorId: user.id,
-          });
-          if (!Number.isSafeInteger(Number(instance.autoTrafficAddedBytes || 0)) || !Number(instance.autoTrafficAddedBytes || 0)) {
-            instance.autoTrafficBaseLimitBytes = instance.trafficLimitBytes;
-          }
-          instance.trafficLimitBytes += packageBytes;
-          instance.autoTrafficAddedBytes = Number(instance.autoTrafficAddedBytes || 0) + packageBytes;
-          instance.trafficPurchaseSpentCents = spent + price;
-          instance.trafficPurchaseError = '';
-          instance.trafficWarningAt = now();
-          instance.updatedAt = now();
-          reconcileTrafficSuspension(instance);
-          log(db, user, `实例 #${instance.id} 自动购买 ${instance.autoTrafficPackageGB}GB 流量包`, { instanceId: instance.id, orderId: order.id, source: 'lifecycle' });
+        if (spent + price <= instance.autoTrafficCycleLimitCents
+          && settleTrafficPackage(db, instance, user, instance.autoTrafficPackageGB, price, true)) {
           trafficPurchases += 1;
           continue;
         }

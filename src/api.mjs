@@ -27,7 +27,7 @@ import { generateTotpSecret, verifyTotp, totpUri } from './totp.mjs';
 import { realnameView, registerIdentityRoutes } from './identity-routes.mjs';
 import { normalizeNetworkBinding, resolveNodeNetwork } from './network-bindings.mjs';
 import { createNatMapping, NAT_SYNC_JOB, natPortInUse, natRulesOverlap, normalizeImportedDnat, queueInstanceNat, removeNatMapping, resolveNatRuleLimit, sameNatRouter, syncInstanceNat } from './nat-service.mjs';
-import { configuredTrafficWarnRatio, reconcileTrafficSuspension } from './lifecycle.mjs';
+import { configuredTrafficWarnRatio, reconcileTrafficSuspension, settleTrafficPackage } from './lifecycle.mjs';
 import { trafficExhausted, trafficNicLimits } from './traffic-policy.mjs';
 import { nodeCapacity, canFitNode } from './capacity.mjs';
 import { addRow, addUser, asUser, DEFAULT_BRANDING, hashPassword, INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME, log, normalizeBranding, normalizeUsername, now, secret, verifyPassword } from './store.mjs';
@@ -325,7 +325,13 @@ const canAdjustSuspendedTraffic = instance => instance.suspendReason === 'traffi
   && (!instance.lifecycleAction || instance.lifecycleAction === 'suspend_traffic')
   && ['active', 'running', 'stopped', 'suspended'].includes(instance.status)
   && Date.parse(instance.expiresAt) > Date.now();
-const instanceConfigRoute = /^\/instances\/:id(?:$|\/(?:resize-disk|data-disk|nat-rules|ipv4|ipv6|network-bandwidth|network-mode|upgrade)(?:\/|$))/;
+function canBuyTraffic(instance, user) {
+  return instance.userId === user.id && instance.kind === 'cloud' && !isProductlessVm(instance)
+    && !hasUnlimitedTerm(instance) && !isLegacyUpstreamInstance(instance) && Date.parse(instance.expiresAt) > Date.now()
+    && !instance.pendingBillingChange && !instance.pendingNetworkChange && instance.trafficLimitBytes > 0
+    && (canAdjustSuspendedTraffic(instance) || (!instance.lifecycleAction && ['active', 'running', 'stopped'].includes(instance.status)));
+}
+const instanceConfigRoute = /^\/instances\/:id(?:$|\/(?:resize-disk|data-disk|nat-rules|ipv4|ipv6|network-bandwidth|network-mode|upgrade|traffic-packages)(?:\/|$))/;
 const backupAndSnapshotRoute = /^\/instances\/:id\/(?:snapshots|backups|tasks)(?:\/|$)/;
 const vmOperationRoute = /^\/instances\/:id\/(?:power|vnc|serial|password|metrics|resize-disk|data-disk|rescue|nat-rules|ipv4|ipv6|network-mode|reinstall|security-group|firewall)(?:\/|$)/;
 const customerInstance = ({ pve, initialPasswordEnc, pendingNetworkChange, pendingBillingChange, rescuePlan, rescueCdSlot, rescueBoot, rescuePrevSlotVal, natSyncError, ipv6Addon, ipv6RefundOffsets, stockOriginInstanceId, ...instance }) => ({ ...instance, ...(rescuePlan && { rescueMode: true, rescueRecoveryPending: rescuePlan.phase !== 'active' }), ...(pendingNetworkChange ? { networkChangePending: true } : {}), ...(pendingBillingChange ? { billingChangePending: true } : {}), hasInitialPassword: Boolean(initialPasswordEnc), ...(pve ? { deliveryMode: 'pve' } : {}) });
@@ -419,7 +425,8 @@ const visibleInstance = async (c, instance) => {
       terminate: Boolean(originalOrder && isLocalWalletPurchase(db, originalOrder) && originalOrder.status === 'fulfilled'
         && instance.pve?.identity && !instance.deletionLocked && !instance.lifecycleAction
         && ['active', 'running', 'stopped', 'suspended', 'expired'].includes(instance.status)),
-      upgrade: hasTermBilling && (canOperate || canAdjustSuspendedTraffic(instance))
+      buyTraffic: canBuyTraffic(instance, user),
+      upgrade: hasTermBilling && canOperate
         && instance.userId === user.id && typeof driver?.configure === 'function',
       rescue: canOperate && typeof driver?.rescue === 'function',
       reinstall: canOperate && canReinstall(driver) && !reinstallBusy(instance)
@@ -1943,23 +1950,60 @@ addRoute('GET', '/instances/:id/credentials', 'customer', '无 → { username, p
   }
   return { username: instance.initialUser || 'root', password: initialPassword };
 });
-addRoute('POST', '/instances/:id/resize-disk', 'customer', '{ sizeGB } → Instance', async c => {
+// Keep the instance lock across the disk change and the confirmed power operation.
+async function restartAfterDiskChange(c, instanceId, driver, orderId) {
+  if (c.body.restartConfirmed !== true) return {};
+  await c.store.persist?.();
+  const db = c.store.read();
+  const instance = instanceForActor(db, instanceId, c.user);
+  const vmid = instance.pve.vmid;
+  let restartStatus = 'unknown';
+  try {
+    requireLiveInstance(instance);
+    const config = await verifyVmBinding(db, instance, driver);
+    const power = await observedPowerStatus(driver, vmid);
+    if (power && !config.lock && !(Date.parse(instance.expiresAt) <= Date.now())) {
+      if (power === 'stopped') await ensureManagedDiskIo(driver, instance);
+      await driver[power === 'running' ? 'reboot' : 'start'](vmid);
+      for (let attempt = 0; attempt < 10; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 500));
+        if (await observedPowerStatus(driver, vmid) !== 'running') continue;
+        await ensureManagedDiskIo(driver, instance, { requireApplied: true });
+        restartStatus = power === 'running' ? 'restarted' : 'started';
+        break;
+      }
+    }
+  } catch {
+    // The disk change is already committed. Report a partial result, never retry the purchase.
+    restartStatus = 'failed';
+  }
+  return c.write(next => {
+    const row = get(next, 'instances', instanceId);
+    if (orderId) get(next, 'orders', orderId).restartStatus = restartStatus;
+    if (['restarted', 'started'].includes(restartStatus) && !row.lifecycleAction) row.status = 'running';
+    log(next, c.user, `实例 #${instanceId} 磁盘变更后电源操作：${restartStatus}`, { instanceId });
+    return { restartStatus };
+  });
+}
+
+addRoute('POST', '/instances/:id/resize-disk', 'customer', '{ sizeGB, restartConfirmed? } → Instance', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
   const sizeGB = integer(c.body.sizeGB, 'sizeGB', 1, 4096);
   if (sizeGB <= Number(instance.product?.disk || 0)) conflict('新磁盘容量必须大于当前容量');
   const driver = instanceDriverFor(c, instance);
   if (!driver || !instance.pve?.vmid) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属 PVE 驱动未配置');
   await driver.resizeSystemDisk(instance.pve.vmid, sizeGB);
-  return c.write(db => {
+  c.write(db => {
     const row = instanceForActor(db, instance.id, c.user);
     row.product = { ...(row.product || {}), disk: sizeGB };
     row.diskGB = sizeGB;
     row.updatedAt = now();
     log(db, c.user, `实例 #${row.id} 系统盘扩容至 ${sizeGB}GB`, { instanceId: row.id });
-    return customerInstance(row);
   });
+  const restart = await restartAfterDiskChange(c, instance.id, driver);
+  return { ...customerInstance(get(c.store.read(), 'instances', instance.id)), ...restart };
 });
-addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId? } → { instance, order, chargedCents, monthlyDelta, action, disk }', async c => {
+addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId?, restartConfirmed? } → { instance, order, chargedCents, monthlyDelta, action, disk }', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
   if (instance.userId !== c.user.id) forbidden();
   if (instance.status === 'deleted') conflict('已删除实例不可操作');
@@ -1982,6 +2026,7 @@ addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId? }
       return {
         instance: customerInstance(latestInst),
         order: existingOrder,
+        restartStatus: existingOrder.restartStatus,
         chargedCents: Number(existingOrder.total || 0),
         monthlyDelta: Number(existingOrder.product?.addonPrices?.dataDiskDelta || 0),
         action: existingOrder.product?.addonPrices?.dataDiskAction || (curSizeGB > 0 ? 'resized' : 'attached'),
@@ -2076,14 +2121,14 @@ addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId? }
     await recordPendingHardwareError(c, settled.order.id, error);
   }
 
-  const updated = c.write(db => {
+  c.write(db => {
     const row = instanceForActor(db, instance.id, c.user);
     settleDataDisk(db, row, get(db, 'orders', settled.order.id), diskResult, c.user);
-    return customerInstance(row);
   });
-
+  const restart = await restartAfterDiskChange(c, instance.id, driver, settled.order.id);
   return {
-    instance: updated,
+    ...restart,
+    instance: customerInstance(get(c.store.read(), 'instances', instance.id)),
     order: get(c.store.read(), 'orders', settled.order.id),
     chargedCents,
     monthlyDelta,
@@ -2588,6 +2633,33 @@ addRoute('PATCH', '/instances/:id/network-bandwidth', 'customer', '{ allocation:
   });
   return { totalMbps, allocation };
 });
+
+addRoute('POST', '/instances/:id/traffic-packages', 'customer', '{ packageGB, totalCents, resetAt, requestId } → { instance, order }', c => c.write(db => {
+  const instance = instanceForActor(db, c.params.id, c.user);
+  if (instance.userId !== c.user.id) forbidden();
+  const key = text(c.body.requestId, 'requestId', 8, 100);
+  const packageGB = integer(c.body.packageGB, 'packageGB', 1, 10000);
+  const total = integer(c.body.totalCents, 'totalCents', 0, Number.MAX_SAFE_INTEGER);
+  const resetAt = text(c.body.resetAt, 'resetAt', 1, 64);
+  const payload = JSON.stringify(['traffic-package', instance.id, packageGB, total, resetAt]);
+  const prior = db.idempotency.find(row => row.userId === c.user.id && row.key === key);
+  if (prior) {
+    if (prior.payload !== payload) conflict('请求编号已用于其他操作');
+    return { instance: customerInstance(instance), order: publicOrder(get(db, 'orders', prior.orderId, c.user.id)) };
+  }
+  if (!canBuyTraffic(instance, c.user)) conflict('当前实例无法购买流量包');
+  if (resetAt !== instance.trafficResetAt || !(Date.parse(resetAt) > Date.now())) conflict('流量周期已变化，请刷新后重试');
+  const product = db.products.find(row => row.id === instance.productId) || instance.product;
+  const unitPrice = upgradeUnitPrice(product, 'traffic');
+  if (unitPrice === null) conflict('商品未配置流量单价，请联系管理员');
+  if (total !== unitPrice * packageGB) conflict('流量单价已变化，请刷新后重试');
+  const owner = get(db, 'users', c.user.id);
+  if (owner.balance < total) throw fail(409, 'INSUFFICIENT_FUNDS', '钱包余额不足');
+  const order = settleTrafficPackage(db, instance, owner, packageGB, total, false);
+  if (!order) conflict('流量包超出支持范围');
+  db.idempotency.push({ userId: c.user.id, key, payload, orderId: order.id });
+  return { instance: customerInstance(instance), order: publicOrder(order) };
+}));
 
 addRoute('GET', '/instances/:id/upgrade-options', 'customer', '无 → { current, options, currentMonthlyPrice }', c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -6742,7 +6814,8 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
       };
       const instanceWrite = writing && /^\/(?:admin\/users\/:userId\/|admin\/)?instances\/:id(?:\/|$)/.test(item.path)
         && !['/instances/:id/termination', '/admin/users/:userId/instances/:id/transfer', '/admin/users/:userId/instances/:id/unclaim'].includes(item.path)
-        && !backupAndSnapshotRoute.test(item.path);
+        && !backupAndSnapshotRoute.test(item.path)
+        && (instanceConfigRoute.test(item.path) || item.path === '/instances/:id/traffic-packages');
       const adminVmOperation = writing && /^\/admin\/pve\/vms\/:nodeId\/:vmid\//.test(item.path);
       const removingIpv6 = item.method === 'DELETE' && item.path === '/instances/:id/ipv6';
       // Metrics are read-only and must remain available while a write operation is running.
