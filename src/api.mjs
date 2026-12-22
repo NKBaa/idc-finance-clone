@@ -12,7 +12,7 @@ import { createLoginEmailVerifier, loginEmailEnabled } from './login-email-verif
 import { normalizeComputeNode, normalizeIkuaiEndpoint, publicComputeNode, createNodeDriver, createIkuaiClient, nodeBandwidthLimit, resolvePveImageSource, resolveInstanceNode as instanceNodeFor } from './node-management.mjs';
 import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeBandwidthSummary, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
-import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
+import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, gatewayImageComponent, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
 import { confirmGatewayAbsent, gatewayComponent, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
 import { websiteAgent } from './website-agent.mjs';
@@ -4299,6 +4299,11 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   if (!node.ssh?.enabled) throw fail(409, 'NODE_SSH_DISABLED', '请先开启该计算节点的「节点 SSH 直传」并填写 SSH 凭据');
   const componentId = text(c.body.componentId || 'custom', 'componentId', 1, 80);
   const gateway = componentId === gatewayComponent.id;
+  const gatewayDownload = componentId === gatewayImageComponent.id;
+  if (gatewayDownload && (node.driverType !== 'pve' || !node.enabled || c.body.async === false
+      || c.body.customUrl || c.body.filename || c.body.kind)) {
+    throw fail(409, 'GATEWAY_DOWNLOAD_INVALID', '请核对节点及隔离网关模板版本');
+  }
   if (gateway && (node.driverType !== 'pve' || !node.enabled || c.body.async === false || c.body.customUrl
       || c.body.isolated !== true || c.body.sha256 !== gatewayComponent.sha256)) {
     throw fail(409, 'GATEWAY_DEPLOY_INVALID', '请核对节点及隔离网关模板版本');
@@ -4306,7 +4311,7 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   const customUrl = text(c.body.customUrl ?? '', 'customUrl', 0, 500);
   const filename = text(c.body.filename ?? '', 'filename', 0, 120);
   const kind = text(c.body.kind ?? '', 'kind', 0, 32);
-  const applyToNode = c.body.applyToNode !== false;
+  const applyToNode = !gatewayDownload && c.body.applyToNode !== false;
   if (c.body.async === false) {
     const result = await installNodeComponent({ store: c.store, node, vault: c.vault, componentId, customUrl, filename, kind, applyToNode });
     c.write(db => log(db, c.user, `节点 ${node.id} 安装组件 ${componentId}`));
@@ -4324,7 +4329,8 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
     targetId: node.id,
     payload: gateway
       ? { nodeId: node.id, componentId, network, nodeScope: templateNodeScope(node), storage: node.pve.storage, sha256: gatewayComponent.sha256, actorId: c.user.id }
-      : { nodeId: node.id, componentId, customUrl, filename, kind, applyToNode, actorId: c.user.id },
+      : { nodeId: node.id, componentId, customUrl, filename, kind, applyToNode, actorId: c.user.id,
+        ...(gatewayDownload && { nodeScope: templateNodeScope(node) }) },
   });
   c.write(db => log(db, c.user, `节点 ${node.id} 提交组件下载任务 #${job.id} (${componentId})`));
   return { job };

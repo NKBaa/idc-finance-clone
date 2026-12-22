@@ -47,7 +47,17 @@ const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   },
 ]);
 
-const CATALOG_MAP = new Map(OFFICIAL_COMPONENT_CATALOG.map((item) => [item.id, item]));
+export const gatewayImageComponent = Object.freeze({
+  id: 'idc-web-gateway-image',
+  kind: 'gateway_image',
+  url: 'https://github.com/NKBaa/pve-vm-templates/releases/download/idc-web-gateway-v' + gatewayComponent.version + '/' + gatewayComponent.path.split('/').pop(),
+  filename: gatewayComponent.path.split('/').pop(),
+  targetDir: gatewayComponent.path.slice(0, gatewayComponent.path.lastIndexOf('/')),
+  sizeBytes: gatewayComponent.size,
+  sha256: gatewayComponent.sha256,
+});
+
+const CATALOG_MAP = new Map([...OFFICIAL_COMPONENT_CATALOG, gatewayImageComponent].map((item) => [item.id, item]));
 
 function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
@@ -91,7 +101,7 @@ function createJobProgressUpdater(store, jobId) {
   };
 }
 
-function buildRemoteDownloadScript({ url, tmpPath, targetPath, expectedBytes = 0, sha256 = '', httpsOnly = false, includeImportedMarker = false }) {
+function buildRemoteDownloadScript({ url, tmpPath, targetPath, expectedBytes = 0, sha256 = '', httpsOnly = false, lockPath = '', includeImportedMarker = false }) {
   const py = [
     'import hashlib, json, os, shutil, subprocess, sys, time, urllib.request',
     'url = ' + JSON.stringify(url),
@@ -100,6 +110,12 @@ function buildRemoteDownloadScript({ url, tmpPath, targetPath, expectedBytes = 0
     'total = int(' + JSON.stringify(Math.max(0, Number(expectedBytes || 0))) + ')',
     'sha256 = ' + JSON.stringify(sha256),
     'os.makedirs(os.path.dirname(target_path), exist_ok=True)',
+    ...(lockPath ? [
+      'import fcntl, signal',
+      'signal.signal(signal.SIGHUP, signal.SIG_IGN)',
+      'download_lock = open(' + JSON.stringify(lockPath) + ', "a")',
+      'fcntl.flock(download_lock, fcntl.LOCK_EX)',
+    ] : []),
     'https_only = ' + (httpsOnly ? 'True' : 'False'),
     'expected = total if https_only else 0',
     'if total <= 0 and not https_only:',
@@ -119,14 +135,24 @@ function buildRemoteDownloadScript({ url, tmpPath, targetPath, expectedBytes = 0
     '  sys.exit(127)',
     'print(json.dumps({"type":"progress","phase":"downloading","bytes":os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0,"total":total}), flush=True)',
     'if not (https_only and expected and os.path.exists(tmp_path) and os.path.getsize(tmp_path) == expected):',
-    '  proc = subprocess.Popen(dl_cmd)',
-    '  last_bytes = -1',
-    '  while proc.poll() is None:',
-    '    cur = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0',
-    '    if cur != last_bytes:',
-    '      last_bytes = cur',
-    '      print(json.dumps({"type":"progress","phase":"downloading","bytes":cur,"total":total}), flush=True)',
-    '    time.sleep(0.8)',
+    // Retain the lock in curl even if the supervisor is killed before cleanup runs.
+    '  proc = subprocess.Popen(dl_cmd' + (lockPath ? ', pass_fds=(download_lock.fileno(),)' : '') + ')',
+    '  try:',
+    '    last_bytes = -1',
+    '    while proc.poll() is None:',
+    '      cur = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0',
+    '      if cur != last_bytes:',
+    '        last_bytes = cur',
+    '        print(json.dumps({"type":"progress","phase":"downloading","bytes":cur,"total":total}), flush=True)',
+    '      time.sleep(0.8)',
+    '  finally:',
+    '    if proc.poll() is None:',
+    '      proc.terminate()',
+    '      try:',
+    '        proc.wait(timeout=5)',
+    '      except subprocess.TimeoutExpired:',
+    '        proc.kill()',
+    '        proc.wait()',
     '  if proc.returncode != 0:',
     '    if https_only and proc.returncode == 33 and os.path.exists(tmp_path): os.remove(tmp_path)',
     '    sys.exit(proc.returncode)',
@@ -278,6 +304,9 @@ export async function inspectNodeComponents(node, vault, { sshRunner = runSshCom
     const archive = statOf(gatewayComponent.path);
     result.gateway = {
       ...gatewayComponent, storage: node.pve.storage,
+      downloadId: gatewayImageComponent.id,
+      installed: Boolean(archive.exists && archive.size === gatewayComponent.size),
+      canDownload: Boolean(node.enabled && result.ssh.ok && result.ssh.tools.curl && result.ssh.tools.python3),
       ready: Boolean(node.enabled && result.pve.ok && result.ssh.ok && result.ssh.tools.qmrestore
         && archive.exists && archive.size === gatewayComponent.size),
     };
@@ -331,6 +360,11 @@ export async function installNodeComponent({ store, node, vault, componentId, cu
   if (!node?.ssh?.enabled) throw Object.assign(new Error('请先在计算节点开启「节点 SSH 直传」并配置 SSH 凭据'), { status: 409, code: 'NODE_SSH_DISABLED' });
   const preset = CATALOG_MAP.get(componentId);
   if (!preset && !customUrl) throw Object.assign(new Error('未知组件或缺少下载地址'), { status: 400, code: 'COMPONENT_INVALID' });
+  const gatewayImage = componentId === gatewayImageComponent.id;
+  if (gatewayImage && (node.driverType !== 'pve' || !node.enabled || customUrl || filename || requestedKind)) {
+    throw Object.assign(new Error('请核对节点及隔离网关模板版本'), { status: 409, code: 'GATEWAY_DOWNLOAD_INVALID', retryable: false });
+  }
+  if (gatewayImage) applyToNode = false;
 
   const credentials = nodeSshCredentials(node, vault);
   const kind = preset?.kind || (['rescue_iso', 'win_rescue_iso', 'cloud_image'].includes(requestedKind) ? requestedKind : 'cloud_image');
@@ -352,6 +386,9 @@ export async function installNodeComponent({ store, node, vault, componentId, cu
     tmpPath,
     targetPath,
     expectedBytes: Number(preset?.sizeBytes || 0),
+    sha256: preset?.sha256 || '',
+    httpsOnly: gatewayImage,
+    lockPath: gatewayImage ? targetDir + '/.download.lock' : '',
     includeImportedMarker: false,
   });
 
@@ -1010,6 +1047,9 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
       const onProgress = createJobProgressUpdater(store, job.id);
       if (job.payload?.componentId === gatewayComponent.id) {
         return deployGateway({ store, vault, node, job, driverFactory, sshRunner, onProgress });
+      }
+      if (job.payload?.componentId === gatewayImageComponent.id && (!node.enabled || templateNodeScope(node) !== job.payload.nodeScope)) {
+        throw Object.assign(new Error('网关下载目标已变更或停用'), { retryable: false });
       }
       const result = await installNodeComponent({
         store,

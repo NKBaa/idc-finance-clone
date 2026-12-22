@@ -449,8 +449,12 @@ export function sidebar() {
   </nav></aside>`;
 }
 function consoleMenu() {
-  return `<div class="nav-list">${menuLink('/console', '首页', 'home')}${menuLink('/websites', '网站管理', 'network')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
-    ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']]) + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']]) + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']]) + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
+  return `<div class="nav-list">${menuLink('/console', '首页', 'home')}${menuLink('/tickets', '工单', 'tickets', false, 'tickets')}</div>
+    ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']])
+      + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']])
+      + menuLink('/websites', '网站管理', 'network')
+      + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']])
+      + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
     ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order', false, 'orders') + menuLink('/logbook', '日志', 'file'))}
     ${navSection('支持', (brand().availabilityEnabled !== false ? menuLink('/status', '可用性监控', 'pulse') : '') + (brand().helpEnabled !== false ? menuLink('/help', '帮助文档', 'book') : '') + menuLink('/notices', '公告', 'notice'))}
   `;
@@ -626,13 +630,31 @@ export async function notifications() {
   await load();
 }
 // A separate dialog preserves the editor beneath confirmations opened from node tools.
-export function confirmAction(message, { title = '确认操作', confirmTitle = '确认', cancelTitle = '取消', tone = 'warning' } = {}) {
+export function confirmAction(message, { title = '确认操作', confirmTitle = '确认', cancelTitle = '取消', tone = 'warning', requireDelete = false } = {}) {
   const confirmation = document.createElement('dialog');
   confirmation.className = 'confirmation-dialog';
   confirmation.setAttribute('aria-label', title);
   confirmation.innerHTML = `<form method="dialog"><div class="modal-head"><h2>${e(title)}</h2><button type="submit" class="btn bare" value="cancel" aria-label="关闭">${icon('close')}</button></div><div class="modal-content">${zNoticeCard(message, [], tone)}</div><div class="modal-footer"><button type="submit" class="btn secondary" value="cancel" autofocus>${e(cancelTitle)}</button><button type="submit" class="btn primary${tone === 'danger' ? ' danger' : ''}" value="confirm">${e(confirmTitle)}</button></div></form>`;
   return new Promise(resolve => {
     const controller = new AbortController();
+    if (requireDelete) {
+      const content = confirmation.querySelector('.modal-content');
+      content.insertAdjacentHTML('beforeend', deleteConfirmationField());
+      const text = content.querySelector('[name="confirmText"]');
+      for (const button of confirmation.querySelectorAll('[value="cancel"]')) {
+        button.type = 'button';
+        button.autofocus = false;
+        button.addEventListener('click', () => confirmation.close('cancel'));
+      }
+      text.autofocus = true;
+      text.addEventListener('input', () => text.setCustomValidity(''));
+      confirmation.addEventListener('submit', event => {
+        if (text.value.trim().toUpperCase() === 'DELETE') return;
+        event.preventDefault();
+        text.setCustomValidity(t('请输入 DELETE 以确认销毁'));
+        text.reportValidity();
+      });
+    }
     confirmation.addEventListener('close', () => {
       controller.abort();
       const accepted = confirmation.returnValue === 'confirm';
@@ -645,39 +667,41 @@ export function confirmAction(message, { title = '确认操作', confirmTitle = 
   });
 }
 export function localAction(title, description, fn) { modal(title, zNoticeCard(description, [], 'warning'), '确认', fn); }
-export function vmDeletionModal({ nodeId, vmid, name, instanceId, template = false, onCancel, onDeleted }) {
-  const label = template ? '模板' : '虚拟机';
+function deleteConfirmationField() {
+  return field('请输入 DELETE 以确认销毁', input('confirmText', { required: true, autocomplete: 'off', placeholder: '输入 DELETE 确认' }));
+}
+export function vmDeletionDetails({ nodeId, vmid, name, instanceId, template = false }) {
   const target = `「${name || ('#' + vmid)}」 (#${vmid})`;
   const warning = template
     ? `将永久删除模板 ${target} 及其磁盘与快照，并清除该节点的关联镜像映射和默认模板引用。依赖此模板的开通或重装需要重新绑定。`
     : `将永久删除虚拟机 ${target} 及其磁盘与快照。${instanceId ? `关联实例 #${instanceId} 将同步注销，并释放其 NAT 端口映射与 IP 地址。` : ''}`;
-  modal(`删除${label}（高危操作）`, alertBox(e(warning), 'warning')
-    + (instanceId && !template ? field('强制删除', `<label><input type="checkbox" name="forcePendingChanges" value="1"> 放弃待核对的计费或网络配置并继续销毁</label>`) : '')
-    + field('请输入 DELETE 以确认销毁', input('confirmText', { required: true, placeholder: '输入 DELETE 确认' })),
-  '确认删除', async values => {
-    if (String(values.confirmText || '').trim().toUpperCase() !== 'DELETE') throw new Error(`请输入 DELETE 确认删除${label}`);
+  const remove = (values = {}) => {
     const path = `/admin/pve/vms/${encodeURIComponent(nodeId)}/${encodeURIComponent(vmid)}`;
     const query = new URLSearchParams();
     if (template) query.set('templateOnly', '1');
     if (instanceId && values.forcePendingChanges === '1') query.set('forcePendingChanges', '1');
     const queryString = query.toString();
     const suffix = queryString ? `?${queryString}` : '';
-    submitBackgroundTask(() => api(path + suffix, 'DELETE'), {
-      success: `${label} #${vmid} 已删除`,
-      failure: `${label} 删除失败，请检查节点任务与虚拟机状态`,
-      refresh: onDeleted || rerender,
+    return api(path + suffix, 'DELETE');
+  };
+  return { warning, remove };
+}
+export function vmDeletionModal(options) {
+  const { warning, remove } = vmDeletionDetails(options);
+  modal('删除虚拟机（高危操作）', alertBox(e(warning), 'warning')
+    + (options.instanceId ? field('强制删除', `<label><input type="checkbox" name="forcePendingChanges" value="1"> 放弃待核对的计费或网络配置并继续销毁</label>`) : '')
+    + deleteConfirmationField(),
+  '确认删除', async values => {
+    if (String(values.confirmText || '').trim().toUpperCase() !== 'DELETE') throw new Error('请输入 DELETE 确认删除虚拟机');
+    submitBackgroundTask(() => remove(values), {
+      success: `虚拟机 #${options.vmid} 已删除`,
+      failure: '虚拟机删除失败，请检查节点任务与虚拟机状态',
     });
   }, { draft: false });
   const submit = dialog.querySelector('[type="submit"]');
   submit.classList.replace('primary', 'danger-solid');
-  submit.dataset.loadingText = `正在删除${label}…`;
+  submit.dataset.loadingText = '正在删除虚拟机…';
   dialog.querySelector('[name="confirmText"]')?.focus();
-  if (onCancel) {
-    dialog.querySelectorAll('[data-close-dialog]').forEach(button => button.addEventListener('click', event => {
-      event.stopPropagation();
-      if (!submit.disabled) onCancel();
-    }));
-  }
 }
 export function setupForm(selector, handler) {
   const form = document.querySelector(selector);

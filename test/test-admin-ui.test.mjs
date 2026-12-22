@@ -523,6 +523,59 @@ test('cloud template names can be set at binding and edited from the downloaded 
   assert.doesNotMatch(markup, /data-bind-template="101"/);
 });
 
+test('gateway services provide a download action and enable deployment after the download completes', async () => {
+  const gateway = { id: 'idc-web-gateway', downloadId: 'idc-web-gateway-image', version: '0.1.0',
+    canDownload: true, installed: false, ready: false, size: 100, path: '/gateway.vma.zst', storage: 'local-lvm',
+    network: { bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24 } };
+  const requests = [];
+  let job, content, markup, tick;
+  const dialog = { open: true, classList: { add() {} }, addEventListener() {},
+    querySelector: selector => selector === '.modal-content' ? content : null };
+  const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
+  const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
+  await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("edge")', {
+    dialog, document: { activeElement: null }, btn: (label, _style, attrs) => '<button ' + attrs + '>' + label + '</button>',
+    t: message => message, alertBox: message => message, flash() {},
+    runAction: (_button, action) => action(), setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
+    modal(_title, html) {
+      markup = html;
+      if (content) content.isConnected = false;
+      const nodes = new Map();
+      for (const selector of ['[data-download-gateway]', '[data-deploy-gateway]', '[data-nc-tab="jobs"]']) {
+        nodes.set(selector, { addEventListener(_type, listener) { this.click = () => listener({ currentTarget: this }); } });
+      }
+      nodes.set('.nc-modal-body', {});
+      content = { isConnected: true, querySelector: selector => nodes.get(selector), querySelectorAll: () => [], contains: () => false };
+    },
+    async api(path, method, body) {
+      if (path.endsWith('/components')) return { gateway: { ...gateway }, jobs: job ? [structuredClone(job)] : [] };
+      if (path.endsWith('/jobs')) return { jobs: [structuredClone(job)] };
+      if (path.includes('/github-templates?')) return { templates: [] };
+      assert.equal(path, '/admin/compute-nodes/edge/components/install');
+      requests.push({ method, body: JSON.parse(JSON.stringify(body)) });
+      job = { id: 12, type: 'node_component_install', status: 'pending', payload: { componentId: gateway.downloadId } };
+      return { job };
+    },
+  });
+  assert.match(markup, /data-download-gateway>下载网关模板/);
+  assert.match(markup, /data-deploy-gateway disabled/);
+  await content.querySelector('[data-download-gateway]').click();
+  assert.deepEqual(requests, [{ method: 'POST', body: { componentId: gateway.downloadId, applyToNode: false, async: true } }]);
+  assert.match(markup, /data-download-gateway disabled/);
+  assert.match(markup, /下载网关模板 · #12 · 排队中/);
+  job.status = 'running';
+  job.progress = { phase: 'downloading', bytes: 50, total: 100, percent: 50 };
+  await tick();
+  assert.match(markup, /aria-valuenow="50"/);
+  job.status = 'completed';
+  job.progress = { phase: 'completed', bytes: 100, total: 100, percent: 100 };
+  gateway.installed = gateway.ready = true;
+  await tick();
+  assert.match(markup, /网关模板已就绪/);
+  assert.match(markup, /data-deploy-gateway>/);
+  assert.match(markup, /重新下载网关模板/);
+});
+
 test('node storage meters stay in name order when PVE changes the order and usage values', () => {
   const start = source.indexOf('const buildLiveMetrics =');
   const end = source.indexOf('const networkNotice =', start);

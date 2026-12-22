@@ -29,7 +29,8 @@ function editWebsite(site, instances, selectedId, submit) {
     + alertBox(t('提交后请配置本地 DNS TXT 记录。通过域名验证、限速检查和内容审核后，网关会自动签发本地证书。'), 'info');
   modal(site ? '编辑网站' : '创建网站', fields, '保存', values => submit({ ...values,
     action: site ? 'edit' : 'create', ids: site ? [site.id] : [], instanceId: Number(values.instanceId),
-    domains: values.domains.trim().split(/[\s,，]+/), port: Number(values.port) }));
+    domains: values.domains.trim().split(/[\s,，]+/), port: Number(values.port) }),
+  !site && selectedId !== null ? { draftKey: 'website-create:' + selectedId, draftExclude: ['instanceId'] } : {});
 }
 
 function reviewSettings(settings) {
@@ -74,7 +75,13 @@ export async function websitesPage(admin = false) {
   const section = sections.find(([key]) => key === params.get('tab'))?.[0] || 'sites';
   const sites = section === 'sites';
   let data = await api(path);
-  const activeInstances = data.instances.filter(vm => vm.used < vm.limit);
+  function creationState() {
+    if (selected === null) return { enabled: data.instances.some(vm => vm.used < vm.limit) };
+    const instance = data.instances.find(vm => String(vm.id) === selected);
+    if (!instance) return { enabled: false, reason: '当前服务器暂不可用' };
+    if (instance.used >= instance.limit) return { enabled: false, reason: '当前服务器的网站数量已达上限' };
+    return { enabled: true };
+  }
   const submit = body => submitBackgroundTask(() => api(path, 'POST', body), { success: '已提交网关同步任务' });
   function confirm(action, rows) {
     if (!rows.length) return flash(t('请先选择网站'), true);
@@ -115,14 +122,18 @@ export async function websitesPage(admin = false) {
         site.status === 'removing' ? '—' : '<div class="action-row">' + buttons + '</div>']);
     });
   }
-  const canCreate = activeInstances.length > 0;
-  const note = !data.instances.length ? '需要已部署的隔离网关和已分配 NAT 地址的实例。' : '隔离模式仅支持 .test 域名和本地证书。';
-  const nav = tabs(sections.map(([key, label]) => [key, label, path + '?tab=' + key]), section);
-  return list({ title: admin ? '网站服务' : '网站管理', navigation: (admin ? adminNav('websites') : '') + nav,
+  let creation = creationState();
+  function creationNote() {
+    if (sites && creation.reason) return alertBox(t(creation.reason), 'warning');
+    return alertBox(t(data.instances.length ? '隔离模式仅支持 .test 域名和本地证书。' : '需要已部署的隔离网关和已分配 NAT 地址的实例。'), 'info');
+  }
+  const instanceQuery = selected === null ? '' : '&instance=' + encodeURIComponent(selected);
+  const nav = tabs(sections.map(([key, label]) => [key, label, path + '?tab=' + key + instanceQuery]), section);
+  return list({ title: '网站管理', navigation: (admin ? adminNav('websites') : '') + nav,
     afterNavigation: (sites ? '<div class="metric-grid" data-site-summary>' + siteSummary(data.websites) + '</div>' : '')
-      + alertBox(t(note), 'info') + (admin && !data.settings.enabled ? alertBox(t('请在审核与申诉中配置 AI 内容审核接口。'), 'warning') : ''),
+      + '<div data-site-note>' + creationNote() + '</div>' + (admin && !data.settings.enabled ? alertBox(t('请在审核与申诉中配置 AI 内容审核接口。'), 'warning') : ''),
     columns: columns[section], rows: rows(), patchCells: section !== 'certificates',
-    action: (sites ? btn('创建网站', 'primary', 'data-site-new' + (canCreate ? '' : ' disabled'), 'plus') : '')
+    action: (sites ? btn('创建网站', 'primary', 'data-site-new' + (creation.enabled ? '' : ' disabled'), 'plus') : '')
       + (admin && section === 'reviews' ? btn('AI 内容审核', 'primary', 'data-site-settings', 'cog') : '')
       + (section === 'gateways' ? link('/admin/compute-nodes', '计算节点', 'secondary') : '')
       + btn('刷新', 'secondary', 'data-site-refresh', 'refresh'),
@@ -141,15 +152,22 @@ export async function websitesPage(admin = false) {
           const next = siteSummary(data.websites);
           if (summary.innerHTML !== next) summary.innerHTML = next;
         }
+        creation = creationState();
         const add = root.querySelector('[data-site-new]');
-        if (add) add.disabled = !data.instances.some(vm => vm.used < vm.limit);
+        if (add) add.disabled = !creation.enabled;
+        const notice = document.querySelector('[data-site-note]');
+        const markup = creationNote();
+        if (notice && notice.innerHTML !== markup) notice.innerHTML = markup;
         return true;
       }, 5000, true);
       void refresh().catch(() => {});
       root.addEventListener('click', event => {
         const target = event.target.closest('button');
         if (!target) return;
-        if (target.hasAttribute('data-site-new')) return editWebsite(null, data.instances, selected, submit);
+        if (target.hasAttribute('data-site-new')) {
+          if (creation.enabled) editWebsite(null, data.instances, selected, submit);
+          return;
+        }
         if (target.hasAttribute('data-site-refresh')) return void refresh().catch(error => flash(error.message, true));
         if (target.hasAttribute('data-site-settings')) return reviewSettings(data.settings);
         const site = data.websites.find(row => row.id === Number(target.dataset.site));

@@ -1820,7 +1820,7 @@ export async function serviceDetail(id) {
         </div>
       </section>
       ${!isNat || !activeInstance ? '' : `<section class="z-section-block">
-        <div class="z-section-head">
+        <div class="z-section-head z-nat-head">
           <h2>NAT 端口映射</h2>
           ${link('/websites?instance=' + id, '网站管理', 'secondary', 'network')}
           ${item.natSyncStatus === 'pending' ? '<p class="muted">正在同步 NAT 映射</p>' : item.natSyncStatus === 'failed' ? '<p class="muted">NAT 映射尚未确认</p>' : ''}

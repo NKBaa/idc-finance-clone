@@ -87,6 +87,18 @@ test('isolated sites enforce tenant ownership, canonical names, origin selection
   const list = routes.get('GET/websites').handler;
   assert.equal(list({ db, user: other }).websites.length, 0);
   assert.equal(list({ db, user: owner }).websites.length, 3);
+  const adminConsole = list({ db, user: admin });
+  assert.equal(adminConsole.websites.length, 0);
+  assert.equal(adminConsole.instances.length, 0);
+  assert.equal(adminConsole.settings, undefined);
+  assert.equal(adminConsole.gateways, undefined);
+  const customerChange = routes.get('POST/websites').handler;
+  const writeAsAdmin = body => customerChange({ user: admin, body, write: fn => fn(db) });
+  assert.throws(() => writeAsAdmin({ action: 'stop', ids }), /网站不存在/);
+  const adminSite = { ...db.websites[0], id: 999, userId: admin.id };
+  db.websites.push(adminSite);
+  assert.throws(() => writeAsAdmin({ action: 'block', ids: [adminSite.id] }), /无权/);
+  db.websites.pop();
   assert.equal(routes.get('GET/admin/websites').access, 'admin');
   const panel = routes.get('GET/admin/websites').handler({ db, user: admin });
   assert.equal(panel.websites.length, 3);

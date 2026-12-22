@@ -804,6 +804,9 @@ main.console{padding:16px}
 .z-section-block{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 .z-section-head{display:grid;gap:6px}
 .z-section-head h2{font-size:16px;font-weight:650;line-height:1.5}
+.z-nat-head{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:12px}
+.z-nat-head>.btn{min-height:32px;padding:5px 10px;font-size:13px;gap:6px}
+.z-nat-head>p{grid-column:1/-1}
 .z-setting-panel{border:1px solid var(--line);border-radius:var(--panel-radius);background:var(--card);overflow:hidden}
 .z-setting-row{display:grid;grid-template-columns:minmax(160px,18%) minmax(0,1fr);align-items:center;border-bottom:1px solid var(--divider);background:var(--card)}
 .z-setting-row:last-child{border-bottom:0}
@@ -1630,6 +1633,7 @@ dialog .form-error:not(:empty){margin:10px 0 0}
 .nc-image-confirm-actions [data-confirm-node-image]:hover{background:#991b1b;border-color:#991b1b}
 .nc-image-delete-error{margin-top:6px;color:var(--bad);font-size:13px;overflow-wrap:anywhere}
 .nc-image-delete-feedback{align-self:center;flex:1 1 130px;min-width:0;color:var(--ok);font-size:13px;overflow-wrap:anywhere}
+.nc-image-delete-feedback.negative{color:var(--bad)}
 .nc-image-delete-error:empty,.nc-image-delete-feedback:empty{display:none}
 @media(max-width:700px){.nc-image-add-grid{grid-template-columns:1fr}}
 

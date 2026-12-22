@@ -187,7 +187,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/admin/compute-nodes/:id/images` | 查询参数 `group, filename, storage?`，使用列表返回值 | `{ deleted, filename }`（删除镜像文件，校验救援设置及虚拟机引用） |
 | GET | `/admin/compute-nodes/:id/jobs` | 无 | `{ jobs }`（镜像下载、组件安装与模板导入实时进度） |
 | DELETE | `/admin/compute-nodes/:id/jobs` | 无 | `{ deleted }`（清理当前节点已结束的下载与导入任务记录） |
-| POST | `/admin/compute-nodes/:id/components/install` | `{ componentId, customUrl?, filename?, kind?, applyToNode?, async? }` | `{ job }` 或 `{ result }`（自动从官网下载并应用到节点） |
+| POST | `/admin/compute-nodes/:id/components/install` | `{ componentId, customUrl?, filename?, kind?, applyToNode?, async? }` | `{ job }` 或 `{ result }`。网关模板下载使用 `componentId=idc-web-gateway-image`，始终异步下载固定版本至节点并校验大小及 SHA-256。网关部署继续使用 `componentId=idc-web-gateway`，另传 `isolated=true, sha256, network`。 |
 | POST | `/admin/compute-nodes/:id/rescue-iso` | `{ osType: linux|windows, volid }` | `ComputeNode`（立即启用节点上已就绪的 Linux / Windows PE 救援 ISO） |
 | POST | `/admin/compute-nodes/:id/templates/bind` | `{ vmid, alias?, asDefault? }` | `ComputeNode`（将 PVE 已有模板绑定到节点模板映射） |
 | POST | `/admin/compute-nodes/:id/templates/unbind` | `{ vmid?, alias? }` | `ComputeNode`（解除节点的模板映射或默认模板标记） |

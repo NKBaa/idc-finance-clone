@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { appSource } from './app-source.mjs';
 import vm from 'node:vm';
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,9 @@ import { createTestStore } from './test-store.mjs';
 import { SecretVault } from '../src/vault.mjs';
 import { normalizeComputeNode } from '../src/node-management.mjs';
 import { nodeBandwidthSummary } from '../src/node-network-metrics.mjs';
-import { inspectNodeComponents, createNodeComponentJobHandlers } from '../src/node-components.mjs';
+import { gatewayImageComponent, inspectNodeComponents, createNodeComponentJobHandlers, installNodeComponent } from '../src/node-components.mjs';
+import { gatewayComponent } from '../src/web-gateway.mjs';
+import { templateNodeScope } from '../src/template-delivery.mjs';
 import { enqueueJob, runJobs } from '../src/jobs.mjs';
 
 test('inspectNodeComponents checks PVE/SSH tools, file presence and snippet status', async () => {
@@ -80,6 +83,181 @@ test('installNodeComponent downloads official rescue image and updates node conf
   assert.ok(commands.some((c) => /systemrescue-11\.03-amd64\.iso/.test(c)));
 
   await rm(root, { recursive: true, force: true });
+});
+
+test('gateway inspection offers download before an archive is present and deployment after it arrives', async () => {
+  const node = { id: 'edge', enabled: true, driverType: 'pve', pve: { storage: 'local-lvm' }, ssh: { enabled: true } };
+  let archiveSize = 0;
+  const options = {
+    driverFactory: () => ({ testConnection: async () => ({ ok: true }) }),
+    sshRunner: async () => ({ stdout: JSON.stringify({
+      files: { [gatewayComponent.path]: { exists: archiveSize > 0, size: archiveSize } },
+      tools: { curl: true, python3: true, qmrestore: true },
+    }) }),
+  };
+  const missing = (await inspectNodeComponents(node, null, options)).gateway;
+  assert.equal(missing.downloadId, gatewayImageComponent.id);
+  assert.equal(missing.installed, false);
+  assert.equal(missing.canDownload, true);
+  assert.equal(missing.ready, false);
+  archiveSize = gatewayComponent.size;
+  const ready = (await inspectNodeComponents(node, null, options)).gateway;
+  assert.equal(ready.installed, true);
+  assert.equal(ready.ready, true);
+  archiveSize--;
+  assert.equal((await inspectNodeComponents(node, null, options)).gateway.installed, false);
+  node.enabled = false;
+  assert.equal((await inspectNodeComponents(node, null, options)).gateway.canDownload, false);
+});
+
+test('gateway download pins the archive, verifies it and keeps customer template defaults', async () => {
+  const node = { id: 'edge', enabled: true, driverType: 'pve', pve: { importFrom: '/customer.img' }, ssh: { enabled: true } };
+  const db = { sequence: 0, computeNodes: [node], users: [], asyncJobs: [] };
+  const store = { read: () => db, write: fn => fn(db) };
+  const requests = [];
+  const handler = createNodeComponentJobHandlers({ store, sshRunner: async (_credentials, command, options) => {
+    requests.push(command);
+    options.onLine({ type: 'progress', phase: 'downloading', bytes: 100, total: gatewayComponent.size });
+    return { stdout: String(gatewayComponent.size) };
+  } }).node_component_install;
+  const job = enqueueJob(store, { type: 'node_component_install', targetType: 'node', targetId: node.id,
+    payload: { componentId: gatewayImageComponent.id, nodeScope: templateNodeScope(node), applyToNode: true } });
+  const result = await handler(job);
+  assert.equal(result.path, gatewayComponent.path);
+  assert.equal(result.applied, false);
+  assert.deepEqual(node.pve, { importFrom: '/customer.img' });
+  assert.equal(job.progress.phase, 'completed');
+  assert.ok(requests[0].includes(gatewayImageComponent.url));
+  assert.ok(requests[0].includes(gatewayComponent.sha256));
+  assert.match(requests[0], /https_only = True/);
+  assert.match(requests[0], /fcntl.flock/);
+  assert.match(requests[0], /os.replace/);
+  assert.ok(requests[0].includes('h.hexdigest() != sha256'));
+  for (const overrides of [{ customUrl: 'https://example.test/image' }, { filename: 'other.zst' }, { kind: 'cloud_image' }]) {
+    await assert.rejects(installNodeComponent({ node, componentId: gatewayImageComponent.id, ...overrides }), { code: 'GATEWAY_DOWNLOAD_INVALID' });
+  }
+  node.ssh.host = 'changed.example.test';
+  await assert.rejects(handler(job), /网关下载目标已变更或停用/);
+  assert.equal(requests.length, 1);
+});
+
+test('gateway downloads stop and reap the child before releasing the lock after a broken progress pipe', async () => {
+  let command;
+  await installNodeComponent({
+    node: { enabled: true, driverType: 'pve', pve: {}, ssh: { enabled: true } },
+    componentId: gatewayImageComponent.id,
+    sshRunner: async (_credentials, script) => { command = script; return { stdout: '1' }; },
+  });
+  const program = command.slice("python3 -u -c '".length, -1).replaceAll("'\"'\"'", "'");
+  const harness = String.raw`import builtins, json, os, pathlib, signal, subprocess, sys, tempfile, types
+from unittest.mock import patch
+spec = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+for stubborn in (False, True):
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        archive = root / 'image.zst'
+        partial = root / 'image.zst.part'
+        partial.write_bytes(b'partial download')
+        namespace = {}
+        calls = []
+        locks = []
+        output = []
+        def flock(stream, flags):
+            locks.append(stream)
+        def check_lock():
+            assert len(locks) == 1 and not locks[0].closed
+            os.fstat(locks[0].fileno())
+        class Download:
+            returncode = None
+            def poll(self): return self.returncode
+            def terminate(self):
+                check_lock()
+                calls.append('terminate')
+            def kill(self):
+                check_lock()
+                calls.append('kill')
+                self.returncode = -9
+            def wait(self, timeout=None):
+                check_lock()
+                calls.append(('wait', timeout))
+                if stubborn and timeout is not None:
+                    raise subprocess.TimeoutExpired('curl', timeout)
+                if self.returncode is None: self.returncode = -15
+                return self.returncode
+        def start(args, **options):
+            check_lock()
+            assert options.get('pass_fds') == (locks[0].fileno(),)
+            calls.append('start')
+            return Download()
+        def progress(*args, **kwargs):
+            output.append(args)
+            if len(output) == 2: raise BrokenPipeError('SSH disconnected')
+        script = spec['program'].replace(spec['path'], archive.as_posix())
+        script = script.replace('/var/lib/vz/idc-gateway/.download.lock', (root / '.download.lock').as_posix())
+        try:
+            with patch.dict(sys.modules, {'fcntl': types.SimpleNamespace(flock=flock, LOCK_EX=2)}), patch.object(signal, 'SIGHUP', getattr(signal, 'SIGHUP', signal.SIGINT), create=True), patch.object(signal, 'signal'), patch('shutil.which', return_value='curl'), patch.object(subprocess, 'Popen', start), patch.object(builtins, 'print', progress):
+                try: exec(script, namespace)
+                except BrokenPipeError: pass
+                else: raise AssertionError('the progress pipe must fail')
+            expected = ['start', 'terminate', ('wait', 5)]
+            if stubborn: expected += ['kill', ('wait', None)]
+            assert calls == expected, calls
+            assert partial.read_bytes() == b'partial download'
+            assert not archive.exists()
+        finally:
+            for lock in locks: lock.close()
+`;
+  const result = spawnSync(process.env.IDC_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+    ['-c', harness], { input: JSON.stringify({ program, path: gatewayComponent.path }), encoding: 'utf8', timeout: 10000 });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
+
+test('gateway download API queues one admin-only job without reserving a VM or IP', async () => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  const { createApp } = await import('../server.mjs');
+  const { addUser } = await import('../src/store.mjs');
+  const store = await createTestStore();
+  const node = { id: 'gateway-route', enabled: true, driverType: 'pve', pve: { nodeName: 'pve' }, ssh: { enabled: true } };
+  store.write(db => {
+    db.computeNodes.push(node);
+    addUser(db, { email: 'gateway-admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' });
+    addUser(db, { email: 'gateway-customer@example.test', name: 'Customer', password: 'admin-password-123', role: 'customer' });
+  });
+  const server = createServer(createApp({ store, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/v1';
+  const loginAs = async email => {
+    const response = await fetch(base + '/login', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email, password: 'admin-password-123' }) });
+    assert.equal(response.status, 200);
+    return { cookie: response.headers.get('set-cookie').split(';')[0], csrf: (await response.json()).data.csrf };
+  };
+  try {
+    const admin = await loginAs('gateway-admin@example.test');
+    const post = (session, extra = {}) => fetch(base + '/admin/compute-nodes/' + node.id + '/components/install', {
+      method: 'POST', headers: { 'content-type': 'application/json', cookie: session.cookie, 'x-csrf-token': session.csrf },
+      body: JSON.stringify({ componentId: gatewayImageComponent.id, ...extra }),
+    });
+    const first = await post(admin);
+    assert.equal(first.status, 200);
+    const job = (await first.json()).data.job;
+    assert.equal(job.payload.nodeScope, templateNodeScope(node));
+    assert.equal(job.payload.applyToNode, false);
+    const duplicate = await post(admin);
+    assert.equal((await duplicate.json()).data.job.id, job.id);
+    assert.equal((await post(admin, { customUrl: 'https://example.test/foreign.vma.zst' })).status, 409);
+    assert.equal((await post(admin, { filename: 'foreign.vma.zst' })).status, 409);
+    assert.equal((await post(admin, { async: false })).status, 409);
+    const customer = await loginAs('gateway-customer@example.test');
+    assert.equal((await post(customer)).status, 403);
+    assert.equal(store.read().asyncJobs.length, 1);
+    assert.equal(store.read().infraVms.length, 0);
+    assert.equal(store.read().ipAddresses.filter(row => row.gatewayReservation).length, 0);
+  } finally {
+    server.close();
+  }
 });
 
 test('removing a node template clears only its matching aliases and default VMID', async () => {

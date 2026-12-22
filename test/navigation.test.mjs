@@ -109,7 +109,7 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   assert.deepEqual(new Set(sectionKeys), new Set(adminSections.map(([key]) => key)));
   assert.deepEqual(Array.from(adminGroups, ([, title]) => title), [
     '数据看板', '财务管理', '用户管理', '工单处理', '商品与营销',
-    '实例管理', '网络管理', '站点内容', '系统设置', '日志中心',
+    '实例管理', '网络管理', '网站管理', '站点内容', '系统设置', '日志中心',
   ]);
   const keysFor = id => adminGroups.find(([key]) => key === id)[3];
   assert.ok(keysFor('settings').includes('config:identity'));
@@ -121,6 +121,8 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
 
   assert.equal(adminNav('overview'), '');
   assert.equal(adminNav('tickets'), '');
+  assert.equal(adminNav('websites'), '');
+  assert.doesNotMatch(adminNav('ipam'), /href="\/admin\/websites"/);
   assert.match(adminNav('products'), /href="\/admin\/coupons"/);
   assert.match(adminNav('ipam'), /href="\/admin\/ip-changes"/);
   assert.doesNotMatch(adminNav('vms'), /href="\/admin\/ip-changes"/);
@@ -138,7 +140,7 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   assert.deepEqual([...markup.matchAll(/href="([^"]+)" class="nav-item(?: current)?"[^>]*>.*?<span class="nav-text">([^<]+)/g)].map(([, href, title]) => [href, title]), [
     ['/admin', '平台管理'], ['/admin/overview', '数据看板'], ['/admin/orders', '财务管理'],
     ['/admin/users', '用户管理'], ['/admin/tickets', '工单处理'], ['/admin/products', '商品与营销'],
-    ['/admin/instances', '实例管理'], ['/admin/ip-addresses', '网络管理'], ['/admin/branding', '站点内容'],
+    ['/admin/instances', '实例管理'], ['/admin/ip-addresses', '网络管理'], ['/admin/websites', '网站管理'], ['/admin/branding', '站点内容'],
     ['/admin/system-config?group=runtime', '系统设置'], ['/admin/jobs', '日志中心'],
   ]);
   for (const [path, active] of [
@@ -146,6 +148,7 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
     ['/admin/withdrawals', '/admin/orders'], ['/admin/realnames', '/admin/users'], ['/admin/users/42/instances', '/admin/users'],
     ['/admin/system-config?group=templates', '/admin/instances'], ['/admin/system-config?group=security', '/admin/system-config?group=runtime'],
     ['/admin/ipv6-addresses', '/admin/ip-addresses'], ['/admin/coupons', '/admin/products'], ['/admin/audit', '/admin/jobs'],
+    ['/admin/websites?tab=reviews', '/admin/websites'],
     ['/cloud-servers/server?id=11&from=vms', '/admin/instances'], ['/cloud-servers/server?id=5&owner=42', '/admin/users'],
   ]) {
     location.href = new URL(path, location).href;
@@ -155,6 +158,10 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   assert.match(sidebar(), /data-workspace="console"/);
   assert.match(sidebar(), /data-nav-count="admin"/);
   assert.match(sidebar(), /订购产品/);
+  location.href = new URL('/websites', location).href;
+  assert.match(sidebar(), /data-workspace="console"/);
+  assert.match(sidebar(), /href="\/websites" class="nav-item current"/);
+  assert.doesNotMatch(sidebar(), /href="\/admin\/websites"/);
   session.user.role = 'customer';
   assert.doesNotMatch(sidebar(), /href="\/admin|workspace-switch/);
 });
