@@ -77,7 +77,7 @@ export function gatewayDeploymentCommand({ nodeName, storage, vmid, identity, ne
   const settings = { nodeName, storage, vmid, identity, network, ...gatewayComponent };
   const encoded = Buffer.from(JSON.stringify(settings)).toString('base64');
   return String.raw`python3 - ${encoded} <<'PY'
-import base64, fcntl, hashlib, http.client, json, os, pathlib, signal, socket, subprocess, sys, time
+import base64, fcntl, hashlib, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, time
 
 ${checkGatewayNetwork}
 
@@ -104,7 +104,9 @@ def checked_config():
     row = config()
     if (row.get('description','').strip() != marker or row.get('name') != name or row.get('template')
             or row.get('protection') != 1 or row.get('onboot') != 1 or row.get('lock')):
-        sys.exit('VM ' + vmid + ' identity mismatch. Inspect the previous restore before retrying.')
+        message = 'VM ' + vmid + ' identity mismatch. Inspect the previous restore before retrying.'
+        print(json.dumps({'type':'error','code':'GATEWAY_VM_UNCONFIRMED','message':message}), flush=True)
+        sys.exit(message)
     if (not matches_network(row, network)
             or 'cloudinit' not in row.get('ide2','') or not row.get('scsi0','').startswith(storage + ':')):
         sys.exit('Gateway isolation or disk configuration changed. Check VM ' + vmid)
@@ -161,7 +163,12 @@ with archive.with_name('.deployment.lock').open('a') as lock, archive.open('rb')
     if not any(str(vm['vmid']) == vmid for vm in machines):
         # Finish the local receipt even if the SSH client disconnects during restore.
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        run('qmrestore',str(archive),vmid,'--storage',storage,'--unique','1')
+        # PVE selects the archive format from a vzdump-qemu-* basename.
+        # Keep the downloaded release and its existing recovery receipts in place.
+        with tempfile.TemporaryDirectory(prefix='.restore-' + vmid + '-', dir=str(archive.parent)) as restore_dir:
+            restore_archive = pathlib.Path(restore_dir) / ('vzdump-qemu-' + vmid + '-' + time.strftime('%Y_%m_%d-%H_%M_%S') + '.vma.zst')
+            os.link(archive, restore_archive)
+            run('qmrestore',str(restore_archive),vmid,'--storage',storage,'--unique','1')
         temporary = receipt.with_name(receipt.name + '.tmp')
         with temporary.open('w') as output:
             output.write(restored_identity())
@@ -348,6 +355,11 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
     onLine(event) {
       if (event?.type === 'progress') onProgress({ phase: 'importing', bytes: event.percent, total: 100 });
     },
+  }).catch(error => {
+    if (error.code === 'GATEWAY_VM_UNCONFIRMED') {
+      throw Object.assign(new Error('网关虚拟机身份未确认，请先核对上次恢复结果'), { code: error.code, retryable: false, cause: error });
+    }
+    throw error;
   });
   const report = JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
   if (report.vmid !== vmid || report.identity !== identity || report.version !== gatewayComponent.version

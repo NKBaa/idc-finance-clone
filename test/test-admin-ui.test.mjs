@@ -523,25 +523,26 @@ test('cloud template names can be set at binding and edited from the downloaded 
   assert.doesNotMatch(markup, /data-bind-template="101"/);
 });
 
-test('gateway services provide a download action and enable deployment after the download completes', async () => {
+test('gateway services enable deployment after downloading and link failed restores to the reserved VM', async () => {
   const gateway = { id: 'idc-web-gateway', downloadId: 'idc-web-gateway-image', version: '0.1.0',
     canDownload: true, installed: false, ready: false, size: 100, path: '/gateway.vma.zst', storage: 'local-lvm',
     network: { bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24 } };
   const requests = [];
-  let job, content, markup, tick;
-  const dialog = { open: true, classList: { add() {} }, addEventListener() {},
+  let job, content, markup, tick, destination;
+  const dialog = { open: true, close() { this.open = false; }, classList: { add() {} }, addEventListener() {},
     querySelector: selector => selector === '.modal-content' ? content : null };
   const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
   const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
   await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("edge")', {
     dialog, document: { activeElement: null }, btn: (label, _style, attrs) => '<button ' + attrs + '>' + label + '</button>',
     t: message => message, alertBox: message => message, flash() {},
+    goTo: path => { destination = path; },
     runAction: (_button, action) => action(), setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
     modal(_title, html) {
       markup = html;
       if (content) content.isConnected = false;
       const nodes = new Map();
-      for (const selector of ['[data-download-gateway]', '[data-deploy-gateway]', '[data-nc-tab="jobs"]']) {
+      for (const selector of ['[data-download-gateway]', '[data-deploy-gateway]', '[data-inspect-gateway]', '[data-nc-tab="jobs"]']) {
         nodes.set(selector, { addEventListener(_type, listener) { this.click = () => listener({ currentTarget: this }); } });
       }
       nodes.set('.nc-modal-body', {});
@@ -559,10 +560,15 @@ test('gateway services provide a download action and enable deployment after the
   });
   assert.match(markup, /data-download-gateway>下载网关模板/);
   assert.match(markup, /data-deploy-gateway disabled/);
+  assert.match(markup, /<section class="nc-card-block nc-gateway">/);
+  assert.match(markup, /<header class="nc-gateway-head">[\s\S]*<span class="badge warning">未下载网关模板<\/span>[\s\S]*<\/header>/);
+  assert.match(markup, /<dl class="nc-gateway-specs">[\s\S]*<dt>CPU<\/dt>[\s\S]*<dt>内存<\/dt>[\s\S]*<dt>系统盘<\/dt>[\s\S]*<dt>模板大小<\/dt>/);
+  assert.match(markup, /<footer class="nc-gateway-footer">[\s\S]*data-download-gateway>[\s\S]*data-deploy-gateway disabled/);
   await content.querySelector('[data-download-gateway]').click();
   assert.deepEqual(requests, [{ method: 'POST', body: { componentId: gateway.downloadId, applyToNode: false, async: true } }]);
   assert.match(markup, /data-download-gateway disabled/);
   assert.match(markup, /下载网关模板 · #12 · 排队中/);
+  assert.match(markup, /<header class="nc-gateway-head">[\s\S]*下载中\.\.\.[\s\S]*<\/header>/);
   job.status = 'running';
   job.progress = { phase: 'downloading', bytes: 50, total: 100, percent: 50 };
   await tick();
@@ -574,6 +580,17 @@ test('gateway services provide a download action and enable deployment after the
   assert.match(markup, /网关模板已就绪/);
   assert.match(markup, /data-deploy-gateway>/);
   assert.match(markup, /重新下载网关模板/);
+  job = { id: 13, type: 'node_component_install', status: 'running', payload: { componentId: gateway.id, vmid: '108' } };
+  await tick();
+  assert.doesNotMatch(markup, /data-inspect-gateway/);
+  job.status = 'failed';
+  job.error = '网关虚拟机身份未确认，请先核对上次恢复结果';
+  await tick();
+  assert.match(markup, /网关虚拟机身份未确认，请先核对上次恢复结果/);
+  assert.match(markup, /data-inspect-gateway>查看虚拟机/);
+  await content.querySelector('[data-inspect-gateway]').click();
+  assert.equal(destination, '/cloud-servers/server?nodeId=edge&vmid=108&from=vms');
+  assert.equal(dialog.open, false);
 });
 
 test('node storage meters stay in name order when PVE changes the order and usage values', () => {

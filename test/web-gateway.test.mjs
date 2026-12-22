@@ -7,7 +7,7 @@ import { websiteAgent } from '../src/website-agent.mjs';
 import { isAddressAvailable, releaseAddress } from '../src/ipam.mjs';
 import { createNodeComponentJobHandlers } from '../src/node-components.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
-import { addPendingJob } from '../src/jobs.mjs';
+import { addPendingJob, runJobs } from '../src/jobs.mjs';
 
 function fixture() {
   const node = { id: 'edge', driverType: 'pve', enabled: true, pve: { nodeName: 'pve', storage: 'local-lvm' }, ssh: { enabled: true } };
@@ -53,6 +53,25 @@ test('gateway retries use one VMID and register exactly one protected infrastruc
   assert.equal(db.infraVms[0].role, 'gateway');
   assert.equal(job.progress.percent, 100);
   assert.equal(db.logs.length, 1);
+});
+
+test('an unconfirmed gateway VM fails immediately and retains its VMID and address for inspection', async () => {
+  const { store, db, job, node } = fixture();
+  const handlers = createNodeComponentJobHandlers({
+    store,
+    driverFactory: () => ({ nextVmId: async () => '301' }),
+    sshRunner: async () => {
+      throw Object.assign(new Error('VM 301 identity mismatch'), { code: 'GATEWAY_VM_UNCONFIRMED' });
+    },
+  });
+  await runJobs(store, handlers, { limit: 1 });
+  assert.equal(job.status, 'failed');
+  assert.equal(job.attempts, 1);
+  assert.equal(job.error, '网关虚拟机身份未确认，请先核对上次恢复结果');
+  assert.equal(job.payload.vmid, '301');
+  assert.equal(db.infraVms.length, 0);
+  assert.equal(db.ipAddresses[0].gatewayReservation, job.id);
+  assert.equal(gatewayReleaseTarget(db, db.ipAddresses[0]).node, node);
 });
 
 test('an interrupted restore keeps the reservation across job cleanup and requires the original node for release', async () => {
@@ -243,7 +262,7 @@ test('restore script exercises a clean restore, resume, foreign VM and partial r
   const command = gatewayDeploymentCommand({ nodeName: 'pve', storage: 'local-lvm', vmid: '301', identity: 'test',
     network: fixture().job.payload.network });
   const script = command.split('\n').slice(1, -1).join('\n');
-  const harness = String.raw`import base64, hashlib, http.client, json, socket, sys, subprocess, types, pathlib, signal, tempfile
+  const harness = String.raw`import base64, hashlib, http.client, json, os, re, socket, sys, subprocess, types, pathlib, signal, tempfile
 from unittest.mock import patch
 sys.modules['fcntl'] = types.SimpleNamespace(flock=lambda *a: None, LOCK_EX=1)
 spec = json.loads(base64.b64decode(sys.argv[1]))
@@ -259,6 +278,8 @@ program = sys.stdin.read()
 row, calls, power = {}, [], 'stopped'
 ports = 'eno1'
 interrupted = True
+restore_fails = False
+restore_paths = []
 direct = False
 def fake(args, **kwargs):
     global power, interrupted
@@ -277,7 +298,15 @@ def fake(args, **kwargs):
         return json.dumps(row)
     if args[0] == 'qmrestore':
         assert not row and args[2] == '301' and '--force' not in args
+        restore_archive = pathlib.Path(args[1])
+        assert re.fullmatch(r'vzdump-qemu-301-\d{4}_\d{2}_\d{2}-\d{2}_\d{2}_\d{2}\.vma\.zst', restore_archive.name)
+        assert os.path.samefile(archive, restore_archive)
+        with restore_archive.open('rb') as stream:
+            assert stream.read() == b'image'
+        restore_paths.append(restore_archive)
         calls.append('restore')
+        if restore_fails:
+            raise subprocess.CalledProcessError(1, args)
         row.update(name='idc-web-gateway', scsi0='local-lvm:vm-301-disk-0,size=3G', digest='A')
         return ''
     assert args[0] == 'qm'
@@ -309,6 +338,9 @@ def deploy(failure=None):
         except SystemExit as err:
             assert failure and failure in str(err), str(err)
             return
+        except subprocess.CalledProcessError:
+            assert failure == 'restore failed'
+            return
         assert failure is None
 marker = archive.with_name('.released-' + spec['identity'])
 marker.touch()
@@ -318,8 +350,15 @@ marker.unlink()
 deploy('isolated Linux bridge')
 assert not calls
 ports = ''
+restore_fails = True
+deploy('restore failed')
+assert calls == ['restore'] and not row
+assert not restore_paths[-1].parent.exists()
+assert archive.exists() and not archive.with_name('.restore-301-test').exists()
+restore_fails = False
 deploy('connection lost')
 assert calls == ['restore']
+assert not restore_paths[-1].parent.exists() and archive.exists()
 row['digest'] = 'foreign'
 deploy('identity mismatch')
 assert not calls
@@ -347,4 +386,5 @@ assert not calls`;
   const result = spawnSync(process.env.IDC_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
     ['-c', harness, command.split(' ')[2]], { encoding: 'utf8', input: script });
   assert.equal(result.status, 0, result.stderr || result.error?.message);
+  assert.match(result.stdout, /"code": "GATEWAY_VM_UNCONFIRMED"/);
 });

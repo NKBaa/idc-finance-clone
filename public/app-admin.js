@@ -4250,30 +4250,42 @@ export async function nodeComponentsModal(nodeId) {
     </div>`;
 
     const gatewayPanel = gateway ? `<div class="nc-panel" ${activeTab === 'services' ? '' : 'hidden'}>
-      <div class="nc-card-block">
-        <div class="nc-block-head"><h3>反向代理网关 · v${e(gateway.version)}</h3>
-          <div class="action-row" style="margin-top:0">
-            ${btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (downloadingGateway || deploying || !gateway.canDownload ? ' disabled' : ''), 'cloud')}
-            ${btn(deploying ? '部署中' : '部署隔离网关', 'primary', 'data-deploy-gateway' + (deploying || downloadingGateway || !gateway.ready || !gateway.network ? ' disabled' : ''), 'plus')}
+      <section class="nc-card-block nc-gateway">
+        <header class="nc-gateway-head">
+          <div>
+            <div class="nc-gateway-title"><h3>反向代理网关</h3><span>v${e(gateway.version)}</span></div>
+            <p>Debian 13 · Caddy · NAT · Cloud-Init</p>
           </div>
-        </div>
-        <div class="comp-row"><div class="comp-info">
-          <strong>Debian 13 · Caddy · 2 vCPU / 1 GiB / 8 GiB</strong>
-          ${gateway.installed ? statusBadge('active', '网关模板已就绪') : statusBadge('pending', '未下载网关模板')}<small>${formatBytes(gateway.size)}</small>
-          <small>${e(gateway.storage)} · NAT · Cloud-Init</small>
-          ${gateway.network ? `<small>${e(gateway.network.bridge)} · ${e(gateway.network.ip)}/${e(gateway.network.prefix)}${gateway.network.vlanTag ? ' · VLAN ' + e(gateway.network.vlanTag) : ''}</small>`
-            : alertBox(t('请核对隔离 NAT 网桥和可用内网地址'), 'warning')}
-          <small><code>${e(gateway.path)}</code></small>
-          ${gateway.installed ? '' : alertBox(t('请先下载网关模板，下载并校验完成后即可部署。'), 'info')}
-          ${gateway.canDownload ? '' : alertBox(t('请先启用节点并确认 SSH 连接、curl 和 python3 可用。'), 'warning')}
-          ${!gateway.ready && gateway.installed ? alertBox(t('请检查节点 SSH、PVE 连接和恢复工具。'), 'warning') : ''}
-        </div></div>
+          ${downloadingGateway ? statusBadge('warning', '下载中...') : gateway.installed ? statusBadge('active', '网关模板已就绪') : statusBadge('pending', '未下载网关模板')}
+        </header>
+        <dl class="nc-gateway-specs">
+          <div><dt>CPU</dt><dd>2 <span>vCPU</span></dd></div>
+          <div><dt>内存</dt><dd>1 <span>GiB</span></dd></div>
+          <div><dt>系统盘</dt><dd>8 <span>GiB</span></dd></div>
+          <div><dt>模板大小</dt><dd>${formatBytes(gateway.size)}</dd></div>
+        </dl>
+        <dl class="nc-gateway-config">
+          <div><dt>存储</dt><dd>${e(gateway.storage)}</dd></div>
+          <div><dt>网络</dt><dd>${gateway.network ? `${e(gateway.network.bridge)} · ${e(gateway.network.ip)}/${e(gateway.network.prefix)}${gateway.network.vlanTag ? ' · VLAN ' + e(gateway.network.vlanTag) : ''}` : '—'}</dd></div>
+          <div class="nc-gateway-path"><dt>模板路径</dt><dd><code>${e(gateway.path)}</code></dd></div>
+        </dl>
+        ${!gateway.network ? alertBox(t('请核对隔离 NAT 网桥和可用内网地址'), 'warning') : ''}
+        ${!gateway.canDownload ? alertBox(t('请先启用节点并确认 SSH 连接、curl 和 python3 可用。'), 'warning') : ''}
+        ${!gateway.ready && gateway.installed ? alertBox(t('请检查节点 SSH、PVE 连接和恢复工具。'), 'warning') : ''}
         ${gatewayDownloadJob ? `<div class="comp-job" role="status">${t('下载网关模板')} · #${e(gatewayDownloadJob.id)} · ${e(jobStateLabel(gatewayDownloadJob.status))}
           ${jobProgressHtml(gatewayDownloadJob)}${gatewayDownloadJob.error ? `<small class="negative">${e(gatewayDownloadJob.error)}</small>` : ''}</div>` : ''}
         ${gatewayJob ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob.status))}
-          ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(gatewayJob.error)}</small>` : ''}</div>` : ''}
+          ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(gatewayJob.error)}</small>` : ''}
+          ${gatewayJob.status === 'failed' && gatewayJob.payload?.vmid ? `<div class="comp-actions">${btn('查看虚拟机', 'secondary', 'data-inspect-gateway')}</div>` : ''}</div>` : ''}
         ${(gateway.instances || []).map(vm => `<div class="comp-row"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><span>${e(vm.ip || '—')} · v${e(vm.version)}</span></div>`).join('')}
-      </div>
+        <footer class="nc-gateway-footer">
+          ${!gateway.installed && !downloadingGateway ? `<p>${e(t('模板下载并校验完成后即可部署。'))}</p>` : ''}
+          <div class="nc-gateway-actions">
+            ${btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (downloadingGateway || deploying || !gateway.canDownload ? ' disabled' : ''), 'cloud')}
+            ${btn(deploying ? '部署中' : '部署隔离网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (deploying || downloadingGateway || !gateway.ready || !gateway.network ? ' disabled' : ''), 'plus')}
+          </div>
+        </footer>
+      </section>
     </div>` : '';
     const jobsPanel = `<div class="nc-panel" ${activeTab === 'jobs' ? '' : 'hidden'}>
       <div class="nc-card-block">
@@ -4679,6 +4691,10 @@ export async function nodeComponentsModal(nodeId) {
       flash(t('网关模板下载任务已提交') + ' #' + result.job.id);
       if (content.isConnected && dialog.open) await renderModal();
     }));
+    content.querySelector('[data-inspect-gateway]')?.addEventListener('click', () => {
+      dialog.close();
+      goTo(`/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(gatewayJob.payload.vmid)}&from=vms`);
+    });
     content.querySelector('[data-deploy-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
       if (!await confirmAction(t('将新建一台独立 NAT 虚拟机，自动分配 VMID 并启用销毁保护。公网接入由管理员另行配置。') + ' ' + gateway.network.bridge + ' · ' + gateway.network.ip, {
         title: '部署反向代理网关', confirmTitle: '确认部署',
