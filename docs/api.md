@@ -182,6 +182,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | DELETE | `/admin/compute-nodes/:id` | 路径 ID | `{ id }` |
 | POST | `/admin/compute-nodes/:id/test` | `{}` | `NodeTestResult` |
 | GET | `/admin/compute-nodes/:id/components` | 无 | `NodeComponentsStatus`（节点组件运行状态、缺失检查与任务列表） |
+| DELETE | `/admin/compute-nodes/:id/components/:componentId` | `idc-web-gateway-image` 删除模板，`idc-web-gateway?gatewayId=<id>` 删除已登记网关 | `{ job }`，后台执行。删除网关前核验虚拟机身份，阻止删除关联网站的网关，确认虚拟机移除后清除登记并释放预留地址。 |
 | GET | `/admin/compute-nodes/:id/images` | 无 | `{ images, storages, sshEnabled, warnings }`（当前节点存储中的 ISO 与模板源文件） |
 | POST | `/admin/compute-nodes/:id/images` | `{ url, filename?, storage? }` | `{ job }`（由节点下载公网 HTTPS 镜像，ISO 必须指定存储） |
 | DELETE | `/admin/compute-nodes/:id/images` | 查询参数 `group, filename, storage?`，使用列表返回值 | `{ deleted, filename }`（删除镜像文件，校验救援设置及虚拟机引用） |

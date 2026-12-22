@@ -77,7 +77,7 @@ export function gatewayDeploymentCommand({ nodeName, storage, vmid, identity, ne
   const settings = { nodeName, storage, vmid, identity, network, ...gatewayComponent };
   const encoded = Buffer.from(JSON.stringify(settings)).toString('base64');
   return String.raw`python3 - ${encoded} <<'PY'
-import base64, fcntl, hashlib, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, time
+import base64, fcntl, hashlib, http.client, json, os, pathlib, signal, socket, struct, subprocess, sys, tempfile, time
 
 ${checkGatewayNetwork}
 
@@ -99,6 +99,39 @@ def config():
 
 def progress(percent):
     print(json.dumps({'type':'progress','percent':percent}), flush=True)
+
+def restore_error(code):
+    print(json.dumps({'type':'error','code':code,'message':code}), flush=True)
+    sys.exit(code)
+
+def prepare_restore(source, target):
+    # The pinned 0.1.0 VMA lacks the vzdump mapping required by qmrestore.
+    # Make a private sparse copy from the file verified under the deployment lock.
+    source.seek(0)
+    try:
+        subprocess.check_output(['zstd','-q','-d','--sparse','-o',str(target),'-'], stdin=source)
+        with target.open('r+b') as image:
+            header = bytearray(image.read(12800))
+            if hashlib.sha256(header).hexdigest() != '61267d9e71e578646d11b12b9fba01652328ae96c1e05a1b0705a2ea34090fe3':
+                restore_error('GATEWAY_VMA_INVALID')
+            # Append a replacement config in the VMA header padding. Device offsets stay valid.
+            base, used = struct.unpack_from('>II', header, 48)
+            config_offset = base + struct.unpack_from('>I', header, 3068)[0]
+            length = struct.unpack_from('<H', header, config_offset)[0]
+            config = header[config_offset+2:config_offset+2+length]
+            config += b'#qmdump#map:scsi0:drive-scsi0:local-lvm:raw:\n'
+            blob = struct.pack('<H', len(config)) + config
+            if base + used + len(blob) > len(header):
+                restore_error('GATEWAY_VMA_INVALID')
+            header[base+used:base+used+len(blob)] = blob
+            struct.pack_into('>I', header, 3068, used)
+            struct.pack_into('>I', header, 52, used + len(blob))
+            header[32:48] = bytes(16)
+            header[32:48] = hashlib.md5(header, usedforsecurity=False).digest()
+            image.seek(0)
+            image.write(header)
+    except (OSError, subprocess.CalledProcessError):
+        restore_error('GATEWAY_UNPACK_FAILED')
 
 def checked_config():
     row = config()
@@ -156,19 +189,20 @@ with archive.with_name('.deployment.lock').open('a') as lock, archive.open('rb')
     for data in iter(lambda:stream.read(1024*1024), b''):
         digest.update(data)
     if digest.hexdigest() != spec['sha256']:
-        sys.exit('Gateway image SHA-256 mismatch')
+        restore_error('GATEWAY_IMAGE_MISMATCH')
     check_network(spec['nodeName'], network)
     progress(20)
     machines = json.loads(run('pvesh','get','/cluster/resources','--type','vm','--output-format','json'))
     if not any(str(vm['vmid']) == vmid for vm in machines):
         # Finish the local receipt even if the SSH client disconnects during restore.
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        # PVE selects the archive format from a vzdump-qemu-* basename.
-        # Keep the downloaded release and its existing recovery receipts in place.
         with tempfile.TemporaryDirectory(prefix='.restore-' + vmid + '-', dir=str(archive.parent)) as restore_dir:
-            restore_archive = pathlib.Path(restore_dir) / ('vzdump-qemu-' + vmid + '-' + time.strftime('%Y_%m_%d-%H_%M_%S') + '.vma.zst')
-            os.link(archive, restore_archive)
-            run('qmrestore',str(restore_archive),vmid,'--storage',storage,'--unique','1')
+            restore_archive = pathlib.Path(restore_dir) / ('vzdump-qemu-' + vmid + '-' + time.strftime('%Y_%m_%d-%H_%M_%S') + '.vma')
+            prepare_restore(stream, restore_archive)
+            try:
+                run('qmrestore',str(restore_archive),vmid,'--storage',storage,'--unique','1')
+            except subprocess.CalledProcessError:
+                restore_error('GATEWAY_RESTORE_FAILED')
         temporary = receipt.with_name(receipt.name + '.tmp')
         with temporary.open('w') as output:
             output.write(restored_identity())
@@ -356,9 +390,14 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
       if (event?.type === 'progress') onProgress({ phase: 'importing', bytes: event.percent, total: 100 });
     },
   }).catch(error => {
-    if (error.code === 'GATEWAY_VM_UNCONFIRMED') {
-      throw Object.assign(new Error('网关虚拟机身份未确认，请先核对上次恢复结果'), { code: error.code, retryable: false, cause: error });
-    }
+    const message = {
+      GATEWAY_VM_UNCONFIRMED: '网关虚拟机身份未确认，请先核对上次恢复结果',
+      GATEWAY_IMAGE_MISMATCH: '网关模板校验失败，请重新下载网关模板',
+      GATEWAY_VMA_INVALID: '网关模板的系统盘映射异常，请核对模板版本',
+      GATEWAY_UNPACK_FAILED: '网关模板解压失败，请检查节点的 zstd 和临时磁盘空间',
+      GATEWAY_RESTORE_FAILED: 'PVE 恢复网关失败，请在节点任务日志中查看 VM ' + vmid + ' 的恢复记录',
+    }[error.code];
+    if (message) throw Object.assign(new Error(message), { code: error.code, retryable: false, cause: error });
     throw error;
   });
   const report = JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
@@ -374,4 +413,112 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
   });
   onProgress({ phase: 'completed', bytes: 100, total: 100 });
   return { vmid, name: report.name, version: report.version };
+}
+
+export function checkGatewayRemoval(db, node, gateway, jobId) {
+  const blocked = message => { throw Object.assign(new Error(message), { status: 409, code: 'GATEWAY_DELETE_BLOCKED', retryable: false }); };
+  if (!node?.enabled || node.driverType !== 'pve' || !node.ssh?.enabled) blocked('请先启用节点并确认 SSH 连接、curl 和 python3 可用。');
+  if (db.asyncJobs.some(job => job.id !== jobId && job.targetId === node.id && ['pending', 'running'].includes(job.status)
+      && job.payload?.componentId?.startsWith('idc-web-gateway'))) blocked('请等待网关任务结束后再删除');
+  if (!gateway) return;
+  if (gateway.nodeId !== node.id || gateway.gatewayScope !== templateNodeScope(node)
+      || !/^[a-f0-9]{64}$/.test(gateway.gatewayIdentity) || !/^[1-9]\d{2,8}$/.test(String(gateway.vmid))) {
+    blocked('网关虚拟机身份未确认，请先核对上次恢复结果');
+  }
+  const current = db.infraVms.find(row => row.id === gateway.id);
+  if (current && (current.gatewayIdentity !== gateway.gatewayIdentity || current.nodeId !== node.id
+      || String(current.vmid) !== String(gateway.vmid))) blocked('网关虚拟机身份未确认，请先核对上次恢复结果');
+  if (db.websites?.some(site => site.gatewayId === gateway.id)
+      || db.ipAddresses.some(entry => entry.websiteGatewayId === gateway.id)) blocked('请先清理网关上的网站');
+  const bound = db.instances.some(instance => instance.status !== 'deleted' && String(instance.pve?.vmid) === String(gateway.vmid)
+    && ((instance.pve?.nodeId || instance.node) === node.id || (!instance.pve?.nodeId && instance.pve?.node === node.pve.nodeName)));
+  if (bound || db.infraVms.some(row => row.id !== gateway.id && row.nodeId === node.id && String(row.vmid) === String(gateway.vmid))) {
+    blocked('网关 VMID 已被占用，请核对节点');
+  }
+}
+
+export function gatewayRemovalCommand(node, gateway) {
+  const spec = { node: node.pve.nodeName, path: gatewayComponent.path,
+    ...(gateway && { vmid: String(gateway.vmid), identity: gateway.gatewayIdentity, name: gateway.name }) };
+  return `python3 - ${Buffer.from(JSON.stringify(spec)).toString('base64')} <<'PY'
+import base64, contextlib, fcntl, json, pathlib, signal, socket, subprocess, sys
+spec = json.loads(base64.b64decode(sys.argv[1]))
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+def absent():
+    machines = json.loads(run('pvesh','get','/cluster/resources','--type','vm','--output-format','json'))
+    return (isinstance(machines, list) and not any(str(vm['vmid']) == spec['vmid'] for vm in machines)
+            and not list(pathlib.Path('/etc/pve/nodes').glob('*/qemu-server/' + spec['vmid'] + '.conf')))
+if socket.gethostname().split('.')[0] != spec['node']:
+    sys.exit('Gateway node changed')
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+archive = pathlib.Path(spec['path'])
+archive.parent.mkdir(parents=True, exist_ok=True)
+with contextlib.ExitStack() as stack:
+    for lockname in ('.deployment.lock', '.download.lock'):
+        lock = stack.enter_context(archive.with_name(lockname).open('a'))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if archive.exists():
+        stream = stack.enter_context(archive.open('rb'))
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if 'vmid' not in spec:
+        archive.unlink(missing_ok=True)
+        archive.with_name(archive.name + '.part').unlink(missing_ok=True)
+    else:
+        vmid = spec['vmid']
+        if not absent():
+            row = json.loads(run('pvesh','get','/nodes/'+spec['node']+'/qemu/'+vmid+'/config','--current','1','--output-format','json'))
+            if (row.get('description','').strip() != 'idc-infrastructure:' + spec['identity']
+                    or row.get('name') != spec['name'] or row.get('template') or row.get('lock')):
+                message = 'Gateway VM identity changed. Inspect VM ' + vmid
+                print(json.dumps({'type':'error','code':'GATEWAY_VM_UNCONFIRMED','message':message}), flush=True)
+                sys.exit(message)
+            archive.with_name('.released-' + spec['identity']).touch()
+            run('qm','set',vmid,'--digest',row['digest'],'--protection','0')
+            if run('qm','status',vmid) != 'status: stopped':
+                run('qm','stop',vmid)
+            if run('qm','status',vmid) != 'status: stopped':
+                sys.exit('Gateway stop unconfirmed')
+            run('qm','destroy',vmid,'--purge','1','--destroy-unreferenced-disks','1')
+        if not absent():
+            sys.exit('Gateway removal unconfirmed')
+        archive.with_name('.released-' + spec['identity']).touch()
+        archive.with_name('.restore-' + vmid + '-' + spec['identity']).unlink(missing_ok=True)
+    print(json.dumps({'deleted':True, 'identity':spec.get('identity','')}))
+PY`;
+}
+
+export async function removeGatewayComponent({ store, vault, node, job, sshRunner }) {
+  const gateway = job.payload.gateway;
+  if (templateNodeScope(node) !== job.payload.nodeScope) {
+    throw Object.assign(new Error('网关部署目标已变更或停用'), { retryable: false });
+  }
+  checkGatewayRemoval(store.read(), node, gateway, job.id);
+  const result = await sshRunner(nodeSshCredentials(node, vault), gatewayRemovalCommand(node, gateway), {
+    timeoutMs: 600000, deadlineMs: 900000,
+  }).catch(error => {
+    if (error.code === 'GATEWAY_VM_UNCONFIRMED') {
+      throw Object.assign(new Error('网关虚拟机身份未确认，请先核对上次恢复结果'), { code: error.code, retryable: false, cause: error });
+    }
+    throw error;
+  });
+  const report = JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
+  if (report.deleted !== true || report.identity !== (gateway?.gatewayIdentity || '')) throw new Error('网关删除结果尚未确认');
+  store.write(db => {
+    const currentNode = db.computeNodes.find(row => row.id === node.id);
+    if (templateNodeScope(currentNode) !== job.payload.nodeScope) throw new Error('网关部署目标已变更或停用');
+    checkGatewayRemoval(db, currentNode, gateway, job.id);
+    if (gateway) {
+      db.infraVms = db.infraVms.filter(row => row.id !== gateway.id);
+      const entry = db.ipAddresses.find(row => row.id === gateway.gatewayNetwork?.addressId);
+      const reservation = entry && db.asyncJobs.find(row => row.id === entry.gatewayReservation);
+      const ownsAddress = entry?.gatewayTarget?.identity === gateway.gatewayIdentity
+        || (!entry?.gatewayTarget && reservation?.payload?.vmid === String(gateway.vmid) && deploymentIdentity(reservation) === gateway.gatewayIdentity);
+      if (entry?.gatewayReservation && ownsAddress && !entry.instanceId && !entry.orderId) {
+        releaseGatewayAddress(db, entry);
+      }
+    }
+    log(db, { id: job.payload.actorId }, gateway ? '删除反向代理网关 ' + node.id + '/' + gateway.vmid : '删除网关模板 ' + node.id);
+  });
+  return { deleted: true, ...(gateway && { vmid: gateway.vmid }) };
 }

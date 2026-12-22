@@ -952,6 +952,9 @@ dialog.wizard-dialog .node-editor .modal-content{flex:1;min-height:0;max-height:
 .node-editor .config-field+.config-field{padding-top:8px}
 .node-editor .config-field legend{font-size:15px;margin-bottom:8px}
 .node-editor .wizard-pane>.btn{justify-self:start}
+.node-editor .storage-test{display:flex;align-items:center;flex-wrap:wrap;gap:10px 12px;min-width:0}
+.node-editor .storage-test .alert{margin:0;min-width:0;max-width:100%;padding:8px 12px;gap:8px;line-height:1.5}
+.node-editor .storage-test .positive{--notice-color:var(--ok)}
 .node-editor .modal-footer{align-items:center}
 .node-editor .node-save-status{margin-right:auto;font-size:13px}
 .node-editor .modal-footer .primary{order:1}
@@ -964,6 +967,7 @@ dialog.wizard-dialog .node-editor .modal-content{flex:1;min-height:0;max-height:
   .node-editor .modal-footer .btn{padding:7px 9px;font-size:13px}
 }
 @media(max-width:480px){
+  .node-editor .storage-test .alert{flex-basis:100%}
   .node-editor .wizard-step{padding:7px 4px}
   .node-editor .modal-footer [data-close-dialog]{display:none}
   .node-editor .node-save-status:not(:empty){flex:1 0 55%;text-align:right}
@@ -1576,6 +1580,31 @@ dialog .form-error:not(:empty){margin:10px 0 0}
 .z-snapshot-list table:not(:has(.empty-cell)){min-width:29rem}
 #snapshot-list table:not(:has(.empty-cell)){min-width:34rem}
 .z-snapshot-list tbody td:nth-child(-n+2){white-space:normal;overflow-wrap:anywhere}
+.website-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:14px 0 16px}
+.website-stat{display:flex;min-width:0;min-height:86px;flex-direction:column;justify-content:space-between;gap:12px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+.website-stat-label{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;font-weight:550}
+.website-stat-label i{width:8px;height:8px;flex:none;border-radius:50%;background:var(--blue)}
+.website-stat strong{font-size:25px;line-height:1;font-variant-numeric:tabular-nums}
+.website-stat-active .website-stat-label i{background:var(--ok)}
+.website-stat-review .website-stat-label i{background:var(--warn)}
+.website-stat-blocked .website-stat-label i{background:var(--bad)}
+.website-list .toolbar{align-items:center;gap:10px;margin:14px 0 12px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+.website-list .toolbar-extra{margin-left:auto}
+.website-list .z-box{margin-bottom:16px!important;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+.website-list .table-wrap{margin:0;border:0;border-radius:0}
+.website-list .table-wrap th{height:44px;padding-block:10px}
+.website-list .table-wrap td{height:56px}
+.website-list .table-wrap tbody tr:last-child td{border-bottom:0}
+.review-category-field{min-width:0;margin:16px 0;padding:14px;border:1px solid var(--line);border-radius:10px}
+.review-category-field legend{padding:0 6px;font-weight:650}
+.review-category-field>p{margin:0 0 12px;font-size:13px}
+.review-category-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.review-category{display:flex;min-width:0;min-height:42px;align-items:center;gap:9px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--panel);cursor:pointer;transition:border-color .15s,background-color .15s}
+.review-category:has(input:checked){border-color:color-mix(in srgb,var(--blue) 55%,var(--line));background:var(--tint)}
+.review-category input{width:17px;height:17px;flex:none;margin:0}
+dialog:has(.review-category-field){width:min(640px,calc(100% - 28px))}
+@media(max-width:720px){.website-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.website-list .toolbar{padding:10px}.website-list .toolbar-extra{width:100%;justify-content:flex-end}}
+@media(max-width:440px){.website-summary{gap:8px}.website-stat{min-height:76px;padding:12px}.review-category-grid{grid-template-columns:1fr}.website-list .toolbar-extra{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.website-list .toolbar-extra .btn{width:100%}}
 .z-snapshot-list tr>:nth-child(3){text-align:center}
 .z-snapshot-list .table-wrap tr>:last-child{position:static;box-shadow:none}
 .z-snapshot-list .table-wrap th:last-child{background:color-mix(in srgb,var(--panel) 70%,var(--card))}

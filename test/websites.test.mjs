@@ -5,7 +5,7 @@ import { X509Certificate } from 'node:crypto';
 import { rootCertificates } from 'node:tls';
 import { createEmptyState, now } from '../src/store.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
-import { changeSites, registerWebsiteRoutes, siteDomains } from '../src/website-routes.mjs';
+import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, siteDomains, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
 import { scheduleWebsites, websiteHandlers, reviewWebsite } from '../src/website-sync.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
 import { releaseAddress, isAddressAvailable } from '../src/ipam.mjs';
@@ -103,6 +103,13 @@ test('isolated sites enforce tenant ownership, canonical names, origin selection
   const panel = routes.get('GET/admin/websites').handler({ db, user: admin });
   assert.equal(panel.websites.length, 3);
   assert.equal(panel.settings.apiKeyEnc, undefined);
+});
+
+test('a gateway selected for removal cannot receive new websites even after failed-job history is cleared', () => {
+  const { db, create, change } = fixture();
+  db.infraVms[0].gatewayDeleting = 900;
+  assert.throws(() => change(create), /请检查隔离网关/);
+  assert.equal(db.websites.length, 0);
 });
 
 test('DNS proof and review precede routing, certificate state reflects the gateway, and PVE rate drift suspends routes', async () => {
@@ -329,6 +336,39 @@ test('review API rejects incomplete responses and does not forward credentials t
   };
   await assert.rejects(reviewWebsite(settings, vault, [{ text: 'homepage', status: 200 }], fetch), /审核结果无效/);
   assert.equal((await reviewWebsite(settings, vault, [{ status: 302 }], fetch)).score, 60);
+});
+
+test('website review categories are validated, returned without secrets and applied to the review request', async () => {
+  assert.deepEqual(normalizeWebsiteReviewCategories(['spam', 'adult', 'spam', 'unknown', 3]), ['spam', 'adult']);
+  assert.deepEqual(normalizeWebsiteReviewCategories(undefined, ['malware']), ['malware']);
+  assert.deepEqual(normalizeWebsiteReviewCategories(undefined), WEBSITE_REVIEW_CATEGORIES.map(([id]) => id));
+
+  const { db } = fixture();
+  db.websites.push({ id: 901, userId: db.instances[0].userId, instanceId: db.instances[0].id, domains: ['review.test'],
+    gatewayId: db.infraVms[0].id, generation: 4, status: 'active', enabled: true, blocked: false,
+    protocol: 'https', port: 443, review: { score: 5 }, lastAttempt: 'old' });
+  const routes = new Map();
+  registerWebsiteRoutes((method, path, access, _description, handler) => routes.set(method + path, { access, handler }));
+  const writeReview = routes.get('PATCH/admin/websites/review').handler;
+  const saved = writeReview({
+    db, user: db.users[2], body: { baseUrl: 'https://review.test/v1', model: 'review-model', apiKey: 'token', blockedCategories: ['spam', 'spam', 'bad-id'] },
+    vault: { encrypt: value => 'encrypted:' + value }, write: action => action(db),
+  });
+  assert.deepEqual(saved.blockedCategories, ['spam']);
+  assert.equal(saved.apiKeyEnc, undefined);
+  assert.equal(db.websites[0].review, null);
+  assert.equal(db.websites[0].generation, 5);
+  assert.equal(db.websites[0].lastAttempt, '');
+  assert.deepEqual(routes.get('GET/admin/websites').handler({ db, user: db.users[2] }).settings.blockedCategories, ['spam']);
+
+  let prompt;
+  await reviewWebsite({ enabled: true, baseUrl: 'https://review.test', model: 'review-model', apiKeyEnc: 'encrypted', blockedCategories: ['gambling'] },
+    { decrypt: () => 'token' }, [{ status: 200, text: 'content' }], async (_url, options) => {
+      prompt = JSON.parse(options.body).messages[0].content;
+      return { ok: true, json: async () => ({ choices: [{ message: { content: '{"score":10,"reason":"正常"}' } }] }) };
+    });
+  assert.match(prompt, /赌博博彩/);
+  assert.doesNotMatch(prompt, /色情内容/);
 });
 
 test('appeals require a current administrator decision and removal stops routing before IP reuse', async () => {

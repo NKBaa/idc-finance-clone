@@ -14,7 +14,7 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeBandwidthSummary, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, gatewayImageComponent, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { confirmGatewayAbsent, gatewayComponent, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
+import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
 import { websiteAgent } from './website-agent.mjs';
 import { registerWebsiteRoutes } from './website-routes.mjs';
 import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
@@ -2146,7 +2146,9 @@ async function withRawVmLock(store, nodeId, vmid, operation) {
   let locks = rawVmLocks.get(store);
   if (!locks) rawVmLocks.set(store, locks = new Set());
   const key = `${nodeId}:${vmid}`;
-  if (locks.has(key) || transferReservesVm(store.read(), nodeId, vmid)) throw fail(409, 'PVE_VM_BUSY', '该虚拟机正在执行其他管理操作，请稍后重试');
+  const deletingGateway = store.read().asyncJobs.some(job => job.type === 'node_component_delete' && job.targetId === nodeId
+    && ['pending', 'running'].includes(job.status) && String(job.payload?.gateway?.vmid) === String(vmid));
+  if (locks.has(key) || deletingGateway || transferReservesVm(store.read(), nodeId, vmid)) throw fail(409, 'PVE_VM_BUSY', '该虚拟机正在执行其他管理操作，请稍后重试');
   locks.add(key);
   try { return await operation(); }
   finally { locks.delete(key); }
@@ -4272,7 +4274,7 @@ addRoute('GET', '/admin/compute-nodes/:id/components', 'admin', '无 → NodeCom
   if (status.gateway) {
     status.gateway.network = gatewayNetwork(db, current, { interfaces: status.pve.bridges });
     status.gateway.instances = db.infraVms.filter(row => row.nodeId === node.id && row.gatewayIdentity)
-      .map(({ vmid, name, gatewayVersion, gatewayNetwork }) => ({ vmid, name, version: gatewayVersion, ip: gatewayNetwork?.ip }));
+      .map(({ id, vmid, name, gatewayVersion, gatewayNetwork }) => ({ id, vmid, name, version: gatewayVersion, ip: gatewayNetwork?.ip }));
   }
   const aliases = new Map(Object.entries(db.nodeTemplateCache || {})
     .filter(([key, cache]) => cache.nodeId === node.id && status.templates?.some(vm =>
@@ -4293,6 +4295,26 @@ addRoute('GET', '/admin/compute-nodes/:id/jobs', 'admin', '无 → { jobs }', c 
   const jobs = nodeJobs(c.db, node.id, true);
   return { jobs };
 });
+addRoute('DELETE', '/admin/compute-nodes/:id/components/:componentId', 'admin', '?gatewayId= 可选 → { job }', c => {
+  const db = c.store.read();
+  const node = get(db, 'computeNodes', c.params.id);
+  const componentId = choose(c.params.componentId, 'componentId', [gatewayComponent.id, gatewayImageComponent.id]);
+  const gateway = componentId === gatewayComponent.id ? get(db, 'infraVms', Number(c.url.searchParams.get('gatewayId'))) : null;
+  if (gateway && (!gateway.gatewayIdentity || gateway.nodeId !== node.id)) conflict('网关虚拟机身份未确认，请先核对上次恢复结果');
+  const duplicate = db.asyncJobs.find(job => job.type === 'node_component_delete' && job.targetId === node.id
+    && job.payload?.componentId === componentId && job.payload.gateway?.id === gateway?.id && ['pending', 'running'].includes(job.status));
+  if (duplicate) return { job: duplicate };
+  const queueRemoval = () => c.write(state => {
+    checkGatewayRemoval(state, node, gateway);
+    const job = addPendingJob(state, { type: 'node_component_delete', targetType: 'node', targetId: node.id,
+      payload: { componentId, nodeScope: templateNodeScope(node), actorId: c.user.id, ...(gateway && { gateway: structuredClone(gateway) }) } });
+    if (gateway) get(state, 'infraVms', gateway.id).gatewayDeleting = job.id;
+    log(state, c.user, '提交服务组件删除任务 #' + job.id);
+    queueMicrotask(() => wakeJobWorkers(c.store));
+    return { job };
+  });
+  return gateway ? withRawVmLock(c.store, c.params.id, String(gateway.vmid), queueRemoval) : queueRemoval();
+});
 addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ componentId, customUrl?, filename?, kind?, applyToNode?, async? } → { job }|{ result }', async c => {
   const node = (c.db.computeNodes || []).find((row) => row.id === c.params.id);
   if (!node) notFound();
@@ -4300,6 +4322,8 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   const componentId = text(c.body.componentId || 'custom', 'componentId', 1, 80);
   const gateway = componentId === gatewayComponent.id;
   const gatewayDownload = componentId === gatewayImageComponent.id;
+  if ((gateway || gatewayDownload) && c.db.asyncJobs.some(job => job.type === 'node_component_delete'
+      && job.targetId === node.id && ['pending', 'running'].includes(job.status))) conflict('网关删除任务正在执行，请稍后重试');
   if (gatewayDownload && (node.driverType !== 'pve' || !node.enabled || c.body.async === false
       || c.body.customUrl || c.body.filename || c.body.kind)) {
     throw fail(409, 'GATEWAY_DOWNLOAD_INVALID', '请核对节点及隔离网关模板版本');

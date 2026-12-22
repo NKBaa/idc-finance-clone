@@ -212,7 +212,7 @@ for stubborn in (False, True):
   assert.equal(result.status, 0, result.stderr || result.error?.message);
 });
 
-test('gateway download API queues one admin-only job without reserving a VM or IP', async () => {
+test('gateway component APIs queue admin-only downloads and deletions with reference and concurrency guards', async () => {
   const { createServer } = await import('node:http');
   const { once } = await import('node:events');
   const { createApp } = await import('../server.mjs');
@@ -255,6 +255,40 @@ test('gateway download API queues one admin-only job without reserving a VM or I
     assert.equal(store.read().asyncJobs.length, 1);
     assert.equal(store.read().infraVms.length, 0);
     assert.equal(store.read().ipAddresses.filter(row => row.gatewayReservation).length, 0);
+    const remove = (session, componentId = gatewayImageComponent.id, query = '') => fetch(base
+      + '/admin/compute-nodes/' + node.id + '/components/' + componentId + query, { method: 'DELETE',
+      headers: { cookie: session.cookie, 'x-csrf-token': session.csrf } });
+    assert.equal((await remove(customer)).status, 403);
+    assert.equal((await remove(admin)).status, 409);
+    store.write(db => { db.asyncJobs[0].status = 'completed'; });
+    assert.equal((await remove(admin, 'unknown')).status, 400);
+    const removed = await remove(admin);
+    assert.equal(removed.status, 200);
+    const deletion = (await removed.json()).data.job;
+    assert.equal(deletion.type, 'node_component_delete');
+    assert.equal((await (await remove(admin)).json()).data.job.id, deletion.id);
+    assert.equal((await post(admin)).status, 409);
+    const handlers = createNodeComponentJobHandlers({ store, sshRunner: async () => ({ stdout: JSON.stringify({ deleted: true, identity: '' }) }) });
+    await runJobs(store, handlers, { limit: 1 });
+    assert.equal(store.read().asyncJobs.find(row => row.id === deletion.id).status, 'completed');
+    const gateway = { id: 900, nodeId: node.id, vmid: '301', name: 'idc-web-gateway-301', gatewayIdentity: 'a'.repeat(64),
+      gatewayScope: templateNodeScope(node), gatewayMode: 'isolated', protected: true };
+    store.write(db => {
+      db.infraVms.push(gateway);
+      db.websites.push({ id: 901, gatewayId: gateway.id });
+    });
+    assert.equal((await remove(admin, gatewayComponent.id, '?gatewayId=900')).status, 409);
+    store.write(db => { db.websites.length = 0; });
+    const vmDeletion = (await (await remove(admin, gatewayComponent.id, '?gatewayId=900')).json()).data.job;
+    assert.equal(vmDeletion.payload.gateway.gatewayIdentity, gateway.gatewayIdentity);
+    assert.equal((await (await remove(admin, gatewayComponent.id, '?gatewayId=900')).json()).data.job.id, vmDeletion.id);
+    const current = store.read().infraVms.find(row => row.id === gateway.id);
+    assert.equal(current.gatewayDeleting, vmDeletion.id);
+    const change = await fetch(base + '/admin/infra-vms/900', { method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: admin.cookie, 'x-csrf-token': admin.csrf }, body: JSON.stringify({ protected: false }) });
+    assert.equal(change.status, 409);
+    const jobs = await fetch(base + '/admin/compute-nodes/' + node.id + '/jobs', { headers: { cookie: admin.cookie } });
+    assert.ok((await jobs.json()).data.jobs.some(row => row.id === vmDeletion.id));
   } finally {
     server.close();
   }

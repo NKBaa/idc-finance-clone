@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { appSource, i18nStubs } from './app-source.mjs';
@@ -13,6 +14,43 @@ const explicitLimitTestHelpers = {
   bindExplicitLimitFields() {},
   readExplicitLimit: (values, name) => values[`${name}Mode`] === 'inherit' ? null : values[`${name}Mode`] === 'unlimited' ? 0 : Number(values[`${name}Value`]),
 };
+
+test('website management is the last item under Product and Services', () => {
+  const start = source.indexOf("navSection('产品与服务'");
+  const end = source.indexOf("navSection('账户'", start);
+  const navigation = source.slice(start, end);
+  assert.ok(start >= 0 && end > start);
+  assert.ok(navigation.indexOf("menuLink('/websites', '网站管理'") > navigation.indexOf("navGroup('服务变更'"));
+});
+
+test('website review settings show selectable categories and submit only selected category ids', () => {
+  const websiteSource = readFileSync(new URL('../public/websites.js', import.meta.url), 'utf8');
+  const start = websiteSource.indexOf('function reviewSettings(settings)');
+  const end = websiteSource.indexOf('\nasync function rootCertificate', start);
+  assert.ok(start >= 0 && end > start);
+  let displayed;
+  let request;
+  vm.runInNewContext(websiteSource.slice(start, end) + '\nreviewSettings(settings)', {
+    settings: { baseUrl: 'https://review.test/v1', model: 'test-model', hasApiKey: true, blockedCategories: ['adult'] },
+    e: String, t: value => value,
+    field: (_label, html) => html,
+    input: (name, options) => '<input name="' + name + '" value="' + (options.value || '') + '">',
+    alertBox: value => value,
+    modal(_title, html, _submitTitle, submit) { displayed = { html, submit }; },
+    submitBackgroundTask(task) { task(); },
+    api(path, method, body) { request = { path, method, body }; },
+  });
+  assert.equal((displayed.html.match(/data-review-category=/g) || []).length, 7);
+  assert.match(displayed.html, /data-review-category="adult" checked/);
+  assert.doesNotMatch(displayed.html, /data-review-category="gambling" checked/);
+  displayed.submit({ baseUrl: 'https://review.test/v1', model: 'test-model', apiKey: '', blockedCategoryAdult: 'on' }, {
+    querySelectorAll: () => [{ dataset: { reviewCategory: 'adult' } }, { dataset: { reviewCategory: 'spam' } }],
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(request)), {
+    path: '/admin/websites/review', method: 'PATCH',
+    body: { baseUrl: 'https://review.test/v1', model: 'test-model', apiKey: '', blockedCategories: ['adult', 'spam'] },
+  });
+});
 
 test('the instance ledger removes an archived record only after confirmation', async () => {
   const start = source.indexOf("  if (section === 'instances') {");
@@ -583,6 +621,12 @@ test('gateway services enable deployment after downloading and link failed resto
   job = { id: 13, type: 'node_component_install', status: 'running', payload: { componentId: gateway.id, vmid: '108' } };
   await tick();
   assert.doesNotMatch(markup, /data-inspect-gateway/);
+  job.status = 'pending';
+  job.error = "found no device mapping information for device 'drive-scsi0' Traceback (most recent call last)";
+  await tick();
+  assert.match(markup, /#13 · 等待重试/);
+  assert.match(markup, /网关模板缺少系统盘映射/);
+  assert.doesNotMatch(markup, /Traceback/);
   job.status = 'failed';
   job.error = '网关虚拟机身份未确认，请先核对上次恢复结果';
   await tick();

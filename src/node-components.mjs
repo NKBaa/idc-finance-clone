@@ -6,7 +6,7 @@ import { downloadNodeImage } from './node-images.mjs';
 import { cacheKeyFor, confirmedTemplate, importedTemplateName, rememberTemplateCatalog, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
 import { WINDOWS_RELEASE_TEMPLATES, registeredMultipartAsset } from './windows-release-templates.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
-import { deployGateway, gatewayComponent } from './web-gateway.mjs';
+import { deployGateway, gatewayComponent, removeGatewayComponent } from './web-gateway.mjs';
 
 const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   {
@@ -277,6 +277,7 @@ export async function inspectNodeComponents(node, vault, { sshRunner = runSshCom
   }));
   const probePaths = [
     gatewayComponent.path,
+    gatewayComponent.path + '.part',
     ...OFFICIAL_COMPONENT_CATALOG.map((item) => `${item.targetDir}/${item.filename}`),
     configuredRescuePath,
     configuredWinRescuePath,
@@ -306,6 +307,7 @@ export async function inspectNodeComponents(node, vault, { sshRunner = runSshCom
       ...gatewayComponent, storage: node.pve.storage,
       downloadId: gatewayImageComponent.id,
       installed: Boolean(archive.exists && archive.size === gatewayComponent.size),
+      present: Boolean(archive.exists || statOf(gatewayComponent.path + '.part').exists),
       canDownload: Boolean(node.enabled && result.ssh.ok && result.ssh.tools.curl && result.ssh.tools.python3),
       ready: Boolean(node.enabled && result.pve.ok && result.ssh.ok && result.ssh.tools.qmrestore
         && archive.exists && archive.size === gatewayComponent.size),
@@ -1040,6 +1042,14 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
         if (actor) addRow(db, 'logs', { userId: actor.id, description: `节点 ${node.id} 从 GitHub 导入模板 #${result.vmid} (${result.alias})` });
       });
       return result;
+    },
+    node_component_delete: async job => {
+      const node = store.read().computeNodes.find(row => row.id === job.targetId);
+      if (![gatewayComponent.id, gatewayImageComponent.id].includes(job.payload?.componentId)
+          || (job.payload.componentId === gatewayComponent.id) !== Boolean(job.payload.gateway)) {
+        throw Object.assign(new Error('网关部署参数无效'), { retryable: false });
+      }
+      return removeGatewayComponent({ store, vault, node, job, sshRunner });
     },
     node_component_install: async (job) => {
       const node = (store.read().computeNodes || []).find((row) => row.id === job.targetId || row.id === job.payload?.nodeId);

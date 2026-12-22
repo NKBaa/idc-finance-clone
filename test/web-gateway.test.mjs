@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { confirmGatewayAbsent, gatewayComponent, gatewayDeploymentCommand, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from '../src/web-gateway.mjs';
+import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayDeploymentCommand, gatewayRemovalCommand, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from '../src/web-gateway.mjs';
 import { previewLogCleanup } from '../src/log-cleanup.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
 import { isAddressAvailable, releaseAddress } from '../src/ipam.mjs';
@@ -72,6 +72,56 @@ test('an unconfirmed gateway VM fails immediately and retains its VMID and addre
   assert.equal(db.infraVms.length, 0);
   assert.equal(db.ipAddresses[0].gatewayReservation, job.id);
   assert.equal(gatewayReleaseTarget(db, db.ipAddresses[0]).node, node);
+});
+
+test('gateway deletion retains registration and its IP on failure and releases them only after confirmation', async () => {
+  const { store, db, node, job: deployment, deploy } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  await deploy();
+  deployment.status = 'completed';
+  const gateway = structuredClone(db.infraVms[0]);
+  const job = addPendingJob(db, { type: 'node_component_delete', targetType: 'node', targetId: node.id,
+    payload: { componentId: gatewayComponent.id, nodeScope: templateNodeScope(node), gateway } });
+  db.infraVms[0].gatewayDeleting = job.id;
+  let fail = true;
+  const handler = createNodeComponentJobHandlers({ store, sshRunner: async () => {
+    if (fail) throw new Error('connection lost');
+    return { stdout: JSON.stringify({ deleted: true, identity: gateway.gatewayIdentity }) };
+  } }).node_component_delete;
+  await assert.rejects(handler(job), /connection lost/);
+  assert.equal(db.infraVms.length, 1);
+  assert.equal(db.ipAddresses[0].gatewayReservation, deployment.id);
+  fail = false;
+  await handler(job);
+  assert.equal(db.infraVms.length, 0);
+  assert.equal(db.ipAddresses[0].gatewayReservation, undefined);
+  assert.equal(db.ipAddresses[0].status, 'cooldown');
+  await handler(job);
+  assert.equal(db.infraVms.length, 0);
+});
+
+test('gateway removal refuses referenced, rebound, busy or changed-node targets', async () => {
+  const { store, db, node, job: deployment, deploy } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  await deploy();
+  deployment.status = 'completed';
+  const gateway = structuredClone(db.infraVms[0]);
+  db.websites = [{ gatewayId: gateway.id }];
+  assert.throws(() => checkGatewayRemoval(db, node, gateway), /请先清理网关上的网站/);
+  db.websites.length = 0;
+  db.ipAddresses[0].websiteGatewayId = gateway.id;
+  assert.throws(() => checkGatewayRemoval(db, node, gateway), /请先清理/);
+  delete db.ipAddresses[0].websiteGatewayId;
+  db.instances.push({ pve: { nodeId: node.id, vmid: gateway.vmid } });
+  assert.throws(() => checkGatewayRemoval(db, node, gateway), /已被占用/);
+  db.instances.length = 0;
+  deployment.status = 'running';
+  assert.throws(() => checkGatewayRemoval(db, node, gateway), /请等待网关任务/);
+  deployment.status = 'completed';
+  const job = { id: 999, targetId: node.id, payload: { componentId: gatewayComponent.id, nodeScope: templateNodeScope(node), gateway } };
+  const handler = createNodeComponentJobHandlers({ store, sshRunner: async () => { throw new Error('must not connect'); } }).node_component_delete;
+  node.ssh.host = 'changed';
+  await assert.rejects(handler(job), /目标已变更/);
 });
 
 test('an interrupted restore keeps the reservation across job cleanup and requires the original node for release', async () => {
@@ -258,6 +308,106 @@ test('gateway deployment rejects changed targets, stale images and occupied VMID
   assert.equal(requests.length, 0);
 });
 
+test('gateway removal script checks identity, resumes partial deletion and removes only template files when requested', () => {
+  const node = fixture().node;
+  const gateway = { vmid: '301', name: 'idc-web-gateway-301', gatewayIdentity: 'a'.repeat(64) };
+  const command = gatewayRemovalCommand(node, gateway);
+  const script = command.split('\n').slice(1, -1).join('\n');
+  const harness = String.raw`import base64, io, json, pathlib, signal, socket, subprocess, sys, tempfile, types
+from unittest.mock import patch
+sys.modules['fcntl'] = types.SimpleNamespace(flock=lambda *args: None, LOCK_EX=1, LOCK_NB=2)
+signal.SIGHUP = 1
+signal.signal = lambda *args: None
+spec = json.loads(base64.b64decode(sys.argv[1]))
+program = sys.stdin.read()
+with tempfile.TemporaryDirectory() as folder:
+    archive = pathlib.Path(folder) / 'gateway.vma.zst'
+    partial = archive.with_name(archive.name + '.part')
+    archive.write_bytes(b'image')
+    partial.write_bytes(b'partial')
+    unrelated = archive.with_name('other.vma.zst')
+    unrelated.write_bytes(b'keep')
+    spec['path'] = str(archive)
+    row = dict(description='foreign', name=spec['name'], digest='A', protection=1)
+    present, running, fail_destroy = True, True, True
+    calls = []
+    original_open = pathlib.Path.open
+    def open_file(path, *args, **kwargs):
+        # Linux can unlink an open archive. Keep that behavior on Windows test hosts.
+        if path == archive and args and args[0] == 'rb': return io.BytesIO(b'image')
+        return original_open(path, *args, **kwargs)
+    def fake(args, **kwargs):
+        global present, running
+        if args[0] == 'pvesh':
+            if args[2] == '/cluster/resources': return json.dumps([dict(vmid=301)] if present else [])
+            return json.dumps(row)
+        assert args[0] == 'qm' and args[2] == '301'
+        op = args[1]
+        if op == 'status': return 'status: ' + ('running' if running else 'stopped')
+        calls.append(op)
+        if op == 'set':
+            assert args[3:] == ('--digest','A','--protection','0')
+            row['protection'] = 0
+        elif op == 'stop': running = False
+        elif op == 'destroy':
+            assert args[3:] == ('--purge','1','--destroy-unreferenced-disks','1')
+            if fail_destroy: raise subprocess.CalledProcessError(1,args)
+            present = False
+        else: raise AssertionError(args)
+        return ''
+    def remove(expected=None):
+        sys.argv[1] = base64.b64encode(json.dumps(spec).encode())
+        calls.clear()
+        with patch.object(socket,'gethostname',return_value='pve'), patch.object(pathlib.Path,'glob',return_value=[]), patch.object(pathlib.Path,'open',open_file), patch.object(subprocess,'check_output',fake):
+            try: exec(program,{})
+            except SystemExit as error:
+                assert expected == 'identity' and 'identity changed' in str(error)
+                return
+            except subprocess.CalledProcessError:
+                assert expected == 'interrupted'
+                return
+            assert expected is None
+    remove('identity')
+    assert not calls and present and row['protection'] == 1
+    row['description'] = 'idc-infrastructure:' + spec['identity']
+    remove('interrupted')
+    assert calls == ['set','stop','destroy'] and present and row['protection'] == 0
+    assert archive.with_name('.released-' + spec['identity']).exists()
+    fail_destroy = False
+    remove()
+    assert calls == ['set','destroy'] and not present
+    remove()
+    assert not calls and archive.exists() and partial.exists()
+    del spec['vmid']
+    del spec['identity']
+    del spec['name']
+    remove()
+    assert not calls and not archive.exists() and not partial.exists() and unrelated.read_bytes() == b'keep'
+    remove()
+    assert not calls
+`;
+  const result = spawnSync(process.env.IDC_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+    ['-c', harness, command.split(' ')[2]], { input: script, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  assert.match(result.stdout, /GATEWAY_VM_UNCONFIRMED/);
+});
+
+test('a rejected PVE gateway restore fails once with a readable error', async () => {
+  const { store, job } = fixture();
+  const handlers = createNodeComponentJobHandlers({
+    store,
+    driverFactory: () => ({ nextVmId: async () => '301' }),
+    sshRunner: async () => {
+      throw Object.assign(new Error('Traceback: qmrestore failed'), { code: 'GATEWAY_RESTORE_FAILED' });
+    },
+  });
+  await runJobs(store, handlers, { limit: 1 });
+  assert.equal(job.status, 'failed');
+  assert.equal(job.attempts, 1);
+  assert.match(job.error, /PVE 恢复网关失败.*VM 301/);
+  assert.doesNotMatch(job.error, /Traceback/);
+});
+
 test('restore script exercises a clean restore, resume, foreign VM and partial resize without a PVE host', () => {
   const command = gatewayDeploymentCommand({ nodeName: 'pve', storage: 'local-lvm', vmid: '301', identity: 'test',
     network: fixture().job.payload.network });
@@ -280,9 +430,21 @@ ports = 'eno1'
 interrupted = True
 restore_fails = False
 restore_paths = []
+# Original VMA header from the published 0.1.0 archive, without disk contents.
+import zlib
+original = zlib.decompress(base64.b64decode(
+    'eJzt2zFKA0EUBuBJYzHYCB5gbAQlI7tRLAYWtBINtloFmew+kyG7O3FmsyF23kJLQRBBCxtbRbyAVsETeAJr2UVL6yj8X/Nm'
+    '3vCG/wLvYH+bMcYad9dnj5S2329f7pee944uq+Zg9fDifK5z9dre7dwMVqbTrYdlxoLq6ZOxVlUBAADg/2nMOgAAzMzirAMAwJ/2'
+    '8XN4mm0OAAAAAAAAAAAAAAAAAAAA+M0CO6FsJD25ktxabPNj9sZ0j/JCiZB3rS2UsC4hF/nYm4DH1pFXosXj4UiJvvUFzyiz'
+    'bqJEGLQ2eK4zUsIksRxTV/Z0QWM94dYXkyEpkbY2ef2PEqmNdSrTMlNlJsMgkInxAxk0E+Nj7ZLI5k1ji74jnURh05tTitZ3'
+    '6uH+WInSuMJYWV2lN3kvJe7JGZ0GSngbD6jgZU8r8d3k8yxxpqR6oN5gAFb5Am5vaDA='))
 direct = False
 def fake(args, **kwargs):
     global power, interrupted
+    if args[0] == 'zstd':
+        assert kwargs['stdin'].read() == b'image'
+        pathlib.Path(args[args.index('-o')+1]).write_bytes(original + b'VMAE')
+        return b''
     if args[0] == 'ip':
         assert args[1:] == ('-j','route','get','192.168.9.8')
         if direct: return json.dumps([dict(dev='vmbr7.33')])
@@ -299,10 +461,23 @@ def fake(args, **kwargs):
     if args[0] == 'qmrestore':
         assert not row and args[2] == '301' and '--force' not in args
         restore_archive = pathlib.Path(args[1])
-        assert re.fullmatch(r'vzdump-qemu-301-\d{4}_\d{2}_\d{2}-\d{2}_\d{2}_\d{2}\.vma\.zst', restore_archive.name)
-        assert os.path.samefile(archive, restore_archive)
+        assert re.fullmatch(r'vzdump-qemu-301-\d{4}_\d{2}_\d{2}-\d{2}_\d{2}_\d{2}\.vma', restore_archive.name)
+        assert not os.path.samefile(archive, restore_archive)
         with restore_archive.open('rb') as stream:
-            assert stream.read() == b'image'
+            header = stream.read(12800)
+            assert stream.read() == b'VMAE'
+        assert hashlib.md5(header[:32] + bytes(16) + header[48:]).digest() == header[32:48]
+        base = int.from_bytes(header[48:52], 'big')
+        end = base + int.from_bytes(header[52:56], 'big')
+        def blob(pointer):
+            start = base + int.from_bytes(header[pointer:pointer+4], 'big')
+            length = int.from_bytes(header[start:start+2], 'little')
+            assert start + 2 + length <= end <= len(header)
+            return header[start+2:start+2+length]
+        assert blob(4128).rstrip(bytes(1)) == b'drive-scsi0'
+        config = blob(3068).splitlines()
+        assert b'boot: order=scsi0' in config
+        assert config.count(b'#qmdump#map:scsi0:drive-scsi0:local-lvm:raw:') == 1
         restore_paths.append(restore_archive)
         calls.append('restore')
         if restore_fails:
@@ -338,9 +513,6 @@ def deploy(failure=None):
         except SystemExit as err:
             assert failure and failure in str(err), str(err)
             return
-        except subprocess.CalledProcessError:
-            assert failure == 'restore failed'
-            return
         assert failure is None
 marker = archive.with_name('.released-' + spec['identity'])
 marker.touch()
@@ -351,7 +523,7 @@ deploy('isolated Linux bridge')
 assert not calls
 ports = ''
 restore_fails = True
-deploy('restore failed')
+deploy('GATEWAY_RESTORE_FAILED')
 assert calls == ['restore'] and not row
 assert not restore_paths[-1].parent.exists()
 assert archive.exists() and not archive.with_name('.restore-301-test').exists()

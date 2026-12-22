@@ -1,6 +1,6 @@
 import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, confirmAction, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, submitBackgroundTask, ticketPriorityLabel, view, vmDeletionDetails } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
-import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, ipv6RemovalNotice, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
+import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, ipv6RemovalNotice, input, jobErrorText, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
 import { websitesPage } from './websites.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
@@ -425,8 +425,8 @@ export async function adminPage(section = 'overview') {
         : vmCreation ? (job.status === 'running' ? e('创建中') : '—') : jobProgressHtml(job) || '—';
       const vmIds = transfer && job.transfer?.oldVmid ? `<small>${e(job.transfer.nodeId)} / #${e(job.transfer.oldVmid)}${job.transfer.newVmid ? ` → #${e(job.transfer.newVmid)}` : ''}</small>` : '';
       return record(job, ['#' + job.id, e(label) + (vmCreation ? `<small>${e(job.targetId)}${destination} · ${e(job.payload?.name)}${templateName ? ' · ' + e(templateName) : ''}</small>` : vmIds),
-        statusBadge(job.status === 'completed' ? 'active' : job.status === 'failed' ? 'pending' : job.status === 'cancelled' ? 'cancelled' : 'warning', job.transfer?.status === 'review' ? '待核对' : jobStateLabel(job.status)),
-        progress, job.attempts || 0, e(waitingForPve ? '—' : job.error || '—'), date(job.createdAt), action]);
+        statusBadge(job.status === 'completed' ? 'active' : job.status === 'failed' ? 'pending' : job.status === 'cancelled' ? 'cancelled' : 'warning', job.transfer?.status === 'review' ? '待核对' : jobStateLabel(job)),
+        progress, job.attempts || 0, e(waitingForPve ? '—' : jobErrorText(job) || '—'), date(job.createdAt), action]);
     };
     return adminTab(section, {
       title: '异步任务',
@@ -2106,6 +2106,16 @@ export function syncNodeBackupFields(form, { storageMode, cloudProtocol, storage
   if (storageHint) storageHint.textContent = [BACKUP_MODE_HINTS[mode], BACKUP_PROTOCOL_HINTS[protocol]].filter(Boolean).map(translate).join(' ');
 }
 
+function backupTestMessage(result, protocol) {
+  if (result.ok) return t(result.message || '云端连接成功');
+  if (/^HTTP 401(?:[：:]|$)/i.test(result.message || '')) {
+    if (protocol === 'webdav') return t('认证失败（HTTP 401），请核对 WebDAV 地址、用户名和密码。');
+    if (protocol === 's3') return t('认证失败（HTTP 401），请核对 S3 服务地址和访问密钥。');
+    return t('认证失败（HTTP 401），请核对服务地址和访问凭据。');
+  }
+  return t(result.message || '云端连接失败');
+}
+
 function readNodeBackup(values, switches) {
   return {
     storageMode: values.storageMode, localStorage: values.localStorage, localDumpDir: values.localDumpDir,
@@ -2380,9 +2390,9 @@ export function nodeModal(existing, modernPreset) {
         <label class="check switch-check"><input type="checkbox" name="keepLocalAfterUpload" ${backup.keepLocalAfterUpload ? 'checked' : ''}><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>上传后保留本地副本</span></label>
         </div>
       </details>
-      <div data-storage-test hidden>
-        <div class="action-row">${btn('测试连接', 'secondary', 'data-test-backup-storage-config', 'pulse')}</div>
-        <p class="alert" data-storage-test-result role="status" hidden></p>
+      <div class="storage-test" data-storage-test hidden>
+        ${btn('测试连接', 'secondary', 'data-test-backup-storage-config', 'pulse')}
+        <div data-storage-test-result role="status" aria-atomic="true" hidden></div>
       </div>
       <div class="modal-grid">
         ${explicitLimitField('maxSnapshotsPerInstance', '快照上限', backup.maxSnapshotsPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
@@ -2733,8 +2743,9 @@ export function nodeModal(existing, modernPreset) {
     }).catch(error => ({ ok: false, code: error.code, message: error.message }));
     if (storageTestRevision !== revision) return;
     if (!result.ok && showBackupCredentialError(result)) return;
-    storageTestResult.className = result.ok ? 'positive' : 'alert error';
-    storageTestResult.textContent = t(result.message || (result.ok ? '云端连接成功' : '云端连接失败'));
+    storageTestResult.className = result.ok ? 'alert positive' : 'alert error';
+    storageTestResult.innerHTML = icon(result.ok ? 'check' : 'info')
+      + '<span class="notice-content">' + e(backupTestMessage(result, values.cloudProtocol)) + '</span>';
     storageTestResult.hidden = false;
   }, t('正在测试连接…')));
 
@@ -4042,7 +4053,7 @@ export async function nodeComponentsModal(nodeId) {
     content.querySelectorAll('[data-node-job-progress]').forEach(slot => {
       const job = byId.get(slot.dataset.nodeJobProgress);
       if (!job) return;
-      const html = jobProgressHtml(job) + (job.error ? `<small class="negative">${e(job.error)}</small>` : '');
+      const html = jobProgressHtml(job) + (job.error ? `<small class="negative">${e(jobErrorText(job))}</small>` : '');
       if (slot.innerHTML !== html) slot.innerHTML = html;
     });
   };
@@ -4184,20 +4195,23 @@ export async function nodeComponentsModal(nodeId) {
     const winCompRows = renderCompRows((data.components || []).filter(item => item.osFamily === 'windows'));
     const jobsList = data.jobs || [];
     const gateway = data.gateway;
-    const gatewayJob = gateway && jobsList.find(job => job.payload?.componentId === gateway.id);
-    const gatewayDownloadJob = gateway && jobsList.find(job => job.payload?.componentId === gateway.downloadId);
+    const gatewayJob = gateway && jobsList.find(job => job.type === 'node_component_install' && job.payload?.componentId === gateway.id);
+    const gatewayDownloadJob = gateway && jobsList.find(job => job.type === 'node_component_install' && job.payload?.componentId === gateway.downloadId);
+    const gatewayRemovals = jobsList.filter(job => job.type === 'node_component_delete');
+    const removingGateway = gatewayRemovals.some(job => ['pending', 'running'].includes(job.status));
     const downloadingGateway = ['pending', 'running'].includes(gatewayDownloadJob?.status);
     const deploying = ['pending', 'running'].includes(gatewayJob?.status);
     const activeJobCount = jobsList.filter(j => ['pending', 'running'].includes(j.status)).length;
     const jobsHtml = jobsList.slice(0, 12).map(j => {
-      const title = j.type === 'node_template_import'
+      const title = j.type === 'node_component_delete' ? t(j.payload?.gateway ? '删除已部署网关' : '删除网关模板')
+        : j.type === 'node_template_import'
         ? `GitHub 模板导入 · ${e(j.payload?.alias || j.payload?.filename || '')}${j.result?.vmid ? ` (#${e(j.result.vmid)})` : ''}`
         : j.type === 'node_image_download'
           ? `远程镜像 · ${e(j.payload?.filename || '')}`
         : j.payload?.componentId === 'idc-web-gateway' ? t('部署反向代理网关')
         : j.payload?.componentId === 'idc-web-gateway-image' ? t('下载网关模板') : e(j.payload?.componentId || j.type);
       const bar = jobProgressHtml(j);
-      return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j.status))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(j.error)}</small>` : ''}</div><div class="comp-actions">${multipartJobActions(j)}</div></div>`;
+      return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(jobErrorText(j))}</small>` : ''}</div><div class="comp-actions">${multipartJobActions(j)}</div></div>`;
     }).join('');
 
     const templatesPanel = `<div class="nc-panel" ${activeTab === 'templates' ? '' : 'hidden'}>
@@ -4274,15 +4288,17 @@ export async function nodeComponentsModal(nodeId) {
         ${!gateway.ready && gateway.installed ? alertBox(t('请检查节点 SSH、PVE 连接和恢复工具。'), 'warning') : ''}
         ${gatewayDownloadJob ? `<div class="comp-job" role="status">${t('下载网关模板')} · #${e(gatewayDownloadJob.id)} · ${e(jobStateLabel(gatewayDownloadJob.status))}
           ${jobProgressHtml(gatewayDownloadJob)}${gatewayDownloadJob.error ? `<small class="negative">${e(gatewayDownloadJob.error)}</small>` : ''}</div>` : ''}
-        ${gatewayJob ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob.status))}
-          ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(gatewayJob.error)}</small>` : ''}
+        ${gatewayJob ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob))}
+          ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(jobErrorText(gatewayJob))}</small>` : ''}
           ${gatewayJob.status === 'failed' && gatewayJob.payload?.vmid ? `<div class="comp-actions">${btn('查看虚拟机', 'secondary', 'data-inspect-gateway')}</div>` : ''}</div>` : ''}
-        ${(gateway.instances || []).map(vm => `<div class="comp-row"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><span>${e(vm.ip || '—')} · v${e(vm.version)}</span></div>`).join('')}
+        ${gatewayRemovals.slice(0, 3).map(job => `<div class="comp-job" role="status"><span>${e(t(job.payload?.gateway ? '删除已部署网关' : '删除网关模板'))} · #${e(job.id)} · ${e(jobStateLabel(job.status))}</span>${job.error ? `<small class="negative">${e(job.error)}</small>` : ''}</div>`).join('')}
+        ${(gateway.instances || []).map(vm => `<div class="comp-row"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}</small></div><div class="comp-actions">${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (removingGateway || deploying || downloadingGateway ? ' disabled' : ''))}</div></div>`).join('')}
         <footer class="nc-gateway-footer">
           ${!gateway.installed && !downloadingGateway ? `<p>${e(t('模板下载并校验完成后即可部署。'))}</p>` : ''}
           <div class="nc-gateway-actions">
-            ${btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (downloadingGateway || deploying || !gateway.canDownload ? ' disabled' : ''), 'cloud')}
-            ${btn(deploying ? '部署中' : '部署隔离网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (deploying || downloadingGateway || !gateway.ready || !gateway.network ? ' disabled' : ''), 'plus')}
+            ${gateway.present || gateway.installed ? btn('删除网关模板', 'secondary danger', 'data-delete-gateway-template' + (removingGateway || downloadingGateway || deploying || !data.ssh?.ok ? ' disabled' : '')) : ''}
+            ${btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (removingGateway || downloadingGateway || deploying || !gateway.canDownload ? ' disabled' : ''), 'cloud')}
+            ${btn(deploying ? '部署中' : '部署隔离网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (removingGateway || deploying || downloadingGateway || !gateway.ready || !gateway.network ? ' disabled' : ''), 'plus')}
           </div>
         </footer>
       </section>
@@ -4684,6 +4700,31 @@ export async function nodeComponentsModal(nodeId) {
       flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`);
       await renderModal();
     }, '切换中...')));
+    const removeGateway = async (button, vm) => {
+      if (confirmingTemplateDeletion || removingGateway) return;
+      confirmingTemplateDeletion = true;
+      let confirmed;
+      try {
+        confirmed = await confirmAction(vm
+          ? t('将关闭并永久删除此网关虚拟机及其磁盘，清除网关登记并释放预留地址。请先清理关联网站。') + ` #${vm.vmid} · ${vm.name}`
+          : t('将删除节点上的网关模板文件及未完成的下载文件，后续部署需要重新下载。'), {
+          title: vm ? '删除已部署网关' : '删除网关模板', confirmTitle: '确认删除', tone: 'danger', requireDelete: true,
+        });
+      } finally { confirmingTemplateDeletion = false; }
+      if (!confirmed || !isCurrent()) return;
+      await runAction(button, async () => {
+        const componentId = vm ? gateway.id : gateway.downloadId;
+        const query = vm ? '?gatewayId=' + encodeURIComponent(vm.id) : '';
+        const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/${encodeURIComponent(componentId)}${query}`, 'DELETE');
+        flash(t('服务组件删除任务已提交') + ' #' + result.job.id);
+        if (isCurrent()) await renderModal();
+      });
+    };
+    content.querySelector('[data-delete-gateway-template]')?.addEventListener('click', event => removeGateway(event.currentTarget));
+    content.querySelectorAll('[data-delete-gateway]').forEach(button => button.addEventListener('click', () => {
+      const vm = gateway.instances?.find(row => String(row.id) === button.dataset.deleteGateway);
+      if (vm) return removeGateway(button, vm);
+    }));
     content.querySelector('[data-download-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
       const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
         componentId: gateway.downloadId, applyToNode: false, async: true,
@@ -4728,6 +4769,12 @@ export async function nodeComponentsModal(nodeId) {
           if (!dialog.open || !currentContent.isConnected || confirmingTemplateDeletion || imageAction || imageConfirm) return;
           const nextJobs = jobsRes.jobs || [];
           const previousJobs = compData?.jobs || [];
+          for (const job of nextJobs) {
+            if (job.type === 'node_component_delete' && ['completed', 'failed'].includes(job.status)
+                && previousJobs.some(previous => previous.id === job.id && ['pending', 'running'].includes(previous.status))) {
+              flash(job.status === 'completed' ? '服务组件已删除' : job.error || '服务组件删除失败', job.status === 'failed');
+            }
+          }
           const prevActive = previousJobs.some(j => ['pending', 'running'].includes(j.status));
           const nextActiveCount = nextJobs.filter(j => ['pending', 'running'].includes(j.status)).length;
           const nextActive = nextActiveCount > 0;

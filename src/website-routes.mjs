@@ -6,6 +6,28 @@ import { addRow, log, now, secret } from './store.mjs';
 import { adminLlmSettingsView, normalizeLlmSettings } from './llm-assistant.mjs';
 import { templateNodeScope } from './template-delivery.mjs';
 
+export const WEBSITE_REVIEW_CATEGORIES = Object.freeze([
+  ['adult', '色情内容'],
+  ['gambling', '赌博博彩'],
+  ['phishing', '钓鱼诈骗'],
+  ['malware', '恶意软件'],
+  ['impersonation', '仿冒欺诈'],
+  ['illegal_trade', '非法交易'],
+  ['spam', '垃圾广告'],
+]);
+const websiteReviewCategoryIds = new Set(WEBSITE_REVIEW_CATEGORIES.map(([id]) => id));
+const defaultWebsiteReviewCategories = WEBSITE_REVIEW_CATEGORIES.map(([id]) => id);
+
+export function normalizeWebsiteReviewCategories(input, existing) {
+  const fallback = Array.isArray(existing) ? existing : defaultWebsiteReviewCategories;
+  const source = Array.isArray(input) ? input : fallback;
+  return [...new Set(source.filter(id => typeof id === 'string' && websiteReviewCategoryIds.has(id)))];
+}
+
+function websiteReviewSettingsView(raw) {
+  return { ...adminLlmSettingsView(raw), blockedCategories: normalizeWebsiteReviewCategories(raw?.blockedCategories) };
+}
+
 function reject(message, status = 409) {
   throw Object.assign(new Error(message), { status, code: 'WEBSITE_INVALID' });
 }
@@ -30,6 +52,7 @@ export function websiteOrigin(db, instance, gateway, previousId) {
       || (process.env.IDENTITY_REQUIRED === '1' && owner.role !== 'admin' && owner.realnameStatus !== 'approved')
       || instance.pve.nodeId !== gateway?.nodeId || !node?.enabled || node.driverType !== 'pve' || !node.ssh?.enabled
       || gateway.gatewayMode !== 'isolated' || !gateway.gatewayIdentity || gateway.gatewayScope !== templateNodeScope(node)
+      || gateway.gatewayDeleting
       || !['running','active','stopped'].includes(instance.status) || instance.lifecycleAction || instance.pendingNetworkChange
       || (instance.expiresAt && !(Date.parse(instance.expiresAt) > Date.now()))) return null;
   const ip = instance.ip || instance.ipv4;
@@ -80,7 +103,7 @@ function websitePanel(db, user, admin) {
       ...(admin && { userId: site.userId, gatewayId: site.gatewayId,
         history: (site.history || []).filter(item => Date.parse(item.at) > Date.now() - 30 * 86400000) }) };
   });
-  return { websites, instances, ...(admin && { settings: adminLlmSettingsView(db.websiteReview),
+  return { websites, instances, ...(admin && { settings: websiteReviewSettingsView(db.websiteReview),
     gateways: gateways.map(({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, gatewayNetwork, gatewayIngress }) =>
       ({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, ip: gatewayNetwork?.ip, gatewayIngress })) }) };
 }
@@ -190,15 +213,27 @@ export function registerWebsiteRoutes(addRoute, agentFactory = websiteAgent) {
     addRoute('POST', path, access, '{ action, ids?, instanceId?, domains?, port?, protocol? } → { ids }',
       c => c.write(db => changeSites(db, c.user, admin, c.body)));
   }
-  addRoute('PATCH', '/admin/websites/review', 'admin', '{ baseUrl, model, apiKey? } → ReviewSettings', c => c.write(db => {
-    const settings = normalizeLlmSettings({ ...c.body, provider: 'openai_compatible', enabled: true }, db.websiteReview, { vault: c.vault });
+  addRoute('PATCH', '/admin/websites/review', 'admin', '{ baseUrl, model, apiKey?, blockedCategories? } → ReviewSettings', c => c.write(db => {
+    const previousCategories = normalizeWebsiteReviewCategories(undefined, db.websiteReview?.blockedCategories);
+    const settings = {
+      ...normalizeLlmSettings({ ...c.body, provider: 'openai_compatible', enabled: true }, db.websiteReview, { vault: c.vault }),
+      blockedCategories: normalizeWebsiteReviewCategories(c.body?.blockedCategories, db.websiteReview?.blockedCategories),
+    };
     let url;
     try { url = new URL(settings.baseUrl); } catch { reject('请检查审核接口地址', 400); }
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) reject('请填写 HTTPS 审核接口地址', 400);
     if (!settings.apiKeyEnc || (db.websiteReview?.baseUrl !== settings.baseUrl && !(typeof c.body.apiKey === 'string' && c.body.apiKey.trim()))) reject('请填写审核接口密钥', 400);
+    if (JSON.stringify(previousCategories) !== JSON.stringify(settings.blockedCategories)) {
+      for (const site of db.websites || []) {
+        site.review = null;
+        site.lastAttempt = '';
+        site.generation = (site.generation || 0) + 1;
+        delete site.reviewFailure;
+      }
+    }
     db.websiteReview = settings;
     for (const id of new Set(db.websites?.map(site => site.gatewayId))) queueWebsites(db, id);
     log(db, c.user, '更新网站 AI 审核接口');
-    return adminLlmSettingsView(settings);
+    return websiteReviewSettingsView(settings);
   }));
 }

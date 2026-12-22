@@ -11,7 +11,7 @@ const SOURCE_DIRS = {
   'legacy-iso': '/var/lib/vz/template/iso',
   'legacy-dump': '/var/lib/vz/dump',
 };
-export const NODE_DOWNLOAD_TYPES = new Set(['node_component_install', 'node_template_import', 'node_image_download']);
+export const NODE_DOWNLOAD_TYPES = new Set(['node_component_install', 'node_component_delete', 'node_template_import', 'node_image_download']);
 const error = (status, code, message) => Object.assign(new Error(message), { status, code });
 const storageShared = value => [0, '0', false].includes(value) ? false : [1, '1', true].includes(value) ? true : null;
 

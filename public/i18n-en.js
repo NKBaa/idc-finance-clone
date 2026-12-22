@@ -1,6 +1,14 @@
 // 用户端界面的英文文案。键是界面上的中文原文（整段文字或带插值的片段），值是英文。
 // 自动翻译的补充词条在 i18n-auto.js；这份文件是人工维护与校对过的文案。
 export const en = {
+  '删除已部署网关': 'Delete deployed gateway', '删除网关模板': 'Delete gateway template',
+  '服务组件删除任务已提交': 'Service component deletion queued', '服务组件已删除': 'Service component deleted',
+  '服务组件删除失败': 'Service component deletion failed',
+  '请等待网关任务结束后再删除': 'Wait for gateway tasks to finish before deleting.',
+  '网关删除结果尚未确认': 'Gateway deletion has not been confirmed.',
+  '网关删除任务正在执行，请稍后重试': 'Gateway deletion is in progress. Try again later.',
+  '将关闭并永久删除此网关虚拟机及其磁盘，清除网关登记并释放预留地址。请先清理关联网站。': 'Shut down and permanently delete this gateway VM and its disks, remove its registration and release its reserved IP. Remove associated websites first.',
+  '将删除节点上的网关模板文件及未完成的下载文件，后续部署需要重新下载。': 'Delete the gateway template and incomplete downloads from this node. Download the template again before deploying.',
   '核验并接管': 'Verify and recover', '网关登记已恢复': 'Gateway registration restored.',
   '接管时服务核验通过': 'Service verified at recovery',
   '核对原虚拟机身份、网络和服务状态后，恢复网关登记。': 'Restore the gateway registration after checking the original VM identity, network and service.',
@@ -14,6 +22,9 @@ export const en = {
   '本地根证书暂不可用': 'Local root certificate unavailable.', '本地根证书无效': 'Invalid local root certificate.',
   '核对指纹后，仅在隔离测试环境的浏览器中导入此根证书并信任网站证书。测试结束后请移除。': 'Verify the fingerprint, then import this root for website trust only in your isolated test browser. Remove it after testing.',
   '网站总数': 'Total sites', '等待网关释放': 'Pending gateway release', '复审通过': 'Approve after review', '复审意见': 'Review notes',
+  '禁止的网站类型': 'Blocked website categories', '仅勾选的类型会作为网站禁止内容参与审核。': 'Only selected categories are treated as prohibited content during website review.',
+  '色情内容': 'Adult content', '赌博博彩': 'Gambling', '钓鱼诈骗': 'Phishing and scams', '恶意软件': 'Malware',
+  '仿冒欺诈': 'Impersonation and fraud', '非法交易': 'Illegal trade', '垃圾广告': 'Spam and deceptive ads',
   '请核对审核记录并填写复审意见': 'Check the latest review and enter your decision.',
   '请在审核与申诉中配置 AI 内容审核接口。': 'Configure the AI content review API under Reviews and appeals.',
   '请先停用网站并等待网关清理完成': 'Disable the website and wait for gateway cleanup first.',
@@ -59,6 +70,8 @@ export const en = {
   '下载网关模板': 'Download gateway template', '重新下载网关模板': 'Download gateway template again',
   '网关模板下载任务已提交': 'Gateway template download queued',
   '网关模板已就绪': 'Gateway template ready', '未下载网关模板': 'Gateway template missing',
+  '网关模板缺少系统盘映射，请重试原部署任务': 'The gateway template lacks a boot disk mapping. Retry the original deployment job.',
+  '网关部署失败，请查看 PVE 节点任务日志': 'Gateway deployment failed. Check the PVE node task log.',
   '模板大小': 'Template size', '模板路径': 'Template path',
   '模板下载并校验完成后即可部署。': 'Deploy after the template download and verification finish.',
   '请先下载网关模板，下载并校验完成后即可部署。': 'Download the gateway template first. Deployment is available after verification.',
@@ -1358,6 +1371,9 @@ export const en = {
   "宿主机未安装 Python 3，请安装后重试。": "Python 3 is not installed on the host. Install it and try again.",
   // 计算节点向导：备份与快照
   "备份位置": "Backup location", "仅保存在节点本地": "Keep on the node only", "本地暂存后上传到云端": "Stage on the node, then upload to the cloud", "测试连接": "Test connection", "正在测试连接…": "Testing connection…", "云端连接成功": "Cloud connection successful", "云端连接失败": "Cloud connection failed",
+  '认证失败（HTTP 401），请核对 WebDAV 地址、用户名和密码。': 'Authentication failed (HTTP 401). Check the WebDAV URL, username and password.',
+  '认证失败（HTTP 401），请核对 S3 服务地址和访问密钥。': 'Authentication failed (HTTP 401). Check the S3 endpoint and access keys.',
+  '认证失败（HTTP 401），请核对服务地址和访问凭据。': 'Authentication failed (HTTP 401). Check the service URL and credentials.',
   "直接写入 PVE 已挂载的存储": "Write directly to storage mounted in PVE", "本地存储": "Local storage", "本地备份目录": "Local backup directory",
   "云端服务类型": "Cloud service type", "PBS 备份服务器": "PBS (Proxmox Backup Server)", "S3 对象存储": "S3 object storage",
   "连接与存储位置": "Connection and storage location", "服务地址": "Service URL", "主机名": "Host", "SSH 主机指纹": "SSH host key", "服务端": "Server", "目录": "Directory", "导出 / 共享": "Export / share",

@@ -60,7 +60,18 @@ export const templateJobPhases = {
   manifest: '校验分卷清单', downloading: '下载分卷', verifying: '校验模板',
   merging: '合并分卷', importing: '恢复到 PVE', confirming: '确认模板',
 };
-export const jobStateLabel = status => ({ pending: '排队中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消' })[status] || status;
+export const jobStateLabel = job => {
+  const status = job.status ?? job;
+  if (status === 'pending' && job.error && job.payload?.componentId === 'idc-web-gateway') return t('等待重试');
+  return ({ pending: '排队中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消' })[status] || status;
+};
+export function jobErrorText(job) {
+  const error = String(job.error || '');
+  if (job.payload?.componentId !== 'idc-web-gateway') return error;
+  if (error.includes('found no device mapping information')) return t('网关模板缺少系统盘映射，请重试原部署任务');
+  if (error.includes('Traceback (most recent call last)')) return t('网关部署失败，请查看 PVE 节点任务日志');
+  return error;
+}
 export function multipartJobActions(job) {
   if (job.payload?.archiveKind !== 'multipart') return '';
   if (job.cancelRequested && ['pending', 'running'].includes(job.status)) return '<span class="muted">正在取消</span>';
@@ -74,7 +85,7 @@ export function multipartJobActions(job) {
 export function jobProgressHtml(job, { note = '' } = {}) {
   const p = job.progress;
   if (job.payload?.componentId === 'idc-web-gateway') {
-    const stage = job.status === 'running' ? '部署反向代理网关' : jobStateLabel(job.status);
+    const stage = job.status === 'running' ? '部署反向代理网关' : jobStateLabel(job);
     return progressBar({ stage, percent: p?.percent, showTransfer: false, indeterminate: !p && job.status !== 'failed',
       tone: job.status === 'completed' ? 'done' : job.status === 'failed' ? 'failed' : '' });
   }

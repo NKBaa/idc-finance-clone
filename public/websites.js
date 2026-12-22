@@ -34,12 +34,27 @@ function editWebsite(site, instances, selectedId, submit) {
 }
 
 function reviewSettings(settings) {
+  const categories = [
+    ['adult', '色情内容'], ['gambling', '赌博博彩'], ['phishing', '钓鱼诈骗'], ['malware', '恶意软件'],
+    ['impersonation', '仿冒欺诈'], ['illegal_trade', '非法交易'], ['spam', '垃圾广告'],
+  ];
+  const selected = new Set(settings.blockedCategories || categories.map(([id]) => id));
+  const categoryFields = '<fieldset class="review-category-field"><legend>' + e(t('禁止的网站类型')) + '</legend>'
+    + '<p class="muted">' + e(t('仅勾选的类型会作为网站禁止内容参与审核。')) + '</p>'
+    + '<div class="review-category-grid">' + categories.map(([id, label]) => '<label class="review-category">'
+      + '<input type="checkbox" name="blockedCategory-' + id + '" value="' + id + '" data-review-category="' + id + '"'
+      + (selected.has(id) ? ' checked' : '') + '><span>' + e(t(label)) + '</span></label>').join('') + '</div></fieldset>';
   modal('AI 内容审核', field('OpenAI 兼容接口', input('baseUrl', { type: 'url', required: true, value: settings.baseUrl }))
     + field('模型', input('model', { required: true, value: settings.model }))
     + field('API Key', input('apiKey', { type: 'password', autocomplete: 'new-password', required: !settings.hasApiKey,
       placeholder: settings.hasApiKey ? '留空保留原密钥' : '' }))
+    + categoryFields
     + alertBox(t('审核接口接收域名、首页和最多两个同站子页面的文本或 JSON 样本。首次通过后启用，每 3 至 6 小时复查。'), 'info'), '保存',
-  values => submitBackgroundTask(() => api('/admin/websites/review', 'PATCH', values), { success: '审核接口已保存' }), { draft: false });
+  (values, form) => {
+    const blockedCategories = [...form.querySelectorAll('[data-review-category]:checked')].map(input => input.dataset.reviewCategory);
+    const { baseUrl, model, apiKey } = values;
+    submitBackgroundTask(() => api('/admin/websites/review', 'PATCH', { baseUrl, model, apiKey, blockedCategories }), { success: '审核接口已保存' });
+  }, { draft: false });
 }
 
 async function rootCertificate(path, site, button, root) {
@@ -62,8 +77,10 @@ async function rootCertificate(path, site, button, root) {
 
 function siteSummary(websites) {
   const count = state => websites.filter(site => site.status === state).length;
-  const metrics = [['网站总数', websites.length], ['运行中', count('active')], ['等待审核', count('review')], ['已暂停', count('blocked')]];
-  return metrics.map(([label, value]) => '<section class="tile metric"><span>' + e(t(label)) + '</span><strong>' + value + '</strong></section>').join('');
+  const metrics = [['total', '网站总数', websites.length], ['active', '运行中', count('active')], ['review', '等待审核', count('review')], ['blocked', '已暂停', count('blocked')]];
+  return metrics.map(([state, label, value]) => '<section class="website-stat website-stat-' + state + '">'
+    + '<span class="website-stat-label"><i aria-hidden="true"></i>' + e(t(label)) + '</span>'
+    + '<strong>' + value + '</strong></section>').join('');
 }
 
 export async function websitesPage(admin = false) {
@@ -124,14 +141,15 @@ export async function websitesPage(admin = false) {
   }
   let creation = creationState();
   function creationNote() {
-    if (sites && creation.reason) return alertBox(t(creation.reason), 'warning');
+    if (!sites) return '';
+    if (creation.reason) return alertBox(t(creation.reason), 'warning');
     return alertBox(t(data.instances.length ? '隔离模式仅支持 .test 域名和本地证书。' : '需要已部署的隔离网关和已分配 NAT 地址的实例。'), 'info');
   }
   const instanceQuery = selected === null ? '' : '&instance=' + encodeURIComponent(selected);
   const nav = tabs(sections.map(([key, label]) => [key, label, path + '?tab=' + key + instanceQuery]), section);
-  return list({ title: '网站管理', navigation: (admin ? adminNav('websites') : '') + nav,
-    afterNavigation: (sites ? '<div class="metric-grid" data-site-summary>' + siteSummary(data.websites) + '</div>' : '')
-      + '<div data-site-note>' + creationNote() + '</div>' + (admin && !data.settings.enabled ? alertBox(t('请在审核与申诉中配置 AI 内容审核接口。'), 'warning') : ''),
+  return list({ title: '网站管理', tableClass: 'website-list', navigation: (admin ? adminNav('websites') : '') + nav,
+    afterNavigation: (sites ? '<div class="website-summary" data-site-summary>' + siteSummary(data.websites) + '</div>' : '')
+      + '<div data-site-note>' + creationNote() + '</div>' + (sites && admin && !data.settings.enabled ? alertBox(t('请在审核与申诉中配置 AI 内容审核接口。'), 'warning') : ''),
     columns: columns[section], rows: rows(), patchCells: section !== 'certificates',
     action: (sites ? btn('创建网站', 'primary', 'data-site-new' + (creation.enabled ? '' : ' disabled'), 'plus') : '')
       + (admin && section === 'reviews' ? btn('AI 内容审核', 'primary', 'data-site-settings', 'cog') : '')
