@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { confirmGatewayAbsent, gatewayComponent, gatewayDeploymentCommand, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from '../src/web-gateway.mjs';
+import { previewLogCleanup } from '../src/log-cleanup.mjs';
+import { websiteAgent } from '../src/website-agent.mjs';
+import { isAddressAvailable, releaseAddress } from '../src/ipam.mjs';
+import { createNodeComponentJobHandlers } from '../src/node-components.mjs';
+import { templateNodeScope } from '../src/template-delivery.mjs';
+import { addPendingJob } from '../src/jobs.mjs';
+
+function fixture() {
+  const node = { id: 'edge', driverType: 'pve', enabled: true, pve: { nodeName: 'pve', storage: 'local-lvm' }, ssh: { enabled: true } };
+  const db = { sequence: 0, computeNodes: [node], instances: [], infraVms: [], asyncJobs: [], logs: [] };
+  db.nodeNetworkBindings = [{ nodeId: node.id, natBridge: 'vmbr7', natVlanTag: 33 }];
+  db.ipAddresses = [{ id: 'edge-ip', nodeId: node.id, ip: '192.168.9.8', prefix: 24, poolType: 'nat', status: 'available' }];
+  const store = { read: () => db, write: fn => fn(db) };
+  const job = addPendingJob(db, { type: 'node_component_install', targetType: 'node', targetId: node.id,
+    payload: { nodeId: node.id, storage: node.pve.storage, componentId: gatewayComponent.id,
+      network: gatewayNetwork(db, node), nodeScope: templateNodeScope(node), sha256: gatewayComponent.sha256, actorId: 1 } });
+  let allocated = 0;
+  const requests = [];
+  const handler = createNodeComponentJobHandlers({ store,
+    driverFactory: () => ({ nextVmId: async () => String(300 + ++allocated) }),
+    sshRunner: async (_credentials, command, { onLine }) => {
+      const spec = JSON.parse(Buffer.from(command.split(' ')[2], 'base64'));
+      requests.push(spec);
+      onLine({ type: 'progress', percent: 85 });
+      if (requests.length === 1) throw new Error('connection lost');
+      return { stdout: JSON.stringify({ vmid: spec.vmid, name: 'idc-web-gateway-' + spec.vmid, version: spec.version, identity: spec.identity, ingress: 'node' }) };
+    },
+  }).node_component_install;
+  return { node, db, store, job, requests, deploy: () => handler(structuredClone(job)) };
+}
+
+test('gateway retries use one VMID and register exactly one protected infrastructure VM', async () => {
+  const { deploy, job, db, requests } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  assert.equal(job.progress.percent, 85);
+  assert.equal(job.payload.vmid, '301');
+  assert.equal(db.infraVms.length, 0);
+  await deploy();
+  await deploy();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(db.ipAddresses[0].status, 'reserved');
+  assert.equal(db.ipAddresses[0].gatewayReservation, job.id);
+  assert.equal(db.infraVms[0].managementIp, '192.168.9.8');
+  assert.equal(db.infraVms[0].gatewayIngress, 'node');
+  assert.deepEqual(db.infraVms[0].gatewayNetwork, job.payload.network);
+  assert.equal(db.infraVms.length, 1);
+  assert.equal(db.infraVms[0].protected, true);
+  assert.equal(db.infraVms[0].role, 'gateway');
+  assert.equal(job.progress.percent, 100);
+  assert.equal(db.logs.length, 1);
+});
+
+test('an interrupted restore keeps the reservation across job cleanup and requires the original node for release', async () => {
+  const { deploy, job, db, node } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  const entry = db.ipAddresses[0];
+  assert.equal(gatewayReleaseTarget(db, entry), null);
+  job.status = 'failed';
+  const target = gatewayReleaseTarget(db, entry);
+  assert.equal(target.vmid, '301');
+  const legacy = { ...entry };
+  delete legacy.gatewayTarget;
+  assert.deepEqual(gatewayReleaseTarget(db, legacy), target);
+  db.asyncJobs.length = 0;
+  assert.equal(gatewayReleaseTarget(db, legacy), null);
+  assert.deepEqual(gatewayReleaseTarget(db, entry), target);
+  releaseAddress(db, entry);
+  assert.equal(entry.status, 'reserved');
+  assert.equal(isAddressAvailable({ ...entry, status: 'available' }), false);
+  assert.equal(await confirmGatewayAbsent(target, null, async () => ({ stdout: '' })), false);
+  node.ssh.host = 'different';
+  assert.equal(gatewayReleaseTarget(db, entry), null);
+  delete node.ssh.host;
+  node.ipCooldownMinutes = 0;
+  releaseGatewayAddress(db, entry);
+  assert.equal(entry.gatewayTarget, undefined);
+  assert.equal(isAddressAvailable(entry), true);
+});
+
+test('a separate node can reuse the private management IP without blocking reservations or release', async () => {
+  const { node, db, job, deploy } = fixture();
+  const entry = db.ipAddresses[0];
+  const other = { nodeId: 'other', managementIp: entry.ip };
+  db.infraVms.push(other);
+  assert.equal(gatewayNetwork(db, node).ip, entry.ip);
+  await assert.rejects(deploy, /connection lost/);
+  job.status = 'failed';
+  assert.equal(gatewayReleaseTarget(db, entry).vmid, '301');
+  other.nodeId = node.id;
+  assert.equal(gatewayReleaseTarget(db, entry), null);
+});
+
+test('unresolved deployments survive cleanup and can be recovered even after legacy log deletion', async () => {
+  for (const missingJob of [true, false]) {
+    const { store, db, job, deploy, requests } = fixture();
+    await assert.rejects(deploy, /connection lost/);
+    job.status = 'failed';
+    const filter = { keepDays: 1, includeFailed: true, before: Date.now() + 1000 };
+    assert.equal(previewLogCleanup(db, filter, 'node-downloads').count, 0);
+    if (missingJob) db.asyncJobs.length = 0;
+    const entry = db.ipAddresses[0];
+    const recover = verify => recoverGateway({ store, actor: { id: 5 }, addressId: entry.id, reservation: job.id, verify });
+    const status = { active: true, version: gatewayComponent.version, routes: 0, configDigest: 'a'.repeat(64) };
+    await assert.rejects(recover(async () => ({ ...status, routes: 2 })), /未确认/);
+    await assert.rejects(recover(async () => { throw new Error('VM mismatch'); }), /未确认/);
+    assert.equal(db.infraVms.length, 0);
+    const result = await recover(async (node, gateway) => {
+      assert.equal(gateway.gatewayIdentity, requests[0].identity);
+      assert.equal(gateway.vmid, requests[0].vmid);
+      assert.deepEqual(gateway.gatewayNetwork, requests[0].network);
+      return status;
+    });
+    assert.equal(result.vmid, '301');
+    assert.equal(db.infraVms[0].protected, true);
+    assert.equal(entry.gatewayReservation, job.id);
+    assert.equal(previewLogCleanup(db, filter, 'node-downloads').count, missingJob ? 0 : 1);
+    await assert.rejects(recover(async () => status), /未确认/);
+    assert.equal(db.infraVms.length, 1);
+  }
+});
+
+test('a deployment retry during recovery prevents stale registration', async () => {
+  const { store, db, job, deploy } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  job.status = 'failed';
+  await assert.rejects(recoverGateway({ store, actor: { id: 5 }, addressId: db.ipAddresses[0].id, reservation: job.id,
+    verify: async () => {
+      job.status = 'running';
+      return { active: true, version: gatewayComponent.version, routes: 0, configDigest: 'a'.repeat(64) };
+    },
+  }), /未确认/);
+  assert.equal(db.infraVms.length, 0);
+  assert.equal(job.status, 'running');
+  assert.equal(db.ipAddresses[0].gatewayReservation, job.id);
+});
+
+test('recovery checks current VM identity, disk and network before querying the guest', async () => {
+  const { store, db, job, deploy } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  job.status = 'failed';
+  const harness = String.raw`import base64, io, json, socket, subprocess, sys
+from unittest.mock import patch
+program = base64.b64decode(sys.argv[1])
+request = sys.stdin.read()
+spec = json.loads(request)
+row = dict(name='idc-web-gateway-301',description='idc-infrastructure:' + spec['identity'],protection=1,onboot=1,
+           ide2='local-lvm:cloudinit',scsi0='local-lvm:vm-301-disk-0,size=8G',net0='virtio=AA,bridge=vmbr7,tag=33',ipconfig0='ip=192.168.9.8/24')
+def run(args, **kwargs):
+    if args[0] == 'pvesh':
+        if args[2] == '/nodes/pve/network/vmbr7':
+            return json.dumps(dict(type='bridge',active=True,bridge_ports='',bridge_vlan_aware=True))
+        assert args[2] == '/nodes/pve/qemu/301/config' and args[args.index('--current')+1] == '1'
+        return json.dumps(config)
+    assert args[:4] == ['qm','guest','exec','301'] and args[-2:] == ['status','verify'] and not invalid
+    return json.dumps({'exitcode':0,'out-data':json.dumps(dict(active=True,version='0.1.0',routes=0,revision=0,configDigest='a'*64))})
+for invalid in [dict(description='unrelated'),dict(scsi0='local-lvm:disk,size=3G'),dict(net0='virtio=AA,bridge=vmbr7,tag=34'),{}]:
+    config = {**row,**invalid}
+    with patch.object(socket,'gethostname',return_value='pve'),patch.object(subprocess,'check_output',run),patch.object(sys,'stdin',io.StringIO(request)):
+        try: exec(program,{})
+        except SystemExit: assert invalid
+        else: assert not invalid`;
+  const ssh = async (_, command, options) => {
+    const result = spawnSync(process.env.IDC_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+      ['-c', harness, command.split("'")[1]], { encoding: 'utf8', input: options.input });
+    assert.equal(result.status, 0, result.stderr);
+    return result;
+  };
+  const result = await recoverGateway({ store, actor: { id: 5 }, addressId: db.ipAddresses[0].id, reservation: job.id,
+    verify: (node, gateway) => websiteAgent(node, gateway, null, ssh).status({ recover: true }),
+  });
+  assert.equal(result.vmid, '301');
+  assert.equal(job.progress.percent, 100);
+});
+
+test('gateway reserves only the confirmed private address and explicitly bound NAT bridge', async () => {
+  const { deploy, db, requests, node } = fixture();
+  const binding = db.nodeNetworkBindings[0];
+  binding.dedicatedBridge = 'vmbr7';
+  assert.equal(gatewayNetwork(db, node), null);
+  binding.dedicatedBridge = 'vmbr0';
+  binding.natVlanTag = 7;
+  await assert.rejects(deploy, /网桥/);
+  assert.equal(db.ipAddresses[0].status, 'available');
+  binding.natBridge = '';
+  assert.equal(gatewayNetwork(db, node), null);
+  binding.natBridge = 'vmbr7';
+  db.ipAddresses[0].ip = '203.0.113.5';
+  assert.ok(!gatewayNetwork(db, node));
+  assert.equal(requests.length, 0);
+});
+
+test('release checks the restore lock and PVE inventory even when the gateway archive is missing', async () => {
+  const { deploy, job, db } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  job.status = 'failed';
+  const target = gatewayReleaseTarget(db, db.ipAddresses[0]);
+  const harness = String.raw`import base64, json, pathlib, socket, subprocess, sys, tempfile, types
+from unittest.mock import patch
+program = sys.stdin.read()
+spec = json.loads(base64.b64decode(sys.argv[1]))
+def flock(stream, flags):
+    assert flags == 3
+    if busy: raise BlockingIOError()
+sys.modules['fcntl'] = types.SimpleNamespace(flock=flock, LOCK_EX=1, LOCK_NB=2)
+with tempfile.TemporaryDirectory() as folder:
+    archive = pathlib.Path(folder) / 'image.zst'
+    spec['path'] = str(archive)
+    sys.argv[1] = base64.b64encode(json.dumps(spec).encode())
+    marker = archive.with_name('.released-' + spec['identity'])
+    for busy, machines, allowed in [(True, [], False), (False, [{'vmid':301}], False), (False, [], True)]:
+        with patch.object(socket, 'gethostname', return_value='pve'), patch.object(pathlib.Path, 'glob', return_value=[]), patch.object(subprocess, 'check_output', return_value=json.dumps(machines)):
+            try: exec(program, {})
+            except (BlockingIOError, SystemExit): assert not allowed
+            assert marker.exists() == allowed`;
+  const released = await confirmGatewayAbsent(target, null, async (_, command) => {
+    const result = spawnSync(process.env.IDC_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+      ['-c', harness, command.split(' ')[2]], { encoding: 'utf8', input: command.split('\n').slice(1, -1).join('\n') });
+    assert.equal(result.status, 0, result.stderr);
+    return result;
+  });
+  assert.equal(released, true);
+});
+
+test('gateway deployment rejects changed targets, stale images and occupied VMIDs before restore', async () => {
+  const { deploy, node, job, db, requests } = fixture();
+  node.pve.storage = 'new';
+  await assert.rejects(deploy, /变更/);
+  node.pve.storage = 'local-lvm';
+  job.payload.sha256 = 'outdated';
+  await assert.rejects(deploy, /变更/);
+  job.payload.sha256 = gatewayComponent.sha256;
+  db.instances.push({ pve: { nodeId: node.id, vmid: 301 } });
+  await assert.rejects(deploy, /占用/);
+  assert.equal(requests.length, 0);
+});
+
+test('restore script exercises a clean restore, resume, foreign VM and partial resize without a PVE host', () => {
+  const command = gatewayDeploymentCommand({ nodeName: 'pve', storage: 'local-lvm', vmid: '301', identity: 'test',
+    network: fixture().job.payload.network });
+  const script = command.split('\n').slice(1, -1).join('\n');
+  const harness = String.raw`import base64, hashlib, http.client, json, socket, sys, subprocess, types, pathlib, signal, tempfile
+from unittest.mock import patch
+sys.modules['fcntl'] = types.SimpleNamespace(flock=lambda *a: None, LOCK_EX=1)
+spec = json.loads(base64.b64decode(sys.argv[1]))
+workspace = tempfile.TemporaryDirectory()
+archive = pathlib.Path(workspace.name) / 'image.zst'
+archive.write_bytes(b'image')
+spec['path'] = str(archive)
+signal.SIGHUP = 1
+signal.signal = lambda *args: None
+spec['sha256'] = hashlib.sha256(b'image').hexdigest()
+sys.argv[1] = base64.b64encode(json.dumps(spec).encode())
+program = sys.stdin.read()
+row, calls, power = {}, [], 'stopped'
+ports = 'eno1'
+interrupted = True
+direct = False
+def fake(args, **kwargs):
+    global power, interrupted
+    if args[0] == 'ip':
+        assert args[1:] == ('-j','route','get','192.168.9.8')
+        if direct: return json.dumps([dict(dev='vmbr7.33')])
+        return json.dumps([dict(dev='vmbr0',gateway='192.168.1.1')])
+    if args[0] == 'pvesh':
+        if args[2] == '/nodes/pve/network/vmbr7':
+            return json.dumps(dict(type='bridge',active=True,bridge_ports=ports,bridge_vlan_aware=True))
+        if args[2] == '/cluster/resources': return json.dumps([{'vmid':301}] if row else [])
+        assert args[args.index('--current') + 1] == '1'
+        if interrupted:
+            interrupted = False
+            sys.exit('connection lost')
+        return json.dumps(row)
+    if args[0] == 'qmrestore':
+        assert not row and args[2] == '301' and '--force' not in args
+        calls.append('restore')
+        row.update(name='idc-web-gateway', scsi0='local-lvm:vm-301-disk-0,size=3G', digest='A')
+        return ''
+    assert args[0] == 'qm'
+    op = args[1]
+    if op == 'status': return 'status: ' + power
+    if op == 'guest':
+        if args[-2] == '-c':
+            assert not direct and '192.168.9.8' in args[-1]
+            return json.dumps({'exitcode':0,'out-data':'404'})
+        return json.dumps({'exitcode':0,'out-data':json.dumps(dict(active=True,version=spec['version'],routes=0))})
+    calls.append(op)
+    if op == 'set':
+        values = dict(zip(args[3::2],args[4::2]))
+        assert values['--digest'] == 'A' and values['--net0'] == 'virtio,bridge=vmbr7,tag=33'
+        assert values['--ipconfig0'] == 'ip=192.168.9.8/24'
+        row.update(description=values['--description'], name=values['--name'], net0='virtio=aa:bb:cc:dd:ee:ff,bridge=vmbr7,tag=33',
+                   protection=int(values['--protection']), onboot=int(values['--onboot']), ipconfig0=values['--ipconfig0'],
+                   ide2=values['--ide2'], digest='B')
+    elif op == 'resize':
+        assert args[3:] == ('scsi0','8G','--digest','B')
+        row['scsi0'] = row['scsi0'].replace('3G','8G')
+    elif op == 'start': power = 'running'
+    else: raise AssertionError(args)
+    return ''
+def deploy(failure=None):
+    calls.clear()
+    with patch.object(socket,'gethostname',return_value='pve'), patch.object(pathlib.Path,'read_bytes',side_effect=lambda:json.dumps(row).encode()), patch.object(subprocess,'check_output',fake):
+        try: exec(program,{})
+        except SystemExit as err:
+            assert failure and failure in str(err), str(err)
+            return
+        assert failure is None
+marker = archive.with_name('.released-' + spec['identity'])
+marker.touch()
+deploy('reservation released')
+assert not calls
+marker.unlink()
+deploy('isolated Linux bridge')
+assert not calls
+ports = ''
+deploy('connection lost')
+assert calls == ['restore']
+row['digest'] = 'foreign'
+deploy('identity mismatch')
+assert not calls
+row['digest'] = 'A'
+deploy()
+assert calls == ['set','resize','start']
+direct = True
+with patch.object(http.client, 'HTTPConnection') as connect:
+    connect.return_value.getresponse.return_value.status = 404
+    deploy()
+    connect.assert_called_once_with('192.168.9.8',80,timeout=3)
+    connect.return_value.request.assert_called_once_with('GET','/')
+assert not calls
+power = 'stopped'
+row['net1'] = 'virtio=00,bridge=vmbr0'
+deploy('isolation')
+assert not calls
+del row['net1']
+row['scsi0'] = 'local-lvm:wrong,size=4G'
+deploy('8 GiB')
+assert not calls
+del row['description']
+deploy('identity mismatch')
+assert not calls`;
+  const result = spawnSync(process.env.IDC_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+    ['-c', harness, command.split(' ')[2]], { encoding: 'utf8', input: script });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});

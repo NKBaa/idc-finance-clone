@@ -1,0 +1,179 @@
+import { X509Certificate } from 'node:crypto';
+import { runSshCommand } from './node-ssh.mjs';
+import { nodeSshCredentials } from './node-management.mjs';
+import { templateNodeScope } from './template-delivery.mjs';
+import { checkGatewayNetwork, gatewayComponent } from './web-gateway.mjs';
+
+// All requests originate inside the isolated gateway. Never follow redirects or resolve an origin by name.
+const probe = String.raw`import http.client, json, random, signal, socket, ssl, sys
+from html.parser import HTMLParser
+from urllib.parse import quote, urljoin, urlsplit
+
+class Text(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.links = set()
+    def handle_starttag(self, tag, attrs):
+        if tag != 'a':
+            return
+        href = dict(attrs).get('href')
+        if not href or href.startswith('#') or '\\' in href:
+            return
+        try:
+            link = urlsplit(urljoin(base, href))
+        except ValueError:
+            return
+        if (link.scheme == scheme and link.netloc.lower() == domain and not link.query
+                and 1 < len(link.path) <= 512 and not link.path.startswith('//')):
+            self.links.add(quote(link.path, safe='/%-._~'))
+    def handle_data(self, data):
+        self.parts.append(data.strip())
+
+def read_page(path):
+    with socket.create_connection((request['address'],request['port']),3) as conn:
+        stream = ssl.create_default_context().wrap_socket(conn,server_hostname=domain) if request['https'] else conn
+        with stream:
+            stream.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+domain+'\r\nAccept: text/html,text/plain,application/json\r\nConnection: close\r\n\r\n').encode('ascii'))
+            response = http.client.HTTPResponse(stream)
+            response.begin()
+            kind = response.headers.get_content_type()
+            text, links = '', set()
+            if response.status == 200:
+                body = response.read(65536).decode('utf-8','replace')
+                if kind == 'text/html':
+                    html = Text()
+                    html.feed(body)
+                    html.close()
+                    text, links = ' '.join(html.parts), html.links
+                elif kind in ('text/plain','application/json') or kind.endswith('+json'):
+                    text = body
+            return {'path':path, 'status':response.status, 'text':text.strip()[:5000 if path == '/' else 2000]}, links
+
+def timeout(*args):
+    raise TimeoutError('Sampling deadline exceeded')
+
+def sample(path, seconds):
+    # Bound slow reads within the guest exec deadline, even when data keeps trickling in.
+    if not hasattr(signal, 'alarm'):
+        return read_page(path)
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(seconds)
+    try:
+        return read_page(path)
+    finally:
+        signal.alarm(0)
+
+request = json.load(sys.stdin)
+root = '/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt'
+if request['mode'] == 'root':
+    with open(root, encoding='ascii') as cert:
+        print(json.dumps({'pem':cert.read(16384)}))
+    sys.exit(0)
+domain = request['domain']
+if request['mode'] == 'certificate':
+    ca = ssl.create_default_context(cafile=root)
+    with socket.create_connection(('127.0.0.1',443),3) as conn, ca.wrap_socket(conn,server_hostname=domain) as secure:
+        print(json.dumps({'expires':ssl.cert_time_to_seconds(secure.getpeercert()['notAfter'])}))
+else:
+    scheme = 'https' if request['https'] else 'http'
+    base = scheme + '://' + domain + '/'
+    homepage, links = sample('/', 8)
+    pages = [homepage]
+    for path in random.sample(sorted(links), min(2, len(links))):
+        try:
+            page, _ = sample(path, 4)
+            pages.append(page)
+        except (OSError, http.client.HTTPException, ValueError):
+            continue
+    print(json.dumps({'pages':pages},ensure_ascii=False))`;
+
+// Run alongside the agent so installed 0.1.0 images also attest the live Caddy config.
+const attest = String.raw`import hashlib, http.client, json, pathlib, subprocess, sys
+operation = sys.argv[1]
+result = json.loads(subprocess.check_output(['/usr/local/bin/idc-gateway', operation], stdin=sys.stdin))
+path = '/etc/caddy/Caddyfile'
+disk = pathlib.Path(path).read_bytes()
+conn = http.client.HTTPConnection('127.0.0.1', 2019, timeout=3)
+conn.request('GET', '/config/')
+response = conn.getresponse()
+if response.status != 200:
+    sys.exit('Caddy runtime unavailable')
+live = json.load(response)
+if operation == 'apply' or sys.argv[2:] == ['verify']:
+    expected = json.loads(subprocess.check_output(['/usr/bin/caddy','adapt','--config',path,'--adapter','caddyfile'],timeout=4))
+    if live != expected:
+        sys.exit('Caddy runtime differs from applied configuration')
+result['configDigest'] = hashlib.sha256(disk + b'\0' + json.dumps(live,sort_keys=True).encode()).hexdigest()
+print(json.dumps(result))`;
+
+const nodeCommand = String.raw`import json, socket, subprocess, sys
+${checkGatewayNetwork}
+request = json.load(sys.stdin)
+node, vmid = request['node'], request['vmid']
+if socket.gethostname().split('.')[0] != node:
+    sys.exit('Gateway node changed')
+config = json.loads(subprocess.check_output(['pvesh','get','/nodes/'+node+'/qemu/'+vmid+'/config','--current','1','--output-format','json']))
+if (config.get('name') != 'idc-web-gateway-' + vmid or config.get('description','').strip() != 'idc-infrastructure:' + request['identity']
+        or config.get('template') or not config.get('protection') or not matches_network(config, request.get('network'))):
+    sys.exit('Gateway identity or isolation mismatch')
+if request.get('network'):
+    check_network(node, request['network'])
+if request['data'].get('recover'):
+    disk = config.get('scsi0','')
+    if (config.get('lock') or not config.get('onboot') or 'cloudinit' not in config.get('ide2','')
+            or not disk.startswith(request['data']['storage'] + ':') or 'size=8G' not in disk.split(',')):
+        sys.exit('Gateway deployment incomplete')
+operation = request['operation']
+cmd = ['/usr/bin/python3','-c',request['program'],operation]
+if operation == 'status' and request['data'].get('verify'):
+    cmd.append('verify')
+result = json.loads(subprocess.check_output(['qm','guest','exec',vmid,'--timeout','22','--pass-stdin','1','--',*cmd],
+                    input=json.dumps(request['data']).encode(),timeout=27))
+if result.get('exitcode') != 0 or result.get('out-truncated'):
+    sys.exit('Gateway operation failed')
+print(result['out-data'])`;
+
+export function websiteAgent(node, gateway, vault, sshRunner = runSshCommand) {
+  if (gateway.gatewayMode !== 'isolated' || gateway.gatewayScope !== templateNodeScope(node)
+      || !node.enabled || gateway.nodeId !== node.id || !/^[1-9]\d{2,8}$/.test(gateway.vmid)
+      || !/^[a-f0-9]{64}$/.test(gateway.gatewayIdentity)) throw new Error('隔离网关身份待核对');
+  const command = 'python3 -c "import base64;exec(base64.b64decode(\'' + Buffer.from(nodeCommand).toString('base64') + '\'))"';
+  async function request(operation, data) {
+    const input = JSON.stringify({ node: node.pve.nodeName, vmid: String(gateway.vmid), identity: gateway.gatewayIdentity,
+      operation, data, network: gateway.gatewayNetwork, program: operation === 'probe' ? probe : attest });
+    if (Buffer.byteLength(input) > 900000) throw new Error('网关配置超出容量');
+    const result = await sshRunner(nodeSshCredentials(node, vault), command, { input, timeoutMs: 35000, deadlineMs: 40000 });
+    const report = JSON.parse(result.stdout);
+    if (operation !== 'probe' && (!report.active || report.version !== gatewayComponent.version
+        || !Number.isSafeInteger(report.revision))) throw new Error('网关服务状态异常');
+    return report;
+  }
+  return {
+    status: async ({ recover = false, verify = false } = {}) => {
+      const report = await request('status', { verify: verify || recover, ...(recover && { recover, storage: node.pve.storage }) });
+      if (!/^[a-f0-9]{64}$/.test(report.configDigest)) throw new Error('网关配置尚未确认');
+      return report;
+    },
+    async apply(snapshot) {
+      const report = await request('apply', snapshot);
+      if (report.revision !== snapshot.revision || report.routes !== snapshot.routes.length
+          || !/^[a-f0-9]{64}$/.test(report.configDigest)) throw new Error('网关配置尚未确认');
+      return report;
+    },
+    inspect: route => request('probe', { ...route, mode: 'inspect' }),
+    async rootCertificate() {
+      const { pem } = await request('probe', { mode: 'root' });
+      const cert = new X509Certificate(pem);
+      if (!cert.ca || !cert.checkIssued(cert) || !cert.verify(cert.publicKey)
+          || !(Date.parse(cert.validFrom) <= Date.now() && Date.now() < Date.parse(cert.validTo))) {
+        throw new Error('本地根证书无效');
+      }
+      return { pem: cert.toString(), fingerprint: cert.fingerprint256 };
+    },
+    async certificate(domain) {
+      const { expires } = await request('probe', { domain, mode: 'certificate' });
+      return new Date(expires * 1000).toISOString();
+    },
+  };
+}

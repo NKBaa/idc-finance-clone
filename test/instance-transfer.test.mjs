@@ -10,6 +10,9 @@ import { SecretVault } from '../src/vault.mjs';
 import { runJobs, recoverJobs } from '../src/jobs.mjs';
 import { processLifecycleActions } from '../src/lifecycle.mjs';
 import { createInstanceTransferJobHandlers, queueInstanceTransfer, INSTANCE_TRANSFER_JOB } from '../src/instance-transfer.mjs';
+import { websiteHandlers } from '../src/website-sync.mjs';
+import { changeSites } from '../src/website-routes.mjs';
+import { templateNodeScope } from '../src/template-delivery.mjs';
 import { createTestStore } from './test-store.mjs';
 
 const seedPassword = 'fixture-password-for-source';
@@ -233,6 +236,50 @@ test('accepting a plan replaces a newly created VM, confirms a fresh password an
 function enqueue(f) {
   return f.store.write(db => queueInstanceTransfer(db, db.instances[0], f.to, f.to.id));
 }
+
+test('transfer waits for gateway removal, keeps sites on rollback and frees them after handoff', async t => {
+  const f = await fixture(t);
+  const { store, driver, instance, from, to } = f;
+  const create = { action: 'create', instanceId: instance.id, domains: ['before.test'], protocol: 'http', port: 80 };
+  store.write(db => {
+    const node = db.computeNodes[0];
+    db.infraVms.push({ id: 88, nodeId: node.id, vmid: '888', gatewayScope: templateNodeScope(node), gatewayMode: 'isolated',
+      gatewayIdentity: 'gateway', gatewayNetwork: { bridge: 'vmbr-nat', ip: '192.168.42.2', prefix: 24, vlanTag: null } });
+    db.ipAddresses.push({ id: 'nat-ip', instanceId: instance.id, ip: instance.ip, nodeId: node.id, poolType: 'nat', status: 'allocated', websiteGatewayId: 88 });
+    changeSites(db, from, false, create);
+    db.websites[0].status = 'active';
+    db.asyncJobs.length = 0;
+  });
+  let revision = 1;
+  const handlers = websiteHandlers({ store, driverFactory: () => driver, agentFactory: () => ({
+    status: async () => ({ revision, routes: 1, configDigest: 'active' }),
+    apply: async snapshot => {
+      assert.deepEqual(snapshot.routes, []);
+      revision = snapshot.revision;
+      return { revision, routes: 0, configDigest: 'removed' };
+    },
+  }) });
+  async function drainRoutes() {
+    assert.equal((await f.run())[0].status, 'pending');
+    assert.equal((await runJobs(store, handlers, { matches: job => job.type === 'website_sync' }))[0].status, 'completed');
+    assert.equal(store.read().ipAddresses[0].websiteGatewayId, undefined);
+    store.write(db => { db.asyncJobs.find(job => job.type === INSTANCE_TRANSFER_JOB && job.status === 'pending').nextRunAt = now(); });
+  }
+  enqueue(f);
+  await drainRoutes();
+  assert.equal(driver.events.length, 0);
+  driver.mode = 'start-failed';
+  assert.equal((await f.run())[0].status, 'failed');
+  assert.equal(store.read().websites[0].userId, from.id);
+  assert.ok(store.read().asyncJobs.some(job => job.type === 'website_sync' && job.status === 'pending'));
+  driver.mode = '';
+  enqueue(f);
+  await drainRoutes();
+  assert.equal((await f.run())[0].status, 'completed');
+  assert.equal(store.read().websites.length, 0);
+  store.write(db => changeSites(db, to, false, { ...create, domains: ['after.test'] }));
+  assert.equal(store.read().websites[0].userId, to.id);
+});
 
 test('a legacy pending transfer cannot trigger a rebuild, but can still be cancelled', async t => {
   const f = await fixture(t);

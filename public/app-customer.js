@@ -1822,6 +1822,7 @@ export async function serviceDetail(id) {
       ${!isNat || !activeInstance ? '' : `<section class="z-section-block">
         <div class="z-section-head">
           <h2>NAT 端口映射</h2>
+          ${link('/websites?instance=' + id, '网站管理', 'secondary', 'network')}
           ${item.natSyncStatus === 'pending' ? '<p class="muted">正在同步 NAT 映射</p>' : item.natSyncStatus === 'failed' ? '<p class="muted">NAT 映射尚未确认</p>' : ''}
         </div>
         <div class="z-setting-panel">
@@ -2877,7 +2878,7 @@ export function instanceBillingBadge(instance) {
   return statusBadge(state, state === 'suspended' ? t('已暂停') : undefined);
 }
 export const adminTab = (section, spec) => list({ ...spec, navigation:adminNav(section) });
-export const ipPoolStatuses = { available: '可用', reserved: '已预留', allocated: '已分配', cooldown: '冷却中', disabled: '已停用' };
+export const ipPoolStatuses = { available: '可用', reserved: '已预留', allocated: '已分配', cooldown: '冷却中', gateway: '等待网关释放', disabled: '已停用' };
 export const selectedIpPoolNode = () => new URLSearchParams(location.search).get('node') || '';
 export function setIpPoolNode(nodeId) {
   if (selectedIpPoolNode() === nodeId) return;
@@ -2916,7 +2917,9 @@ export async function adminIpPoolPage(section) {
       ...(ipv6 ? [e(row.bridgeOverride || '跟随节点 IPv6 网桥')] : []),
       statusBadge(row.status === 'available' ? 'active' : row.status === 'disabled' ? 'pending' : 'warning', ipPoolStatuses[row.status] || row.status),
       row.instanceId ? '实例 #' + row.instanceId : '—',
-      row.status === 'available' ? btn('删除', 'text-btn danger', `data-delete-ip="${e(row.id)}"`) : '—'
+      row.canReleaseGateway ? btn('核验并接管', 'text-btn', `data-recover-gateway="${e(row.id)}"`)
+        + btn('核验并释放', 'text-btn', `data-release-gateway="${e(row.id)}"`)
+        : row.status === 'available' ? btn('删除', 'text-btn danger', `data-delete-ip="${e(row.id)}"`) : '—'
     ]);
   });
   const rows = makeRows();
@@ -2992,6 +2995,22 @@ export async function adminIpPoolPage(section) {
           void ipImportModalWithPool(ipv6 ? 'ipv6' : 'nat', created => replaceAddressRows(root, replaceRows, [...addresses, ...created]), data.nodes)
             .catch(error => flash(error.message, true));
           return;
+        }
+        const gatewayAction = event.target.closest('[data-release-gateway], [data-recover-gateway]')?.dataset;
+        const addressId = gatewayAction?.releaseGateway || gatewayAction?.recoverGateway;
+        const reserved = addressId && addresses.find(row => row.id === addressId && row.canReleaseGateway);
+        if (reserved) {
+          if (gatewayAction.recoverGateway) {
+            return localAction('核验并接管', reserved.ip + ' · ' + t('核对原虚拟机身份、网络和服务状态后，恢复网关登记。'), () =>
+              submitBackgroundTask(() => api('/admin/ip-addresses/' + reserved.id + '/recover-gateway', 'POST', { reservation: reserved.gatewayReservation }), {
+                success: '网关登记已恢复',
+              }));
+          }
+          return localAction('核验并释放', reserved.ip + ' · ' + t('确认网关虚拟机不存在后，按节点冷却策略释放预留地址。'), () =>
+            submitBackgroundTask(() => api('/admin/ip-addresses/' + reserved.id + '/release-gateway', 'POST', { reservation: reserved.gatewayReservation }), {
+              success: '网关预留地址已释放',
+              refresh: updated => replaceAddressRows(root, replaceRows, addresses.map(row => row.id === updated.id ? updated : row)),
+            }));
         }
         const deleteButton = event.target.closest('[data-delete-ip]');
         if (!deleteButton) return;

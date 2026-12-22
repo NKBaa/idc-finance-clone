@@ -40,6 +40,11 @@ export function enqueueJob(store, { type, targetType = '', targetId = '', payloa
   return job;
 }
 
+export function queueWebsites(db, gatewayId) {
+  if (db.asyncJobs.some(job => job.type === 'website_sync' && job.targetId === String(gatewayId) && job.status === 'pending')) return;
+  addPendingJob(db, { type: 'website_sync', targetType: 'web_gateway', targetId: String(gatewayId) });
+}
+
 export function addPendingJob(db, { type, targetType = '', targetId = '', payload = {}, nextRunAt = now() }) {
   if (!type) throw new Error('任务类型不能为空');
   return addRow(db, 'asyncJobs', {

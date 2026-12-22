@@ -19,6 +19,7 @@ import { VncSessionBroker, attachVncWebSocket } from './src/vnc-proxy.mjs';
 import { createConfigCenter } from './src/config-center.mjs';
 import { migrateResourceSettings } from './src/resource-settings-migration.mjs';
 import { startJobWorker } from './src/jobs.mjs';
+import { scheduleWebsites, websiteHandlers } from './src/website-sync.mjs';
 import { reconcilePendingPayments } from './src/payment-reconcile.mjs';
 import { createProvisionJobHandlers, retireUpstreamJobs } from './src/provisioning.mjs';
 import { createIdentityService } from './src/identity.mjs';
@@ -32,6 +33,7 @@ import { createInstanceTransferJobHandlers } from './src/instance-transfer.mjs';
 
 const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const assets = new Map([
+  ['/websites.js', 'text/javascript'],
   ['/app.js', 'text/javascript'], ['/app-core.js', 'text/javascript'], ['/app-home.js', 'text/javascript'], ['/app-customer.js', 'text/javascript'], ['/app-admin.js', 'text/javascript'], ['/app-router.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
   ['/console.html', 'text/html'], ['/console.js', 'text/javascript'], ['/console.css', 'text/css'],
   ['/terminal.html', 'text/html'], ['/terminal.js', 'text/javascript'], ['/remote-ui.js', 'text/javascript'],
@@ -78,6 +80,7 @@ export function createApp({
     ...createProvisionJobHandlers({ store, directPve: resolveDirectPve, vault, email }),
     ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }),
     ...createNodeComponentJobHandlers({ store, vault }),
+    ...websiteHandlers({ store, vault }),
     ...createAdminVmJobHandlers({ store, vault, directPve: resolveDirectPve }),
     ...createInstanceTransferJobHandlers({ store, vault, directPve: resolveDirectPve, revokeConsole: id => vncBroker.revokeInstance(id) }),
   };
@@ -207,6 +210,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const syncTemplates = () => runInBackground(refreshTemplates, '[template catalog]');
   const timer = setInterval(drain, 3000).unref();
   const lifecycleTimer = setInterval(() => runInBackground(lifecycleTick, '[lifecycle]'), 60000).unref();
+  const websiteTick = () => scheduleWebsites(app.store, app.jobHandlers.website_sync);
+  const websiteTimer = setInterval(() => runInBackground(websiteTick, '[websites]'), 60000).unref();
   // 节点监控：固定每 30 秒检查一次，各节点按自己的探测间隔决定是否到期。
   const nodeMonitorTick = singleFlight(() => runNodeMonitor(app.store, { email: app.email, vault: app.vault }));
   const nodeMonitorTimer = setInterval(() => runInBackground(nodeMonitorTick, '[node-monitor]'), 30000).unref();
@@ -253,6 +258,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(`收到 ${signal}，正在关闭...`);
     clearInterval(timer);
     clearInterval(lifecycleTimer);
+    clearInterval(websiteTimer);
     clearInterval(trafficTimer);
     clearInterval(epayTimer);
     clearInterval(templateCatalogTimer);

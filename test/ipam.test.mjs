@@ -396,6 +396,19 @@ test('IP addresses can be deleted in bulk, and only available ones are removed',
   const after = (await call(base, '/admin/ip-addresses', {}, admin)).data.data.addresses;
   assert.deepEqual(after.map(row => row.ip), ['10.20.0.12']);
   assert.equal(after[0].instanceId, 7);
+  // No task or infrastructure record remains after a lost gateway restore acknowledgement.
+  store.write(db => Object.assign(db.ipAddresses.find(row => row.id === inUse.id), {
+    status: 'available', instanceId: null, gatewayReservation: 999,
+  }));
+  const path = '/admin/ip-addresses/' + inUse.id;
+  assert.equal((await call(base, path, { method: 'PATCH', body: { status: 'available' } }, admin)).response.status, 409);
+  assert.equal((await call(base, path, { method: 'DELETE' }, admin)).response.status, 409);
+  const bulk = await call(base, '/admin/ip-addresses/batch-delete', { method: 'POST', body: { ids: [inUse.id] } }, admin);
+  assert.equal(bulk.data.data.deleted, 0);
+  const held = (await call(base, '/admin/ip-addresses', {}, admin)).data.data.addresses[0];
+  assert.equal(held.status, 'reserved');
+  assert.equal(held.canReleaseGateway, false);
+  assert.equal((await call(base, path + '/release-gateway', { method: 'POST', body: { reservation: 999 } }, admin)).response.status, 409);
   } finally {
   server.close();
   await rm(root, { recursive: true, force: true });

@@ -37,7 +37,7 @@ export function sameVmBinding(one, two) {
     && (one.pve.identity || '') === (two.pve.identity || ''));
 }
 
-export async function verifyVmBinding(db, instance, driver, { allowMissing = false } = {}) {
+export async function verifyVmBinding(db, instance, driver, { allowMissing = false, current = false } = {}) {
   const binding = instance.pve;
   if (!binding?.vmid) return false;
   const nodeKey = binding.nodeId || instance.node || binding.node;
@@ -52,10 +52,11 @@ export async function verifyVmBinding(db, instance, driver, { allowMissing = fal
     throw conflict('VM_BINDING_CONFLICT', '节点虚拟机编号已与另一台实例或基础设施关联');
   }
   if (!driver) return true;
-  if (!binding.identity && typeof driver.config !== 'function') return true;
-  if (typeof driver.config !== 'function') throw conflict('VM_IDENTITY_UNVERIFIABLE', '节点驱动无法核验虚拟机身份');
+  const readConfig = current ? driver.currentConfig : driver.config;
+  if (!binding.identity && !current && typeof readConfig !== 'function') return true;
+  if (typeof readConfig !== 'function') throw conflict('VM_IDENTITY_UNVERIFIABLE', '节点驱动无法核验虚拟机身份');
   let config;
-  try { config = await driver.config(binding.vmid); }
+  try { config = await readConfig.call(driver, binding.vmid); }
   catch (error) {
     if (allowMissing && isMissingVmError(error, binding, driver)) return false;
     throw error;

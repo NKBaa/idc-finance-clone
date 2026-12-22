@@ -39,6 +39,8 @@ function cleanupRows(db, category, { nodeId, before, includeFailed }) {
     if (types ? !types.has(row.type) : KNOWN_JOB_TYPES.has(row.type)) return false;
     if (nodeScoped && (row.targetType !== 'node' || (nodeId && row.targetId !== nodeId))) return false;
     if (row.reservedIpIds?.length) return false;
+    if (row.type === 'node_component_install' && db.ipAddresses?.some(entry => entry.gatewayReservation === row.id
+        && (!entry.gatewayTarget || !db.infraVms?.some(vm => vm.gatewayIdentity === entry.gatewayTarget.identity)))) return false;
     if (row.type === 'instance_transfer_reprovision' && db.transfers.some(transfer => transfer.jobId === row.id && transfer.status === 'review')) return false;
     if (category === 'node-downloads' && row.type === 'node_template_import') {
       if (templateJobInUse(db, row.id)) return false;

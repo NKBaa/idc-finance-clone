@@ -6,6 +6,7 @@ import { downloadNodeImage } from './node-images.mjs';
 import { cacheKeyFor, confirmedTemplate, importedTemplateName, rememberTemplateCatalog, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
 import { WINDOWS_RELEASE_TEMPLATES, registeredMultipartAsset } from './windows-release-templates.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
+import { deployGateway, gatewayComponent } from './web-gateway.mjs';
 
 const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   {
@@ -249,6 +250,7 @@ export async function inspectNodeComponents(node, vault, { sshRunner = runSshCom
     alias, target, path: resolveRemotePathForVolume(target),
   }));
   const probePaths = [
+    gatewayComponent.path,
     ...OFFICIAL_COMPONENT_CATALOG.map((item) => `${item.targetDir}/${item.filename}`),
     configuredRescuePath,
     configuredWinRescuePath,
@@ -272,6 +274,14 @@ export async function inspectNodeComponents(node, vault, { sshRunner = runSshCom
   }
 
   const statOf = (p) => (p && fileStats[p]) ? fileStats[p] : { exists: false, size: 0 };
+  if (node.driverType === 'pve') {
+    const archive = statOf(gatewayComponent.path);
+    result.gateway = {
+      ...gatewayComponent, storage: node.pve.storage,
+      ready: Boolean(node.enabled && result.pve.ok && result.ssh.ok && result.ssh.tools.qmrestore
+        && archive.exists && archive.size === gatewayComponent.size),
+    };
+  }
   const components = [];
 
   for (const item of OFFICIAL_COMPONENT_CATALOG) {
@@ -628,7 +638,8 @@ export async function listGitHubTemplates({ repo = DEFAULT_GITHUB_TEMPLATE_REPO,
       const releases = await res.json();
       if (Array.isArray(releases)) {
         for (const rel of releases) {
-          if (rel?.draft) continue;
+          // Gateway appliances are deployed from node components, outside the customer OS catalog.
+          if (rel?.draft || rel?.tag_name?.startsWith('idc-web-gateway-v')) continue;
           for (const asset of rel?.assets || []) {
             const filename = String(asset?.name || '').trim();
             const url = String(asset?.browser_download_url || '').trim();
@@ -997,6 +1008,9 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
       const node = (store.read().computeNodes || []).find((row) => row.id === job.targetId || row.id === job.payload?.nodeId);
       if (!node) throw Object.assign(new Error('计算节点不存在'), { status: 404, code: 'NODE_NOT_FOUND' });
       const onProgress = createJobProgressUpdater(store, job.id);
+      if (job.payload?.componentId === gatewayComponent.id) {
+        return deployGateway({ store, vault, node, job, driverFactory, sshRunner, onProgress });
+      }
       const result = await installNodeComponent({
         store,
         node,

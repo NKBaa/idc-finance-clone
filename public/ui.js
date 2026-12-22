@@ -73,6 +73,11 @@ export function multipartJobActions(job) {
 }
 export function jobProgressHtml(job, { note = '' } = {}) {
   const p = job.progress;
+  if (job.payload?.componentId === 'idc-web-gateway') {
+    const stage = job.status === 'running' ? '部署反向代理网关' : jobStateLabel(job.status);
+    return progressBar({ stage, percent: p?.percent, showTransfer: false, indeterminate: !p && job.status !== 'failed',
+      tone: job.status === 'completed' ? 'done' : job.status === 'failed' ? 'failed' : '' });
+  }
   if (!p && !['pending', 'running'].includes(job.status)) return '';
   if (job.status === 'completed') {
     const size = Number(p?.total || p?.bytes || job.result?.sizeBytes || 0);

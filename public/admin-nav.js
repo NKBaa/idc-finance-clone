@@ -13,6 +13,7 @@ export const adminSections = [
   ['ipam', 'IP 地址池', '/admin/ip-addresses'],
   ['ipv6-pool', 'IPv6 地址库', '/admin/ipv6-addresses'],
   ['nat', 'NAT 规则', '/admin/nat-rules'],
+  ['websites', '网站服务', '/admin/websites'],
   ['ip-changes', 'IP 更换', '/admin/ip-changes'],
   ['backups', '云端备份', '/admin/backups'],
   ['tickets', '工单处理', '/admin/tickets'],
@@ -43,7 +44,7 @@ export const adminGroups = [
   ['support', '工单处理', 'tickets', ['tickets'], 'tickets'],
   ['catalog', '商品与营销', 'cart', ['products', 'coupons']],
   ['instances', '实例管理', 'server', ['instances', 'vms', 'nodes', 'backups', 'config:templates']],
-  ['network', '网络管理', 'network', ['ipam', 'ipv6-pool', 'nat', 'ip-changes'], 'ipChanges'],
+  ['network', '网络管理', 'network', ['ipam', 'ipv6-pool', 'nat', 'websites', 'ip-changes'], 'ipChanges'],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
   ['settings', '系统设置', 'cog', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'file', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]

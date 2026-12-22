@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { isIP } from 'node:net';
 import { now } from './store.mjs';
+import { queueWebsites } from './jobs.mjs';
 
 const validIp4 = (value) => isIP(String(value || '')) === 4;
 export function isPublicIpv4(ip) {
@@ -158,7 +159,7 @@ export function normalizeIpEntry(input = {}, existing = null) {
 }
 
 export function isAddressAvailable(entry, time = Date.now()) {
-  return !entry.ikuaiOccupied && (entry.status === 'available' || entry.status === 'cooldown')
+  return !entry.gatewayReservation && !entry.websiteGatewayId && !entry.ikuaiOccupied && (entry.status === 'available' || entry.status === 'cooldown')
     && (!entry.cooldownUntil || Date.parse(entry.cooldownUntil) <= time);
 }
 
@@ -173,6 +174,8 @@ export function allocateAddress(state, { nodeId, poolType = 'nat' }) {
 }
 
 export function releaseAddress(state, entry) {
+  if (entry.gatewayReservation) return;
+  if (entry.websiteGatewayId) queueWebsites(state, entry.websiteGatewayId);
   const node = (state.computeNodes || []).find((row) => row.id === entry.nodeId);
   const raw = node?.ipCooldownMinutes ?? process.env.IP_COOLDOWN_MINUTES;
   const value = raw == null || String(raw).trim() === '' ? NaN : Number(raw);

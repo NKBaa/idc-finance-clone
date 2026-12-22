@@ -4,6 +4,7 @@ import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPassw
 import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
 import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage } from './app-home.js';
 import { adminSections } from './admin-nav.js';
+import { websitesPage } from './websites.js';
 import { alertBox, area, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
 import { language, setLanguage, t } from './i18n.js';
 export async function render({ preserveScroll = false, navigation = false } = {}) {
@@ -49,6 +50,7 @@ export async function render({ preserveScroll = false, navigation = false } = {}
       }
 
       if (path === '/console') page = await homePage();
+      else if (path === '/websites') page = await websitesPage();
       else if (path === '/tickets') page = await ticketsPage();
       else if (path === '/tickets/create') page = await ticketCreatePage();
       else if (path === '/cloud-servers') page = await serviceList('cloud');

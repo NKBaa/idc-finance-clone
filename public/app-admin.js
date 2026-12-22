@@ -2,6 +2,7 @@ import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigErr
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, ipv6RemovalNotice, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
+import { websitesPage } from './websites.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal, NIC_BANDWIDTH_MAX_MBPS } from './nic-allocation.js';
@@ -116,6 +117,7 @@ export async function adminUserVmsPage(userId) {
   });
 }
 export async function adminPage(section = 'overview') {
+  if (section === 'websites') return websitesPage(true);
   if (!adminSections.some(([key]) => key === section)) return view('页面不存在',pageHead('页面不存在')+empty('找不到这个栏目','',link('/admin','返回平台管理','primary', 'back')));
   if (section === 'vms') {
     const inventory = await api('/admin/pve/inventory');
@@ -4144,13 +4146,16 @@ export async function nodeComponentsModal(nodeId) {
     const linuxCompRows = renderCompRows((data.components || []).filter(item => item.osFamily !== 'windows'));
     const winCompRows = renderCompRows((data.components || []).filter(item => item.osFamily === 'windows'));
     const jobsList = data.jobs || [];
+    const gateway = data.gateway;
+    const gatewayJob = gateway && jobsList.find(job => job.payload?.componentId === gateway.id);
+    const deploying = ['pending', 'running'].includes(gatewayJob?.status);
     const activeJobCount = jobsList.filter(j => ['pending', 'running'].includes(j.status)).length;
     const jobsHtml = jobsList.slice(0, 12).map(j => {
       const title = j.type === 'node_template_import'
         ? `GitHub 模板导入 · ${e(j.payload?.alias || j.payload?.filename || '')}${j.result?.vmid ? ` (#${e(j.result.vmid)})` : ''}`
         : j.type === 'node_image_download'
           ? `远程镜像 · ${e(j.payload?.filename || '')}`
-        : e(j.payload?.componentId || j.type);
+        : j.payload?.componentId === 'idc-web-gateway' ? t('部署反向代理网关') : e(j.payload?.componentId || j.type);
       const bar = jobProgressHtml(j);
       return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j.status))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(j.error)}</small>` : ''}</div><div class="comp-actions">${multipartJobActions(j)}</div></div>`;
     }).join('');
@@ -4205,6 +4210,24 @@ export async function nodeComponentsModal(nodeId) {
       </div>
     </div>`;
 
+    const gatewayPanel = gateway ? `<div class="nc-panel" ${activeTab === 'services' ? '' : 'hidden'}>
+      <div class="nc-card-block">
+        <div class="nc-block-head"><h3>反向代理网关 · v${e(gateway.version)}</h3>
+          ${btn(deploying ? '部署中' : '部署隔离网关', 'primary', 'data-deploy-gateway' + (deploying || !gateway.ready || !gateway.network ? ' disabled' : ''), 'plus')}
+        </div>
+        <div class="comp-row"><div class="comp-info">
+          <strong>Debian 13 · Caddy · 2 vCPU / 1 GiB / 8 GiB</strong>
+          <small>${e(gateway.storage)} · NAT · Cloud-Init</small>
+          ${gateway.network ? `<small>${e(gateway.network.bridge)} · ${e(gateway.network.ip)}/${e(gateway.network.prefix)}${gateway.network.vlanTag ? ' · VLAN ' + e(gateway.network.vlanTag) : ''}</small>`
+            : alertBox(t('请核对隔离 NAT 网桥和可用内网地址'), 'warning')}
+          <small><code>${e(gateway.path)}</code></small>
+          ${gateway.ready ? '' : alertBox(t('请检查节点 SSH、PVE 连接、恢复工具和本地网关模板。'), 'warning')}
+        </div></div>
+        ${gatewayJob ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob.status))}
+          ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(gatewayJob.error)}</small>` : ''}</div>` : ''}
+        ${(gateway.instances || []).map(vm => `<div class="comp-row"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><span>${e(vm.ip || '—')} · v${e(vm.version)}</span></div>`).join('')}
+      </div>
+    </div>` : '';
     const jobsPanel = `<div class="nc-panel" ${activeTab === 'jobs' ? '' : 'hidden'}>
       <div class="nc-card-block">
         <div class="nc-block-head"><h3>最近下载与导入任务（${jobsList.length}）</h3></div>
@@ -4238,11 +4261,12 @@ export async function nodeComponentsModal(nodeId) {
       <button type="button" class="nc-subtab${activeTab === 'templates' ? ' is-active' : ''}" data-nc-tab="templates">系统模板 (${templates.length})</button>
       <button type="button" class="nc-subtab${activeTab === 'rescue' ? ' is-active' : ''}" data-nc-tab="rescue">救援镜像</button>
       <button type="button" class="nc-subtab${activeTab === 'images' ? ' is-active' : ''}" data-nc-tab="images">${imageTabLabel(images.length)}</button>
+      ${gateway ? `<button type="button" class="nc-subtab${activeTab === 'services' ? ' is-active' : ''}" data-nc-tab="services">服务组件</button>` : ''}
       <button type="button" class="nc-subtab${activeTab === 'jobs' ? ' is-active' : ''}" data-nc-tab="jobs">${jobsTabLabel(jobsList.length, activeJobCount)}</button>
     </div>`;
 
     modal(`节点模板与组件 · ${nodeId}`,
-      `<div class="nc-modal-body">${statusSummary}${subTabs}${templatesPanel}${rescuePanel}${imagePanel}${jobsPanel}</div>`,
+      `<div class="nc-modal-body">${statusSummary}${subTabs}${templatesPanel}${rescuePanel}${imagePanel}${gatewayPanel}${jobsPanel}</div>`,
       '刷新状态', async () => {
         if (imageAction) return;
         if (activeTab === 'images') await refreshImages();
@@ -4585,6 +4609,16 @@ export async function nodeComponentsModal(nodeId) {
       flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`);
       await renderModal();
     }, '切换中...')));
+    content.querySelector('[data-deploy-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
+      if (!await confirmAction(t('将新建一台独立 NAT 虚拟机，自动分配 VMID 并启用销毁保护。公网接入由管理员另行配置。') + ' ' + gateway.network.bridge + ' · ' + gateway.network.ip, {
+        title: '部署反向代理网关', confirmTitle: '确认部署',
+      })) return;
+      const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
+        componentId: gateway.id, isolated: true, sha256: gateway.sha256, network: gateway.network,
+      });
+      flash(t('网关部署任务已提交') + ' #' + result.job.id);
+      if (content.isConnected && dialog.open) await renderModal();
+    }));
     content.querySelectorAll('[data-install-comp]').forEach(button => button.addEventListener('click', async () => {
       button.disabled = true;
       const cid = button.dataset.installComp;

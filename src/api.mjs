@@ -14,6 +14,9 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeBandwidthSummary, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
+import { confirmGatewayAbsent, gatewayComponent, gatewayNetwork, gatewayReleaseTarget, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
+import { websiteAgent } from './website-agent.mjs';
+import { registerWebsiteRoutes } from './website-routes.mjs';
 import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
 import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, canonicalIpAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
 import { normalizeCoupon, couponAvailable } from './coupons.mjs';
@@ -821,6 +824,7 @@ addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => 
 registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, get, now, log });
 registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner, historyPage });
 registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer, decimal });
+registerWebsiteRoutes(addRoute);
 addRoute('POST', '/logout', 'customer', '{} → { ok: true }', async c => { await c.logout(); return { ok: true }; });
 function localCheckoutNode(db, product, image) {
   if (isLegacyUpstreamProduct(product) || product.kind !== 'cloud') return null;
@@ -3873,7 +3877,7 @@ addRoute('GET', '/admin/system-status', 'admin', '无 → SystemStatus', c => ({
   nodes: (c.db.computeNodes || []).length,
   enabledNodes: (c.db.computeNodes || []).filter((row) => row.enabled).length,
   ipAddresses: (c.db.ipAddresses || []).length,
-  availableIps: (c.db.ipAddresses || []).filter((row) => row.status === 'available').length,
+  availableIps: (c.db.ipAddresses || []).filter((row) => row.status === 'available' && isAddressAvailable(row)).length,
   natRules: (c.db.natRules || []).length,
   coupons: (c.db.coupons || []).length,
   asyncJobs: (c.db.asyncJobs || []).length,
@@ -3918,7 +3922,14 @@ addRoute('GET', '/admin/ip-addresses', 'admin', '?pool=public|nat&node= → IpAd
   if (pool && !['public', 'nat', 'ipv6'].includes(pool)) invalid('pool');
   const node = c.url.searchParams.get('node');
   return {
-    addresses: (c.db.ipAddresses || []).filter((row) => (!pool || row.poolType === pool) && (!node || row.nodeId === node)),
+    addresses: (c.db.ipAddresses || []).filter((row) => (!pool || row.poolType === pool) && (!node || row.nodeId === node))
+      .map(row => {
+        if (row.gatewayReservation) {
+          const { gatewayTarget, ...address } = row;
+          return { ...address, status: 'reserved', canReleaseGateway: Boolean(gatewayReleaseTarget(c.db, row)) };
+        }
+        return row.websiteGatewayId && !row.instanceId ? { ...row, status: 'gateway' } : row;
+      }),
     nodes: (c.db.computeNodes || []).map((row) => ({ id: row.id, name: row.name }))
   };
 });
@@ -3928,7 +3939,8 @@ addRoute('POST', '/admin/ip-addresses', 'admin', '{ nodeId, poolType, addresses,
   const addresses = Array.isArray(c.body.addresses) ? c.body.addresses : parseIpRanges(c.body.addresses);
   const created = [];
   for (const ip of addresses) {
-    const exists = db.ipAddresses.some((row) => row.nodeId === nodeId && row.poolType === (c.body.poolType || 'nat') && row.ip === ip);
+    const exists = db.ipAddresses.some(row => row.nodeId === nodeId && row.ip === String(ip).trim()
+      && (row.poolType === (c.body.poolType || 'nat') || row.gatewayReservation));
     if (exists) continue;
     const entry = normalizeIpEntry({ nodeId, poolType: c.body.poolType || 'nat', ip, gateway: c.body.gateway, prefix: c.body.prefix, bridgeOverride: c.body.bridgeOverride });
     db.ipAddresses.push(entry);
@@ -3937,11 +3949,40 @@ addRoute('POST', '/admin/ip-addresses', 'admin', '{ nodeId, poolType, addresses,
   log(db, c.user, `导入 IP 地址 ${created.length} 个`);
   return created;
 }));
+addRoute('POST', '/admin/ip-addresses/:id/recover-gateway', 'admin', '{ reservation } → { id, vmid }', async c => {
+  const address = c.db.ipAddresses.find(row => row.id === c.params.id);
+  const target = gatewayReleaseTarget(c.db, address);
+  if (!target || address.gatewayReservation !== c.body.reservation) conflict('网站网关正在使用该地址');
+  return withRawVmLock(c.store, address.nodeId, target.vmid, () => recoverGateway({
+    store: c.store, addressId: address.id, reservation: address.gatewayReservation, actor: c.user,
+    verify: async (node, gateway) => websiteAgent(node, gateway, c.vault).status({ recover: true }),
+  }));
+});
+addRoute('POST', '/admin/ip-addresses/:id/release-gateway', 'admin', '{ reservation } → IpAddress', async c => {
+  const address = c.db.ipAddresses.find(row => row.id === c.params.id);
+  const target = gatewayReleaseTarget(c.db, address);
+  if (!target || address.gatewayReservation !== c.body.reservation) conflict('网站网关正在使用该地址');
+  return withRawVmLock(c.store, address.nodeId, target.vmid, async () => {
+    if (!await confirmGatewayAbsent(target, c.vault).catch(() => false)) conflict('无法确认网关虚拟机已移除，地址仍保留');
+    return c.write(db => {
+      const entry = db.ipAddresses.find(row => row.id === c.params.id);
+      const latest = gatewayReleaseTarget(db, entry);
+      if (latest?.identity !== target.identity || latest.scope !== target.scope || latest.vmid !== target.vmid
+          || entry.gatewayReservation !== c.body.reservation) conflict('网站网关正在使用该地址');
+      releaseGatewayAddress(db, entry);
+      log(db, c.user, `核对网关 ${entry.nodeId}/${target.vmid} 后释放预留地址 ${entry.ip}`);
+      return entry;
+    });
+  });
+});
 addRoute('PATCH', '/admin/ip-addresses/:id', 'admin', 'Partial<IpAddressInput> → IpAddress', c => c.write(db => {
   const index = db.ipAddresses.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
   if (isAdminVmAddressReserved(db, c.params.id)) conflict('地址已被虚拟机创建任务预留');
+  if (db.ipAddresses[index].gatewayReservation) conflict('网站网关正在使用该地址');
+  if (db.ipAddresses[index].websiteGatewayId) conflict('请先停用网站并等待网关清理完成');
   const entry = normalizeIpEntry({ ...db.ipAddresses[index], ...c.body }, db.ipAddresses[index]);
+  if (db.ipAddresses.some(row => row.nodeId === entry.nodeId && row.ip === entry.ip && row.gatewayReservation)) conflict('网站网关正在使用该地址');
   db.ipAddresses[index] = entry;
   log(db, c.user, `更新 IP 地址 ${entry.ip}`);
   return entry;
@@ -3957,7 +3998,7 @@ addRoute('POST', '/admin/ip-addresses/batch-delete', 'admin', '{ ids: string[] }
     const index = db.ipAddresses.findIndex(row => row.id === id);
     const entry = db.ipAddresses[index];
     // 与列表一致：只有「可用」的地址可以删除，其余状态（已预留、已分配、冷却中、已停用）跳过。
-    if (!entry || entry.status !== 'available') continue;
+    if (!entry || entry.status !== 'available' || entry.websiteGatewayId || entry.gatewayReservation) continue;
     db.ipAddresses.splice(index, 1);
     deletedIps.push(entry.ip);
     deletedIds.push(entry.id);
@@ -3969,6 +4010,8 @@ addRoute('POST', '/admin/ip-addresses/batch-delete', 'admin', '{ ids: string[] }
 addRoute('DELETE', '/admin/ip-addresses/:id', 'admin', '路径 id → { id }', c => c.write(db => {
   const index = db.ipAddresses.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
+  if (db.ipAddresses[index].gatewayReservation) conflict('网站网关正在使用该地址');
+  if (db.ipAddresses[index].websiteGatewayId) conflict('请先停用网站并等待网关清理完成');
   if (['reserved', 'allocated'].includes(db.ipAddresses[index].status)) conflict('地址已分配，不能删除');
   const [entry] = db.ipAddresses.splice(index, 1);
   log(db, c.user, `删除 IP 地址 ${entry.ip}`);
@@ -4226,6 +4269,11 @@ addRoute('GET', '/admin/compute-nodes/:id/components', 'admin', '无 → NodeCom
   const db = c.store.read();
   const current = get(db, 'computeNodes', node.id);
   const jobs = nodeJobs(db, node.id);
+  if (status.gateway) {
+    status.gateway.network = gatewayNetwork(db, current, { interfaces: status.pve.bridges });
+    status.gateway.instances = db.infraVms.filter(row => row.nodeId === node.id && row.gatewayIdentity)
+      .map(({ vmid, name, gatewayVersion, gatewayNetwork }) => ({ vmid, name, version: gatewayVersion, ip: gatewayNetwork?.ip }));
+  }
   const aliases = new Map(Object.entries(db.nodeTemplateCache || {})
     .filter(([key, cache]) => cache.nodeId === node.id && status.templates?.some(vm =>
       vm.vmid === cache.vmid && vm.name === importedTemplateName(key))).map(([, cache]) => [cache.vmid, cache.alias]));
@@ -4250,6 +4298,11 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   if (!node) notFound();
   if (!node.ssh?.enabled) throw fail(409, 'NODE_SSH_DISABLED', '请先开启该计算节点的「节点 SSH 直传」并填写 SSH 凭据');
   const componentId = text(c.body.componentId || 'custom', 'componentId', 1, 80);
+  const gateway = componentId === gatewayComponent.id;
+  if (gateway && (node.driverType !== 'pve' || !node.enabled || c.body.async === false || c.body.customUrl
+      || c.body.isolated !== true || c.body.sha256 !== gatewayComponent.sha256)) {
+    throw fail(409, 'GATEWAY_DEPLOY_INVALID', '请核对节点及隔离网关模板版本');
+  }
   const customUrl = text(c.body.customUrl ?? '', 'customUrl', 0, 500);
   const filename = text(c.body.filename ?? '', 'filename', 0, 120);
   const kind = text(c.body.kind ?? '', 'kind', 0, 32);
@@ -4261,11 +4314,17 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   }
   const duplicate = (c.db.asyncJobs || []).find((j) => j.type === 'node_component_install' && j.targetId === node.id && j.payload?.componentId === componentId && ['pending', 'running'].includes(j.status));
   if (duplicate) return { job: duplicate };
+  const network = gateway && gatewayNetwork(c.db, node, { addressId: c.body.network?.addressId });
+  if (gateway && (!network || Object.keys(network).some(key => network[key] !== c.body.network?.[key]))) {
+    conflict('请核对隔离 NAT 网桥和可用内网地址');
+  }
   const job = enqueueJob(c.store, {
     type: 'node_component_install',
     targetType: 'node',
     targetId: node.id,
-    payload: { nodeId: node.id, componentId, customUrl, filename, kind, applyToNode, actorId: c.user.id },
+    payload: gateway
+      ? { nodeId: node.id, componentId, network, nodeScope: templateNodeScope(node), storage: node.pve.storage, sha256: gatewayComponent.sha256, actorId: c.user.id }
+      : { nodeId: node.id, componentId, customUrl, filename, kind, applyToNode, actorId: c.user.id },
   });
   c.write(db => log(db, c.user, `节点 ${node.id} 提交组件下载任务 #${job.id} (${componentId})`));
   return { job };
@@ -4895,6 +4954,7 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/power', 'admin', '{ action: start
   return { vmid, status: status?.status || (action === 'stop' || action === 'shutdown' ? 'stopped' : 'running') };
 });
 function removeInfraVm(db, infra) {
+  if (db.websites?.some(site => site.gatewayId === infra.id)) conflict('请先清理网关上的网站');
   db.infraVms = db.infraVms.filter(row => row.id !== infra.id);
   unlinkInfraVm(db, infra);
 }
@@ -4924,6 +4984,7 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
     throw fail(409, 'PVE_TEMPLATE_IN_USE', '正在使用该模板开通实例，请稍后删除');
   }
   const infraEntry = (c.db.infraVms || []).find((row) => String(row.vmid) === vmid && (row.nodeId || 'direct') === nodeId);
+  if (infraEntry && c.db.websites?.some(site => site.gatewayId === infraEntry.id)) conflict('请先清理网关上的网站');
   if (infraEntry && infraEntry.protected !== false && !c.body?.forceInfra) {
     throw fail(409, 'INFRA_VM_PROTECTED', `虚拟机 #${vmid} 已认领为基础设施（${infraEntry.name || infraEntry.role}），受销毁保护；如需删除请先解除基础设施认领`);
   }
@@ -4993,7 +5054,13 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
         }
       }
       if (db.unmanagedVmRescue) delete db.unmanagedVmRescue[`${nodeId}:${vmid}`];
-      if (infraEntry) removeInfraVm(db, infraEntry);
+      if (infraEntry) {
+        removeInfraVm(db, infraEntry);
+        const address = db.ipAddresses.find(row => row.id === infraEntry.gatewayNetwork?.addressId);
+        if (address?.gatewayReservation && address.status === 'reserved') {
+          releaseGatewayAddress(db, address);
+        }
+      }
       const nodeRow = node && (db.computeNodes || []).find(row => row.id === node.id);
       clearTemplateCacheForVm(db, nodeId, vmid);
       if (removeNodeTemplateBindings(nodeRow?.pve, vmid)) nodeRow.updatedAt = now();
@@ -5227,6 +5294,7 @@ function claimAddressEntries(db, nodeId, addressesByPool, reusableInstanceId) {
     conflict('地址已被虚拟机创建任务预留');
   }
   const reusable = row => reusableInstanceId != null && row.instanceId === reusableInstanceId;
+  if (entries.some(row => row.gatewayReservation || (row.websiteGatewayId && !reusable(row)))) conflict('网站网关正在使用该地址');
   const occupied = entries.find(row => !reusable(row)
     && (row.instanceId != null || row.orderId != null || row.status === 'allocated'));
   if (occupied) conflict(`IP 地址 ${occupied.ip} 已关联其他订单或实例`);
