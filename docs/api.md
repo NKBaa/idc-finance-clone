@@ -60,6 +60,9 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | --- | --- | --- | --- |
 | POST | `/logout` | `{}` | `{ ok: true }` |
 | GET | `/dashboard` | 无 | 首页摘要 |
+| GET | `/websites` | 无 | `{ websites, instances }`，当前账户的网站和实例 |
+| GET | `/websites/:id/root-certificate` | 本人已启用且在线的网站 ID | `{ pem, fingerprint }`，隔离网关本地根证书及指纹 |
+| POST | `/websites` | `{ action, ids?, instanceId?, domains?, protocol?, port?, group?, notes?, appeal? }`。`create` 指定实例、1 至 5 个 `.test` 域名、回源协议及端口，每台实例最多 3 个网站。`edit` 和 `appeal` 指定单个网站，`start`、`stop`、`check`、`delete` 每次最多 100 个 | `{ ids }`，网关在后台同步 |
 | GET | `/nav-counts` | 无 | 侧边栏角标：客户的待支付订单、未关闭工单、待审提现、待处理 IP 更换；管理员为全平台并含待审核实名 |
 | GET | `/account` | 无 | 当前用户（含可选功能开关 `features`） |
 | PATCH | `/account` | `name? username? email? emailNotifications? currentPassword? organization? country? address? telegram?` | 更新后的用户 |
@@ -218,6 +221,8 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/capacity` | 无 | `NodeCapacity[]` |
 | GET | `/admin/ip-addresses` | `?pool=public\|nat&node=` | `{ addresses, nodes }` |
 | POST | `/admin/ip-addresses` | `{ nodeId, poolType, addresses, gateway?, prefix?, bridgeOverride? }` | 新地址 |
+| POST | `/admin/ip-addresses/:id/recover-gateway` | `{ reservation }`，地址的网关预留标识 | `{ id, vmid }`，核验并接管已部署的网关 |
+| POST | `/admin/ip-addresses/:id/release-gateway` | `{ reservation }`，地址的网关预留标识 | 确认网关虚拟机已移除后返回释放的地址 |
 | PATCH | `/admin/ip-addresses/:id` | `Partial<IpAddressInput>` | 地址 |
 | POST | `/admin/ip-addresses/batch-delete` | `{ ids: string[] }` | `{ deleted, deletedIds, skipped, count }`，批量删除地址，一次最多 1000 个。`deletedIds` 为实际删除的地址 ID。已预留、已分配、冷却中和已停用的地址跳过并计入 `skipped` |
 | DELETE | `/admin/ip-addresses/:id` | 路径 ID | `{ id }` |
@@ -251,6 +256,10 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/pve/claim` | `{ claimType?: instance\|infra, nodeId?, vmid, currentPassword?, expiryMode?: fixed\|unlimited, months?, ikuaiRuleIds?, managementUrl?, ... }` | `{ instance?, order?, natRule?, natRules?, natJobId?, infra? }`。认领业务实例会占用地址池内匹配的 IPv4 和 IPv6。基础设施的管理入口省略协议时使用 `http://`，带端口的 IPv6 需加方括号。 |
 | POST | `/admin/orders/:id/pve-provision` | `{ nodeId?, importFrom?, ipconfig0? }`，按节点解析 PVE 驱动并创建持久化异步任务；已交付资源不会重复创建，取消后的未执行资源可以继续排队 | `{ order, jobs }` |
 | GET | `/admin/instances` | 无 | `AdminInstance[]` |
+| GET | `/admin/websites` | 无 | `{ websites, instances, gateways, settings }`，全平台网站、实例、网关及审核配置 |
+| GET | `/admin/websites/:id/root-certificate` | 已启用且在线的网站 ID | `{ pem, fingerprint }`，隔离网关本地根证书及指纹 |
+| POST | `/admin/websites` | 同客户网站操作，另支持 `block`、`recheck` 和 `approve`。`approve` 需提交单个网站的 `ids`、审核时间 `reviewedAt` 和复审意见 `reason` | `{ ids }`，网关在后台同步 |
+| PATCH | `/admin/websites/review` | `{ baseUrl, model, apiKey? }`，使用 HTTPS，首次配置或更换地址时需提供密钥 | 脱敏的 AI 审核配置 |
 | GET | `/admin/instances/:id` | 路径 id | `AdminInstance`，含 `canEditClaim` 和 `hasInitialPassword` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim? }` | `Instance` |
 | DELETE | `/admin/instances/:id/ipv6?address=` | 查询参数 `address?` | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`（传入 `address` 时仅移除该 IPv6；省略时兼容旧客户端并移除全部。重试、电源和退款语义同用户端接口） |
