@@ -11,17 +11,16 @@ const section = (start, end) => {
 const bind = new Function('env', `with (env) {
   ${section('const ipv6RemovalNotice = ', 'const zTipIcon = ')}
   ${section('function submitBackgroundTask(', 'function fallbackExecCopy(')}
-  ${section('function applyInstanceIpConfigModal(', 'function vmDeletionModal(')}
   ${section('    const openAddIpModal = ', "    document.querySelector('[data-terminate-instance]')")}
-  return applyInstanceIpConfigModal;
+  return { openAddIpModal, triggers };
 }`);
 
 function mount({ powerStatus = 'running', restartRequired = false, ownerId, power = true, failedMethod, refundCents = 320, alreadyRemoved, responseGate, render } = {}) {
   const requests = [];
   const refreshes = [];
   const flashes = [];
-  const triggers = {};
   const routeVersion = { value: 0 };
+  const triggers = {};
   let confirm;
   const later = { focus() { this.focused = true; } };
   const dialog = {
@@ -30,8 +29,8 @@ function mount({ powerStatus = 'running', restartRequired = false, ownerId, powe
     close() { this.open = false; },
     querySelector(selector) { return selector === '.modal-footer [data-close-dialog]' ? later : null; },
   };
-  const openApplyIp = bind({
-    id: 42, item: { ipv6: '2001:db8::10', ipv6Addresses: ['2001:db8::10', '2001:db8::11'] }, liveStatus: 'running', ownerId, cap: { power }, dialog, routeVersion,
+  const actions = bind({
+    id: 42, item: { ipv6: '2001:db8::10', ipv6Addresses: ['2001:db8::10', '2001:db8::11'] }, liveStatus: 'running', ownerId, cap: { power }, dialog, routeVersion, triggers,
     document: { querySelector: selector => ({ addEventListener: (_type, handler) => { triggers[selector] = handler; } }) },
     runAction: (_trigger, action) => action(),
     zNoticeCard: (title, items) => title + items.join(' '),
@@ -51,11 +50,12 @@ function mount({ powerStatus = 'running', restartRequired = false, ownerId, powe
     },
   });
   const change = async selector => {
-    await triggers[selector]({ currentTarget: {} });
+    if (selector.startsWith('[data-add-')) actions.openAddIpModal(selector.includes('ipv4') ? 'ipv4' : 'ipv6');
+    else await triggers[selector]({ currentTarget: {} });
     await confirm.submit({ address: '2001:db8::10' });
   };
   const waitForTasks = () => new Promise(resolve => setImmediate(resolve));
-  return { requests, refreshes, flashes, dialog, later, change, openApplyIp, routeVersion, waitForTasks, isClosed: () => !dialog.open, get confirm() { return confirm; } };
+  return { requests, refreshes, flashes, dialog, change, routeVersion, waitForTasks, isClosed: () => !dialog.open, get confirm() { return confirm; } };
 }
 
 for (const kind of ['ipv4', 'ipv6']) {
@@ -63,96 +63,43 @@ for (const kind of ['ipv4', 'ipv6']) {
     const ui = mount();
     await ui.change(`[data-add-${kind}]`);
     assert.equal(ui.isClosed(), true);
-    assert.deepEqual(ui.flashes, ['IP 添加任务已提交，正在后台执行']);
+    assert.deepEqual(ui.flashes, ['IP 分配及重启任务已提交，正在后台执行']);
     await ui.waitForTasks();
     assert.deepEqual(ui.flashes, [
-      'IP 添加任务已提交，正在后台执行',
-      `${kind === 'ipv4' ? '已自动分配 IPv4：192.0.2.10' : '已自动分配 IPv6：2001:db8::10'} 请重启服务器以应用新的网络配置。`,
+      'IP 分配及重启任务已提交，正在后台执行',
+      `${kind === 'ipv4' ? '已自动分配 IPv4：192.0.2.10' : '已自动分配 IPv6：2001:db8::10'} 服务器已重启，网络配置已应用。`,
     ]);
-    assert.deepEqual(ui.requests, [[`/instances/42/${kind}`, 'POST', { count: 1 }]]);
+    assert.deepEqual(ui.requests, [
+      [`/instances/42/${kind}`, 'POST', { count: 1 }],
+      ['/instances/42/power', 'POST', { action: 'reboot' }],
+    ]);
     assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
   });
 }
 
-for (const action of ['start', 'reboot']) {
-  for (const fails of [false, true]) {
-    test(`applying IP configuration closes before ${action} finishes (${fails ? 'failure' : 'success'})`, async () => {
-      const gate = Promise.withResolvers();
-      const ui = mount({ responseGate: () => gate.promise, failedMethod: fails ? 'power' : undefined });
-      ui.openApplyIp(42, '已分配 IP', action);
-      assert.equal(ui.dialog.open, true);
-      assert.equal(ui.later.textContent, '稍后');
-      assert.equal(ui.later.focused, true);
-      ui.confirm.submit();
-      assert.equal(ui.dialog.open, false);
-      assert.equal(ui.requests.length, 0);
-      await ui.waitForTasks();
-      assert.deepEqual(ui.requests, [['/instances/42/power', 'POST', { action }]]);
-      assert.equal(ui.flashes.length, 1);
-      assert.equal(ui.refreshes.length, 0);
-      gate.resolve();
-      await ui.waitForTasks();
-      assert.equal(ui.flashes.at(-1), fails ? 'PVE failed' : action === 'start' ? '已开机' : '已发送重启指令');
-      assert.equal(ui.refreshes.length, fails ? 0 : 1);
-      assert.equal(ui.dialog.open, false);
-    });
-  }
-}
-
-test('deferring IP application dismisses the prompt without a power request', async () => {
-  const ui = mount();
-  await ui.change('[data-add-ipv6]');
-  await ui.waitForTasks();
-  assert.equal(ui.confirm.title, '应用 IP 配置');
-  ui.dialog.close();
-  await ui.waitForTasks();
-  assert.equal(ui.requests.length, 1);
-});
-
-test('IP completion preserves another open dialog', async () => {
-  const gate = Promise.withResolvers();
-  const ui = mount({ responseGate: () => gate.promise });
-  await ui.change('[data-add-ipv6]');
-  ui.dialog.open = true;
-  gate.resolve();
-  await ui.waitForTasks();
-  assert.equal(ui.confirm.title, '添加 IP 地址');
-  assert.equal(ui.dialog.open, true);
-  assert.equal(ui.refreshes.length, 1);
-});
-
-test('IP completion skips the power prompt after navigation', async () => {
-  const gate = Promise.withResolvers();
-  const ui = mount({ responseGate: () => gate.promise });
-  await ui.change('[data-add-ipv6]');
-  ui.routeVersion.value++;
-  gate.resolve();
-  await ui.waitForTasks();
-  assert.equal(ui.confirm.title, '添加 IP 地址');
-  assert.equal(ui.refreshes.length, 0);
-});
-
-test('IP completion skips the power prompt when navigation happens during refresh', async () => {
-  const gate = Promise.withResolvers();
-  const ui = mount({ render: () => gate.promise });
-  await ui.change('[data-add-ipv6]');
-  await ui.waitForTasks();
-  assert.equal(ui.refreshes.length, 1);
-  ui.routeVersion.value++;
-  gate.resolve();
-  await ui.waitForTasks();
-  assert.equal(ui.confirm.title, '添加 IP 地址');
-  assert.equal(ui.dialog.open, false);
-});
-
-test('adding an IP to a stopped server reports that it must be started', async () => {
+test('adding an IP to a stopped server starts it as part of the confirmed task', async () => {
   const ui = mount({ powerStatus: 'stopped' });
   await ui.change('[data-add-ipv6]');
   await ui.waitForTasks();
-  assert.equal(ui.confirm.button, '立即开机');
-  assert.equal(ui.dialog.open, true);
-  assert.match(ui.flashes[1], /请开机以应用新的网络配置/);
-  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.dialog.open, false);
+  assert.match(ui.confirm.markup, /确认后自动完成地址分配，并根据当前电源状态重启或开机。/);
+  assert.match(ui.flashes[1], /服务器已开机，网络配置已应用/);
+  assert.deepEqual(ui.requests, [
+    ['/instances/42/ipv6', 'POST', { count: 1 }],
+    ['/instances/42/power', 'POST', { action: 'start' }],
+  ]);
+  assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
+});
+
+test('a failed automatic restart is reported after the IP has been assigned', async () => {
+  const ui = mount({ failedMethod: 'power' });
+  await ui.change('[data-add-ipv6]');
+  await ui.waitForTasks();
+  assert.match(ui.flashes[1], /已自动分配 IPv6：2001:db8::10 自动重启失败，请手动重启后使用此 IP。/);
+  assert.deepEqual(ui.requests, [
+    ['/instances/42/ipv6', 'POST', { count: 1 }],
+    ['/instances/42/power', 'POST', { action: 'reboot' }],
+  ]);
   assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
 });
 
@@ -160,7 +107,7 @@ test('an unverified power state still reports a successful IP assignment without
   const ui = mount({ powerStatus: null });
   await ui.change('[data-add-ipv6]');
   await ui.waitForTasks();
-  assert.deepEqual(ui.flashes, ['IP 添加任务已提交，正在后台执行', '已自动分配 IPv6：2001:db8::10']);
+  assert.deepEqual(ui.flashes, ['IP 分配及重启任务已提交，正在后台执行', '已自动分配 IPv6：2001:db8::10 未能确认电源状态，请检查网络配置是否已生效。']);
   assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
   assert.equal(ui.requests.length, 1);
 });
@@ -170,7 +117,7 @@ test('failed IP addition closes immediately and reports the failure', async () =
   await ui.change('[data-add-ipv4]');
   assert.equal(ui.isClosed(), true);
   await ui.waitForTasks();
-  assert.deepEqual(ui.flashes, ['IP 添加任务已提交，正在后台执行', 'PVE failed']);
+  assert.deepEqual(ui.flashes, ['IP 分配及重启任务已提交，正在后台执行', 'PVE failed']);
   assert.deepEqual(ui.refreshes, []);
 });
 
@@ -183,7 +130,7 @@ for (const ownerId of [undefined, 7]) {
     await ui.waitForTasks();
     assert.match(ui.confirm.markup, /2001:db8::10/);
     assert.match(ui.confirm.markup, /2001:db8::11/);
-    assert.match(ui.confirm.markup, /删除 IP 会重启运行中的服务器，期间服务将短暂中断。/);
+    assert.match(ui.confirm.markup, /只有确认重新开机后，地址才会从地址池释放并结算退款。/);
     assert.deepEqual(ui.flashes, ['IPv6 删除任务已提交，正在后台执行', 'IPv6 已移除，已退回 ¥3.20']);
     assert.deepEqual(ui.refreshes, [{ preserveScroll: true }]);
     assert.deepEqual(ui.requests, [[`${ownerId ? '/admin' : ''}/instances/42/ipv6?address=2001%3Adb8%3A%3A10`, 'DELETE', undefined]]);
@@ -251,7 +198,7 @@ for (const alreadyRemoved of [false, true]) {
       rerender: () => flashes.push('refresh'),
     });
     click({ target: { closest: () => ({ dataset: { adminRemoveIpv6: '42' } }) } });
-    assert.match(confirmation, /删除 IP 会重启运行中的服务器，期间服务将短暂中断。/);
+    assert.match(confirmation, /只有确认重新开机后，地址才会从地址池释放并结算退款。/);
     await submit({ address: '2001:db8::10' });
     assert.equal(closed, true);
     assert.deepEqual(flashes, ['IPv6 删除任务已提交，正在后台执行']);

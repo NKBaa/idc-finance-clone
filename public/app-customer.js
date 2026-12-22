@@ -1,4 +1,4 @@
-import { accountTabs, api, applyInstanceIpConfigModal, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, ipv6RemovalNotice, input, jobProgressHtml, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
 import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
 import { withdrawModal } from './app-home.js';
@@ -1792,8 +1792,8 @@ export async function serviceDetail(id) {
           ${ddosGradeRow(ddosGradeFromSnapshot(item), item.legacyDdosRenewalReview).map(([label, value]) => zSettingRow(label, `<strong>${e(value)}</strong>`)).join('')}
           ${zSettingRow('网络模式', `<div class="action-row" style="margin-top:0;align-items:center"><strong>${e(t(networkModeLabel))}</strong>${canEditConfig && isNat && item.allowDedicatedSwitch && activeInstance ? btn('切换为独立 IP 模式', 'primary', 'data-switch-dedicated', 'transfer') : ''}</div>`)}
           ${nicRows ? zSettingRow('网卡', `<div class="table-wrap" style="margin:0"><table><thead><tr><th>网卡</th><th>用途</th><th>IP 地址</th></tr></thead><tbody>${nicRows}</tbody></table></div>`) : ''}
-          ${isDedicated ? zSettingRow('IPv4 地址', `${addressTable('子网掩码', v4Rows)}${canEditConfig && activeInstance && !v4List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv4) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
-          ${zSettingRow('IPv6 地址', `${addressTable('前缀', v6Rows)}${cap.removeIpv6 ? btn('删除 IPv6', 'secondary danger', 'data-remove-ipv6', 'trash') : canEditConfig && activeInstance && !v6List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv6) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
+          ${isDedicated ? zSettingRow('IPv4 地址', `${addressTable('子网掩码', v4Rows)}${canEditConfig && cap.power && activeInstance && !v4List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv4) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv4 地址', 'primary', 'data-add-ipv4', 'plus')}</div>` : ''}`) : ''}
+          ${zSettingRow('IPv6 地址', `${addressTable('前缀', v6Rows)}${cap.removeIpv6 ? btn('删除 IPv6', 'secondary danger', 'data-remove-ipv6', 'trash') : canEditConfig && cap.power && activeInstance && !v6List.length && (!unlimitedTerm || !(Number(item.product?.addonPrices?.ipv6) > 0)) ? `<div class="action-row" style="margin-top:0">${btn('添加 IPv6 地址', 'primary', 'data-add-ipv6', 'plus')}</div>` : ''}`)}
         </div>
       </section>
       ${!isNat || !activeInstance ? '' : `<section class="z-section-block">
@@ -2339,19 +2339,33 @@ export async function serviceDetail(id) {
       const unitMonthly = Number(item.product?.addonPrices?.[isV6 ? 'ipv6' : 'ipv4'] ?? 0);
       const remainMs = Math.max(0, Date.parse(item.expiresAt || '') - Date.now());
       const ratio = Math.min(1, Math.max(0.05, remainMs / (30 * 86400000)));
-      const notice = zNoticeCard('新增 IP 计费说明', [
+      const notice = zNoticeCard('新增 IP 计费与重启提醒', [
         `将自动从节点「${isV6 ? 'IPv6 地址库' : '独立公网 IPv4 地址池'}」分配地址并配置到实例网卡。`,
         '新增费用按当前计费周期剩余天数折算，下周期续费按新增后总月价计算。',
-      ], 'info');
+        '确认后自动完成地址分配，并根据当前电源状态重启或开机。重启期间服务会短暂中断。',
+      ], 'warning');
       const summary = `<div class="z-ip-price-line"><span>所需费用：<strong id="ip-charge-now">—</strong></span><span class="muted">|</span><span>下周期续费：<strong id="ip-next-monthly">—</strong></span></div>`;
       modal('添加 IP 地址', notice + summary, '确认', async () => {
         const version = routeVersion.value;
-        submitBackgroundTask(() => api(`/instances/${id}/${ipKind}`, 'POST', { count: 1 }), {
-          pending: 'IP 添加任务已提交，正在后台执行',
+        submitBackgroundTask(async () => {
+          const result = await api(`/instances/${id}/${ipKind}`, 'POST', { count: 1 });
+          const powerAction = result.powerStatus === 'stopped' ? 'start' : result.powerStatus === 'running' ? 'reboot' : null;
+          if (powerAction && cap.power) {
+            try {
+              await api(`/instances/${id}/power`, 'POST', { action: powerAction });
+            } catch {
+              return { ...result, powerAction, restartError: true };
+            }
+          }
+          return { ...result, powerAction, restartError: Boolean(powerAction && !cap.power) };
+        }, {
+          pending: 'IP 分配及重启任务已提交，正在后台执行',
           success: res => {
             let message = t('已自动分配 {kind}：{addresses}', { kind: isV6 ? 'IPv6' : 'IPv4', addresses: (res.added || []).join(', ') });
-            if (res.powerStatus === 'stopped') message += ' ' + t('请开机以应用新的网络配置。');
-            else if (res.powerStatus === 'running') message += ' ' + t('请重启服务器以应用新的网络配置。');
+            if (res.restartError) message += ' ' + t('自动重启失败，请手动重启后使用此 IP。');
+            else if (res.powerAction === 'start') message += ' ' + t('服务器已开机，网络配置已应用。');
+            else if (res.powerAction === 'reboot') message += ' ' + t('服务器已重启，网络配置已应用。');
+            else message += ' ' + t('未能确认电源状态，请检查网络配置是否已生效。');
             return message;
           },
           failure: 'IP 添加失败，请检查实例状态',
@@ -2361,11 +2375,6 @@ export async function serviceDetail(id) {
             const refreshVersion = routeVersion.value;
             await rendering;
             if (refreshVersion !== routeVersion.value) return;
-            const action = res.powerStatus === 'stopped' ? 'start' : res.powerStatus === 'running' ? 'reboot' : null;
-            if (cap.power && action && !dialog.open) {
-              const message = t('已自动分配 {kind}：{addresses}', { kind: isV6 ? 'IPv6' : 'IPv4', addresses: (res.added || []).join(', ') });
-              applyInstanceIpConfigModal(id, message, action);
-            }
           },
         });
       }, { draft: false });

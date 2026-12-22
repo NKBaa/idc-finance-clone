@@ -476,32 +476,29 @@ for (const scenario of ['shutdown', 'shutdown-unconfirmed', 'configure', 'config
       await call(base, '/login', { method: 'POST', body: { email: 'ipv6-retry@test.example', password: 'customer-password-123' } }, customer);
       const path = `/instances/${store.read().instances[0].id}/ipv6`;
       let result = await call(base, path, { method: 'DELETE' }, customer);
-      if (failure && failure !== 'start') {
+      if (failure) {
         assert.equal(result.response.status, 502, JSON.stringify(result.data));
         assert.equal(store.read().users[0].balance, 1000);
         assert.equal(store.read().ipAddresses[0].status, 'allocated');
         assert.equal(store.read().instances[0].pendingNetworkChange.restartAfterRemoval, true);
-        assert.equal(events.includes('start'), false);
+        assert.equal(store.read().instances[0].ipv6, '2001:db8::10');
+        if (failure !== 'start') assert.equal(events.includes('start'), false);
         if (scenario === 'already-restarted') await original.start.call(driver, vmid);
         result = await call(base, path, { method: 'DELETE' }, customer);
       }
       assert.equal(result.response.status, 200, JSON.stringify(result.data));
       assert.ok(result.data.data.refundCents > 0);
-      assert.equal(result.data.data.restartRequired, failure === 'start');
-      assert.equal(result.data.data.powerStatus, inactive || failure === 'start' ? 'stopped' : 'running');
+      assert.equal(result.data.data.restartRequired, false);
+      assert.equal(result.data.data.powerStatus, inactive ? 'stopped' : 'running');
       if (inactive) {
         assert.equal(result.data.data.instance.status, scenario);
         assert.equal(store.read().instances[0].status, scenario);
         assert.equal(events.includes('start'), false);
       }
-      if (scenario === 'already-restarted') assert.deepEqual(events, ['shutdown', 'configure']);
+      if (scenario === 'already-restarted') assert.deepEqual(events, ['shutdown', 'configure', 'shutdown', 'start']);
       assert.equal(store.read().instances[0].pendingNetworkChange, undefined);
       assert.equal(store.read().ipAddresses[0].status, 'cooldown');
       assert.equal(store.read().users[0].balance, 1000 + result.data.data.refundCents);
-      if (failure === 'start') {
-        const started = await call(base, path.replace('/ipv6', '/power'), { method: 'POST', body: { action: 'start' } }, customer);
-        assert.equal(started.response.status, 200, JSON.stringify(started.data));
-      }
       const eventsBeforeRetry = [...events];
       const balanceBeforeRetry = store.read().users[0].balance;
       const repeated = await call(base, path, { method: 'DELETE' }, customer);

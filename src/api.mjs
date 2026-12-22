@@ -2447,7 +2447,7 @@ async function removeInstanceIpv6(c) {
   };
   try {
     // A previous request may have successfully restarted the VM but lost the settlement response.
-    if (vmStatus === 'running' && (!retry || patchNeeded || !await currentIpv6Removed())) {
+    if (vmStatus === 'running' && (!retry || (change.restartAfterRemoval && !change.restartConfirmed) || patchNeeded || !await currentIpv6Removed())) {
       await driver.shutdown(vmid);
       if (await observedPowerStatus(driver, vmid) !== 'stopped') throw Error('VM shutdown was not confirmed');
       powerStatus = 'stopped';
@@ -2471,7 +2471,7 @@ async function removeInstanceIpv6(c) {
   const latestInstance = get(c.store.read(), 'instances', instance.id);
   const canRestart = !latestInstance.lifecycleAction && ['active', 'running', 'stopped'].includes(latestInstance.status)
     && (hasUnlimitedTerm(latestInstance) || Date.parse(latestInstance.expiresAt) > Date.now());
-  if (change.restartAfterRemoval && canRestart && powerStatus === 'stopped') {
+  if (change.restartAfterRemoval && canRestart && powerStatus === 'stopped' && !change.restartConfirmed) {
     try {
       const ioBeforePowerOn = await ensureManagedDiskIo(driver, instance);
       await driver.start(instance.pve.vmid);
@@ -2479,9 +2479,17 @@ async function removeInstanceIpv6(c) {
       powerStatus = await observedPowerStatus(driver, instance.pve.vmid);
       restartRequired = powerStatus !== 'running';
     } catch {
-      powerStatus = await observedPowerStatus(driver, instance.pve.vmid);
+      try { powerStatus = await observedPowerStatus(driver, instance.pve.vmid); } catch { powerStatus = 'unknown'; }
       restartRequired = true;
     }
+  }
+  if (change.restartAfterRemoval && canRestart && !change.restartConfirmed && powerStatus !== 'running') {
+    throw fail(502, 'IPV6_RESTART_UNCONFIRMED', 'IPv6 配置已移除，但重启尚未确认，地址仍保留。重试可继续完成开机、退款与地址释放');
+  }
+  if (change.restartAfterRemoval && canRestart && !change.restartConfirmed) {
+    change = { ...change, restartConfirmed: true };
+    c.write(db => { get(db, 'instances', instance.id).pendingNetworkChange = change; });
+    await c.store.persist?.();
   }
   return c.write(db => {
     const row = get(db, 'instances', instance.id);

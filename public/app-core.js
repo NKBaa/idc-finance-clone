@@ -645,24 +645,6 @@ export function confirmAction(message, { title = '确认操作', confirmTitle = 
   });
 }
 export function localAction(title, description, fn) { modal(title, zNoticeCard(description, [], 'warning'), '确认', fn); }
-export function applyInstanceIpConfigModal(instanceId, message, action) {
-  const starting = action === 'start';
-  const hint = starting ? '请开机以应用新的网络配置。' : '请重启服务器以应用新的网络配置。';
-  modal('应用 IP 配置', `<p>${e(message)}</p>` + zNoticeCard(hint, [], starting ? 'info' : 'warning'), starting ? '立即开机' : '立即重启', () => {
-    const version = routeVersion.value;
-    submitBackgroundTask(() => api(`/instances/${instanceId}/power`, 'POST', { action }), {
-      pending: starting ? '开机任务已提交，正在后台执行' : '重启任务已提交，正在后台执行',
-      success: starting ? '已开机' : '已发送重启指令',
-      failure: starting ? '开机失败，请检查实例状态' : '重启失败，请检查实例状态',
-      refresh: () => {
-        if (version === routeVersion.value) return rerender({ preserveScroll: true });
-      },
-    });
-  }, { draft: false });
-  const later = dialog.querySelector('.modal-footer [data-close-dialog]');
-  later.textContent = t('稍后');
-  later.focus();
-}
 export function vmDeletionModal({ nodeId, vmid, name, instanceId, template = false, onCancel, onDeleted }) {
   const label = template ? '模板' : '虚拟机';
   const target = `「${name || ('#' + vmid)}」 (#${vmid})`;
