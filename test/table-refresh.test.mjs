@@ -133,6 +133,30 @@ test('remounting a table removes the previous delegated listeners', () => {
   assert.equal(dispatches, 1);
 });
 
+test('server list rows navigate from empty cell space while controls keep their own actions', () => {
+  const destinations = [];
+  const attachTable = runInNewContext(helpers + '\nattachTable', {
+    AbortController, e: String, btn: () => '', goTo: href => destinations.push(href),
+  });
+  const { root, body } = tableFixture();
+  attachTable(root, {
+    simple: true, columns: ['名称', '状态'], rowLink: row => row.href,
+    rows: [{ href: '/cloud-servers/server?id=1518', cells: ['cloud-107', '运行中'] }],
+  });
+  assert.match(body.innerHTML, /data-row-href="\/cloud-servers\/server\?id=1518"/);
+  const row = { dataset: { rowHref: '/cloud-servers/server?id=1518' } };
+  const target = { closest: selector => selector === 'tr[data-row-href]' ? row : null };
+  const event = new Event('click');
+  Object.defineProperty(event, 'target', { get: () => target });
+  root.dispatchEvent(event);
+  assert.deepEqual(destinations, ['/cloud-servers/server?id=1518']);
+  const controlTarget = { closest: selector => selector === 'tr[data-row-href]' ? row : selector.startsWith('a,button') ? {} : null };
+  const controlEvent = new Event('click');
+  Object.defineProperty(controlEvent, 'target', { get: () => controlTarget });
+  root.dispatchEvent(controlEvent);
+  assert.deepEqual(destinations, ['/cloud-servers/server?id=1518']);
+});
+
 test('delivery updates only the changed cell while the current rows stay in place', () => {
   const attachTable = runInNewContext(helpers + '\nattachTable', { AbortController, e: String, btn: () => '' });
   const { root, body, writes } = tableFixture();

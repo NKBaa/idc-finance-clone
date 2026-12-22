@@ -170,6 +170,7 @@ export async function serviceList(kind) {
     ], {
       status: showPower ? 'active' : state,
       displayStatus,
+      href: instancesLink(item),
       choice: state,
       trafficGB: totalTrafficGB,
       tags: Date.parse(item.expiresAt) - Date.now() <= 604800000 && (showPower || state === 'active') ? ['soon'] : [],
@@ -203,6 +204,7 @@ export async function serviceList(kind) {
       progress || badge,
     ], {
       status: state,
+      href: orderUrl,
       choice: state,
       trafficGB,
       search: `${order.id} ${prodCode} ${order.product?.name || ''} ${order.image || ''} ${labels[order.status] || ''} ${templateStage(order) || ''}`,
@@ -214,6 +216,7 @@ export async function serviceList(kind) {
     tableClass: 'server-list', actionInHead: true,
     compactColumns: ['indicator','id','address','detail','title','traffic','time','detail','status'],
     columns:['','ID','IP','产品编号','名称','流量','到期时间','镜像','状态'], rows: buildRows(),
+    rowLink: row => row.href,
     filters:[
       filters('status','全部状态',[['active','使用中'],['provisioning','等待开通 / 开通中'],['unpaid','未支付'],['soon','即将到期'],['expired','已逾期'],['deleted','已删除'],['suspended','已暂停']], ''),
       filters('region','选择区域',[...new Set([...instances.map(row=>row.region), ...pendingOrders.map(o=>o.product?.region)].filter(Boolean))])

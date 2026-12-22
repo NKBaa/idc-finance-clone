@@ -1,4 +1,4 @@
-import { brand, isAdmin, rerender, session } from './context.js';
+import { brand, goTo, isAdmin, rerender, session } from './context.js';
 import { adminGroupFor, adminGroups, adminSections, adminSidebarGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
 import { alertBox, btn, date, e, empty, field, icon, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zNoticeCard, zSettingRow } from './ui.js';
@@ -834,7 +834,9 @@ export function attachTable(root, spec) {
     const body = currentRows.length ? currentRows.map(row => {
       const checkbox = selectable ? `<td class="select-cell"><input type="checkbox" data-select-row="${row.id}" aria-label="选择第 ${row.id} 项" ${selected.has(String(row.id)) ? 'checked' : ''}></td>` : '';
       const cells = row.cells.map((cell, index) => `<td${cellAttributes?.[index] || ''}>${cell}</td>`).join('');
-      return `<tr>${checkbox}${cells}${detailToggle}</tr>`;
+      const rowHref = typeof spec.rowLink === 'function' ? spec.rowLink(row) : '';
+      const rowNavigation = rowHref ? ` data-row-href="${e(rowHref)}" tabindex="0" role="link"` : '';
+      return `<tr${rowNavigation}>${checkbox}${cells}${detailToggle}</tr>`;
     }).join('') : `<tr><td class="empty-cell" colspan="${columns.length + offset}">${emptyMarkup}</td></tr>`;
     if (body !== previousBody) {
       if (spec.patchCells && currentRows.length && currentRows.length === previousRows.length
@@ -874,6 +876,11 @@ export function attachTable(root, spec) {
   }
   const listenerOptions = { signal: listenerController.signal };
   root.addEventListener('click', async event => {
+    const row = event.target.closest('tr[data-row-href]');
+    if (row && !event.target.closest('a,button,input,select,textarea,summary,[role="button"]')) {
+      void goTo(row.dataset.rowHref);
+      return;
+    }
     const control = event.target.closest('button,summary');
     if (!control) return;
     if ('rowDetails' in control.dataset) {
@@ -900,6 +907,11 @@ export function attachTable(root, spec) {
       const picked = rows.filter(row => selected.has(String(row.id)));
       if (onBulk) await onBulk(control.dataset.bulk, picked);
     }
+  }, listenerOptions);
+  root.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || !event.target.matches('tr[data-row-href]')) return;
+    event.preventDefault();
+    void goTo(event.target.dataset.rowHref);
   }, listenerOptions);
   root.addEventListener('input', event => { if (form?.contains(event.target)) { page = 1; update(); } }, listenerOptions);
   root.addEventListener('change', event => {

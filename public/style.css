@@ -1771,3 +1771,4 @@ dialog:has(.nat-rule-editor) .modal-footer{border-top:1px solid var(--line);padd
 .claim-protection .switch-check{margin:6px 0 0}
 @container (min-width:680px){.claim-facts{grid-template-columns:1.2fr 1.2fr .8fr 1fr}}
 @container (max-width:430px){.claim-grid{grid-template-columns:minmax(0,1fr)}}
+.server-list tbody tr[data-row-href] { cursor: pointer; }
