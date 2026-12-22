@@ -2019,17 +2019,22 @@ export async function serviceDetail(id) {
     document.querySelectorAll('[data-serial]').forEach(button => button.addEventListener('click', () => openSerialTerminal({ instance: id })));
     document.querySelectorAll('[data-power]').forEach(button => button.addEventListener('click', () => {
       const act = button.dataset.power;
-      const execPower = () => runAction(button, async () => {
-        await api(`/instances/${id}/power`, 'POST', { action: act });
-        flash(act === 'start' ? '已开机' : act === 'stop' ? '已关机' : '已发送重启指令');
-        await rerender();
-      });
-      if (act === 'start') void execPower();
-      else localAction(act === 'stop' ? '确认关机' : '确认重启', act === 'stop' ? `确认关闭服务器「${item.name}」吗？未保存的内存数据将会丢失。` : `确认立即重启服务器「${item.name}」吗？`, () => submitBackgroundTask(() => api(`/instances/${id}/power`, 'POST', { action: act }), {
-        pending: act === 'stop' ? '关机任务已提交，正在后台执行' : '重启任务已提交，正在后台执行',
-        success: act === 'stop' ? '已关机' : '已发送重启指令',
+      const performPowerAction = () => submitBackgroundTask(async () => {
+        const result = await api(`/instances/${id}/power`, 'POST', { action: act });
+        const expectedStatus = act === 'stop' ? 'stopped' : 'running';
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const metrics = await api(`/instances/${id}/metrics?timeframe=hour`).catch(() => null);
+          if (metrics?.live?.status === expectedStatus || !metrics?.live) break;
+          if (attempt < 9) await new Promise(resolve => setTimeout(resolve, 500));
+        }
+        return result;
+      }, {
+        pending: act === 'stop' ? '关机任务已提交，正在后台执行' : act === 'start' ? '开机任务已提交，正在后台执行' : '重启任务已提交，正在后台执行',
+        success: act === 'start' ? '已开机' : act === 'stop' ? '已关机' : '已发送重启指令',
         failure: '电源操作失败，请检查实例状态',
-      }));
+      });
+      if (act === 'start') performPowerAction();
+      else localAction(act === 'stop' ? '确认关机' : '确认重启', act === 'stop' ? `确认关闭服务器「${item.name}」吗？未保存的内存数据将会丢失。` : `确认立即重启服务器「${item.name}」吗？`, performPowerAction);
     }));
     document.querySelectorAll('[data-show-credentials]').forEach(btnEl => btnEl.addEventListener('click', () => runAction(btnEl, async () => {
       const cred = await api(`/instances/${id}/credentials`);
