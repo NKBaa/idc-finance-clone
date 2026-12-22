@@ -177,7 +177,7 @@ test('the template bind prompt opens with the standard name and confirms replaci
       };
     },
     prompt(message, suggested) { shownPrompt = { message, suggested }; return answer; },
-    confirm(message) { shownConfirmation = message; return allowReplacement; },
+    async confirmAction(message) { shownConfirmation = message; return allowReplacement; },
     async api(path, method, body) {
       if (path.endsWith('/components')) return { templates };
       if (path.includes('/github-templates?')) return { templates: [] };
@@ -1533,7 +1533,8 @@ test('IPv4 and IPv6 pools count addresses per node and restore or clear the node
   const section = source.slice(source.indexOf('const ipPoolStatuses ='), source.indexOf('const userVmsPath ='));
   const requests = [];
   let confirmDelete;
-  const getPool = vm.runInNewContext(section + '\nadminIpPoolPage', {
+  const backgroundTask = source.slice(source.indexOf('function submitBackgroundTask('), source.indexOf('function fallbackExecCopy('));
+  const getPool = vm.runInNewContext(backgroundTask + section + '\nadminIpPoolPage', {
     Event, URL, URLSearchParams, location,
     history: { replaceState(_state, _title, url) { location.href = new URL(url, location).href; } },
     document: { querySelector: () => nodeSelect },
@@ -1575,7 +1576,8 @@ test('IPv4 and IPv6 pools count addresses per node and restore or clear the node
   nodeSelect.form.dispatchEvent(new Event('reset'));
   assert.equal(location.search, '');
   await ipv4.onBulk('delete', ipv4.rows);
-  await confirmDelete();
+  confirmDelete();
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(Array.from(refreshedRows, row => row.id), ['b'], 'the list keeps the address that became unavailable before deletion');
 });
 

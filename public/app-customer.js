@@ -1,5 +1,5 @@
-import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, finishInstanceIpChange, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
-import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, input, jobProgressHtml, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
+import { accountTabs, api, applyInstanceIpConfigModal, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
+import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, ipv6RemovalNotice, input, jobProgressHtml, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
 import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
 import { withdrawModal } from './app-home.js';
 import { imageGroup, matchOsIcon, osFamily, osIconImage, osName, osSelectHtml, resourceFields } from './catalog.js';
@@ -180,8 +180,10 @@ export async function ipChangesPage() {
     afterMount: () => document.querySelector('[data-new-ip-change]')?.addEventListener('click', () => {
       if (!instances.length) { flash('暂无可申请实例，请先订购云服务器', true); return; }
       modal('申请更换 IP', field('云服务器', select('instanceId', instances.map(item => [item.id, `${item.name} #${item.id}${item.ip ? ` · ${item.ip}` : ''}`]), instances[0].id)) + input('requestId', { type: 'hidden', value: requestId(), minlength: 12, required: true }), '提交申请', async values => {
-        await api('/ip-changes', 'POST', { instanceId: Number(values.instanceId), requestId: values.requestId });
-        dialog.close(); flash('IP 更换申请已提交'); await rerender();
+        const payload = { instanceId: Number(values.instanceId), requestId: values.requestId };
+        submitBackgroundTask(() => api('/ip-changes', 'POST', payload), {
+          success: 'IP 更换申请已提交', failure: 'IP 更换申请提交失败，请检查申请记录',
+        });
       });
     })
   });
@@ -2343,6 +2345,7 @@ export async function serviceDetail(id) {
       ], 'info');
       const summary = `<div class="z-ip-price-line"><span>所需费用：<strong id="ip-charge-now">—</strong></span><span class="muted">|</span><span>下周期续费：<strong id="ip-next-monthly">—</strong></span></div>`;
       modal('添加 IP 地址', notice + summary, '确认', async () => {
+        const version = routeVersion.value;
         submitBackgroundTask(() => api(`/instances/${id}/${ipKind}`, 'POST', { count: 1 }), {
           pending: 'IP 添加任务已提交，正在后台执行',
           success: res => {
@@ -2352,7 +2355,18 @@ export async function serviceDetail(id) {
             return message;
           },
           failure: 'IP 添加失败，请检查实例状态',
-          refresh: () => rerender({ preserveScroll: true }),
+          refresh: async res => {
+            if (version !== routeVersion.value) return;
+            const rendering = rerender({ preserveScroll: true });
+            const refreshVersion = routeVersion.value;
+            await rendering;
+            if (refreshVersion !== routeVersion.value) return;
+            const action = res.powerStatus === 'stopped' ? 'start' : res.powerStatus === 'running' ? 'reboot' : null;
+            if (cap.power && action && !dialog.open) {
+              const message = t('已自动分配 {kind}：{addresses}', { kind: isV6 ? 'IPv6' : 'IPv4', addresses: (res.added || []).join(', ') });
+              applyInstanceIpConfigModal(id, message, action);
+            }
+          },
         });
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
@@ -2369,12 +2383,7 @@ export async function serviceDetail(id) {
       const removableIpv6 = [...new Set([...(item.ipv6Addresses || []), item.ipv6,
         ...(item.networkNics || []).filter(nic => nic.purpose !== 'private' && nic.publicIpv6).map(nic => nic.ipv6)].filter(address => address?.includes(':')))];
       if (!removableIpv6.length) throw new Error('没有可单独删除的 IPv6 地址');
-      modal('删除 IPv6 地址', field('选择要删除的 IPv6', select('address', removableIpv6.map(address => [address, address]), removableIpv6[0])) + zNoticeCard('确认删除所选 IPv6 地址？', [
-        '运行中的服务器会自动关机，移除完成后自动开机；已关机的服务器保持关机。',
-        '系统只从虚拟机网卡移除所选地址，并释放对应地址资源。其他 IPv6、IPv4 与内网通信不受影响。',
-        '按所选地址的剩余有效期退回对应费用。无限期实例不产生按剩余期限退款。',
-        '移除前的快照和备份不能恢复到此实例。',
-      ], 'warning'), '删除所选地址', async values => {
+      modal('删除 IPv6 地址', ipv6RemovalNotice() + field('选择要删除的 IPv6', select('address', removableIpv6.map(address => [address, address]), removableIpv6[0])), '删除所选地址', async values => {
         submitBackgroundTask(() => api(`${path}?address=${encodeURIComponent(values.address)}`, 'DELETE'), {
           pending: 'IPv6 删除任务已提交，正在后台执行',
           success: result => {
@@ -2512,10 +2521,10 @@ export async function serviceDetail(id) {
         }));
       });
       natAddBtn?.addEventListener('click', () => modal('新增端口映射', field('公网端口', input('publicPort', { type: 'number', min: 1, max: 65535, placeholder: '留空自动分配' })) + field('私网端口', input('privatePort', { type: 'number', min: 1, max: 65535, value: 22, required: true })) + field('协议', select('protocol', [['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP+UDP']], 'tcp')), '保存', async values => {
-        await api(`/instances/${id}/nat-rules`, 'POST', { publicPort: values.publicPort ? Number(values.publicPort) : null, privatePort: Number(values.privatePort), protocol: values.protocol });
-        dialog.close();
-        flash('端口映射已创建');
-        await renderNatTable();
+        const payload = { publicPort: values.publicPort ? Number(values.publicPort) : null, privatePort: Number(values.privatePort), protocol: values.protocol };
+        submitBackgroundTask(() => api(`/instances/${id}/nat-rules`, 'POST', payload), {
+          success: '端口映射已创建', failure: '端口映射创建失败，请检查实例状态', refresh: renderNatTable,
+        });
       }));
       await renderNatTable();
     }
@@ -2874,12 +2883,16 @@ export async function adminIpPoolPage(section) {
       if (!removable.length) { flash('所选地址都不是「可用」状态，不能删除', true); return; }
       const skippedNote = picked.length - removable.length ? `，另有 ${picked.length - removable.length} 个不是「可用」状态，将被跳过` : '';
       modal('批量删除 IP 地址', alertBox(`即将删除 ${removable.length} 个 IP 地址${skippedNote}。删除后无法恢复。`, 'warning'), '确认删除', async () => {
-        const result = await api('/admin/ip-addresses/batch-delete', 'POST', { ids: removable.map(row => String(row.id)) });
-        dialog.close();
-        // 删除时地址状态可能并发变化；服务端只会报告实际删掉的 ID，跳过的行要留在当前列表。
-        const removed = new Set(result.deletedIds.map(String));
-        replaceAddressRows(mounted.root, mounted.replaceRows, addresses.filter(row => !removed.has(String(row.id))));
-        flash(result.skipped ? `已删除 ${result.deleted} 个 IP 地址，${result.skipped} 个因状态已变化未删除` : `已删除 ${result.deleted} 个 IP 地址`);
+        const ids = removable.map(row => String(row.id));
+        submitBackgroundTask(() => api('/admin/ip-addresses/batch-delete', 'POST', { ids }), {
+          success: result => result.skipped ? `已删除 ${result.deleted} 个 IP 地址，${result.skipped} 个因状态已变化未删除` : `已删除 ${result.deleted} 个 IP 地址`,
+          failure: 'IP 地址删除失败，请刷新地址池核对',
+          refresh: result => {
+            // 删除时地址状态可能并发变化，只移除服务端确认已删除的地址。
+            const removed = new Set(result.deletedIds.map(String));
+            replaceAddressRows(mounted.root, mounted.replaceRows, addresses.filter(row => !removed.has(String(row.id))));
+          },
+        });
       }, { draft: false });
     },
     action: ipv6 ? btn('批量导入 IPv6', 'primary', 'data-import-ipv6', 'plus') : btn('导入地址', 'primary', 'data-import-ip', 'plus'),

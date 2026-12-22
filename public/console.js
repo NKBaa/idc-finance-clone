@@ -1,5 +1,6 @@
 import RFB from '/vendor/novnc/core/rfb.js';
 import { language, setLanguage, t } from './i18n.js';
+import { remoteTarget, initRemoteBar } from './remote-ui.js';
 import KeyTable from '/vendor/novnc/core/input/keysym.js';
 
 const status = document.querySelector('#console-status');
@@ -9,7 +10,6 @@ const btnReconnect = document.querySelector('#btn-reconnect');
 const btnClipboard = document.querySelector('#btn-clipboard');
 const btnKeys = document.querySelector('#btn-keys');
 const btnCad = document.querySelector('#btn-cad');
-const btnFullscreen = document.querySelector('#btn-fullscreen');
 const selDisplay = document.querySelector('#sel-display');
 const displayFeedback = document.querySelector('#display-feedback');
 const drawerClipboard = document.querySelector('#drawer-clipboard');
@@ -24,12 +24,8 @@ const btnReleaseMods = document.querySelector('#btn-release-mods');
 
 const params = new URLSearchParams(location.search);
 const hashParams = new URLSearchParams(location.hash.startsWith('#') ? location.hash.slice(1) : location.hash);
-const instance = params.get('instance') || '';
-const node = params.get('node') || '';
-const vmid = params.get('vmid') || '';
-const endpoint = /^[1-9]\d*$/.test(instance) ? '/instances/' + instance + '/vnc'
-  : /^[a-z0-9][a-z0-9-]{0,63}$/.test(node) && /^[1-9]\d{2,8}$/.test(vmid) ? '/admin/pve/vms/' + node + '/' + vmid + '/vnc'
-  : '';
+const target = remoteTarget(params);
+const endpoint = target.path && target.path + '/vnc';
 let initialTicket = params.get('token') ? { token: params.get('token'), password: hashParams.get('password') || '' } : null;
 
 if (location.hash) {
@@ -42,6 +38,7 @@ let connecting = false;
 let retryTimer;
 let retryCount = 0;
 const activeMods = new Set();
+initRemoteBar(target, () => rfb?.focus());
 
 const MOD_DEFS = {
   ControlLeft: { keysym: KeyTable.XK_Control_L, code: 'ControlLeft' },
@@ -74,17 +71,22 @@ const COMBOS = {
 // 状态和剪贴板提示在连接过程中动态写入；记住中文原文，切换语言后按新语言重新显示。
 // 传入的 text 是中文原文（或带 {name} 占位符的整句），params 用于替换占位符。
 let statusSource = '', clipSource = '', clipParams, clipTimer, titleSource = '实例控制台', titleParams;
-let displaySource = '', displayParams;
+let displaySource = '', displayParams, displayTimer;
 function setDisplayNote(text, params) {
+  clearTimeout(displayTimer);
   displaySource = text;
   displayParams = params;
   displayFeedback.textContent = t(text, params);
   displayFeedback.hidden = !text;
+  if (text) displayTimer = setTimeout(() => setDisplayNote(''), 5000);
 }
 function setStatus(text, tone = '') {
   statusSource = text;
   status.textContent = t(text);
-  status.className = 'console-status' + (tone ? ' is-' + tone : '');
+  status.dataset.tone = tone === 'err' ? 'error' : tone;
+  status.parentElement.classList.toggle('compact', connected);
+  btnCad.disabled = !connected;
+  btnKeys.disabled = !connected;
 }
 function setClipNote(text, params) {
   if (!clipFeedback) return;
@@ -108,12 +110,16 @@ function toggleDrawer(target) {
   const showKeys = target === 'keys' && drawerKeys.hidden;
   drawerClipboard.hidden = !showClip;
   drawerKeys.hidden = !showKeys;
-  btnClipboard.classList.toggle('is-active', showClip);
-  btnKeys.classList.toggle('is-active', showKeys);
+  btnClipboard.setAttribute('aria-expanded', String(showClip));
+  btnKeys.setAttribute('aria-expanded', String(showKeys));
   if (showClip) {
-    clipText?.focus();
-  } else if (!showKeys && connected) {
+    clipText.focus();
+  } else if (showKeys) {
+    drawerKeys.querySelector('[data-combo]').focus();
+  } else if (connected) {
     rfb?.focus();
+  } else {
+    btnClipboard.focus();
   }
 }
 
@@ -127,7 +133,7 @@ function releaseAllMods() {
       activeMods.delete(mod);
     }
   }
-  document.querySelectorAll('.sticky-mod').forEach((btn) => btn.classList.remove('is-active'));
+  document.querySelectorAll('.sticky-mod').forEach((btn) => btn.setAttribute('aria-pressed', 'false'));
 }
 
 function sendCombo(keys) {
@@ -300,11 +306,15 @@ screen.addEventListener('keyup', (event) => {
 btnClipboard?.addEventListener('click', () => toggleDrawer('clip'));
 btnKeys?.addEventListener('click', () => toggleDrawer('keys'));
 btnCad?.addEventListener('click', () => sendCombo(COMBOS.cad));
-btnFullscreen?.addEventListener('click', async () => {
-  try {
-    if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
-    else await document.exitFullscreen();
-  } catch {}
+document.querySelectorAll('.close-panel').forEach((button) => {
+  button.addEventListener('click', () => toggleDrawer(null));
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && event.target.closest('.console-drawer')) toggleDrawer(null);
+});
+document.addEventListener('pointerdown', (event) => {
+  if (drawerClipboard.hidden && drawerKeys.hidden) return;
+  if (!event.target.closest('.console-drawer, [aria-controls]')) toggleDrawer(null);
 });
 selDisplay?.addEventListener('change', () => applyDisplayMode(selDisplay.value));
 
@@ -316,6 +326,7 @@ document.querySelectorAll('[data-combo]').forEach((btn) => {
 });
 
 document.querySelectorAll('.sticky-mod').forEach((btn) => {
+  btn.setAttribute('aria-pressed', 'false');
   btn.addEventListener('click', () => {
     if (!rfb || !connected) return;
     const mod = btn.dataset.mod;
@@ -324,11 +335,11 @@ document.querySelectorAll('.sticky-mod').forEach((btn) => {
     if (activeMods.has(mod)) {
       rfb.sendKey(def.keysym, def.code, false);
       activeMods.delete(mod);
-      btn.classList.remove('is-active');
+      btn.setAttribute('aria-pressed', 'false');
     } else {
       rfb.sendKey(def.keysym, def.code, true);
       activeMods.add(mod);
-      btn.classList.add('is-active');
+      btn.setAttribute('aria-pressed', 'true');
       rfb.focus();
     }
   });
@@ -398,6 +409,8 @@ async function connect() {
   if (connecting || connected || rfb) return;
   clearTimeout(retryTimer);
   connecting = true;
+  btnReconnect.hidden = true;
+  setStatus('正在连接…');
   try {
     const { token, password } = await requestTicket();
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -415,6 +428,7 @@ async function connect() {
       btnReconnect.hidden = true;
       setStatus('已连接', 'ok');
       applyDisplayMode(selDisplay.value);
+      if (!drawerClipboard.hidden) clipText.focus();
       updateResolutionBadge();
     });
     client.addEventListener('desktopname', (event) => {
@@ -437,6 +451,7 @@ async function connect() {
       clearTimeout(timeout);
       clearTimeout(resizeNegotiationTimer);
       connected = false;
+      if (!drawerKeys.hidden) toggleDrawer(null);
       releaseAllMods();
       rfb = null;
       resBadge.hidden = true;
@@ -461,4 +476,7 @@ new MutationObserver(updateResolutionBadge).observe(screen, {
   childList: true, subtree: true, attributes: true, attributeFilter: ['width', 'height'],
 });
 if (endpoint || initialTicket) void connect();
-else setStatus('缺少控制台连接信息', 'err');
+else {
+  setStatus('缺少控制台连接信息', 'err');
+  document.querySelector('#console-hint').hidden = false;
+}

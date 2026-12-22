@@ -1,7 +1,7 @@
 import { brand, isAdmin, rerender, session } from './context.js';
 import { adminGroupFor, adminGroups, adminSections, adminSidebarGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
-import { alertBox, btn, date, e, empty, field, icon, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zSettingRow } from './ui.js';
+import { alertBox, btn, date, e, empty, field, icon, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zNoticeCard, zSettingRow } from './ui.js';
 export const app = document.querySelector('#app');
 export const dialog = document.querySelector('#dialog');
 export const status = document.querySelector('#status');
@@ -625,29 +625,43 @@ export async function notifications() {
   });
   await load();
 }
-export function localAction(title, description, fn) { modal(title, `<p>${e(description)}</p>`, '确认', fn); }
-export function finishInstanceIpChange(instanceId, message, action) {
-  const version = routeVersion.value;
-  const refresh = () => {
-    if (version === routeVersion.value) return rerender({ preserveScroll: true });
-  };
-  if (!action) {
-    dialog.close();
-    flash(message);
-    return refresh();
-  }
+// A separate dialog preserves the editor beneath confirmations opened from node tools.
+export function confirmAction(message, { title = '确认操作', confirmTitle = '确认', cancelTitle = '取消', tone = 'warning' } = {}) {
+  const confirmation = document.createElement('dialog');
+  confirmation.className = 'confirmation-dialog';
+  confirmation.setAttribute('aria-label', title);
+  confirmation.innerHTML = `<form method="dialog"><div class="modal-head"><h2>${e(title)}</h2><button type="submit" class="btn bare" value="cancel" aria-label="关闭">${icon('close')}</button></div><div class="modal-content">${zNoticeCard(message, [], tone)}</div><div class="modal-footer"><button type="submit" class="btn secondary" value="cancel" autofocus>${e(cancelTitle)}</button><button type="submit" class="btn primary${tone === 'danger' ? ' danger' : ''}" value="confirm">${e(confirmTitle)}</button></div></form>`;
+  return new Promise(resolve => {
+    const controller = new AbortController();
+    confirmation.addEventListener('close', () => {
+      controller.abort();
+      const accepted = confirmation.returnValue === 'confirm';
+      confirmation.remove();
+      resolve(accepted);
+    }, { once: true });
+    if (dialog.open) dialog.addEventListener('close', () => confirmation.close(), { signal: controller.signal });
+    document.body.append(confirmation);
+    confirmation.showModal();
+  });
+}
+export function localAction(title, description, fn) { modal(title, zNoticeCard(description, [], 'warning'), '确认', fn); }
+export function applyInstanceIpConfigModal(instanceId, message, action) {
   const starting = action === 'start';
   const hint = starting ? '请开机以应用新的网络配置。' : '请重启服务器以应用新的网络配置。';
-  // Replace the completed form so a power error can only retry the power action.
-  modal('应用 IP 配置', `<p>${e(message)}</p><p>${e(hint)}</p>`, starting ? '立即开机' : '立即重启', async () => {
-    await api(`/instances/${instanceId}/power`, 'POST', { action });
-    dialog.close();
-    flash(starting ? '已开机' : '已发送重启指令');
+  modal('应用 IP 配置', `<p>${e(message)}</p>` + zNoticeCard(hint, [], starting ? 'info' : 'warning'), starting ? '立即开机' : '立即重启', () => {
+    const version = routeVersion.value;
+    submitBackgroundTask(() => api(`/instances/${instanceId}/power`, 'POST', { action }), {
+      pending: starting ? '开机任务已提交，正在后台执行' : '重启任务已提交，正在后台执行',
+      success: starting ? '已开机' : '已发送重启指令',
+      failure: starting ? '开机失败，请检查实例状态' : '重启失败，请检查实例状态',
+      refresh: () => {
+        if (version === routeVersion.value) return rerender({ preserveScroll: true });
+      },
+    });
   }, { draft: false });
   const later = dialog.querySelector('.modal-footer [data-close-dialog]');
   later.textContent = t('稍后');
   later.focus();
-  dialog.addEventListener('close', refresh, { once: true });
 }
 export function vmDeletionModal({ nodeId, vmid, name, instanceId, template = false, onCancel, onDeleted }) {
   const label = template ? '模板' : '虚拟机';

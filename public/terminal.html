@@ -8,22 +8,44 @@
 <link rel="stylesheet" href="/vendor/xterm/xterm.css">
 </head>
 <body>
-<div class="console-shell terminal-shell">
-  <header class="console-bar">
-    <div class="console-brand">
+<div class="console-shell terminal-page">
+  <div class="console-brand">
+    <div class="brand-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 6 6 6-6 6m8 0h6"/></svg></div>
+    <div class="identity">
       <strong>串口终端</strong>
-      <span id="terminal-status" class="console-status" role="status">正在连接…</span>
-    </div>
-    <div class="console-tools" role="toolbar" aria-label="终端工具栏">
-      <div class="tool-group">
-        <button type="button" class="tool-btn" id="btn-reconnect" hidden>重新连接</button>
-        <button type="button" class="tool-btn" id="btn-clear">清屏</button>
-        <button type="button" class="tool-btn" id="btn-language" data-lang-toggle data-i18n-skip aria-label="Switch to English" aria-pressed="false">EN</button>
+      <div class="console-meta" data-i18n-skip>
+        <span id="remote-target" hidden></span>
+        <span id="terminal-res" hidden></span>
       </div>
     </div>
-  </header>
-  <div class="terminal-hint" id="terminal-hint">通过实例的串行端口连接，需要系统已在串口上启用登录（Linux 云镜像默认支持）。如果长时间没有输出，请按一次回车。</div>
-  <div id="terminal" class="terminal-screen" data-i18n-skip></div>
+  </div>
+  <div class="connection">
+    <div class="connection-path" aria-hidden="true">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 6 6 6-6 6m8 0h6"/></svg>
+      <span></span>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1M7 17.5h1"/></svg>
+    </div>
+    <span id="terminal-status" class="console-status" role="status">正在连接…</span>
+    <p id="terminal-hint">请确认系统已启用串口登录。如果没有输出，请按一次回车。</p>
+    <button type="button" class="tool-btn primary" id="btn-reconnect" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7"/></svg>重新连接
+    </button>
+  </div>
+  <div class="session-tools" role="group" aria-label="终端工具栏">
+    <button type="button" class="tool-btn" id="btn-clear" aria-label="清屏" title="清屏">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16 11-12a2 2 0 0 1 3 0l3 3a2 2 0 0 1 0 3L11 21H7l-3-3a2 2 0 0 1 0-2ZM9 11l7 6m-5 4h10"/></svg><span>清屏</span>
+    </button>
+  </div>
+  <div class="view-tools">
+    <button type="button" class="tool-btn" id="btn-fullscreen" aria-label="全屏显示" aria-pressed="false" data-i18n-skip hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h6V3m6 0v6h6M3 15h6v6m6 0v-6h6"/></svg>
+    </button>
+    <button type="button" class="tool-btn" id="btn-language" data-lang-toggle data-i18n-skip aria-label="Switch to English" aria-pressed="false">EN</button>
+  </div>
+  <div class="terminal-screen">
+    <div id="terminal" data-i18n-skip></div>
+  </div>
 </div>
 <script src="/vendor/xterm/xterm.js"></script>
 <script src="/vendor/xterm/addon-fit.js"></script>

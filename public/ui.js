@@ -168,8 +168,14 @@ export const tile = (title, content, classes = '', more = '') => `<section class
 export const pageHead = (title, action = '') => `<div class="page-head"><h1>${e(title)}</h1>${action ? `<div class="page-head-actions">${action}</div>` : ''}</div>`;
 // 自动续费文案：开关开启即授权到期前从钱包扣款；站点全局关闭（AUTO_RENEW_ENABLED=0）时只记录偏好。
 // 策略来自 /branding 的 autoRenew 字段，缺失时按默认值（启用、到期前 3 天）展示。
-export const alertBox = (message, type = '') => `<div class="alert ${type}">${icon('info')}<div>${message}</div></div>`;
-export const zNoticeCard = (title, items, tone = 'info', extraHtml = '') => `<div class="z-modal-notice is-${tone}"><div class="z-modal-notice-title">${tone === 'danger' ? icon('info') : ''}${e(title)}</div>${items.length ? `<ol class="z-modal-notice-list">${items.map(t => `<li>${e(t)}</li>`).join('')}</ol>` : ''}${extraHtml}</div>`;
+export const alertBox = (message, type = '') => `<div class="alert ${type}" role="note">${icon('info')}<div class="notice-content">${message}</div></div>`;
+export const zNoticeCard = (title, items, tone = 'info', extraHtml = '') => `<div class="z-modal-notice is-${tone}" role="note">${icon('info')}<div class="notice-content"><div class="z-modal-notice-title">${e(title)}</div>${items.length ? `<ol class="z-modal-notice-list">${items.map(t => `<li>${e(t)}</li>`).join('')}</ol>` : ''}${extraHtml}</div></div>`;
+export const ipv6RemovalNotice = () => zNoticeCard('删除 IP 会重启运行中的服务器，期间服务将短暂中断。', [
+  '运行中的服务器会自动关机，移除完成后自动开机；已关机的服务器保持关机。',
+  '系统只移除所选 IPv6 地址并释放对应地址资源。其他 IPv6、IPv4 与内网通信不受影响。',
+  '按所选地址的剩余有效期退回对应费用。无限期实例不产生按剩余期限退款。',
+  '移除前的快照和备份不能恢复到此实例。',
+], 'warning');
 export const zTipIcon = (text) => `<span class="z-help-dot" title="${e(text)}" aria-label="${e(text)}">?</span>`;
 export const zGenPassword = () => {
   const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ', lower = 'abcdefghijkmnopqrstuvwxyz', digits = '23456789', sym = '!@#$%^&*';

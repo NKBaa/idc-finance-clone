@@ -1,6 +1,6 @@
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, copyTextSafe, createPollingRefresh, dialog, filters, finishInstanceIpChange, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, submitBackgroundTask, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, confirmAction, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, submitBackgroundTask, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
-import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
+import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, ipv6RemovalNotice, input, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
@@ -317,12 +317,7 @@ export async function adminPage(section = 'overview') {
             if (!row) return;
             const addresses = [...new Set([...(row.ipv6Addresses || []), row.ipv6].filter(address => address && address.includes(':')))];
             if (!addresses.length) return flash('没有可单独删除的 IPv6 地址', true);
-            modal('删除 IPv6 地址', `<p>${e(t('选择要从 {name} 删除的 IPv6 地址。', { name: row.name }))}</p>${field('IPv6 地址', select('address', addresses.map(address => [address, address]), addresses[0]))}${zNoticeCard('确认删除所选 IPv6 地址？', [
-              '运行中的服务器会自动关机，移除完成后自动开机；已关机的服务器保持关机。',
-              '系统只移除所选 IPv6 地址并释放对应地址资源。其他 IPv6、IPv4 与内网通信不受影响。',
-              '按所选地址的剩余有效期退回对应费用。无限期实例不产生按剩余期限退款。',
-              '移除前的快照和备份不能恢复到此实例。',
-            ], 'warning')}`, '删除所选地址', async values => {
+            modal('删除 IPv6 地址', ipv6RemovalNotice() + `<p>${e(t('选择要从 {name} 删除的 IPv6 地址。', { name: row.name }))}</p>${field('选择要删除的 IPv6', select('address', addresses.map(address => [address, address]), addresses[0]))}`, '删除所选地址', async values => {
               submitBackgroundTask(() => api(`/admin/instances/${row.id}/ipv6?address=${encodeURIComponent(values.address)}`, 'DELETE'), {
                 pending: 'IPv6 删除任务已提交，正在后台执行',
                 success: result => {
@@ -2913,10 +2908,12 @@ export async function ipImportModalWithPool(defaultPool, onSaved, nodes = []) {
       ${field('网桥覆盖', input('bridgeOverride', { placeholder: '留空使用节点绑定网桥' }))}
     </div>
     ${field('地址列表', area('addresses', '每行一个地址、范围或 CIDR，例如 192.168.9.200-192.168.9.220 或 240e::10-240e::50 或 240e:100::/120', '', true))}
-  `, '导入', async values => {
-    const created = await api('/admin/ip-addresses', 'POST', { ...values, prefix: Number(values.prefix) });
-    dialog.close(); flash(`已导入 ${created.length} 个 IP 地址`);
-    onSaved(created);
+  `, '导入', values => {
+    const payload = { ...values, prefix: Number(values.prefix) };
+    submitBackgroundTask(() => api('/admin/ip-addresses', 'POST', payload), {
+      success: created => `已导入 ${created.length} 个 IP 地址`,
+      failure: 'IP 地址导入失败，请检查地址池', refresh: onSaved,
+    });
   });
   const poolSel = dialog.querySelector?.('[name="poolType"]');
   const prefixEl = dialog.querySelector?.('[name="prefix"]');
@@ -2953,16 +2950,16 @@ export async function natRuleModal(trigger, onSaved, refresh) {
         </fieldset>
       </div>
     </div>
-  `, '创建', async values => {
-    let created;
-    try {
-      created = await api('/admin/nat-rules', 'POST', { ...values, publicPort: Number(values.publicPort), privatePort: Number(values.privatePort) });
-    } catch (error) {
-      if (error.status >= 500) void refresh().catch(() => {});
-      throw error;
-    }
-    dialog.close(); flash('NAT 规则已创建');
-    onSaved(created);
+  `, '创建', values => {
+    const payload = { ...values, publicPort: Number(values.publicPort), privatePort: Number(values.privatePort) };
+    submitBackgroundTask(async () => {
+      try {
+        return await api('/admin/nat-rules', 'POST', payload);
+      } catch (error) {
+        if (error.status >= 500) void refresh().catch(() => {});
+        throw error;
+      }
+    }, { success: 'NAT 规则已创建', failure: 'NAT 规则创建失败，请检查节点状态', refresh: onSaved });
   });
 }
 
@@ -3873,7 +3870,7 @@ export async function nodeControlModal(nodeId) {
       const action = button.dataset.nodeAction;
       if (['reboot', 'shutdown', 'pve_upgrade'].includes(action)) {
         const label = action === 'reboot' ? '重启该物理机节点' : action === 'shutdown' ? '关闭该物理机节点（关机后需物理/IPMI唤醒）' : '执行 apt-get dist-upgrade 升级 PVE 系统';
-        if (!confirm(`确认要${label}吗？`)) return;
+        if (!await confirmAction(`确认要${label}吗？`)) return;
       }
       button.disabled = true;
       try {
@@ -4309,7 +4306,7 @@ export async function nodeComponentsModal(nodeId) {
         row.classList.add('is-confirming');
         const confirmation = row.querySelector('.nc-image-confirm');
         confirmation.innerHTML = `<div class="nc-image-confirm-main">
-          <span class="nc-image-confirm-label" id="node-image-delete-warning">${icon('info')}<span>永久删除此镜像？此操作无法撤销。</span></span>
+          <div id="node-image-delete-warning">${zNoticeCard('永久删除此镜像？此操作无法撤销。', [], 'danger')}</div>
           <div class="nc-image-confirm-actions">${btn('取消', 'secondary', 'data-cancel-node-image')}${btn('确认删除', 'danger-solid', 'data-confirm-node-image aria-describedby="node-image-delete-warning"')}</div>
         </div><p class="nc-image-delete-error" role="alert"></p>`;
         confirmation.hidden = false;
@@ -4409,11 +4406,11 @@ export async function nodeComponentsModal(nodeId) {
       const key = fromCatalog ? item?.bindingKey : item?.key;
       if (!key) return;
       const alias = cloudName(item);
-      if (op === 'unbind-cloud' && !confirm(t('解除「{name}」的云端映射？', { name: alias }))) return;
+      if (op === 'unbind-cloud' && !await confirmAction(t('解除「{name}」的云端映射？', { name: alias }))) return;
       const previous = fromCatalog ? cloudBindings.find(row => systemKey(row.alias) === systemKey(item.alias)) : item;
       const body = { key, alias };
       if (op === 'bind-cloud') {
-        if (fromCatalog && previous && !confirm(t('将「{name}」切换到 {tag}？', { name: cloudName(previous), tag: item.tag }))) return;
+        if (fromCatalog && previous && !await confirmAction(t('将「{name}」切换到 {tag}？', { name: cloudName(previous), tag: item.tag }))) return;
         const name = prompt(t('设置云端模板的自定义名称（用于商品系统选项）'), previous ? cloudName(previous) : alias)?.trim();
         if (name === undefined) return;
         if (!name || name.length > 80) { flash('自定义名称须为 1–80 个字符', true); return; }
@@ -4450,7 +4447,9 @@ export async function nodeComponentsModal(nodeId) {
       if (!cleanAlias) { flash('请输入系统映射名称', true); return; }
       const vmidInput = prompt('目标模板 VMID（留空则自动从 PVE 分配可用 ID）：', item.recommendedVmid || '');
       if (vmidInput === null) return;
-      const asDefault = confirm('是否同时将导入后的模板设为本节点默认模板？\n（点「确定」设为默认，点「取消」仅加入系统映射）');
+      const asDefault = await confirmAction('是否同时将导入后的模板设为本节点默认模板？', {
+        confirmTitle: '设为默认', cancelTitle: '仅加入系统映射', tone: 'info',
+      });
       button.disabled = true;
       try {
         const res = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/templates/import-github`, 'POST', {
@@ -4476,8 +4475,8 @@ export async function nodeComponentsModal(nodeId) {
       event.stopPropagation();
       const id = button.dataset.retryTemplate || button.dataset.cleanTemplate || button.dataset.cancelTemplate;
       const op = button.dataset.retryTemplate ? 'retry' : button.dataset.cleanTemplate ? 'template-cleanup' : 'cancel';
-      if (op === 'template-cleanup' && !confirm('清理此版本的暂存分卷与归档？重试时需重新下载。')) return;
-      if (op === 'cancel' && !confirm('取消模板任务？已下载的分卷将保留。')) return;
+      if (op === 'template-cleanup' && !await confirmAction('清理此版本的暂存分卷与归档？重试时需重新下载。')) return;
+      if (op === 'cancel' && !await confirmAction('取消模板任务？已下载的分卷将保留。')) return;
       button.disabled = true;
       try {
         const result = await api('/admin/jobs/' + id + '/' + op, 'POST', {});
@@ -4494,7 +4493,7 @@ export async function nodeComponentsModal(nodeId) {
       const clean = alias.trim();
       if (!clean) { flash('请输入系统映射名称', true); return; }
       const previous = templates.find(template => template.vmid !== vmid && template.aliases.includes(clean));
-      if (previous && !confirm(`「${clean}」已绑定到模板 #${previous.vmid}，确定改绑到 #${vmid}？`)) return;
+      if (previous && !await confirmAction(`「${clean}」已绑定到模板 #${previous.vmid}，确定改绑到 #${vmid}？`)) return;
       await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/templates/bind`, 'POST', { vmid, alias: clean });
       flash(`已绑定 ${clean} → template:${vmid}`);
       await renderModal();
@@ -4742,9 +4741,9 @@ export async function bindingModal(nodeId) {
       + typeRow('ipv6Type', binding.ipv6Type || 'linux-bridge')
       + vlanRow('ipv6VlanTag', binding.ipv6VlanTag), 'net1')}
   </div>`;
-  modal('节点网卡绑定 · ' + nodeId, bodyHtml, '保存', async values => {
+  modal('节点网卡绑定 · ' + nodeId, bodyHtml, '保存', values => {
     const pickBridge = (name) => values[name] === '__custom__' ? (values[name + '_custom'] || '').trim() : (values[name] || '').trim();
-    await api('/admin/network-bindings', 'PUT', {
+    const payload = {
       nodeId,
       dedicatedBridge: pickBridge('dedicatedBridge'),
       dedicatedType: values.dedicatedType,
@@ -4756,9 +4755,10 @@ export async function bindingModal(nodeId) {
       ipv6Mode: values.ipv6Mode,
       ipv6Type: values.ipv6Type,
       ipv6VlanTag: values.ipv6VlanTag === '' ? null : Number(values.ipv6VlanTag),
+    };
+    submitBackgroundTask(() => api('/admin/network-bindings', 'PUT', payload), {
+      success: '节点网卡绑定已保存', failure: '节点网卡绑定保存失败，请检查网桥设置',
     });
-    clearModalDraft(activeModalDraftKey);
-    dialog.close(); flash('节点网卡绑定已保存'); await rerender();
   });
   dialog.classList.add('wizard-dialog');
 
@@ -5929,13 +5929,12 @@ export function productJsonImportModal(updateTable) {
     },
   ], null, 2);
   const body = `
-    <div class="z-modal-notice is-info">
-      <div class="z-modal-notice-title">JSON 导入说明</div>
+    ${zNoticeCard('JSON 导入说明', [], 'info', `
       <ol class="z-modal-notice-list">
         <li>支持粘贴单个商品对象 <code>{...}</code>、商品数组 <code>[...]</code> 或 <code>{"products":[...]}</code>，也可直接上传 <code>.json</code> 文件。</li>
         <li>金额字段（如 <code>monthlyPrice</code>、<code>addonPrices</code>、<code>upgradeUnitPrices</code>）单位为<strong>分</strong>（例如 <code>1990</code> 表示 ￥19.90）。</li>
       </ol>
-    </div>
+    `)}
     ${field('导入模式', select('mode', [['create', '仅新增商品（忽略原 ID）'], ['upsert', '匹配更新 / 不存在则新增（按 ID 或 名称+区域）']], 'create'))}
     <div class="z-modal-field">
       <span class="z-modal-label">选择 JSON 文件（可选）</span>

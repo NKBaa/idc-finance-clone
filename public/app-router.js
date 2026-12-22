@@ -1,4 +1,4 @@
-import { activeModalDraftKey, api, applyTheme, clearConfigError, clearModalDraft, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, submitBackgroundTask, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
+import { activeModalDraftKey, api, applyTheme, clearConfigError, clearModalDraft, confirmAction, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, submitBackgroundTask, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, isAdmin, registerRouter, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
 import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
@@ -445,8 +445,8 @@ document.addEventListener('click', async event => {
       const id = el.dataset.retryTemplate || el.dataset.cleanTemplate || el.dataset.cancelTemplate;
       const operation = el.dataset.retryTemplate ? 'retry' : el.dataset.cleanTemplate ? 'template-cleanup' : 'cancel';
       const cleanup = operation === 'template-cleanup';
-      if (cleanup && !confirm('清理此版本的暂存分卷与归档？重试时需要重新下载。')) return;
-      if (operation === 'cancel' && !confirm('取消模板任务？已下载的分卷将保留。')) return;
+      if (cleanup && !await confirmAction('清理此版本的暂存分卷与归档？重试时需要重新下载。')) return;
+      if (operation === 'cancel' && !await confirmAction('取消模板任务？已下载的分卷将保留。')) return;
       el.disabled = true;
       try {
         const result = await api('/admin/jobs/' + id + '/' + operation, 'POST', {});

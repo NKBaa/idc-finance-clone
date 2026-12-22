@@ -1,5 +1,6 @@
 // 实例串口终端：向后端申请一次性票据，再经控制台代理连接 PVE 的串口 WebSocket。
 import { language, setLanguage, t } from './i18n.js';
+import { remoteTarget, initRemoteBar } from './remote-ui.js';
 
 const statusEl = document.querySelector('#terminal-status');
 const hintEl = document.querySelector('#terminal-hint');
@@ -7,21 +8,22 @@ const container = document.querySelector('#terminal');
 const btnReconnect = document.querySelector('#btn-reconnect');
 const btnClear = document.querySelector('#btn-clear');
 
-const params = new URLSearchParams(location.search);
-const instance = params.get('instance') || '';
-const node = params.get('node') || '';
-const vmid = params.get('vmid') || '';
-const endpoint = /^[1-9]\d*$/.test(instance) ? '/instances/' + instance + '/serial'
-  : /^[a-z0-9][a-z0-9-]{0,63}$/.test(node) && /^[1-9]\d{2,8}$/.test(vmid) ? '/admin/pve/vms/' + node + '/' + vmid + '/serial'
-  : '';
+const dimensions = document.querySelector('#terminal-res');
+const target = remoteTarget(new URLSearchParams(location.search));
+const endpoint = target.path && target.path + '/serial';
 
 const FitAddonClass = window.FitAddon?.FitAddon || window.FitAddon;
-const term = new window.Terminal({ cursorBlink: true, fontSize: 14, fontFamily: "Consolas, 'Courier New', 'Noto Sans Mono CJK SC', 'Microsoft YaHei', monospace", scrollback: 10000, allowTransparency: false });
+const term = new window.Terminal({
+  cursorBlink: true, fontSize: 14, lineHeight: 1.18,
+  fontFamily: "Consolas, 'Courier New', 'Noto Sans Mono CJK SC', 'Microsoft YaHei', monospace",
+  scrollback: 10000,
+  theme: { background: '#0a0e15', foreground: '#e2e8f0', cursor: '#86bcff', selectionBackground: '#27446a' },
+});
+initRemoteBar(target, () => term.focus());
 const fit = new FitAddonClass();
 term.loadAddon(fit);
 term.open(container);
-fit.fit();
-window.addEventListener('resize', () => { try { fit.fit(); } catch { /* 窗口不可见时忽略 */ } });
+new ResizeObserver(() => fit.fit()).observe(container);
 
 let socket = null;
 let retryTimer;
@@ -31,7 +33,8 @@ let stopped = false;
 // 状态和提示在连接过程中会动态写入；记住中文原文，切换语言后按新语言重新显示。
 let statusSource = '';
 let statusParams;
-let hintSource = '';
+const defaultHint = '请确认系统已启用串口登录。如果没有输出，请按一次回车。';
+let hintSource = defaultHint;
 function renderTexts() {
   statusEl.textContent = t(statusSource, statusParams);
   if (hintSource) hintEl.textContent = t(hintSource);
@@ -39,7 +42,8 @@ function renderTexts() {
 function setStatus(text, tone = '', params) {
   statusSource = text;
   statusParams = params;
-  statusEl.dataset.tone = tone;
+  statusEl.dataset.tone = ready ? 'ok' : tone;
+  statusEl.parentElement.classList.toggle('compact', ready);
   renderTexts();
 }
 function setHint(text) {
@@ -79,6 +83,8 @@ async function connect() {
   if (connecting || (socket && socket.readyState < WebSocket.CLOSING)) return;
   if (!endpoint) { setStatus('缺少实例参数', 'error'); setHint('请从实例详情页打开串口终端。'); return; }
   clearTimeout(retryTimer);
+  btnReconnect.hidden = true;
+  setHint(defaultHint);
   setStatus('正在连接…');
   let ticket;
   connecting = true;
@@ -106,10 +112,12 @@ async function connect() {
     clearTimeout(timeout);
     retryCount = 0;
     btnReconnect.hidden = true;
-    setStatus('已连接');
+    statusEl.parentElement.classList.add('has-session');
     hintEl.hidden = true;
     fit.fit();
     ready = true;
+    setStatus('已连接');
+    dimensions.hidden = false;
     sendSize(term);
     term.focus();
   };
@@ -131,13 +139,17 @@ async function connect() {
 let connecting = false;
 let ready = false;
 function sendSize({ cols, rows }) {
+  dimensions.textContent = cols + '×' + rows;
   if (ready && socket?.readyState === WebSocket.OPEN) socket.send(cols + ':' + rows);
 }
 const encoder = new TextEncoder();
 term.onResize(sendSize);
 term.onData((data) => { if (ready && socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data)); });
 btnReconnect.addEventListener('click', () => { stopped = false; retryCount = 0; void connect(); });
-btnClear.addEventListener('click', () => term.clear());
+btnClear.addEventListener('click', () => {
+  term.clear();
+  term.focus();
+});
 // 页面上有语言切换入口；i18n.js 会改写标题栏、状态和按钮文字，终端屏幕区域标记为跳过，不会被翻译。
 document.querySelector('#btn-language').addEventListener('click', () => void setLanguage(language() === 'en' ? 'zh' : 'en'));
 // i18n.js 遍历文档时只认识「先出现中文、再被翻译」的节点；这里按保存的原文重写，切换后动态状态也是新语言。
