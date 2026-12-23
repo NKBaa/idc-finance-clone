@@ -1,6 +1,6 @@
-import { api, createPollingRefresh, flash, list, localAction, modal, record, refreshableTable, submitBackgroundTask } from './app-core.js';
+import { api, bindConfigErrors, copyTextSafe, createPollingRefresh, dialog, flash, list, localAction, modal, record, refreshableTable, showConfigError, submitBackgroundTask } from './app-core.js';
 import { adminNav } from './admin-nav.js';
-import { alertBox, area, btn, date, e, empty, field, input, link, select, statusBadge, tabs } from './ui.js';
+import { alertBox, area, btn, date, e, empty, field, icon, input, link, select } from './ui.js';
 import { t } from './i18n.js';
 
 const states = {
@@ -8,7 +8,10 @@ const states = {
   stopped: '已停用', offline: '回源不可用', blocked: '已暂停', removing: '清理中', migrating: '等待旧网关清理', error: '同步失败',
 };
 const actions = { start: '启动', stop: '停用', delete: '删除网站', block: '强制暂停', recheck: '重新审核', check: '验证域名' };
-const stateBadge = site => statusBadge(site.status === 'active' ? 'active' : 'pending', t(states[site.status]));
+function stateBadge(site) {
+  const tone = { active: 'ok', stopped: 'muted', removing: 'muted', blocked: 'bad', error: 'bad', offline: 'bad', review_failed: 'bad' };
+  return '<span class="site-state is-' + (tone[site.status] || 'warn') + '">' + e(t(states[site.status] || site.status)) + '</span>';
+}
 const reviewText = review => e((review.manual ? t('复审通过') : review.score) + ' · ' + review.reason);
 
 function failureNotice(site) {
@@ -21,46 +24,90 @@ function failureNotice(site) {
 
 function editWebsite(site, instances, selectedId, submit) {
   const choices = instances.filter(vm => vm.used < vm.limit).map(vm => [vm.id, '#' + vm.id + ' ' + vm.name + ' · ' + vm.ip + ' · '
-    + (vm.gatewayMode === 'public' ? '生产网关' : '测试网关') + ' · ' + vm.used + '/' + vm.limit]);
+    + t(vm.gatewayMode === 'public' ? '生产网关' : '测试网关') + ' · ' + vm.used + '/' + vm.limit]);
   const proxy = site?.proxy || {};
   const headerText = rows => (rows || []).map(row => row.name + ': ' + row.value).join('\n');
-  const fields = (site ? '' : field('关联服务器', select('instanceId', choices, selectedId)))
-    + field('域名（最多 5 个，每行一个）', area('domains', 'example.com', site?.domains.join('\n')))
-    + '<div class="form-grid">' + field('回源协议', select('protocol', [['http','HTTP'],['https','HTTPS']], site?.protocol || 'http'))
-    + field('回源端口', input('port', { type: 'number', value: site?.port || 80, min: 1, max: 65535, required: true }))
-    + field('分组', input('group', { value: site?.group, maxlength: 40 })) + field('备注', input('notes', { value: site?.notes, maxlength: 200 })) + '</div>'
-    + '<details class="website-proxy-editor"' + (site?.proxy ? ' open' : '') + '><summary>高级代理设置</summary>'
-    + '<p class="muted">这些选项会写入网关 Caddy 配置。WebSocket 默认由反向代理支持。</p>'
-    + '<div class="form-grid">'
-    + field('压缩响应', select('proxyCompression', [['off','关闭'],['gzip','Gzip'],['zstd','Zstandard'],['gzip zstd','Gzip + Zstandard']], proxy.compression || 'off'))
-    + field('上游 Host', input('proxyUpstreamHost', { value: proxy.upstreamHost || '', placeholder: '保留原始 Host' }))
-    + field('上游 TLS SNI', input('proxyUpstreamSni', { value: proxy.upstreamSni || '', placeholder: 'HTTPS 回源时可覆盖' }))
-    + '</div>'
-    + '<div class="form-grid">'
-    + field('请求头（每行 Name: value）', area('proxyRequestHeaders', 'X-Forwarded-Proto: https', headerText(proxy.requestHeaders)))
-    + field('响应头（每行 Name: value）', area('proxyResponseHeaders', 'X-Frame-Options: SAMEORIGIN', headerText(proxy.responseHeaders)))
-    + '</div>'
-    + '<div class="website-proxy-switches">'
-    + '<label class="check"><input type="checkbox" name="proxyForceHttps"' + (proxy.forceHttps ? ' checked' : '') + '><span>HTTP 自动跳转 HTTPS</span></label>'
-    + '<label class="check"><input type="checkbox" name="proxyAccessLog"' + (proxy.accessLog ? ' checked' : '') + '><span>记录访问日志</span></label>'
-    + '<label class="check"><input type="checkbox" name="proxyWebsocket"' + (proxy.websocket !== false ? ' checked' : '') + '><span>允许 WebSocket 升级</span></label>'
-    + '</div></details>'
-    + alertBox(t('生产网关填写正式域名并指向公网入口，开放 TCP 80/443 后自动申请 HTTPS 证书。测试网关仅填写 .test 域名。两种模式都需要配置验证 TXT 记录。'), 'info');
-  modal(site ? '编辑网站' : '创建网站', fields, '保存', (values, form) => {
+  const toggle = (name, label, checked) => `<label class="site-switch switch-check"><span>${e(t(label))}</span>
+    <input type="checkbox" role="switch" name="${name}" ${checked ? 'checked' : ''}>
+    <span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label>`;
+  const server = site
+    ? `<div class="site-bound-server">${icon('server')}<strong>#${e(site.instanceId)} ${e(site.name)}</strong>${stateBadge(site)}</div>`
+    : field('关联服务器', select('instanceId', choices, selectedId, '', { ariaLabel: '关联服务器' }));
+  const panels = [
+    ['basic', '基本设置', 'globe', `
+      ${server}
+      ${field('域名（最多 5 个，每行一个）', area('domains', 'example.com\nwww.example.com', site?.domains.join('\n')))}
+      <small data-domain-help></small>
+      <div class="site-pair">
+        ${field('回源协议', select('protocol', [['http','HTTP'],['https','HTTPS']], site?.protocol || 'http', '', { ariaLabel: '回源协议' }))}
+        ${field('回源端口', input('port', { type: 'number', value: site?.port || 80, min: 1, max: 65535, required: true }))}
+      </div>
+      <div class="site-origin-preview">${icon('transfer')}<span>回源地址</span><code data-origin-preview></code></div>
+      ${field('分组', input('group', { value: site?.group, maxlength: 40 }))}
+      ${field('备注', input('notes', { value: site?.notes, maxlength: 200 }))}`],
+    ['proxy', '反向代理', 'network', `
+      ${field('压缩响应', select('proxyCompression', [['off','关闭'],['gzip','Gzip'],['zstd','Zstandard'],['gzip zstd','Gzip + Zstandard']], proxy.compression || 'off', '', { ariaLabel: '压缩响应' }))}
+      ${field('上游 Host', input('proxyUpstreamHost', { value: proxy.upstreamHost, placeholder: '保留原始 Host', maxlength: 253 }))}
+      ${field('上游 TLS SNI', input('proxyUpstreamSni', { value: proxy.upstreamSni, placeholder: 'HTTPS 回源时可覆盖', maxlength: 253 }))}
+      <div class="site-switches">
+        ${toggle('proxyForceHttps', 'HTTP 自动跳转 HTTPS', proxy.forceHttps)}
+        ${toggle('proxyAccessLog', '记录访问日志', proxy.accessLog)}
+        ${toggle('proxyWebsocket', '允许 WebSocket 升级', proxy.websocket !== false)}
+      </div>`],
+    ['headers', 'HTTP 头', 'file', `
+      ${field('请求头（每行 Name: value）', area('proxyRequestHeaders', 'X-Forwarded-Proto: https', headerText(proxy.requestHeaders), false))}
+      ${field('响应头（每行 Name: value）', area('proxyResponseHeaders', 'X-Frame-Options: SAMEORIGIN', headerText(proxy.responseHeaders), false))}`],
+  ];
+  const fields = `<div class="site-editor">
+    <div class="site-editor-nav" role="group" aria-label="网站配置">
+      ${panels.map(([id, label, glyph]) => btn(label, '', `data-site-panel="${id}" aria-pressed="${id === 'basic'}"`, glyph)).join('')}
+    </div>
+    ${panels.map(([id, , , content]) => `<section data-wizard-pane="${id}" ${id === 'basic' ? '' : 'hidden'}>${content}</section>`).join('')}
+  </div>`;
+  const draft = site ? { draftKey: 'website-edit:' + site.id }
+    : selectedId !== null ? { draftKey: 'website-create:' + selectedId, draftExclude: ['instanceId'] } : {};
+  modal(site ? '编辑网站' : '创建网站', fields, site ? '保存' : '创建网站', (values, form) => {
+    for (const control of [form.elements.proxyRequestHeaders, form.elements.proxyResponseHeaders]) {
+      if (control.value.split(/\r?\n/).some(line => line.trim() && !/^\s*[^:\s]+:\s*\S/.test(line))) {
+        showConfigError(control, t('请按 Name: value 格式填写，每行一条'));
+        return false;
+      }
+    }
     const parseHeaders = value => String(value || '').split(/\r?\n/).map(line => {
       const index = line.indexOf(':');
       return index > 0 ? { name: line.slice(0, index).trim(), value: line.slice(index + 1).trim() } : null;
     }).filter(Boolean);
     submit({ ...values,
-      action: site ? 'edit' : 'create', ids: site ? [site.id] : [], instanceId: Number(values.instanceId),
+      action: site ? 'edit' : 'create', ids: site ? [site.id] : [], instanceId: site?.instanceId ?? Number(values.instanceId),
       domains: values.domains.trim().split(/[\s,，]+/), port: Number(values.port),
       proxy: { forceHttps: form.elements.proxyForceHttps.checked, compression: values.proxyCompression,
         upstreamHost: values.proxyUpstreamHost, upstreamSni: values.proxyUpstreamSni,
         requestHeaders: parseHeaders(values.proxyRequestHeaders), responseHeaders: parseHeaders(values.proxyResponseHeaders),
         accessLog: form.elements.proxyAccessLog.checked, websocket: form.elements.proxyWebsocket.checked },
     });
-  },
-  !site && selectedId !== null ? { draftKey: 'website-create:' + selectedId, draftExclude: ['instanceId'] } : {});
+  }, draft);
+  const form = dialog.querySelector('form');
+  const nav = form.querySelector('.site-editor-nav');
+  function showPanel(id) {
+    for (const button of nav.children) button.setAttribute('aria-pressed', String(button.dataset.sitePanel === id));
+    for (const pane of form.querySelectorAll('[data-wizard-pane]')) pane.hidden = pane.dataset.wizardPane !== id;
+  }
+  nav.addEventListener('click', event => {
+    const button = event.target.closest('[data-site-panel]');
+    if (button) showPanel(button.dataset.sitePanel);
+  });
+  bindConfigErrors(form, control => showPanel(control.closest('[data-wizard-pane]').dataset.wizardPane));
+  function updateOrigin() {
+    const { instanceId, protocol, port } = form.elements;
+    const id = site?.instanceId ?? Number(instanceId.value);
+    const vm = instances.find(row => row.id === id);
+    const ip = site?.originIp || vm?.ip;
+    form.querySelector('[data-origin-preview]').textContent = ip && port.value ? `${protocol.value}://${ip}:${port.value}` : '—';
+    form.querySelector('[data-domain-help]').textContent = t((site?.gatewayMode || vm?.gatewayMode) === 'isolated'
+      ? '测试网关仅支持 .test 域名和本地证书。' : '保存后请配置 DNS 解析和 TXT 验证记录。');
+  }
+  form.addEventListener('input', updateOrigin);
+  updateOrigin();
 }
 function reviewSettings(settings) {
   const categories = [
@@ -130,12 +177,46 @@ async function rootCertificate(path, site, button, root) {
   finally { button.disabled = false; }
 }
 
-function siteSummary(websites) {
-  const count = state => websites.filter(site => site.status === state).length;
-  const metrics = [['total', '网站总数', websites.length], ['active', '运行中', count('active')], ['review', '等待审核', count('review')], ['blocked', '已暂停', count('blocked')]];
-  return metrics.map(([state, label, value]) => '<section class="website-stat website-stat-' + state + '">'
-    + '<span class="website-stat-label"><i aria-hidden="true"></i>' + e(t(label)) + '</span>'
-    + '<strong>' + value + '</strong></section>').join('');
+function dnsSettings(site, submit) {
+  const ingress = site.gatewayMode === 'public' ? site.publicIngress : site.gatewayIp;
+  const type = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ingress) ? 'A' : 'CNAME';
+  const copyCell = (label, value) => `<div class="site-dns-value" data-label="${e(t(label))}"><code>${e(value)}</code>
+    ${btn('', 'bare', 'data-dns-copy aria-label="复制" title="复制"', 'copy')}</div>`;
+  const row = (kind, host, value) => `<div class="site-dns-row"><b>${kind}</b>${copyCell('主机记录', host)}${copyCell('记录值', value)}</div>`;
+  const rows = site.domains.map(domain => (ingress ? row(type, domain, ingress) : '') + row('TXT', '_idc-verify.' + domain, site.token));
+  modal('DNS 验证', `<div class="site-dns">
+    <div class="site-dns-row site-dns-head"><span>类型</span><span>主机记录</span><span>记录值</span></div>
+    ${rows.join('')}</div>`, '验证域名', () => submit({ action: 'check', ids: [site.id] }));
+  dialog.querySelector('.site-dns').addEventListener('click', event => {
+    const button = event.target.closest('[data-dns-copy]');
+    if (button) void copyTextSafe(button.previousElementSibling.textContent);
+  });
+}
+
+function certificateInfo(site, domain) {
+  if (site.status !== 'active') return { label: '—', tone: 'muted' };
+  const expiry = Date.parse(site.certificates?.[domain]);
+  if (expiry > Date.now()) return { label: '有效', tone: 'ok', expiry };
+  const error = site.certificateErrors?.[domain];
+  if (error) return { label: '申请失败', tone: 'bad', error, expiry };
+  if (Number.isFinite(expiry)) return { label: '已过期', tone: 'bad', expiry };
+  return { label: '待确认', tone: 'warn' };
+}
+
+function certificateSummary(site) {
+  const entries = site.domains.map(domain => certificateInfo(site, domain));
+  const issue = entries.find(item => item.tone === 'bad') || entries.find(item => item.tone !== 'ok');
+  const label = issue ? t(issue.label) : date(Math.min(...entries.map(item => item.expiry))).slice(0, 10);
+  return `<span class="site-ssl is-${issue?.tone || 'ok'}">${icon('shield')}${e(label)}</span>`;
+}
+
+function siteName(site) {
+  const [domain, ...aliases] = site.domains;
+  const title = site.status === 'removing' ? e(domain) : btn(domain, 'site-domain', `data-site="${site.id}" data-operation="edit"`);
+  const visit = site.status === 'active' ? `<a href="https://${e(domain)}/" target="_blank" rel="noopener noreferrer" aria-label="访问网站" title="访问网站">${icon('external')}</a>` : '';
+  return `<div class="site-name">${icon('globe')}<div><div>${title}${visit}</div>
+    ${aliases.length ? '<small>' + aliases.map(e).join('<br>') + '</small>' : ''}
+    ${site.notes ? `<small class="site-inline-notes" data-i18n-skip>${e(site.notes)}</small>` : ''}</div></div>`;
 }
 
 export function mountInstanceWebsites(root, path, instanceId) {
@@ -204,37 +285,59 @@ export async function websitesPage(admin = false) {
   function operation(site, action, label, danger = false) {
     return btn(label || actions[action], 'text-btn' + (danger ? ' danger' : ''), 'data-site="' + site.id + '" data-operation="' + action + '"');
   }
+  function siteActions(site) {
+    if (site.status === 'removing') return '—';
+    const lifecycle = site.blocked ? operation(site, admin ? 'recheck' : 'appeal', admin ? '重新审核' : '申诉')
+      : operation(site, site.enabled ? 'stop' : 'start');
+    const items = lifecycle + (admin && !site.blocked ? operation(site, 'block', '', true) : '') + operation(site, 'delete', '', true);
+    const menuId = 'site-actions-' + site.id;
+    return `<div class="site-actions">
+      ${operation(site, 'edit', '配置')}
+      ${operation(site, 'dns', 'DNS 验证')}
+      <button type="button" class="btn text-btn" popovertarget="${menuId}">更多${icon('next')}</button>
+      <div class="site-more" id="${menuId}" popover>${items}</div>
+    </div>`;
+  }
   const columns = {
-    sites: ['域名', ...(admin ? ['用户'] : []), '关联服务器', '回源', '状态', '分组', '操作'],
+    sites: ['网站名称', '状态', '关联服务器', '反向代理', 'HTTPS 到期日', '分组', '备注', '操作'],
     certificates: ['域名','证书类型','有效期至','状态','操作'],
     reviews: ['域名','审核时间','审核结果','申诉','操作'],
     gateways: ['网关','节点','VMID','网关 IP','公网入口','版本','部署时入口检查','上次同步','状态'],
+  };
+  const layout = {
+    sites: ['title','status','detail','time','detail','detail','detail','actions'],
+    certificates: ['title','detail','time','status','actions'],
+    reviews: ['title','time','detail','detail','actions'],
+    gateways: ['title','detail','detail','detail','detail','detail','detail','time','status'],
   };
   function rows() {
     if (section === 'gateways') return data.gateways.map(vm => record(vm, [e(vm.name), e(vm.nodeId), e(vm.vmid), e(vm.ip || '—'), e(vm.publicIngress || '未配置'), e(vm.gatewayVersion),
       vm.ip ? e(t(vm.gatewayIngress === 'node' ? '节点访问通过' : vm.gatewayIngress === 'recovered' ? '接管时服务核验通过' : '仅来宾机自检通过')) : '—',
       vm.gatewayCheckedAt ? date(vm.gatewayCheckedAt) : '—', e(t(vm.gatewayError || (vm.ip ? vm.gatewayMode === 'public' ? '生产模式' : '测试隔离模式' : '需重新部署网关')))]));
+    const origins = new Map(data.instances.map(vm => [vm.id, vm.ip]));
     return data.websites.flatMap(site => {
-      const names = site.domains.map(e).join('<br>');
       const row = { ...site, domain: site.domains.join(' ') };
       if (section === 'certificates') return site.domains.map(domain => {
-        const expires = site.status === 'active' ? site.certificates[domain] : '';
-        const valid = Date.parse(expires) > Date.now();
-        const certificateError = site.certificateErrors?.[domain];
-        return record({ ...row, domain }, [e(domain), 'Caddy · ' + e(t(site.gatewayMode === 'public' ? '公网证书' : '本地证书')), expires ? date(expires) : '—',
-          valid ? statusBadge('active', t('有效')) : site.status === 'active' && certificateError ? statusBadge('pending', t('申请失败')) + '<br><small class="negative">' + e(certificateError) + '</small>' : site.status === 'active' ? statusBadge('pending', t('待确认')) : stateBadge(site),
+        const cert = certificateInfo(site, domain);
+        const state = site.status !== 'active' ? stateBadge(site)
+          : `<span class="site-state is-${cert.tone}">${e(t(cert.label))}</span>` + (cert.error ? '<small class="negative">' + e(cert.error) + '</small>' : '');
+        return record({ ...row, domain }, [e(domain), 'Caddy · ' + e(t(site.gatewayMode === 'public' ? '公网证书' : '本地证书')),
+          Number.isFinite(cert.expiry) ? date(cert.expiry) : '—', state,
           operation(site, 'dns', 'DNS 验证') + (site.status === 'active' && site.gatewayIp && site.gatewayMode === 'isolated' ? operation(site, 'root', '本地根证书') : '')]);
       });
-      if (section === 'reviews') return record(row, [names, site.review ? date(site.review.at) : '—',
+      if (section === 'reviews') return record(row, [site.domains.map(e).join('<br>'), site.review ? date(site.review.at) : '—',
         (site.review ? reviewText(site.review) : stateBadge(site)) + failureNotice(site), e(site.appeal || '—'),
         admin ? operation(site, 'history', '审核记录') + operation(site, 'recheck')
           + (site.blocked && site.review ? operation(site, 'approve', '复审通过') : '') : site.blocked ? operation(site, 'appeal', '申诉') : '—']);
-      const buttons = operation(site, 'dns', 'DNS 验证') + operation(site, 'edit', '配置')
-        + (site.blocked ? operation(site, admin ? 'recheck' : 'appeal', admin ? '重新审核' : '申诉') : operation(site, site.enabled ? 'stop' : 'start'))
-        + (admin && !site.blocked ? operation(site, 'block', '', true) : '') + operation(site, 'delete', '', true);
-      return record(row, [names, ...(admin ? ['#' + site.userId] : []), '#' + site.instanceId + ' ' + e(site.name),
-        e(site.protocol.toUpperCase() + ' · ' + site.port), stateBadge(site) + failureNotice(site), e(site.group || '—'),
-        site.status === 'removing' ? '—' : '<div class="action-row">' + buttons + '</div>']);
+      const ip = site.originIp || origins.get(site.instanceId);
+      const origin = ip ? `${site.protocol}://${ip}:${site.port}` : site.protocol.toUpperCase() + ' · ' + site.port;
+      const server = `<div>#${e(site.instanceId)} ${e(site.name)}
+        <small class="site-inline-origin">${e(origin)}</small>
+        ${admin ? '<small>' + e(t('用户')) + ' #' + e(site.userId) + '</small>' : ''}</div>`;
+      const group = site.group ? `<span class="site-group" data-i18n-skip>${e(site.group)}</span>` : '—';
+      const notes = site.notes ? `<span class="site-notes" data-i18n-skip title="${e(site.notes)}">${e(site.notes)}</span>` : '—';
+      return record({ ...row, origin }, [siteName(site), stateBadge(site) + failureNotice(site), server, e(origin),
+        certificateSummary(site), group, notes, siteActions(site)]);
     });
   }
   let creation = creationState();
@@ -242,35 +345,61 @@ export async function websitesPage(admin = false) {
     if (!sites) return '';
     if (creation.reason) return alertBox(t(creation.reason), 'warning');
     if (!data.instances.length) return alertBox(t('需要已部署的反向代理网关和已分配 NAT 地址的实例。'), 'info');
-    return alertBox(t(data.instances.some(instance => instance.gatewayMode === 'public')
-      ? '生产网关支持正式域名并自动申请 HTTPS 证书。请将域名解析到公网入口，开放 TCP 80/443，并配置验证 TXT 记录。'
-      : '测试网关仅支持 .test 域名和本地证书。'), 'info');
+    if (data.instances.some(instance => instance.gatewayMode === 'public')) return '';
+    return alertBox(t('测试网关仅支持 .test 域名和本地证书。'), 'info');
   }
   const instanceQuery = selected === null ? '' : '&instance=' + encodeURIComponent(selected);
-  const nav = tabs(sections.map(([key, label]) => [key, label, path + '?tab=' + key + instanceQuery]), section);
-  return list({ title: '网站管理', tableClass: 'website-list', navigation: (admin ? adminNav('websites') : '') + nav,
-    afterNavigation: (sites ? '<div class="website-summary" data-site-summary>' + siteSummary(data.websites) + '</div>' : '')
-      + '<div data-site-note>' + creationNote() + '</div>' + (sites && admin && !data.settings.enabled ? alertBox(t('请在审核与申诉中配置 AI 内容审核接口。'), 'warning') : ''),
-    columns: columns[section], rows: rows(), patchCells: section !== 'certificates',
+  const glyphs = { sites: 'globe', certificates: 'shield', reviews: 'file', gateways: 'network' };
+  const nav = `<nav class="site-nav" aria-label="网站管理">${sections.map(([key, label]) =>
+    `<a href="${e(path + '?tab=' + key + instanceQuery)}" ${section === key ? 'aria-current="page"' : ''}>
+      ${icon(glyphs[key])}<span>${e(t(label))}</span>${key === 'sites' ? '<b data-site-total>' + data.websites.length + '</b>' : ''}</a>`).join('')}</nav>`;
+  function siteFilters() {
+    const groups = new Set();
+    const counts = new Map();
+    for (const site of data.websites) {
+      if (site.group) groups.add(site.group);
+      counts.set(site.status, (counts.get(site.status) || 0) + 1);
+    }
+    return [
+      { name: 'group', label: '全部分组', options: [...groups].sort().map(group => [group, group]) },
+      { name: 'status', label: '全部状态', options: Object.entries(states).map(([key, label]) => [key, t(label) + ' (' + (counts.get(key) || 0) + ')']) },
+    ];
+  }
+  let filters = sites ? siteFilters() : [];
+  return list({ title: '网站管理', tableClass: 'website-list site-' + section, navigation: (admin ? adminNav('websites') : '') + nav,
+    afterNavigation: '<div data-site-note>' + creationNote() + '</div>' + (sites && admin && !data.settings.enabled ? alertBox(t('请在审核与申诉中配置 AI 内容审核接口。'), 'warning') : ''),
+    columns: columns[section], compactColumns: layout[section], rows: rows(), patchCells: section !== 'certificates',
     action: (sites ? btn('创建网站', 'primary', 'data-site-new' + (creation.enabled ? '' : ' disabled'), 'plus') : '')
       + (admin && section === 'reviews' ? btn('AI 内容审核', 'primary', 'data-site-settings', 'cog') : '')
       + (section === 'gateways' ? link('/admin/compute-nodes', '计算节点', 'secondary') : '')
-      + btn('刷新', 'secondary', 'data-site-refresh', 'refresh'),
-    filters: sites ? [{ name: 'status', label: '全部状态', options: Object.entries(states) }] : [],
+      + btn('', 'secondary', 'data-site-refresh title="刷新" aria-label="刷新"', 'refresh'),
+    filters, placeholder: sites ? '搜索域名、服务器或备注' : '输入关键字',
     orderBy: { 0: row => row.domain || row.name }, selectable: sites, bulkActions: ['start','stop'].map(value => ({ value, label: actions[value] })),
-    onBulk: confirm, emptyMarkup: empty(section === 'gateways' ? '暂无反向代理网关' : '暂无记录', '', '', 'network'),
+    onBulk: confirm, emptyMarkup: empty(section === 'gateways' ? '暂无反向代理网关' : '暂无记录', '', '', glyphs[section]),
     afterMount(root, replaceRows) {
-      const summary = document.querySelector('[data-site-summary]');
+      const total = document.querySelector('[data-site-total]');
+      const clear = root.querySelector('[data-clear]');
+      clear.title = t('清除筛选');
+      clear.setAttribute('aria-label', clear.title);
+      clear.replaceChildren(clear.querySelector('svg'));
+      function refreshFilters() {
+        const next = siteFilters();
+        for (const [index, filter] of next.entries()) {
+          if (JSON.stringify(filter.options) === JSON.stringify(filters[index].options)) continue;
+          const control = root.querySelector(`select[name="${filter.name}"]`);
+          const value = control.value;
+          control.replaceChildren(control.options[0], ...filter.options.map(([id, label]) => new Option(label, id, false, id === value)));
+        }
+        filters = next;
+      }
       const refresh = createPollingRefresh(root, async () => {
         if (document.hidden) return true;
         const latest = await api(listPath);
         if (!root.isConnected) return false;
         data = latest;
+        if (sites) refreshFilters();
         replaceRows(rows());
-        if (summary) {
-          const next = siteSummary(data.websites);
-          if (summary.innerHTML !== next) summary.innerHTML = next;
-        }
+        if (total && total.textContent !== String(data.websites.length)) total.textContent = String(data.websites.length);
         creation = creationState();
         const add = root.querySelector('[data-site-new]');
         if (add) add.disabled = !creation.enabled;
@@ -289,17 +418,13 @@ export async function websitesPage(admin = false) {
         }
         if (target.hasAttribute('data-site-refresh')) return void refresh().catch(error => flash(error.message, true));
         if (target.hasAttribute('data-site-settings')) return reviewSettings(data.settings);
+        target.closest('.site-more')?.hidePopover?.();
         const site = data.websites.find(row => row.id === Number(target.dataset.site));
         if (!site) return;
         const action = target.dataset.operation;
         if (action === 'root') return void rootCertificate(path, site, target, root);
         if (action === 'edit') return editWebsite(site, data.instances, selected, submit);
-        if (action === 'dns') {
-          const ingress = site.gatewayMode === 'public' ? site.publicIngress : site.gatewayIp;
-          const recordType = ingress && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ingress) ? 'A' : 'CNAME';
-          return modal('DNS 验证', (ingress ? field(recordType + ' · ' + site.domains.join(' / '), '<code>' + e(ingress) + '</code>') : '') + site.domains.map(name => field('TXT · _idc-verify.' + name,
-          '<code style="overflow-wrap:anywhere">' + e(site.token) + '</code>')).join(''), '验证域名', () => submit({ action: 'check', ids: [site.id] }));
-        }
+        if (action === 'dns') return dnsSettings(site, submit);
         if (action === 'history') return modal('审核记录', site.history.map(item => '<p>' + date(item.at) + ' · ' + reviewText(item) + '</p>').join('') || t('暂无记录'), '关闭', () => {});
         if (action === 'approve') return modal('复审通过', '<p>' + e(site.domains.join(' · ')) + '</p>' + field('复审意见', area('reason', '')), '确认',
           values => submit({ action, ids: [site.id], reviewedAt: site.review.at, reason: values.reason }), { draft: false });

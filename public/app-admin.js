@@ -4065,7 +4065,7 @@ export async function nodeComponentsModal(nodeId) {
     content.querySelector('[data-nc-tab="images"]').textContent = imageTabLabel(count);
   };
 
-  const renderModal = async ({ refreshComponents = true } = {}) => {
+  const renderModal = async ({ refreshComponents = true, resetGateway = false } = {}) => {
     if (imageConfirm) return;
     if (refreshComponents || !compData || (componentsDirty && activeTab !== 'images')) await fetchComponents();
     if (!isCurrent() || imageConfirm) return;
@@ -4220,20 +4220,25 @@ export async function nodeComponentsModal(nodeId) {
       const bar = jobProgressHtml(j);
       return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(jobErrorText(j))}</small>` : ''}</div><div class="comp-actions">${multipartJobActions(j)}</div></div>`;
     }).join('');
-    const gatewayDeploymentFields = `<div class="comp-custom nc-gateway-deployment-fields">
-      <h4>部署配置</h4>
-      <p class="muted">${e(t('填写网关网络、公网入口和虚拟机资源。域名需解析到公网入口，并将 TCP 80/443 转发到网关。'))}</p>
-      ${field('网关内网地址', select('gatewayAddressId', gatewayAddressOptions, gatewayAddressOptions[0]?.[0] || ''))}
-      <div class="modal-grid">
-        ${field('默认网关', input('gatewayDefaultGateway', { type: 'text', inputmode: 'decimal', required: true, placeholder: '192.168.9.1' }))}
-        ${field('DNS 服务器', input('gatewayDnsServers', { type: 'text', required: true, placeholder: '1.1.1.1, 8.8.8.8' }))}
-        ${field('公网入口（IPv4 或域名）', input('gatewayPublicIngress', { type: 'text', required: true, placeholder: '203.0.113.10 或 gateway.example.com' }))}
-      </div>
-      <div class="modal-grid">
-        ${field('CPU 核心', input('gatewayCpus', { type: 'number', min: 1, max: 16, step: 1, required: true, placeholder: '1–16' }))}
-        ${field('内存（GiB）', input('gatewayMemoryGB', { type: 'number', min: 1, max: 64, step: 1, required: true, placeholder: '1–64' }))}
-        ${field('系统盘（GiB）', input('gatewayDiskGB', { type: 'number', min: 8, max: 512, step: 1, required: true, placeholder: '8–512' }))}
-      </div>
+    const gatewayDeploymentFields = `<div class="nc-gateway-deployment-fields">
+      <fieldset>
+        <legend>${icon('network')}网络配置</legend>
+        <div class="nc-gateway-network">
+          ${field('网关内网地址', select('gatewayAddressId', gatewayAddressOptions, gatewayAddressOptions[0]?.[0] || ''))}
+          ${field('默认网关', input('gatewayDefaultGateway', { inputmode: 'decimal', required: true, placeholder: '192.168.9.1' }))}
+          ${field('DNS 服务器', input('gatewayDnsServers', { required: true, placeholder: '1.1.1.1, 8.8.8.8' }))}
+          ${field('公网入口（IPv4 或域名）', input('gatewayPublicIngress', { required: true, placeholder: 'gateway.example.com' }))}
+        </div>
+        <p class="nc-gateway-hint">${icon('info')}<span>将域名解析到公网入口，并将 TCP 80、443 端口转发到网关内网地址。</span></p>
+      </fieldset>
+      <fieldset>
+        <legend>${icon('server')}虚拟机资源</legend>
+        <div class="nc-gateway-resources">
+          ${field('CPU 核心', input('gatewayCpus', { type: 'number', min: 1, max: 16, required: true, placeholder: '1–16' }))}
+          ${field('内存（GiB）', input('gatewayMemoryGB', { type: 'number', min: 1, max: 64, required: true, placeholder: '1–64' }))}
+          ${field('系统盘（GiB）', input('gatewayDiskGB', { type: 'number', min: 8, max: 512, required: true, placeholder: '8–512' }))}
+        </div>
+      </fieldset>
     </div>`;
 
     const templatesPanel = `<div class="nc-panel" ${activeTab === 'templates' ? '' : 'hidden'}>
@@ -4285,24 +4290,33 @@ export async function nodeComponentsModal(nodeId) {
       </div>
     </div>`;
 
+    const gatewayBusy = removingGateway || downloadingGateway || deploying || upgrading;
+    const downloadGateway = gateway && btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (gatewayBusy || !gateway.canDownload ? ' disabled' : ''), 'cloud');
     const gatewayPanel = gateway ? `<div class="nc-panel" ${activeTab === 'services' ? '' : 'hidden'}>
-      <section class="nc-card-block nc-gateway">
+      <section class="nc-gateway">
         <header class="nc-gateway-head">
-          <div>
-            <div class="nc-gateway-title"><h3>反向代理网关</h3><span>v${e(gateway.version)}</span></div>
+          <details class="nc-gateway-details">
+            <summary>
+              <span class="nc-gateway-title"><strong>反向代理网关</strong> v${e(gateway.version)}</span>
+              ${downloadingGateway ? statusBadge('warning', '下载中...') : gateway.installed ? statusBadge('active', '网关模板已就绪') : statusBadge('pending', '未下载网关模板')}
+              <span class="nc-gateway-more">模板与节点详情${icon('next')}</span>
+            </summary>
             <p>Debian 13 · Caddy · Cloud-Init</p>
-          </div>
-          ${downloadingGateway ? statusBadge('warning', '下载中...') : gateway.installed ? statusBadge('active', '网关模板已就绪') : statusBadge('pending', '未下载网关模板')}
+            <dl class="nc-gateway-config">
+              <dt>存储</dt><dd>${e(gateway.storage)}</dd>
+              <dt>模板路径</dt><dd><code>${e(gateway.path)}</code></dd>
+            </dl>
+            ${gateway.installed || gateway.present ? `<div class="nc-gateway-actions">
+              ${gateway.installed ? downloadGateway : ''}
+              ${btn('删除网关模板', 'secondary danger', 'data-delete-gateway-template' + (gatewayBusy || !data.ssh?.ok ? ' disabled' : ''))}
+            </div>` : ''}
+            ${activeTab === 'services' ? statusSummary : ''}
+          </details>
+          ${gateway.installed ? '' : `<div class="nc-gateway-download"><span>模板下载并校验完成后即可部署。</span>${downloadGateway}</div>`}
         </header>
-        <dl class="nc-gateway-config">
-          <div><dt>存储</dt><dd>${e(gateway.storage)}</dd></div>
-          <div><dt>网络</dt><dd>${gateway.network ? `${e(gateway.network.bridge)} · ${e(gateway.network.ip)}/${e(gateway.network.prefix)}${gateway.network.vlanTag ? ' · VLAN ' + e(gateway.network.vlanTag) : ''}` : '—'}</dd></div>
-          <div class="nc-gateway-path"><dt>模板路径</dt><dd><code>${e(gateway.path)}</code></dd></div>
-        </dl>
         ${!gatewayNetworkOptions.length ? alertBox(t('请先配置可用的网关内网地址'), 'warning') : ''}
         ${!gateway.canDownload ? alertBox(t('请先启用节点并确认 SSH 连接、curl 和 python3 可用。'), 'warning') : ''}
         ${!gateway.ready && gateway.installed ? alertBox(t('请检查节点 SSH、PVE 连接和恢复工具。'), 'warning') : ''}
-        ${gatewayDeploymentFields}
         ${visibleGatewayJob(gatewayDownloadJob) ? `<div class="comp-job" role="status">${t('下载网关模板')} · #${e(gatewayDownloadJob.id)} · ${e(jobStateLabel(gatewayDownloadJob.status))}
           ${jobProgressHtml(gatewayDownloadJob)}${gatewayDownloadJob.error ? `<small class="negative">${e(gatewayDownloadJob.error)}</small>` : ''}</div>` : ''}
         ${visibleGatewayJob(gatewayUpgradeJob) ? `<div class="comp-job" role="status">升级网关 · #${e(gatewayUpgradeJob.id)} · ${e(jobStateLabel(gatewayUpgradeJob))}
@@ -4311,15 +4325,9 @@ export async function nodeComponentsModal(nodeId) {
           ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(jobErrorText(gatewayJob))}</small>` : ''}
           ${gatewayJob.status === 'failed' && gatewayJob.payload?.vmid ? `<div class="comp-actions">${btn('查看虚拟机', 'secondary', 'data-inspect-gateway')}</div>` : ''}</div>` : ''}
         ${gatewayRemovals.filter(job => !['completed', 'cancelled'].includes(job.status)).slice(0, 3).map(job => `<div class="comp-job" role="status"><span>${e(t(job.payload?.gateway ? '删除已部署网关' : '删除网关模板'))} · #${e(job.id)} · ${e(jobStateLabel(job.status))}</span>${job.error ? `<small class="negative">${e(job.error)}</small>` : ''}</div>`).join('')}
-        ${(gateway.instances || []).map(vm => `<div class="comp-row"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}${vm.needsUpgrade ? ' · 有可用升级' : ''}${vm.upgradeRecovery === 'verified' ? ' · 旧版本恢复校验通过' : vm.upgradeRecovery === 'unconfirmed' ? ' · 上次升级未确认，请查看任务' : ''}</small></div><div class="comp-actions">${vm.needsUpgrade ? btn(upgrading ? '升级中...' : '升级网关', 'secondary', `data-upgrade-gateway="${e(vm.id)}"` + (removingGateway || deploying || downloadingGateway || upgrading ? ' disabled' : ''), 'refresh') : ''}${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (removingGateway || deploying || downloadingGateway || upgrading ? ' disabled' : ''))}</div></div>`).join('')}
-        <footer class="nc-gateway-footer">
-          ${!gateway.installed && !downloadingGateway ? `<p>${e(t('模板下载并校验完成后即可部署。'))}</p>` : ''}
-          <div class="nc-gateway-actions">
-            ${gateway.present || gateway.installed ? btn('删除网关模板', 'secondary danger', 'data-delete-gateway-template' + (removingGateway || downloadingGateway || deploying || upgrading || !data.ssh?.ok ? ' disabled' : '')) : ''}
-            ${btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (removingGateway || downloadingGateway || deploying || upgrading || !gateway.canDownload ? ' disabled' : ''), 'cloud')}
-            ${btn(deploying ? '部署中' : '部署生产网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (removingGateway || deploying || downloadingGateway || upgrading || !gateway.ready || !gatewayNetworkOptions.length ? ' disabled' : ''), 'plus')}
-          </div>
-        </footer>
+        ${(gateway.instances || []).map(vm => `<div class="comp-row"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}${vm.needsUpgrade ? ' · 有可用升级' : ''}${vm.upgradeRecovery === 'verified' ? ' · 旧版本恢复校验通过' : vm.upgradeRecovery === 'unconfirmed' ? ' · 上次升级未确认，请查看任务' : ''}</small></div><div class="comp-actions">${vm.needsUpgrade ? btn(upgrading ? '升级中...' : '升级网关', 'secondary', `data-upgrade-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''), 'refresh') : ''}${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''))}</div></div>`).join('')}
+        ${gatewayDeploymentFields}
+        ${btn(deploying ? '部署中' : '部署生产网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (gatewayBusy || !gateway.ready || !gatewayNetworkOptions.length ? ' disabled' : ''), 'plus')}
       </section>
     </div>` : '';
     const jobsPanel = `<div class="nc-panel" ${activeTab === 'jobs' ? '' : 'hidden'}>
@@ -4359,8 +4367,12 @@ export async function nodeComponentsModal(nodeId) {
       <button type="button" class="nc-subtab${activeTab === 'jobs' ? ' is-active' : ''}" data-nc-tab="jobs">${jobsTabLabel(jobsList.length, activeJobCount)}</button>
     </div>`;
 
+    // Only carry the draft across renders of this node's component dialog.
+    const previousFields = componentContent.querySelector('.nc-gateway-deployment-fields');
+    const gatewayDetailsOpen = componentContent.querySelector('.nc-gateway-details')?.open;
+    const showGateway = gateway && activeTab === 'services';
     modal(`节点模板与组件 · ${nodeId}`,
-      `<div class="nc-modal-body">${statusSummary}${subTabs}${templatesPanel}${rescuePanel}${imagePanel}${gatewayPanel}${jobsPanel}</div>`,
+      `<div class="nc-modal-body">${showGateway ? '' : statusSummary}${subTabs}${templatesPanel}${rescuePanel}${imagePanel}${gatewayPanel}${jobsPanel}</div>`,
       '刷新状态', async () => {
         if (imageAction) return;
         if (activeTab === 'images') await refreshImages();
@@ -4368,9 +4380,24 @@ export async function nodeComponentsModal(nodeId) {
       }, { draft: false });
     dialog.classList.add('wizard-dialog');
     const closeBtn = dialog.querySelector('.modal-footer [data-close-dialog]');
-    if (closeBtn) closeBtn.textContent = '关闭';
+    if (closeBtn) closeBtn.textContent = showGateway ? t('关闭窗口') : '关闭';
     const content = dialog.querySelector('.modal-content');
     componentContent = content;
+    const deployButton = content.querySelector('[data-deploy-gateway]');
+    const refreshButton = dialog.querySelector('.modal-footer [type="submit"]');
+    if (refreshButton && gateway) refreshButton.formNoValidate = true;
+    if (showGateway) {
+      refreshButton.className = 'btn text-btn';
+      closeBtn.before(refreshButton);
+      closeBtn.after(deployButton);
+      content.querySelector('.nc-gateway-details').open = Boolean(gatewayDetailsOpen);
+    }
+    if (gateway && previousFields && !resetGateway) {
+      for (const control of previousFields.querySelectorAll('[name]')) {
+        if (control.name === 'gatewayAddressId' && !control.options.length) continue;
+        content.querySelector(`[name="${control.name}"]`).value = control.value;
+      }
+    }
     if (activeTab === 'templates') {
       closeBtn?.insertAdjacentHTML('beforebegin', '<p class="nc-image-delete-feedback" data-template-feedback role="status"></p>');
       if (templateDeleteFeedback) showTemplateFeedback(templateDeleteFeedback);
@@ -4775,7 +4802,7 @@ export async function nodeComponentsModal(nodeId) {
       dialog.close();
       goTo(`/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(gatewayJob.payload.vmid)}&from=vms`);
     });
-    content.querySelector('[data-deploy-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
+    deployButton?.addEventListener('click', event => runAction(event.currentTarget, async () => {
       const fields = {
         'network.addressId': content.querySelector('[name="gatewayAddressId"]'),
         'network.gateway': content.querySelector('[name="gatewayDefaultGateway"]'),
@@ -4828,7 +4855,7 @@ export async function nodeComponentsModal(nodeId) {
         return showConfigError(fields[error.field], t(error.message));
       }
       flash(t('网关部署任务已提交') + ' #' + result.job.id);
-      if (content.isConnected && dialog.open) await renderModal();
+      if (content.isConnected && dialog.open) await renderModal({ resetGateway: true });
     }));
     content.querySelectorAll('[data-install-comp]').forEach(button => button.addEventListener('click', async () => {
       button.disabled = true;

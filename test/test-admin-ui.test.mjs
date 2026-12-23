@@ -11,6 +11,7 @@ const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin
 const admin = { user: { ...restricted.user, mustChangePassword: false }, csrf: 'changed-csrf' };
 const componentFormHelpers = {
   t: value => value,
+  icon: () => '',
   field: (label, html) => `${label}${html}`,
   input: name => `<input name="${name}">`,
   select: (name, choices) => `<select name="${name}">${choices.map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select>`,
@@ -616,10 +617,11 @@ test('gateway services enable deployment after downloading and link failed resto
   });
   assert.match(markup, /data-download-gateway>下载网关模板/);
   assert.match(markup, /data-deploy-gateway disabled/);
-  assert.match(markup, /<section class="nc-card-block nc-gateway">/);
+  assert.match(markup, /<section class="nc-gateway">/);
   assert.match(markup, /<header class="nc-gateway-head">[\s\S]*<span class="badge warning">未下载网关模板<\/span>[\s\S]*<\/header>/);
   assert.doesNotMatch(markup, /nc-gateway-specs|<dt>模板大小<\/dt>/);
-  assert.match(markup, /<footer class="nc-gateway-footer">[\s\S]*data-download-gateway>[\s\S]*data-deploy-gateway disabled/);
+  assert.match(markup, /<div class="nc-gateway-network">[\s\S]*gatewayAddressId[\s\S]*gatewayPublicIngress/);
+  assert.match(markup, /<div class="nc-gateway-resources">[\s\S]*gatewayCpus[\s\S]*gatewayDiskGB/);
   await content.querySelector('[data-download-gateway]').click();
   assert.deepEqual(requests, [{ method: 'POST', body: { componentId: gateway.downloadId, applyToNode: false, async: true } }]);
   assert.match(markup, /data-download-gateway disabled/);
