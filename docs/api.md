@@ -272,6 +272,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | GET | `/admin/instances/:id` | 路径 id | `AdminInstance`，含 `canEditClaim` 和 `hasInitialPassword` |
 | PATCH | `/admin/instances/:id` | `{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim? }` | `Instance` |
 | DELETE | `/admin/instances/:id/ipv6?address=` | 查询参数 `address?` | `{ instance, removed, refundCents, powerStatus, restartRequired, alreadyRemoved? }`（传入 `address` 时仅移除该 IPv6；省略时兼容旧客户端并移除全部。重试、电源和退款语义同用户端接口） |
+| POST | `/admin/instances/:id/destroy` | `{ force?: boolean }`，管理员删除实例及关联虚拟机。强制删除可解除销毁锁、放弃待核对配置，并清理已确认虚拟机不存在的残留记录 | `{ id, deleted, instanceId, vmid? }`，清理 NAT/IP、按策略处理备份并返还库存，从台账移除记录且保留历史关联。节点不可达或虚拟机身份不一致时中止 |
 | DELETE | `/admin/instances/:id` | 路径 ID | `{ id }`，从实例列表移除已销毁的记录，关闭详情访问并保留历史关联 |
 | GET | `/admin/instances/:id/disk-io` | 无 | `{ name, limits, defaults, override, status, disks, source }`，实时读取节点配置。状态为 `unmanaged`、`applied`、`pending` 或 `unconfirmed`。 |
 | PATCH | `/admin/instances/:id/disk-io` | `{ limits }`（`null` 应用节点/商品当前默认） | `{ limits, vmid, status, disks, changed }`，不重启实例。 |
