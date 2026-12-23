@@ -153,6 +153,29 @@ test('gateway removal refuses referenced, rebound, busy or changed-node targets'
   await assert.rejects(handler(job), /目标已变更/);
 });
 
+test('force gateway removal deletes website bindings and cancels pending website work', async () => {
+  const { store, db, node, job: deployment, deploy } = fixture();
+  await assert.rejects(deploy, /connection lost/);
+  await deploy();
+  deployment.status = 'completed';
+  const gateway = structuredClone(db.infraVms[0]);
+  db.websites = [{ id: 11, gatewayId: gateway.id }, { id: 12, gatewayId: gateway.id }];
+  db.ipAddresses[0].websiteGatewayId = gateway.id;
+  addPendingJob(db, { type: 'website_sync', targetType: 'web_gateway', targetId: String(gateway.id) });
+  addPendingJob(db, { type: 'website_issue', targetType: 'website', targetId: '11' });
+  const removal = addPendingJob(db, { type: 'node_component_delete', targetType: 'node', targetId: node.id,
+    payload: { componentId: gatewayComponent.id, nodeScope: templateNodeScope(node), actorId: 1, gateway, force: true } });
+  db.infraVms[0].gatewayDeleting = removal.id;
+  const handler = createNodeComponentJobHandlers({ store, sshRunner: async () => ({
+    stdout: JSON.stringify({ deleted: true, identity: gateway.gatewayIdentity }),
+  }) }).node_component_delete;
+  await handler(removal);
+  assert.equal(db.infraVms.length, 0);
+  assert.deepEqual(db.websites, []);
+  assert.equal(db.ipAddresses[0].websiteGatewayId, undefined);
+  assert.ok(db.asyncJobs.filter(job => job.status === 'cancelled').every(job => job.error === '网关已强制删除'));
+});
+
 test('an interrupted restore keeps the reservation across job cleanup and requires the original node for release', async () => {
   const { deploy, job, db, node } = fixture();
   await assert.rejects(deploy, /connection lost/);

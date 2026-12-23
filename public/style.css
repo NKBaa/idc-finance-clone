@@ -581,6 +581,8 @@ dialog.wizard-dialog .modal-content{max-height:66vh;overflow-y:auto;padding-righ
 .comp-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .comp-info code{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .comp-actions{flex:none}
+.nc-gateway-instance .comp-info{flex-basis:220px;overflow-wrap:anywhere}
+.nc-gateway-instance .comp-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;max-width:100%}
 .comp-jobs{display:grid;gap:6px}
 .comp-job{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px}
 .comp-custom{margin-top:12px}

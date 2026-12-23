@@ -139,7 +139,28 @@ export const orderBadge = row => {
 };
 export const upstreamSystemLabel = '供应商默认系统（以实际交付为准）';
 export const instancesLink = instance => `${instance.kind === 'cloud' ? '/cloud-servers' : '/dedicated-servers'}/server?id=${instance.id}`;
-export function flash(message, err = false) {
+function localErrorForm(context) {
+  const element = context && typeof context.closest === 'function' ? context : null;
+  if (!element) return null;
+  const form = element.matches?.('form') ? element : element.closest('form');
+  if (!form || form.isConnected === false) return null;
+  const ownerDialog = form.closest?.('dialog');
+  if (ownerDialog?.open === false) return null;
+  return form?.querySelector('.form-error') ? form : null;
+}
+
+function showLocalError(context, message) {
+  const form = localErrorForm(context);
+  if (!form) return false;
+  showFormError(form, { message: String(message ?? '操作失败，请稍后重试') });
+  return true;
+}
+
+export function flash(message, err = false, context = null) {
+  if (err) {
+    const active = context || (typeof document !== 'undefined' ? document.activeElement : null);
+    if (showLocalError(active, message)) return;
+  }
   status.className = err ? 'toast error' : 'toast';
   status.textContent = t(message);
   clearTimeout(statusTimer);
@@ -224,7 +245,7 @@ export async function runAction(button, fn, loadingText = '') {
   try {
     return await fn();
   } catch (error) {
-    flash(error?.message || '操作失败，请稍后重试', true);
+    flash(error?.message || '操作失败，请稍后重试', true, button);
   } finally {
     setBtnLoading(button, false);
   }

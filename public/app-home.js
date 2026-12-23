@@ -85,13 +85,13 @@ export async function homePage() {
   </div>`;
   return view('控制台首页', body, () => {
     document.querySelector('[data-wallet-withdraw]')?.addEventListener('click', () => withdrawModal());
-    document.querySelector('[data-home-topup]')?.addEventListener('click', async () => {
+    document.querySelector('[data-home-topup]')?.addEventListener('click', async event => {
       try {
         const [opts, bcfg] = await Promise.all([api('/wallet/recharge-options'), api('/wallet/billing-config').catch(() => null)]);
         const merged = bcfg ? { ...opts, ...bcfg, channels: (bcfg.channels?.length ? bcfg.channels : opts.channels), enabled: opts.enabled } : opts;
         if (merged.enabled) rechargeModal(merged);
         else { flash('在线充值暂未开放，请前往钱包查看或联系管理员。'); await goTo('/wallet'); }
-      } catch (err) { flash(err.message, true); }
+    } catch (err) { flash(err.message, true, event.currentTarget); }
     });
     document.querySelector('[data-copy-account]')?.addEventListener('click', async () => {
       await copyTextSafe(String(data.user.id), '账户编号已复制');

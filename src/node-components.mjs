@@ -1094,7 +1094,15 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
           || (job.payload.componentId === gatewayComponent.id) !== Boolean(job.payload.gateway)) {
         throw Object.assign(new Error('网关部署参数无效'), { retryable: false });
       }
-      return removeGatewayComponent({ store, vault, node, job, sshRunner });
+      const gatewayId = job.payload.gateway?.id;
+      const locks = gatewayOperationLocks(store);
+      if (gatewayId && locks.has(gatewayId)) return { deferred: true, retryAfterMs: 5000 };
+      if (gatewayId) locks.add(gatewayId);
+      try {
+        return await removeGatewayComponent({ store, vault, node, job, sshRunner });
+      } finally {
+        if (gatewayId) locks.delete(gatewayId);
+      }
     },
     node_component_install: async (job) => {
       const node = (store.read().computeNodes || []).find((row) => row.id === job.targetId || row.id === job.payload?.nodeId);

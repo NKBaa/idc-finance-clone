@@ -316,8 +316,9 @@ export function websiteHandlers({ store, vault, agentFactory = websiteAgent, dri
       const db = store.read();
       const gateway = db.infraVms.find(row => row.id === Number(job.targetId));
       if (!gateway || !sitesFor(db, gateway.id).length) return { skipped: true };
-      if (syncing.has(gateway.id) || db.asyncJobs.some(row => row.type === 'node_gateway_upgrade'
-          && row.payload?.gatewayId === gateway.id && ['pending', 'running'].includes(row.status))) {
+      if (syncing.has(gateway.id) || db.asyncJobs.some(row => ['pending', 'running'].includes(row.status)
+          && ((row.type === 'node_gateway_upgrade' && row.payload?.gatewayId === gateway.id)
+            || (row.type === 'node_component_delete' && row.payload?.gateway?.id === gateway.id)))) {
         return { deferred: true, retryAfterMs: 5000 };
       }
       syncing.add(gateway.id);

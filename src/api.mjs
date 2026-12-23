@@ -4337,21 +4337,23 @@ addRoute('POST', '/admin/compute-nodes/:id/gateways/:gatewayId/upgrade', 'admin'
   c.write(state => log(state, c.user, `提交网关升级任务 #${job.id} (${node.id}/${gateway.vmid})`));
   return { job };
 });
-addRoute('DELETE', '/admin/compute-nodes/:id/components/:componentId', 'admin', '?gatewayId= 可选 → { job }', c => {
+addRoute('DELETE', '/admin/compute-nodes/:id/components/:componentId', 'admin', '?gatewayId= 可选，force=1 一并删除关联网站配置 → { job }', c => {
   const db = c.store.read();
   const node = get(db, 'computeNodes', c.params.id);
   const componentId = choose(c.params.componentId, 'componentId', [gatewayComponent.id, gatewayImageComponent.id]);
   const gateway = componentId === gatewayComponent.id ? get(db, 'infraVms', Number(c.url.searchParams.get('gatewayId'))) : null;
+  const force = Boolean(gateway) && c.url.searchParams.get('force') === '1';
   if (gateway && (!gateway.gatewayIdentity || gateway.nodeId !== node.id)) conflict('网关虚拟机身份未确认，请先核对上次恢复结果');
   const duplicate = db.asyncJobs.find(job => job.type === 'node_component_delete' && job.targetId === node.id
-    && job.payload?.componentId === componentId && job.payload.gateway?.id === gateway?.id && ['pending', 'running'].includes(job.status));
+    && job.payload?.componentId === componentId && job.payload.gateway?.id === gateway?.id
+    && (!gateway || Boolean(job.payload?.force) === force) && ['pending', 'running'].includes(job.status));
   if (duplicate) return { job: duplicate };
   const queueRemoval = () => c.write(state => {
-    checkGatewayRemoval(state, node, gateway);
+    checkGatewayRemoval(state, node, gateway, undefined, { force });
     const job = addPendingJob(state, { type: 'node_component_delete', targetType: 'node', targetId: node.id,
-      payload: { componentId, nodeScope: templateNodeScope(node), actorId: c.user.id, ...(gateway && { gateway: structuredClone(gateway) }) } });
+      payload: { componentId, nodeScope: templateNodeScope(node), actorId: c.user.id, ...(gateway && { gateway: structuredClone(gateway), force }) } });
     if (gateway) get(state, 'infraVms', gateway.id).gatewayDeleting = job.id;
-    log(state, c.user, '提交服务组件删除任务 #' + job.id);
+    log(state, c.user, (force ? '提交网关强制删除任务 #' : '提交服务组件删除任务 #') + job.id);
     queueMicrotask(() => wakeJobWorkers(c.store));
     return { job };
   });

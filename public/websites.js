@@ -362,7 +362,7 @@ async function rootCertificate(path, site, button, root) {
       dialog.close();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     }, { draft: false });
-  } catch (error) { flash(error.message, true); }
+  } catch (error) { flash(error.message, true, button); }
   finally { button.disabled = false; }
 }
 

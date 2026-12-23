@@ -250,7 +250,7 @@ document.addEventListener('click', async event => {
       await api('/logout', 'POST', {});
     } catch (error) {
       if (error.status !== 401) {
-        flash(error.message, true);
+        flash(error.message, true, logout);
         return;
       }
     } finally {

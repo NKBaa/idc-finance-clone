@@ -3892,7 +3892,7 @@ export async function nodeControlModal(nodeId) {
         flash(res.job ? `升级任务 #${res.job.id} 已入队，后台执行完成后可在列表刷新查看` : `已执行节点操作：${action}`);
         await refreshControl({ live: false });
       } catch (err) {
-        flash(err.message, true);
+        flash(err.message, true, button);
         button.disabled = false;
       }
     }));
@@ -4324,8 +4324,8 @@ export async function nodeComponentsModal(nodeId) {
         ${visibleGatewayJob(gatewayJob) ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob))}
           ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(jobErrorText(gatewayJob))}</small>` : ''}
           ${gatewayJob.status === 'failed' && gatewayJob.payload?.vmid ? `<div class="comp-actions">${btn('查看虚拟机', 'secondary', 'data-inspect-gateway')}</div>` : ''}</div>` : ''}
-        ${gatewayRemovals.filter(job => !['completed', 'cancelled'].includes(job.status)).slice(0, 3).map(job => `<div class="comp-job" role="status"><span>${e(t(job.payload?.gateway ? '删除已部署网关' : '删除网关模板'))} · #${e(job.id)} · ${e(jobStateLabel(job.status))}</span>${job.error ? `<small class="negative">${e(job.error)}</small>` : ''}</div>`).join('')}
-        ${(gateway.instances || []).map(vm => `<div class="comp-row"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}${vm.needsUpgrade ? ' · 有可用升级' : ''}${vm.upgradeRecovery === 'verified' ? ' · 旧版本恢复校验通过' : vm.upgradeRecovery === 'unconfirmed' ? ' · 上次升级未确认，请查看任务' : ''}</small></div><div class="comp-actions">${vm.needsUpgrade ? btn(upgrading ? '升级中...' : '升级网关', 'secondary', `data-upgrade-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''), 'refresh') : ''}${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''))}</div></div>`).join('')}
+        ${gatewayRemovals.filter(job => !['completed', 'cancelled'].includes(job.status)).slice(0, 3).map(job => `<div class="comp-job" role="status"><span>${e(t(job.payload?.force ? '强制删除网关' : job.payload?.gateway ? '删除已部署网关' : '删除网关模板'))} · #${e(job.id)} · ${e(jobStateLabel(job.status))}</span>${job.error ? `<small class="negative">${e(job.error)}</small>` : ''}</div>`).join('')}
+        ${(gateway.instances || []).map(vm => `<div class="comp-row nc-gateway-instance"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}${vm.needsUpgrade ? ' · 有可用升级' : ''}${vm.upgradeRecovery === 'verified' ? ' · 旧版本恢复校验通过' : vm.upgradeRecovery === 'unconfirmed' ? ' · 上次升级未确认，请查看任务' : ''}</small></div><div class="comp-actions">${vm.needsUpgrade ? btn(upgrading ? '升级中...' : '升级网关', 'secondary', `data-upgrade-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''), 'refresh') : ''}${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''))}${btn('强制删除', 'text-btn danger', `data-force-delete-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''))}</div></div>`).join('')}
         ${gatewayDeploymentFields}
         ${btn(deploying ? '部署中' : '部署生产网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (gatewayBusy || !gateway.ready || !gatewayNetworkOptions.length ? ' disabled' : ''), 'plus')}
       </section>
@@ -4584,7 +4584,7 @@ export async function nodeComponentsModal(nodeId) {
           flash(t('已解除「{name}」的云端映射', { name: alias }));
         }
         await renderModal();
-      } catch (error) { flash(error.message, true); }
+      } catch (error) { flash(error.message, true, button); }
       finally { button.disabled = false; }
     }));
     content.querySelectorAll('[data-import-gh]').forEach(button => button.addEventListener('click', async () => {
@@ -4617,7 +4617,7 @@ export async function nodeComponentsModal(nodeId) {
         flash(`已提交 GitHub 模板下载导入任务 #${res.job?.id || ''}`);
         await renderModal();
       } catch (err) {
-        flash(err.message, true);
+        flash(err.message, true, button);
         button.disabled = false;
       }
     }));
@@ -4632,7 +4632,7 @@ export async function nodeComponentsModal(nodeId) {
         const result = await api('/admin/jobs/' + id + '/' + op, 'POST', {});
         flash(op === 'template-cleanup' ? `已清理 ${result.deleted} 个暂存文件` : op === 'retry' ? '任务已重新入队' : result.status === 'cancelled' ? '任务已取消' : '已请求取消');
         await renderModal();
-      } catch (error) { flash(error.message, true); }
+      } catch (error) { flash(error.message, true, button); }
       finally { button.disabled = false; }
     }));
     content.querySelectorAll('[data-bind-template]').forEach(button => button.addEventListener('click', async () => {
@@ -4710,7 +4710,7 @@ export async function nodeComponentsModal(nodeId) {
         });
         flash(res.result ? 'Linux 救援镜像已就绪并配置到节点' : `已入队 Linux 救援镜像下载任务 #${res.job?.id || ''}`);
         await renderModal();
-      } catch (err) { flash(err.message, true); button.disabled = false; }
+      } catch (err) { flash(err.message, true, button); button.disabled = false; }
     });
     content.querySelector('[data-install-winpe]')?.addEventListener('click', async (ev) => {
       const button = ev.currentTarget;
@@ -4729,7 +4729,7 @@ export async function nodeComponentsModal(nodeId) {
         });
         flash(res.result ? 'Windows PE 救援镜像已就绪并配置到节点' : `已入队 Windows PE 下载任务 #${res.job?.id || ''}`);
         await renderModal();
-      } catch (err) { flash(err.message, true); button.disabled = false; }
+      } catch (err) { flash(err.message, true, button); button.disabled = false; }
     });
     content.querySelectorAll('[data-activate-rescue]').forEach(button => button.addEventListener('click', () => runAction(button, async () => {
       const osType = button.dataset.activateRescue;
@@ -4746,30 +4746,43 @@ export async function nodeComponentsModal(nodeId) {
       flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`);
       await renderModal();
     }, '切换中...')));
-    const removeGateway = async (button, vm) => {
+    const removeGateway = async (button, vm, force = false) => {
       if (confirmingTemplateDeletion || removingGateway) return;
       confirmingTemplateDeletion = true;
       let confirmed;
       try {
         confirmed = await confirmAction(vm
-          ? t('将关闭并永久删除此网关虚拟机及其磁盘，清除网关登记并释放预留地址。请先清理关联网站。') + ` #${vm.vmid} · ${vm.name}`
+          ? t(force
+            ? '将关闭并永久删除此网关虚拟机及其磁盘，一并删除关联网站配置、证书配置及待执行的网站任务，清除网关登记并释放预留地址。关联网站将无法访问，请确认已完成备份。'
+            : '将关闭并永久删除此网关虚拟机及其磁盘，清除网关登记并释放预留地址。请先清理关联网站。') + ` #${vm.vmid} · ${vm.name}`
           : t('将删除节点上的网关模板文件及未完成的下载文件，后续部署需要重新下载。'), {
-          title: vm ? '删除已部署网关' : '删除网关模板', confirmTitle: '确认删除', tone: 'danger', requireDelete: true,
+          title: vm ? (force ? '强制删除网关' : '删除已部署网关') : '删除网关模板', confirmTitle: force ? '确认强制删除' : '确认删除', tone: 'danger', requireDelete: true,
         });
       } finally { confirmingTemplateDeletion = false; }
       if (!confirmed || !isCurrent()) return;
-      await runAction(button, async () => {
+      submitBackgroundTask(async () => {
         const componentId = vm ? gateway.id : gateway.downloadId;
-        const query = vm ? '?gatewayId=' + encodeURIComponent(vm.id) : '';
+        const query = vm ? '?gatewayId=' + encodeURIComponent(vm.id) + (force ? '&force=1' : '') : '';
         const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/${encodeURIComponent(componentId)}${query}`, 'DELETE');
-        flash(t('服务组件删除任务已提交') + ' #' + result.job.id);
-        if (isCurrent()) await renderModal();
-      });
+        while (true) {
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          const { jobs } = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/jobs');
+          const job = jobs.find(row => row.id === result.job.id);
+          if (!job) throw new Error('网关删除任务状态暂不可用，请查看任务列表');
+          if (job.status === 'completed') return;
+          if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error || '网关删除失败，请查看任务列表');
+        }
+      }, { pending: '正在提交服务组件删除任务', success: vm ? (force ? '网关及关联网站配置已删除' : '网关已删除') : '网关模板已删除',
+        failure: '网关删除状态暂不可用，请查看任务列表' });
     };
     content.querySelector('[data-delete-gateway-template]')?.addEventListener('click', event => removeGateway(event.currentTarget));
     content.querySelectorAll('[data-delete-gateway]').forEach(button => button.addEventListener('click', () => {
       const vm = gateway.instances?.find(row => String(row.id) === button.dataset.deleteGateway);
       if (vm) return removeGateway(button, vm);
+    }));
+    content.querySelectorAll('[data-force-delete-gateway]').forEach(button => button.addEventListener('click', () => {
+      const vm = gateway.instances?.find(row => String(row.id) === button.dataset.forceDeleteGateway);
+      if (vm) return removeGateway(button, vm, true);
     }));
     content.querySelectorAll('[data-upgrade-gateway]').forEach(button => button.addEventListener('click', async () => {
       const vm = gateway.instances?.find(row => String(row.id) === button.dataset.upgradeGateway);
@@ -4864,7 +4877,7 @@ export async function nodeComponentsModal(nodeId) {
         const res = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', { componentId: cid, applyToNode: true, async: true });
         flash(res.result ? '组件已就绪并应用到节点' : `已入队下载任务 #${res.job?.id || ''}`);
         await renderModal();
-      } catch (err) { flash(err.message, true); button.disabled = false; }
+      } catch (err) { flash(err.message, true, button); button.disabled = false; }
     }));
 
     const hasActiveNodeJobs = (data.jobs || []).some(j => ['pending', 'running'].includes(j.status));
@@ -5511,7 +5524,7 @@ async function adminAssistantPage(section) {
         flash('配置助手操作已执行');
         await rerender();
       } catch (err) {
-        flash(err.message, true);
+        flash(err.message, true, button);
         button.disabled = false;
       }
     }));
@@ -5533,7 +5546,7 @@ async function adminAssistantPage(section) {
         await rerender();
       } catch (err) {
         assistantHistory.push({ role: 'assistant', content: '请求失败：' + err.message, actions: [] });
-        flash(err.message, true);
+        flash(err.message, true, sendBtn);
         await rerender();
       } finally {
         sendBtn.disabled = false;
@@ -6577,7 +6590,7 @@ export async function productModal(existing, onSaved, trigger) {
       nodeTemplates = result.templates;
       managed = Boolean(result.managed);
     } catch (error) {
-      if (requested === pickerRequest && form.isConnected) flash(error.message, true);
+      if (requested === pickerRequest && form.isConnected) flash(error.message, true, form);
     } finally {
       if (requested === pickerRequest && form.isConnected) {
         loadingTemplates = false;

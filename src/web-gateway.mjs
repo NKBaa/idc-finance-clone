@@ -8,7 +8,7 @@ import { domainToASCII } from 'node:url';
 import { isAddressAvailable, releaseAddress } from './ipam.mjs';
 import { runSshCommand } from './node-ssh.mjs';
 import { nodeSshCredentials } from './node-management.mjs';
-import { addRow, log } from './store.mjs';
+import { addRow, log, now } from './store.mjs';
 import { templateNodeScope } from './template-delivery.mjs';
 
 export const gatewayComponent = Object.freeze({
@@ -577,7 +577,7 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
   return { vmid, name: report.name, version: report.version };
 }
 
-export function checkGatewayRemoval(db, node, gateway, jobId) {
+export function checkGatewayRemoval(db, node, gateway, jobId, { force = false } = {}) {
   const blocked = message => { throw Object.assign(new Error(message), { status: 409, code: 'GATEWAY_DELETE_BLOCKED', retryable: false }); };
   if (!node?.enabled || node.driverType !== 'pve' || !node.ssh?.enabled) blocked('请先启用节点并确认 SSH 连接、curl 和 python3 可用。');
   if (db.asyncJobs.some(job => job.id !== jobId && job.targetId === node.id && ['pending', 'running'].includes(job.status)
@@ -590,8 +590,8 @@ export function checkGatewayRemoval(db, node, gateway, jobId) {
   const current = db.infraVms.find(row => row.id === gateway.id);
   if (current && (current.gatewayIdentity !== gateway.gatewayIdentity || current.nodeId !== node.id
       || String(current.vmid) !== String(gateway.vmid))) blocked('网关虚拟机身份未确认，请先核对上次恢复结果');
-  if (db.websites?.some(site => site.gatewayId === gateway.id)
-      || db.ipAddresses.some(entry => entry.websiteGatewayId === gateway.id)) blocked('请先清理网关上的网站');
+  if (!force && (db.websites?.some(site => site.gatewayId === gateway.id)
+      || db.ipAddresses.some(entry => entry.websiteGatewayId === gateway.id))) blocked('请先清理网关上的网站');
   const bound = db.instances.some(instance => instance.status !== 'deleted' && String(instance.pve?.vmid) === String(gateway.vmid)
     && ((instance.pve?.nodeId || instance.node) === node.id || (!instance.pve?.nodeId && instance.pve?.node === node.pve.nodeName)));
   if (bound || db.infraVms.some(row => row.id !== gateway.id && row.nodeId === node.id && String(row.vmid) === String(gateway.vmid))) {
@@ -652,10 +652,11 @@ PY`;
 
 export async function removeGatewayComponent({ store, vault, node, job, sshRunner }) {
   const gateway = job.payload.gateway;
+  const force = job.payload.force === true;
   if (templateNodeScope(node) !== job.payload.nodeScope) {
     throw Object.assign(new Error('网关部署目标已变更或停用'), { retryable: false });
   }
-  checkGatewayRemoval(store.read(), node, gateway, job.id);
+  checkGatewayRemoval(store.read(), node, gateway, job.id, { force });
   const result = await sshRunner(nodeSshCredentials(node, vault), gatewayRemovalCommand(node, gateway), {
     timeoutMs: 600000, deadlineMs: 900000,
   }).catch(error => {
@@ -669,8 +670,22 @@ export async function removeGatewayComponent({ store, vault, node, job, sshRunne
   store.write(db => {
     const currentNode = db.computeNodes.find(row => row.id === node.id);
     if (templateNodeScope(currentNode) !== job.payload.nodeScope) throw new Error('网关部署目标已变更或停用');
-    checkGatewayRemoval(db, currentNode, gateway, job.id);
+    checkGatewayRemoval(db, currentNode, gateway, job.id, { force });
     if (gateway) {
+      if (force) {
+        const siteIds = new Set((db.websites || []).filter(site => site.gatewayId === gateway.id).map(site => String(site.id)));
+        db.websites = (db.websites || []).filter(site => site.gatewayId !== gateway.id);
+        for (const entry of db.ipAddresses) {
+          if (entry.websiteGatewayId === gateway.id) delete entry.websiteGatewayId;
+        }
+        for (const pending of db.asyncJobs) {
+          if (pending.status !== 'pending') continue;
+          if ((pending.type === 'website_sync' && pending.targetId === String(gateway.id))
+              || (['website_issue', 'website_review'].includes(pending.type) && siteIds.has(pending.targetId))) {
+            Object.assign(pending, { status: 'cancelled', error: '网关已强制删除', lockedBy: '', lockedAt: '', updatedAt: now() });
+          }
+        }
+      }
       db.infraVms = db.infraVms.filter(row => row.id !== gateway.id);
       const entry = db.ipAddresses.find(row => row.id === gateway.gatewayNetwork?.addressId);
       const reservation = entry && db.asyncJobs.find(row => row.id === entry.gatewayReservation);
@@ -680,7 +695,7 @@ export async function removeGatewayComponent({ store, vault, node, job, sshRunne
         releaseGatewayAddress(db, entry);
       }
     }
-    log(db, { id: job.payload.actorId }, gateway ? '删除反向代理网关 ' + node.id + '/' + gateway.vmid : '删除网关模板 ' + node.id);
+    log(db, { id: job.payload.actorId }, gateway ? (force ? '强制删除反向代理网关及关联网站配置 ' : '删除反向代理网关 ') + node.id + '/' + gateway.vmid : '删除网关模板 ' + node.id);
   });
   return { deleted: true, ...(gateway && { vmid: gateway.vmid }) };
 }

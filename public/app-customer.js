@@ -381,7 +381,7 @@ export function authPage(register = false) {
         }
         if (res.url) location.href = res.url;
       } catch (err) {
-        flash(err.message, true);
+        flash(err.message, true, button);
         button.disabled = false;
       }
     }));
@@ -1376,7 +1376,7 @@ export async function orderDetail(id, { operator = false } = {}) {
         else flash('升降级订单正在等待节点确认');
       } catch (error) {
         if (!upgrade || (error.status && error.status < 500)) throw error;
-        flash(error.message, true);
+        flash(error.message, true, payButton);
       }
       await rerender();
     }, upgrade ? '正在应用配置…' : '支付中…');
