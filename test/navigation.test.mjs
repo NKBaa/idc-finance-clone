@@ -112,6 +112,7 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
     '实例管理', '网络管理', '网站管理', '站点内容', '系统设置', '日志中心',
   ]);
   const keysFor = id => adminGroups.find(([key]) => key === id)[3];
+  assert.equal(adminGroups.find(([key]) => key === 'websites')[2], 'globe');
   assert.ok(keysFor('settings').includes('config:identity'));
   assert.ok(keysFor('settings').includes('config:delivery'));
   assert.ok(keysFor('settings').includes('config:epay'));

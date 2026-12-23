@@ -28,6 +28,9 @@ test('website management is the last item under Product and Services', () => {
   const navigation = source.slice(start, end);
   assert.ok(start >= 0 && end > start);
   assert.ok(navigation.indexOf("menuLink('/websites', '网站管理'") > navigation.indexOf("navGroup('服务变更'"));
+  assert.ok(navigation.includes("menuLink('/websites', '网站管理', 'globe')"));
+  const directory = source.slice(source.indexOf('const platformShortcuts ='), source.indexOf('function platformDirectory('));
+  assert.ok(directory.includes("['websites', 'globe']"));
 });
 
 test('SSL certificate requests no longer offer self-signed certificates and accept a standalone domain', () => {

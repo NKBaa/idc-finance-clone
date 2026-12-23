@@ -814,7 +814,7 @@ const platformShortcuts = [
   ['资源管理', [
     ['instances', 'server'], ['vms', 'desktop'], ['nodes', 'database'], ['backups', 'cloud'],
     ['ipam', 'network'], ['ipv6-pool', 'grid'], ['nat', 'transfer'], ['ip-changes', 'refresh'],
-    ['websites', 'network'],
+    ['websites', 'globe'],
   ]],
   ['平台设置', [
     ['branding', 'desktop'], ['notices', 'notice'], ['help-docs', 'book'], ['operations', 'bell'],
