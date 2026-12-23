@@ -4387,9 +4387,8 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   }
   const duplicate = (c.db.asyncJobs || []).find((j) => j.type === 'node_component_install' && j.targetId === node.id && j.payload?.componentId === componentId && ['pending', 'running'].includes(j.status));
   if (duplicate) return { job: duplicate };
-  const network = gateway && productionGatewayNetwork(c.db, node, c.body.network);
-  const resources = gateway && productionGatewayResources(c.body.resources);
-  if (gateway && (!network || !resources)) conflict('请填写有效的生产网关网络、默认网关、DNS、公网入口和资源配置');
+  const network = gateway && productionGatewayNetwork(c.db, node, c.body.network, { invalid });
+  const resources = gateway && productionGatewayResources(c.body.resources, invalid);
   const job = enqueueJob(c.store, {
     type: 'node_component_install',
     targetType: 'node',

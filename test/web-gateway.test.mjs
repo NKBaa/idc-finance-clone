@@ -222,6 +222,25 @@ test('unresolved deployments survive cleanup and can be recovered even after leg
   }
 });
 
+test('production gateway recovery compares DNS values and detects changes during verification', async () => {
+  const { store, db, job, deploy } = fixture();
+  job.payload.gatewayMode = 'public';
+  job.payload.resources = { cpus: 1, memoryGB: 2, diskGB: 8 };
+  Object.assign(job.payload.network, { gateway: '192.168.9.1', dnsServers: ['1.1.1.1', '8.8.8.8'], publicIngress: '203.0.113.10' });
+  await assert.rejects(deploy, /connection lost/);
+  job.status = 'failed';
+  const recover = verify => recoverGateway({ store, actor: { id: 5 }, addressId: db.ipAddresses[0].id, reservation: job.id, verify });
+  const status = { active: true, version: gatewayComponent.version, routes: 0, configDigest: 'a'.repeat(64) };
+  await assert.rejects(recover(async () => {
+    job.payload.network.dnsServers.reverse();
+    return status;
+  }), /未确认/);
+  assert.equal(db.infraVms.length, 0);
+  job.payload.network.dnsServers = ['1.1.1.1', '8.8.8.8'];
+  await recover(async () => status);
+  assert.deepEqual(db.infraVms[0].gatewayNetwork.dnsServers, ['1.1.1.1', '8.8.8.8']);
+});
+
 test('a deployment retry during recovery prevents stale registration', async () => {
   const { store, db, job, deploy } = fixture();
   await assert.rejects(deploy, /connection lost/);

@@ -575,7 +575,7 @@ test('gateway services enable deployment after downloading and link failed resto
     network: { addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33 },
     networkOptions: [{ addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33 }] };
   const requests = [];
-  let job, extraJobs = [], content, markup, tick, destination;
+  let job, extraJobs = [], content, markup, tick, destination, confirmation, fieldError;
   const dialog = { open: true, close() { this.open = false; }, classList: { add() {} }, addEventListener() {},
     querySelector: selector => selector === '.modal-content' ? content : null };
   const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
@@ -584,7 +584,8 @@ test('gateway services enable deployment after downloading and link failed resto
     dialog, ...componentFormHelpers, document: { activeElement: null }, btn: (label, _style, attrs) => '<button ' + attrs + '>' + label + '</button>',
     t: message => message, alertBox: message => message, flash() {},
     goTo: path => { destination = path; },
-    runAction: (_button, action) => action(), async confirmAction() { return true; },
+    URL, showConfigError(control, message) { fieldError = { control, message }; },
+    runAction: (_button, action) => action(), async confirmAction(message) { confirmation = message; return true; },
     setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
     modal(_title, html) {
       markup = html;
@@ -605,6 +606,9 @@ test('gateway services enable deployment after downloading and link failed resto
       if (path.endsWith('/jobs')) return { jobs: [...extraJobs, structuredClone(job)] };
       if (path.includes('/github-templates?')) return { templates: [] };
       assert.equal(path, '/admin/compute-nodes/edge/components/install');
+      if (body.network?.gateway === '192.168.10.1') {
+        throw Object.assign(new Error('默认网关不在同一子网'), { field: 'network.gateway' });
+      }
       requests.push({ method, body: JSON.parse(JSON.stringify(body)) });
       job = { id: 12, type: 'node_component_install', status: 'pending', payload: { componentId: body.componentId } };
       return { job };
@@ -633,7 +637,26 @@ test('gateway services enable deployment after downloading and link failed resto
   assert.match(markup, /data-deploy-gateway>/);
   assert.match(markup, /重新下载网关模板/);
   assert.doesNotMatch(markup, /#12 · 已完成/);
+  const dns = content.querySelector('[name="gatewayDnsServers"]');
+  const router = content.querySelector('[name="gatewayDefaultGateway"]');
+  for (const value of ['8.8.8.256', '1.1.1.1 8.8.8.8 9.9.9.9 8.8.4.4', '2001:::1']) {
+    dns.value = value;
+    await content.querySelector('[data-deploy-gateway]').click();
+    assert.equal(fieldError.control, dns);
+    assert.match(fieldError.message, /DNS/);
+    assert.equal(confirmation, undefined);
+    assert.equal(requests.length, 1);
+  }
+  dns.value = '1.1.1.1 2001:4860:4860::8888';
+  router.value = '192.168.10.1';
   await content.querySelector('[data-deploy-gateway]').click();
+  assert.match(confirmation, /DNS 1.1.1.1, 2001:4860:4860::8888/);
+  assert.equal(fieldError.control, router);
+  router.value = '192.168.9.1';
+  dns.value = '1.1.1.1, 8. 8. 8. 8';
+  await content.querySelector('[data-deploy-gateway]').click();
+  assert.equal(dns.value, '1.1.1.1, 8.8.8.8');
+  assert.match(confirmation, /DNS 1\.1\.1\.1, 8\.8\.8\.8/);
   assert.deepEqual(requests[1], { method: 'POST', body: { componentId: gateway.id, mode: 'public', sha256: 'gateway-hash',
     network: { addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33, gateway: '192.168.9.1',
       dnsServers: ['1.1.1.1', '8.8.8.8'], publicIngress: 'gateway.example.com' }, resources: { cpus: 2, memoryGB: 4, diskGB: 20 } } });

@@ -289,6 +289,27 @@ test('gateway component APIs queue admin-only downloads and deletions with refer
     assert.equal(change.status, 409);
     const jobs = await fetch(base + '/admin/compute-nodes/' + node.id + '/jobs', { headers: { cookie: admin.cookie } });
     assert.ok((await jobs.json()).data.jobs.some(row => row.id === vmDeletion.id));
+    store.write(db => {
+      db.asyncJobs.find(row => row.id === vmDeletion.id).status = 'completed';
+      db.nodeNetworkBindings.push({ nodeId: node.id, natBridge: 'vmbr1' });
+      db.ipAddresses.push({ id: 'gateway-ip', nodeId: node.id, ip: '192.168.9.202', prefix: 24, poolType: 'nat', status: 'available' });
+    });
+    const network = { addressId: 'gateway-ip', bridge: 'vmbr1', ip: '192.168.9.202', prefix: 24, vlanTag: null,
+      gateway: '192.168.9.1', dnsServers: ['1.1.1.1', '8. 8. 8. 8'], publicIngress: '203.0.113.10' };
+    const resources = { cpus: 1, memoryGB: 2, diskGB: 8 };
+    const deploy = overrides => post(admin, { componentId: gatewayComponent.id, mode: 'public', sha256: gatewayComponent.sha256,
+      network, resources, ...overrides });
+    for (const [field, value] of [['network.addressId', 'stale'], ['network.gateway', '192.168.10.1'],
+      ['network.dnsServers', ['8.8.8.999']], ['network.publicIngress', '192.168.9.1'],
+      ['resources.cpus', 0], ['resources.memoryGB', 65], ['resources.diskGB', 7]]) {
+      const [group, key] = field.split('.');
+      const response = await deploy({ [group]: { ...(group === 'network' ? network : resources), [key]: value } });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).error.field, field);
+    }
+    const deployment = await deploy();
+    assert.equal(deployment.status, 200);
+    assert.deepEqual((await deployment.json()).data.job.payload.network.dnsServers, ['1.1.1.1', '8.8.8.8']);
   } finally {
     server.close();
   }

@@ -4776,31 +4776,57 @@ export async function nodeComponentsModal(nodeId) {
       goTo(`/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(gatewayJob.payload.vmid)}&from=vms`);
     });
     content.querySelector('[data-deploy-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
-      const addressId = content.querySelector('[name="gatewayAddressId"]')?.value;
-      const selectedNetwork = gatewayNetworkOptions.find(network => String(network.addressId) === String(addressId));
-      const gatewayAddress = content.querySelector('[name="gatewayDefaultGateway"]')?.value?.trim() || '';
-      const dnsServers = (content.querySelector('[name="gatewayDnsServers"]')?.value || '').split(/[\s,，]+/).filter(Boolean);
-      const publicIngress = content.querySelector('[name="gatewayPublicIngress"]')?.value?.trim() || '';
-      const resources = {
-        cpus: Number(content.querySelector('[name="gatewayCpus"]')?.value),
-        memoryGB: Number(content.querySelector('[name="gatewayMemoryGB"]')?.value),
-        diskGB: Number(content.querySelector('[name="gatewayDiskGB"]')?.value),
+      const fields = {
+        'network.addressId': content.querySelector('[name="gatewayAddressId"]'),
+        'network.gateway': content.querySelector('[name="gatewayDefaultGateway"]'),
+        'network.dnsServers': content.querySelector('[name="gatewayDnsServers"]'),
+        'network.publicIngress': content.querySelector('[name="gatewayPublicIngress"]'),
+        'resources.cpus': content.querySelector('[name="gatewayCpus"]'),
+        'resources.memoryGB': content.querySelector('[name="gatewayMemoryGB"]'),
+        'resources.diskGB': content.querySelector('[name="gatewayDiskGB"]'),
       };
-      if (!selectedNetwork || !gatewayAddress || !dnsServers.length || !publicIngress
-          || !Number.isInteger(resources.cpus) || resources.cpus < 1 || resources.cpus > 16
-          || !Number.isInteger(resources.memoryGB) || resources.memoryGB < 1 || resources.memoryGB > 64
-          || !Number.isInteger(resources.diskGB) || resources.diskGB < 8 || resources.diskGB > 512) {
-        flash('请填写完整且有效的网关部署配置', true);
-        return;
+      const address = fields['network.addressId'];
+      const selectedNetwork = gatewayNetworkOptions.find(network => String(network.addressId) === address.value);
+      if (!selectedNetwork) return showConfigError(address, t('请先配置可用的网关内网地址'));
+      for (const control of Object.values(fields)) {
+        if (!control.value.trim()) return showConfigError(control, t('请填写此配置项'));
+        if (control.validity && !control.validity.valid) return showConfigError(control, control.validationMessage);
       }
-      const network = { ...selectedNetwork, gateway: gatewayAddress, dnsServers, publicIngress };
+      const dnsInput = fields['network.dnsServers'];
+      // Remove spacing inside an IPv4 address before splitting on spaces between addresses.
+      const addresses = dnsInput.value.split('.').map(part => part.trim()).join('.').split(/[\s,，;；]+/).filter(Boolean);
+      const dnsServers = [...new Set(addresses)];
+      const validDns = value => {
+        if (value.includes(':')) return /^[a-f0-9:.]+$/i.test(value) && URL.canParse('http://[' + value + ']/');
+        const octets = value.split('.');
+        return octets.length === 4 && octets.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+      };
+      if (!dnsServers.length || dnsServers.length > 3 || !dnsServers.every(validDns)) {
+        return showConfigError(dnsInput, t('请填写 1 至 3 个有效的 DNS 服务器 IP 地址，多个地址用逗号或空格分隔'));
+      }
+      dnsInput.value = dnsServers.join(', ');
+      const network = {
+        ...selectedNetwork, gateway: fields['network.gateway'].value.trim(), dnsServers,
+        publicIngress: fields['network.publicIngress'].value.trim(),
+      };
+      const resources = {
+        cpus: Number(fields['resources.cpus'].value),
+        memoryGB: Number(fields['resources.memoryGB'].value),
+        diskGB: Number(fields['resources.diskGB'].value),
+      };
       if (!await confirmAction(t('将新建一台生产反向代理网关虚拟机，并启用销毁保护。请确认公网入口、DNS 和资源配置正确。') + ' '
-          + `${network.bridge} · ${network.ip}/${network.prefix} · ${network.publicIngress} · ${resources.cpus} vCPU · ${resources.memoryGB} GiB · ${resources.diskGB} GiB`, {
+          + `${network.bridge} · ${network.ip}/${network.prefix} · DNS ${dnsServers.join(', ')} · ${network.publicIngress} · ${resources.cpus} vCPU · ${resources.memoryGB} GiB · ${resources.diskGB} GiB`, {
         title: '部署反向代理网关', confirmTitle: '确认部署',
       })) return;
-      const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
-        componentId: gateway.id, mode: 'public', sha256: gateway.sha256, network, resources,
-      });
+      let result;
+      try {
+        result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
+          componentId: gateway.id, mode: 'public', sha256: gateway.sha256, network, resources,
+        });
+      } catch (error) {
+        if (!content.isConnected || !Object.hasOwn(fields, error.field)) throw error;
+        return showConfigError(fields[error.field], t(error.message));
+      }
       flash(t('网关部署任务已提交') + ' #' + result.job.id);
       if (content.isConnected && dialog.open) await renderModal();
     }));

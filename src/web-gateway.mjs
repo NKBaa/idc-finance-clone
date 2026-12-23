@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { isIP, isIPv4 } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { domainToASCII } from 'node:url';
 import { isAddressAvailable, releaseAddress } from './ipam.mjs';
 import { runSshCommand } from './node-ssh.mjs';
@@ -134,29 +135,41 @@ export function gatewayNetworkChoices(db, node, options = {}) {
     .map(entry => gatewayNetwork(db, node, { ...options, addressId: entry.id })).filter(Boolean);
 }
 
-export function productionGatewayNetwork(db, node, input, options = {}) {
+const invalidGatewaySetting = () => null;
+
+export function productionGatewayNetwork(db, node, input, { invalid = invalidGatewaySetting, ...options } = {}) {
   const base = gatewayNetwork(db, node, { ...options, addressId: input?.addressId });
-  if (!base || input?.bridge !== base.bridge || input?.ip !== base.ip || input?.prefix !== base.prefix
-      || (input?.vlanTag ?? null) !== base.vlanTag) return null;
+  if (!base || input?.addressId !== base.addressId || input.bridge !== base.bridge || input.ip !== base.ip
+      || input.prefix !== base.prefix || (input.vlanTag ?? null) !== base.vlanTag) {
+    return invalid('network.addressId', '所选内网地址已不可用或网桥配置已变更，请刷新后重新选择');
+  }
   const gateway = String(input.gateway || '').trim();
-  const dnsServers = Array.isArray(input.dnsServers) ? [...new Set(input.dnsServers.map(value => String(value).trim()))] : [];
+  if (!gatewaySubnetContains(base, gateway) || gateway === base.ip) {
+    return invalid('network.gateway', '默认网关须与所选内网地址在同一子网，且不能使用网关虚拟机自身的地址');
+  }
+  const addresses = Array.isArray(input.dnsServers) ? input.dnsServers : [];
+  const dnsServers = [...new Set(addresses.map(value => String(value).split('.').map(part => part.trim()).join('.')))];
+  if (dnsServers.length < 1 || dnsServers.length > 3 || dnsServers.some(address => !isIP(address))) {
+    return invalid('network.dnsServers', '请填写 1 至 3 个有效的 DNS 服务器 IP 地址，多个地址用逗号或空格分隔');
+  }
   const publicIngress = String(input.publicIngress || '').trim().toLowerCase();
   const ingressDomain = domainToASCII(publicIngress);
   const validIngressDomain = ingressDomain && !isIP(publicIngress) && ingressDomain.length <= 253 && !ingressDomain.endsWith('.test')
     && ingressDomain.split('.').length >= 2
     && ingressDomain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
-  if (!gatewaySubnetContains(base, gateway) || dnsServers.length < 1 || dnsServers.length > 3
-      || dnsServers.some(address => !isIP(address))
-      || !(isIPv4(publicIngress) && !privateGatewayIp(publicIngress) || validIngressDomain)) return null;
+  if (!(isIPv4(publicIngress) && !privateGatewayIp(publicIngress) || validIngressDomain)) {
+    return invalid('network.publicIngress', '请填写公网 IPv4 地址或域名，例如 gateway.example.com');
+  }
   return { ...base, gateway, dnsServers, publicIngress: ingressDomain || publicIngress };
 }
 
-export function productionGatewayResources(input) {
+export function productionGatewayResources(input, invalid = invalidGatewaySetting) {
   const cpus = Number(input?.cpus);
   const memoryGB = Number(input?.memoryGB);
   const diskGB = Number(input?.diskGB);
-  if (!Number.isInteger(cpus) || cpus < 1 || cpus > 16 || !Number.isInteger(memoryGB) || memoryGB < 1 || memoryGB > 64
-      || !Number.isInteger(diskGB) || diskGB < 8 || diskGB > 512) return null;
+  if (!Number.isInteger(cpus) || cpus < 1 || cpus > 16) return invalid('resources.cpus', 'CPU 核心数须为 1 至 16 的整数');
+  if (!Number.isInteger(memoryGB) || memoryGB < 1 || memoryGB > 64) return invalid('resources.memoryGB', '内存须为 1 至 64 GiB 的整数');
+  if (!Number.isInteger(diskGB) || diskGB < 8 || diskGB > 512) return invalid('resources.diskGB', '系统盘须为 8 至 512 GiB 的整数');
   return { cpus, memoryGB, diskGB };
 }
 
@@ -464,6 +477,10 @@ function registerGateway(db, node, report, network, actorId, mode = 'isolated', 
   });
 }
 
+function matchesGatewayNetwork(network, saved) {
+  return network && saved && Object.keys(network).every(key => isDeepStrictEqual(network[key], saved[key]));
+}
+
 // Recover a lost acknowledgement using only the saved reservation and a live guest check.
 // No restore, power operation or configuration write is needed on PVE.
 export async function recoverGateway({ store, addressId, reservation, actor, verify }) {
@@ -479,7 +496,7 @@ export async function recoverGateway({ store, addressId, reservation, actor, ver
       : gatewayNetwork(db, target.node, { reservation, addressId });
     const resources = mode === 'public' ? productionGatewayResources(job?.payload?.resources) : { cpus: 2, memoryGB: 1, diskGB: 8 };
     if (!resources) throw unavailable();
-    if (!network || (job && Object.keys(network).some(key => network[key] !== job.payload.network[key]))) throw unavailable();
+    if (!network || (job && !matchesGatewayNetwork(network, job.payload.network))) throw unavailable();
     return { ...target, network, job, mode, resources };
   }
   const { node, vmid, identity, scope, network, mode, resources } = readTarget(store.read());
@@ -490,7 +507,7 @@ export async function recoverGateway({ store, addressId, reservation, actor, ver
   return store.write(db => {
     const latest = readTarget(db);
     if (latest.identity !== identity || latest.scope !== scope || latest.vmid !== vmid || latest.node.pve.storage !== node.pve.storage
-        || Object.keys(network).some(key => network[key] !== latest.network[key])) throw unavailable();
+        || !matchesGatewayNetwork(network, latest.network)) throw unavailable();
     const result = { vmid, name: 'idc-web-gateway-' + vmid, version: status.version };
     const row = registerGateway(db, latest.node, { ...result, identity, ingress: 'recovered' }, network, actor.id, mode, resources);
     if (latest.job) {
@@ -518,8 +535,7 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
     const selected = mode === 'public'
       ? productionGatewayNetwork(db, node, payload.network, { reservation: payload.vmid ? job.id : null })
       : gatewayNetwork(db, node, { reservation: payload.vmid ? job.id : null, addressId: payload.network?.addressId });
-    if (!selected || !payload.network || Object.keys(selected).some(key =>
-      JSON.stringify(selected[key]) !== JSON.stringify(payload.network[key]))) {
+    if (!matchesGatewayNetwork(selected, payload.network)) {
       throw Object.assign(new Error(mode === 'public'
         ? '请核对生产网关网络、默认网关、DNS 和公网入口配置'
         : '请核对隔离 NAT 网桥和可用内网地址'), { retryable: false });
