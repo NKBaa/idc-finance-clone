@@ -107,6 +107,11 @@ test('isolated sites enforce tenant ownership, canonical names, origin selection
   const panel = routes.get('GET/admin/websites').handler({ db, user: admin });
   assert.equal(panel.websites.length, 3);
   assert.equal(panel.settings.apiKeyEnc, undefined);
+  assert.doesNotMatch(JSON.stringify(panel.websites), /certificates|certificateErrors|tls/);
+  const adminChange = routes.get('POST/admin/websites').handler;
+  for (const action of ['create', 'edit', 'start', 'stop', 'delete', 'check']) {
+    assert.throws(() => adminChange({ user: admin, body: { action, ids: action === 'create' ? [] : [db.websites[0].id] }, write: fn => fn(db) }), /仅支持查看和审核操作/);
+  }
 });
 
 test('server detail limits websites to the selected instance and its current owner', async () => {
@@ -424,7 +429,7 @@ test('the scheduler migrates a stopped legacy site even without an edit', async 
   assert.equal(db.websites[0].status, 'stopped');
 });
 
-test('only the linked owner and administrators can retrieve the canonical public gateway root', async () => {
+test('only the linked owner can retrieve the canonical public gateway root', async () => {
   const { activate, db, vm } = fixture();
   await activate();
   db.infraVms[0].gatewayIdentity = 'a'.repeat(64);
@@ -442,17 +447,15 @@ test('only the linked owner and administrators can retrieve the canonical public
   });
   registerWebsiteRoutes((method, path, access, desc, handler) => routes.set(method + path, { access, handler }), factory);
   const customer = routes.get('GET/websites/:id/root-certificate');
-  const admin = routes.get('GET/admin/websites/:id/root-certificate');
   const context = { db, read: () => db, params: { id: db.websites[0].id } };
-  assert.equal(admin.access, 'admin');
+  assert.equal(routes.get('GET/admin/websites/:id/root-certificate'), undefined);
   await assert.rejects(customer.handler({ ...context, user: db.users[1] }), /不存在/);
   assert.equal(calls, 0);
   const expected = { pem: cert.toString(), fingerprint: cert.fingerprint256 };
   assert.deepEqual(await customer.handler({ ...context, user: db.users[0] }), expected);
-  assert.deepEqual(await admin.handler({ ...context, user: db.users[2] }), expected);
   vm.userId = 2;
   await assert.rejects(customer.handler({ ...context, user: db.users[0] }), /不可用/);
-  assert.equal(calls, 2);
+  assert.equal(calls, 1);
 });
 
 test('gateway ACK loss holds the old address across deletion and a higher revision releases it', async () => {

@@ -1824,15 +1824,19 @@ dialog:has(.site-dns){width:min(820px,calc(100% - 28px))}
 @media(max-width:440px){
   .site-editor-nav .icon{display:none}
   .review-category-grid{grid-template-columns:1fr}
-  .review-test-actions .btn{margin-left:0;width:100%}
 }
 .llm-settings-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--line)}
-.review-test-actions{justify-content:flex-start;margin-top:16px}
-.review-test-actions .btn{margin-left:auto}
+.review-test-actions{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px 16px;margin-block:16px;padding-top:16px}
+.review-test-actions .llm-test-status{min-width:0;line-height:1.6}
+.review-test-actions .btn{margin:0;align-self:center}
 .llm-test-status{font-size:13px;overflow-wrap:anywhere}
 .llm-test-status.positive{color:var(--ok)}
 .llm-test-status.negative{color:var(--bad)}
 dialog:has(.review-category-field){width:min(640px,calc(100% - 28px))}
+@media(max-width:440px){
+  .review-test-actions{grid-template-columns:minmax(0,1fr)}
+  .review-test-actions .btn{width:100%}
+}
 .z-snapshot-list tr>:nth-child(3){text-align:center}
 .z-snapshot-list .table-wrap tr>:last-child{position:static;box-shadow:none}
 .z-snapshot-list .table-wrap th:last-child{background:color-mix(in srgb,var(--panel) 70%,var(--card))}

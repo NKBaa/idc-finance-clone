@@ -157,16 +157,18 @@ function websitePanel(db, user, admin, instanceId = null) {
       protocol: site.protocol, port: site.port, group: site.group, notes: site.notes, token: site.token,
       status: owned || site.removing ? site.status : 'offline', enabled: site.enabled, blocked: site.blocked,
       verifiedAt: site.verifiedAt, review: site.review && { at: site.review.at, score: site.review.score, manual: site.review.manual, reason: site.review.reason },
-      appeal: site.appeal, certificates: site.certificates || {}, reviewFailure: site.reviewFailure,
+      appeal: site.appeal, reviewFailure: site.reviewFailure,
+      ...(!admin && { certificates: site.certificates || {} }),
       proxy: site.proxy,
-      policy: publicPolicy(site.policy), tls: certificateView(db, site, user), generation: site.generation,
+      policy: publicPolicy(site.policy),
+      ...(!admin && { tls: certificateView(db, site, user), generation: site.generation }),
       advanced: gateway?.gatewayVersion === gatewayAgentVersion,
-      certificateErrors: site.certificateErrors || {},
+      ...(!admin && { certificateErrors: site.certificateErrors || {} }),
       gatewayMode: gateway?.gatewayMode, gatewayIp: gateway?.gatewayNetwork?.ip, publicIngress: gateway?.gatewayNetwork?.publicIngress,
       ...(admin && { userId: site.userId, gatewayId: site.gatewayId,
         history: (site.history || []).filter(item => Date.parse(item.at) > Date.now() - 30 * 86400000) }) };
   });
-  return { websites, instances, accounts: accountsFor(db, user), agentVersion: gatewayAgentVersion, ...(admin && { settings: websiteReviewSettingsView(db.websiteReview),
+  return { websites, instances, accounts: admin ? [] : accountsFor(db, user), agentVersion: gatewayAgentVersion, ...(admin && { settings: websiteReviewSettingsView(db.websiteReview),
     gateways: gateways.map(({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, gatewayNetwork, gatewayIngress, gatewayMode }) =>
       ({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, ip: gatewayNetwork?.ip, publicIngress: gatewayNetwork?.publicIngress, gatewayIngress, gatewayMode })) }) };
 }
@@ -220,6 +222,7 @@ function saveSite(db, user, admin, body, site) {
 
 export function changeSites(db, user, admin, body) {
   const action = body.action;
+  if (admin && ['create', 'edit', 'start', 'stop', 'delete', 'check'].includes(action)) reject('运营网站管理仅支持查看和审核操作', 403);
   const ids = Array.isArray(body.ids) ? [...new Set(body.ids)] : [];
   if (action === 'create' ? ids.length !== 0 : !ids.length || ids.length > 100) reject('请检查网站选择', 400);
   const selected = ids.map(id => {
@@ -280,8 +283,10 @@ export function registerWebsiteRoutes(addRoute, agentFactory = websiteAgent) {
   for (const admin of [false, true]) {
     const path = admin ? '/admin/websites' : '/websites';
     const access = admin ? 'admin' : 'customer';
-    addRoute('POST', path + '/accounts', access, '账户设置 → Account', c => c.write(db => changeAccount(db, c.user, c.vault, c.body)));
-    addRoute('POST', path + '/certificates', access, '证书设置 → { domain } 或 { count }', c => c.write(db => changeCertificate(db, c.user, admin, c.vault, c.body)));
+    if (!admin) {
+      addRoute('POST', path + '/accounts', access, '账户设置 → Account', c => c.write(db => changeAccount(db, c.user, c.vault, c.body)));
+      addRoute('POST', path + '/certificates', access, '证书设置 → { domain } 或 { count }', c => c.write(db => changeCertificate(db, c.user, false, c.vault, c.body)));
+    }
     addRoute('GET', path + '/:id/logs', access, '网站 ID → { entries }', async c => {
       const lookup = db => db.websites.find(site => site.id === Number(c.params.id) && !site.removing && (admin || site.userId === c.user.id));
       const site = lookup(c.db);
@@ -297,7 +302,7 @@ export function registerWebsiteRoutes(addRoute, agentFactory = websiteAgent) {
       return { entries: result.entries.filter(row => latest.domains.includes(row.domain)) };
     });
     addRoute('GET', path, access, 'instance? → WebsitePanel', c => websitePanel(c.db, c.user, admin, c.url?.searchParams.get('instance')));
-    addRoute('GET', path + '/:id/root-certificate', access, '网站 ID → { pem, fingerprint }', async c => {
+    if (!admin) addRoute('GET', path + '/:id/root-certificate', access, '网站 ID → { pem, fingerprint }', async c => {
       const gateway = certificateGateway(c.db, c.user, admin, c.params.id);
       const node = c.db.computeNodes.find(row => row.id === gateway.nodeId);
       let certificate;

@@ -446,9 +446,10 @@ export async function websitesPage(admin = false) {
   const path = admin ? '/admin/websites' : '/websites';
   const params = new URLSearchParams(location.search);
   const selected = params.get('instance');
-  const sections = [['sites', '网站列表'], ['certificates','SSL 证书'], ['reviews','审核与申诉']];
+  const sections = [['sites', '网站列表'], ['reviews','审核与申诉']];
+  if (!admin) sections.splice(1, 0, ['certificates', 'SSL 证书']);
   if (admin) sections.push(['gateways','代理网关']);
-  const accounts = ['dns', 'acme'].includes(params.get('tab'));
+  const accounts = !admin && ['dns', 'acme'].includes(params.get('tab'));
   const section = accounts ? params.get('tab') : sections.find(([key]) => key === params.get('tab'))?.[0] || 'sites';
   const certificates = section === 'certificates';
   const sites = section === 'sites';
@@ -471,6 +472,12 @@ export async function websitesPage(admin = false) {
   }
   function siteActions(site) {
     if (site.status === 'removing') return '—';
+    if (admin) {
+      const reviewActions = site.blocked
+        ? operation(site, 'recheck', '重新审核') + (site.review ? operation(site, 'approve', '复审通过') : '')
+        : operation(site, 'block', '暂停网站', true);
+      return '<div class="site-actions">' + operation(site, 'history', '审核详情') + reviewActions + '</div>';
+    }
     const lifecycle = site.blocked ? operation(site, admin ? 'recheck' : 'appeal', admin ? '重新审核' : '申诉')
       : operation(site, site.enabled ? 'stop' : 'start');
     const items = lifecycle + (admin && !site.blocked ? operation(site, 'block', '', true) : '') + operation(site, 'delete', '', true);
@@ -483,7 +490,8 @@ export async function websitesPage(admin = false) {
     </div>`;
   }
   const columns = {
-    sites: ['网站名称', '状态', '关联服务器', '反向代理', 'HTTPS 到期日', '分组', '备注', '操作'],
+    sites: admin ? ['网站名称', '状态', '关联服务器', '反向代理', '分组', '备注', '操作']
+      : ['网站名称', '状态', '关联服务器', '反向代理', 'HTTPS 到期日', '分组', '备注', '操作'],
     certificates: ['域名','申请方式','状态','有效期至','颁发组织','备注','操作'],
     dns: ['DNS 账户','类型','托管域名','创建时间','操作'],
     acme: ['ACME 账户','类型','邮箱','创建时间','操作'],
@@ -491,7 +499,8 @@ export async function websitesPage(admin = false) {
     gateways: ['网关','节点','VMID','网关 IP','公网入口','版本','部署时入口检查','上次同步','状态'],
   };
   const layout = {
-    sites: ['title','status','detail','time','detail','detail','detail','actions'],
+    sites: admin ? ['title','status','detail','time','detail','detail','actions']
+      : ['title','status','detail','time','detail','detail','detail','actions'],
     certificates: ['title','detail','status','time','detail','detail','actions'],
     dns: ['title','status','detail','time','actions'],
     acme: ['title','status','detail','time','actions'],
@@ -524,8 +533,10 @@ export async function websitesPage(admin = false) {
         ${admin ? '<small>' + e(t('用户')) + ' #' + e(site.userId) + '</small>' : ''}</div>`;
       const group = site.group ? `<span class="site-group" data-i18n-skip>${e(site.group)}</span>` : '—';
       const notes = site.notes ? `<span class="site-notes" data-i18n-skip title="${e(site.notes)}">${e(site.notes)}</span>` : '—';
-      return record({ ...row, origin }, [siteName(site), stateBadge(site) + failureNotice(site), server, e(origin),
-        certificateSummary(site), group, notes, siteActions(site)]);
+      const cells = [siteName(site), stateBadge(site) + failureNotice(site), server, e(origin)];
+      if (!admin) cells.push(certificateSummary(site));
+      cells.push(group, notes, siteActions(site));
+      return record({ ...row, origin }, cells);
     });
   }
   let creation = creationState();
@@ -559,14 +570,14 @@ export async function websitesPage(admin = false) {
   return list({ title: '网站管理', tableClass: 'website-list site-' + (section === 'dns' ? 'dns-accounts' : section), navigation: (admin ? adminNav('websites') : '') + nav,
     afterNavigation: '<div data-site-note>' + creationNote() + '</div>' + (sites && admin && !data.settings.enabled ? alertBox(t('请在审核与申诉中配置 AI 内容审核接口。'), 'warning') : ''),
     columns: columns[section], compactColumns: layout[section], rows: rows(), patchCells: true,
-    action: (sites ? btn('创建网站', 'primary', 'data-site-new' + (creation.enabled ? '' : ' disabled'), 'plus') : '')
+    action: (sites && !admin ? btn('创建网站', 'primary', 'data-site-new' + (creation.enabled ? '' : ' disabled'), 'plus') : '')
       + (certificates || accounts ? certificateToolbar(section, url) : '')
       + (admin && section === 'reviews' ? btn('AI 内容审核', 'primary', 'data-site-settings', 'cog') : '')
       + (section === 'gateways' ? link('/admin/compute-nodes', '计算节点', 'secondary') : '')
       + btn('', 'secondary', 'data-site-refresh title="刷新" aria-label="刷新"', 'refresh'),
     filters, placeholder: sites ? '搜索域名、服务器或备注' : section === 'reviews' ? '搜索域名或申诉内容' : '输入关键字',
-    orderBy: { 0: row => row.domain || row.name }, selectable: sites || certificates,
-    bulkActions: certificates ? [{ value: 'off', label: '删除证书并关闭 HTTPS' }] : ['start','stop'].map(value => ({ value, label: actions[value] })),
+    orderBy: { 0: row => row.domain || row.name }, selectable: !admin && (sites || certificates),
+    bulkActions: certificates ? [{ value: 'off', label: '删除证书并关闭 HTTPS' }] : admin ? [] : ['start','stop'].map(value => ({ value, label: actions[value] })),
     onBulk: certificates ? (_, rows) => removeCertificates(path, rows) : confirm,
     emptyMarkup: empty(section === 'gateways' ? '暂无反向代理网关' : '暂无记录', '', '', glyphs[section]),
     afterMount(root, replaceRows) {
