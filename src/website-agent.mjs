@@ -32,9 +32,10 @@ class Text(HTMLParser):
 
 def read_page(path):
     with socket.create_connection((request['address'],request['port']),3) as conn:
-        stream = ssl.create_default_context().wrap_socket(conn,server_hostname=domain) if request['https'] else conn
+        stream = ssl.create_default_context().wrap_socket(conn,server_hostname=request.get('sni') or domain) if request['https'] else conn
         with stream:
-            stream.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+domain+'\r\nAccept: text/html,text/plain,application/json\r\nConnection: close\r\n\r\n').encode('ascii'))
+            target = (request.get('folder') or '') + path + ((request.get('index') or '') if path == '/' else '')
+            stream.sendall(('GET '+target+' HTTP/1.1\r\nHost: '+(request.get('host') or domain)+'\r\nAccept: text/html,text/plain,application/json\r\nConnection: close\r\n\r\n').encode('ascii'))
             response = http.client.HTTPResponse(stream)
             response.begin()
             kind = response.headers.get_content_type()
@@ -65,6 +66,24 @@ def sample(path, seconds):
         signal.alarm(0)
 
 request = json.load(sys.stdin)
+if request['mode'] == 'logs':
+    import pathlib
+    path = pathlib.Path('/var/lib/caddy/idc-site-' + str(int(request['siteId'])) + '.log')
+    entries = []
+    if path.is_file() and not path.is_symlink():
+        with path.open('rb') as stream:
+            stream.seek(max(0, path.stat().st_size - 524288))
+            for line in reversed(stream.read(524288).splitlines()):
+                try:
+                    row = json.loads(line)
+                    req = row['request']
+                    entries.append(dict(at=row['ts'], domain=req['host'].split(':')[0].lower(), method=req['method'][:16],
+                        path=req['uri'].split('?')[0][:240], ip=req['remote_ip'], status=row['status'], bytes=row['size']))
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    continue
+                if len(entries) == 100: break
+    print(json.dumps(dict(entries=entries)))
+    sys.exit(0)
 root = '/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt'
 if request['mode'] == 'root':
     with open(root, encoding='ascii') as cert:
@@ -72,9 +91,18 @@ if request['mode'] == 'root':
     sys.exit(0)
 domain = request['domain']
 if request['mode'] == 'certificate':
-    ca = ssl.create_default_context(cafile=root) if request.get('tlsMode') == 'internal' else ssl.create_default_context()
+    if request.get('fingerprint'):
+        ca = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ca.check_hostname = False
+        ca.verify_mode = ssl.CERT_NONE
+    else:
+        ca = ssl.create_default_context(cafile=root) if request.get('tlsMode') == 'internal' else ssl.create_default_context()
     with socket.create_connection(('127.0.0.1',443),3) as conn, ca.wrap_socket(conn,server_hostname=domain) as secure:
-        print(json.dumps({'expires':ssl.cert_time_to_seconds(secure.getpeercert()['notAfter'])}))
+        if request.get('fingerprint'):
+            print(json.dumps({'pem':ssl.DER_cert_to_PEM_cert(secure.getpeercert(binary_form=True))}))
+            sys.exit(0)
+        print(json.dumps({'expires':ssl.cert_time_to_seconds(secure.getpeercert()['notAfter']),
+            'pem':ssl.DER_cert_to_PEM_cert(secure.getpeercert(binary_form=True))}))
 else:
     scheme = 'https' if request['https'] else 'http'
     base = scheme + '://' + domain + '/'
@@ -162,12 +190,18 @@ export function websiteAgent(node, gateway, vault, sshRunner = runSshCommand) {
       return report;
     },
     async apply(snapshot) {
-      const report = await request('apply', snapshot);
+      const routes = snapshot.routes.map(route => {
+        if (!route.certificate) return route;
+        const { pem, keyEnc } = route.certificate;
+        return { ...route, certificate: { pem, key: vault.decrypt(keyEnc) } };
+      });
+      const report = await request('apply', { ...snapshot, routes });
       if (report.revision !== snapshot.revision || report.routes !== snapshot.routes.length
           || !/^[a-f0-9]{64}$/.test(report.configDigest)) throw new Error('网关配置尚未确认');
       return report;
     },
     inspect: route => request('probe', { ...route, mode: 'inspect' }),
+    accessLogs: siteId => request('probe', { siteId, mode: 'logs' }),
     async rootCertificate() {
       const { pem } = await request('probe', { mode: 'root' });
       const cert = new X509Certificate(pem);
@@ -177,8 +211,14 @@ export function websiteAgent(node, gateway, vault, sshRunner = runSshCommand) {
       }
       return { pem: cert.toString(), fingerprint: cert.fingerprint256 };
     },
-    async certificate(domain) {
-      const { expires } = await request('probe', { domain, mode: 'certificate' });
+    async certificate(domain, fingerprint, observed) {
+      const { expires, pem } = await request('probe', { domain, mode: 'certificate', fingerprint });
+      if (pem || fingerprint) {
+        const cert = new X509Certificate(pem);
+        if ((fingerprint && cert.fingerprint256 !== fingerprint) || !cert.checkHost(domain)) throw new Error('部署的证书与预期不一致');
+        if (observed) observed[domain] = { issuer: cert.issuer, fingerprint: cert.fingerprint256 };
+        return new Date(cert.validTo).toISOString();
+      }
       return new Date(expires * 1000).toISOString();
     },
   };

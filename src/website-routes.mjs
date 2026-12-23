@@ -1,5 +1,7 @@
 import { domainToASCII } from 'node:url';
-import { gatewaySubnetContains, privateGatewayIp } from './web-gateway.mjs';
+import { gatewayAgentVersion, gatewaySubnetContains, privateGatewayIp } from './web-gateway.mjs';
+import { accountsFor, certificateView, changeAccount, changeCertificate, httpOnly, setHttpOnly } from './website-certificates.mjs';
+import { publicPolicy, reviewScope, websitePolicy } from './website-policy.mjs';
 import { websiteAgent } from './website-agent.mjs';
 import { queueWebsites } from './jobs.mjs';
 import { addRow, log, now, secret } from './store.mjs';
@@ -37,7 +39,7 @@ function normalizeHeaderList(input) {
   return source.slice(0, 16).flatMap(item => {
     const name = String(item?.name || '').trim();
     const value = String(item?.value || '').trim();
-    if (!headerName.test(name) || !value || value.length > 512 || /[\r\n{}]/.test(value)) reject('高级代理请求头格式错误', 400);
+    if (!headerName.test(name) || /^[#+-]|`/.test(name) || !value || Buffer.byteLength(value) > 512 || /[\r\n{}\x00`]/.test(value)) reject('高级代理请求头格式错误', 400);
     return [{ name, value }];
   });
 }
@@ -46,16 +48,19 @@ export function normalizeWebsiteProxy(input, existing = null) {
   const base = existing && typeof existing === 'object' ? existing : DEFAULT_WEBSITE_PROXY;
   const src = input && typeof input === 'object' ? input : {};
   const compression = ['off', 'gzip', 'zstd', 'gzip zstd'].includes(src.compression) ? src.compression : (base.compression || 'off');
-  const host = String(src.upstreamHost ?? base.upstreamHost ?? '').trim().slice(0, 253);
+  const requestHeaders = normalizeHeaderList(src.requestHeaders ?? base.requestHeaders);
+  const hostHeader = requestHeaders.findLast(header => header.name.toLowerCase() === 'host');
+  const host = String(hostHeader?.value ?? src.upstreamHost ?? base.upstreamHost ?? '').trim();
   const sni = String(src.upstreamSni ?? base.upstreamSni ?? '').trim().slice(0, 253);
   const validHost = value => !value || /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$/i.test(value);
-  if (!validHost(host) || !validHost(sni)) reject('高级代理中的回源 Host 或 SNI 格式错误', 400);
+  const port = Number(host.split(':')[1] || 1);
+  if (host.length > 253 || !validHost(host) || port < 1 || port > 65535 || !validHost(sni) || sni.includes(':')) reject('高级代理中的回源 Host 或 SNI 格式错误', 400);
   return {
     forceHttps: bool(src.forceHttps, base.forceHttps ?? false),
     compression,
     upstreamHost: host,
     upstreamSni: sni,
-    requestHeaders: normalizeHeaderList(src.requestHeaders ?? base.requestHeaders),
+    requestHeaders: requestHeaders.filter(header => header.name.toLowerCase() !== 'host'),
     responseHeaders: normalizeHeaderList(src.responseHeaders ?? base.responseHeaders),
     accessLog: bool(src.accessLog, base.accessLog ?? false),
     websocket: bool(src.websocket, base.websocket ?? true),
@@ -85,7 +90,7 @@ export function siteDomains(input, mode = 'isolated') {
     if (typeof raw !== 'string' || /[\s\x00-\x1f%/\\?#:@]/.test(raw)) reject('域名格式错误', 400);
     const name = domainToASCII(raw).toLowerCase().replace(/\.$/, '');
     const local = name.endsWith('.test');
-    if (name.length > 253 || (mode === 'isolated' && !local) || (mode === 'public' && local) || !name.split('.').every(label =>
+    if (name.length > 253 || !/\.[a-z0-9-]*[a-z][a-z0-9-]*$/.test(name) || (mode === 'isolated' && !local) || (mode === 'public' && local) || !name.split('.').every(label =>
       /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
       reject(mode === 'isolated' ? '隔离网关仅支持 .test 测试域名' : '生产网关需要可公开解析的正式域名', 400);
     }
@@ -139,41 +144,47 @@ function websitePanel(db, user, admin, instanceId = null) {
     if (!matchesInstance(vm.id) || (!admin && vm.userId !== user.id)) continue;
     const gateway = websiteGateway(db, vm);
     if (!gateway) continue;
-    instances.push({ id: vm.id, userId: vm.userId, name: vm.name, ip: vm.ip || vm.ipv4, gatewayMode: gateway.gatewayMode,
+    instances.push({ id: vm.id, userId: vm.userId, name: vm.name, ip: vm.ip || vm.ipv4, gatewayMode: gateway.gatewayMode, advanced: gateway.gatewayVersion === gatewayAgentVersion,
       used: (db.websites || []).filter(row => row.instanceId === vm.id).length, limit: 3 });
   }
   const websites = (db.websites || []).filter(row => matchesInstance(row.instanceId) && (admin || row.userId === user.id)).flatMap(site => {
     const vm = db.instances.find(row => row.id === site.instanceId);
     const owned = vm?.userId === site.userId && vm.status !== 'deleted';
     if (instanceId !== null && !owned) return [];
+    const gateway = gateways.find(row => row.id === site.gatewayId);
     return { id: site.id, instanceId: site.instanceId, name: owned ? vm.name : '', domains: site.domains,
       ...(instanceId !== null && { originIp: vm.ip || vm.ipv4 }),
       protocol: site.protocol, port: site.port, group: site.group, notes: site.notes, token: site.token,
       status: owned || site.removing ? site.status : 'offline', enabled: site.enabled, blocked: site.blocked,
       verifiedAt: site.verifiedAt, review: site.review && { at: site.review.at, score: site.review.score, manual: site.review.manual, reason: site.review.reason },
       appeal: site.appeal, certificates: site.certificates || {}, reviewFailure: site.reviewFailure,
-      proxy: site.proxy ? normalizeWebsiteProxy(site.proxy) : undefined,
+      proxy: site.proxy,
+      policy: publicPolicy(site.policy), tls: certificateView(db, site, user), generation: site.generation,
+      advanced: gateway?.gatewayVersion === gatewayAgentVersion,
       certificateErrors: site.certificateErrors || {},
-      gatewayMode: gateways.find(gateway => gateway.id === site.gatewayId)?.gatewayMode,
-      gatewayIp: gateways.find(gateway => gateway.id === site.gatewayId)?.gatewayNetwork?.ip,
-      publicIngress: gateways.find(gateway => gateway.id === site.gatewayId)?.gatewayNetwork?.publicIngress,
+      gatewayMode: gateway?.gatewayMode, gatewayIp: gateway?.gatewayNetwork?.ip, publicIngress: gateway?.gatewayNetwork?.publicIngress,
       ...(admin && { userId: site.userId, gatewayId: site.gatewayId,
         history: (site.history || []).filter(item => Date.parse(item.at) > Date.now() - 30 * 86400000) }) };
   });
-  return { websites, instances, ...(admin && { settings: websiteReviewSettingsView(db.websiteReview),
+  return { websites, instances, accounts: accountsFor(db, user), agentVersion: gatewayAgentVersion, ...(admin && { settings: websiteReviewSettingsView(db.websiteReview),
     gateways: gateways.map(({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, gatewayNetwork, gatewayIngress, gatewayMode }) =>
       ({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, ip: gatewayNetwork?.ip, publicIngress: gatewayNetwork?.publicIngress, gatewayIngress, gatewayMode })) }) };
+}
+
+function siteHttpOnly(names, mode) {
+  return Array.isArray(names) && !names.length ? [] : siteDomains(names, mode);
 }
 
 function saveSite(db, user, admin, body, site) {
   const instance = db.instances.find(row => row.id === (site?.instanceId ?? body.instanceId));
   if (!instance || (!admin && instance.userId !== user.id) || (site && instance.userId !== site.userId)) reject('实例不存在', 404);
   const assigned = site || db.websites?.find(row => row.instanceId === instance.id);
-  const gateway = websiteGateway(db, instance);
-  if (!gateway && !(site && websiteOrigin(db, instance, db.infraVms.find(row => row.id === site.gatewayId)))) {
+  const gateway = websiteGateway(db, instance) || (site && db.infraVms.find(row => row.id === site.gatewayId && websiteOrigin(db, instance, row)));
+  if (!gateway) {
     reject('请检查隔离网关和实例 NAT 地址分配');
   }
   const domains = siteDomains(body.domains, gateway.gatewayMode);
+  if (site && body.generation != null && body.generation !== site.generation) reject('网站配置已更新，请刷新后重试');
   if (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535 || !['http','https'].includes(body.protocol)
       || ['ip','address','origin','privateIp','gatewayId','userId'].some(key => key in body)) reject('请检查回源协议和端口', 400);
   db.websites ||= [];
@@ -181,18 +192,29 @@ function saveSite(db, user, admin, body, site) {
   if (db.websites.some(other => other.id !== site?.id && other.domains.some(domain => domains.includes(domain)))) reject('域名已被绑定');
   const platform = URL.parse(db.branding?.serverUrl)?.hostname;
   if (platform && domains.some(domain => domain === platform || domain.endsWith('.' + platform))) reject('平台保留域名');
+  const policy = body.policy ? websitePolicy(body.policy, site?.policy, body.port, gateway) : site?.policy;
+  const proxy = body.proxy ? normalizeWebsiteProxy(body.proxy, site?.proxy) : site?.proxy;
+  if (policy?.ports?.includes(body.port)) reject('负载均衡端口不能与主端口重复');
+  const disabled = body.httpOnlyDomains === undefined ? domains.filter(name => httpOnly(site, name)) : siteHttpOnly(body.httpOnlyDomains, gateway.gatewayMode);
+  if ((policy?.username || policy?.hsts) && (disabled.length || !proxy?.forceHttps)) reject('密码访问和 HSTS 需要所有域名开启 HTTPS 并强制跳转');
   const row = site || addRow(db, 'websites', { userId: instance.userId, instanceId: instance.id, gatewayId: assigned?.gatewayId ?? gateway.id,
     enabled: true, blocked: false, generation: 0 });
   if (!site && row.gatewayId !== gateway.id) row.awaitingMigration = true;
   const changedDomains = JSON.stringify(row.domains) !== JSON.stringify(domains);
-  if (changedDomains || row.port !== body.port || row.protocol !== body.protocol) {
-    if (changedDomains) Object.assign(row, { token: secret(24), verifiedAt: '', certificates: {}, certificateErrors: {} });
+  if (changedDomains || row.port !== body.port || row.protocol !== body.protocol || JSON.stringify(reviewScope(row)) !== JSON.stringify(reviewScope({ policy, proxy }))) {
+    if (changedDomains) {
+      row.tls = Object.fromEntries(domains.filter(name => row.tls?.[name]).map(name => [name, row.tls[name]]));
+      for (const item of Object.values(row.tls)) delete item.jobId;
+      Object.assign(row, { token: secret(24), verifiedAt: '', certificates: {}, observedTls: {}, certificateErrors: {}, certCheckedAt: '' });
+    }
     Object.assign(row, { domains, protocol: body.protocol, port: body.port, review: null, appeal: '', lastAttempt: '' });
     delete row.reviewFailure;
   }
+  setHttpOnly(db, row, disabled, gateway);
   row.notes = String(body.notes || '').trim().slice(0, 200);
   row.group = String(body.group || '').trim().slice(0, 40);
-  if (Object.hasOwn(body, 'proxy')) row.proxy = normalizeWebsiteProxy(body.proxy, row.proxy);
+  row.proxy = proxy;
+  row.policy = policy;
   return row;
 }
 
@@ -258,6 +280,22 @@ export function registerWebsiteRoutes(addRoute, agentFactory = websiteAgent) {
   for (const admin of [false, true]) {
     const path = admin ? '/admin/websites' : '/websites';
     const access = admin ? 'admin' : 'customer';
+    addRoute('POST', path + '/accounts', access, '账户设置 → Account', c => c.write(db => changeAccount(db, c.user, c.vault, c.body)));
+    addRoute('POST', path + '/certificates', access, '证书设置 → { domain } 或 { count }', c => c.write(db => changeCertificate(db, c.user, admin, c.vault, c.body)));
+    addRoute('GET', path + '/:id/logs', access, '网站 ID → { entries }', async c => {
+      const lookup = db => db.websites.find(site => site.id === Number(c.params.id) && !site.removing && (admin || site.userId === c.user.id));
+      const site = lookup(c.db);
+      if (!site) reject('网站不存在', 404);
+      const gateway = c.db.infraVms.find(row => row.id === site.gatewayId);
+      const node = c.db.computeNodes.find(row => row.id === gateway?.nodeId);
+      if (!node || !site.proxy?.accessLog || gateway.gatewayVersion !== gatewayAgentVersion) reject('请先升级网关并开启访问日志');
+      let result;
+      try { result = await agentFactory(node, gateway, c.vault).accessLogs(site.id); }
+      catch { reject('读取网站日志失败', 503); }
+      const latest = lookup(c.read());
+      if (!latest || latest.generation !== site.generation || latest.gatewayId !== gateway.id) reject('网站配置已更新，请刷新后重试');
+      return { entries: result.entries.filter(row => latest.domains.includes(row.domain)) };
+    });
     addRoute('GET', path, access, 'instance? → WebsitePanel', c => websitePanel(c.db, c.user, admin, c.url?.searchParams.get('instance')));
     addRoute('GET', path + '/:id/root-certificate', access, '网站 ID → { pem, fingerprint }', async c => {
       const gateway = certificateGateway(c.db, c.user, admin, c.params.id);

@@ -14,7 +14,7 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeBandwidthSummary, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, gatewayImageComponent, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayNetwork, gatewayNetworkChoices, gatewayReleaseTarget, productionGatewayNetwork, productionGatewayResources, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
+import { checkGatewayRemoval, confirmGatewayAbsent, gatewayAgentVersion, gatewayComponent, gatewayNetwork, gatewayNetworkChoices, gatewayReleaseTarget, productionGatewayNetwork, productionGatewayResources, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
 import { websiteAgent } from './website-agent.mjs';
 import { registerWebsiteRoutes } from './website-routes.mjs';
 import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
@@ -4295,7 +4295,7 @@ addRoute('GET', '/admin/compute-nodes/:id/components', 'admin', '无 → NodeCom
     status.gateway.instances = db.infraVms.filter(row => row.nodeId === node.id && row.gatewayIdentity)
       .map(({ id, vmid, name, gatewayVersion, gatewayNetwork, gatewayUpgradeRecovery }) => ({
         id, vmid, name, version: gatewayVersion, ip: gatewayNetwork?.ip,
-        needsUpgrade: gatewayVersion !== gatewayComponent.version, upgradeRecovery: gatewayUpgradeRecovery || '',
+        needsUpgrade: gatewayVersion !== gatewayAgentVersion, upgradeRecovery: gatewayUpgradeRecovery || '',
       }));
   }
   const aliases = new Map(Object.entries(db.nodeTemplateCache || {})
@@ -4324,7 +4324,7 @@ addRoute('POST', '/admin/compute-nodes/:id/gateways/:gatewayId/upgrade', 'admin'
   if (gateway.role !== 'gateway' || gateway.nodeId !== node.id) notFound();
   if (!node.enabled || node.driverType !== 'pve' || !node.ssh?.enabled) conflict('请先启用节点并确认 SSH 连接');
   if (gateway.gatewayScope !== templateNodeScope(node) || !gateway.gatewayIdentity) conflict('网关虚拟机身份未确认，请先核对上次恢复结果');
-  if (gateway.gatewayVersion === gatewayComponent.version) return { job: null, upToDate: true, version: gateway.gatewayVersion };
+  if (gateway.gatewayVersion === gatewayAgentVersion) return { job: null, upToDate: true, version: gateway.gatewayVersion };
   const active = db.asyncJobs.find(job => job.targetId === node.id && ['pending', 'running'].includes(job.status)
     && job.payload?.componentId?.startsWith(gatewayComponent.id)
     && (job.type === 'node_gateway_upgrade' || job.type === 'node_component_install' || job.type === 'node_component_delete'));
@@ -4333,7 +4333,7 @@ addRoute('POST', '/admin/compute-nodes/:id/gateways/:gatewayId/upgrade', 'admin'
   const job = enqueueJob(c.store, { type: 'node_gateway_upgrade', targetType: 'node', targetId: node.id,
     payload: { nodeId: node.id, gatewayId: gateway.id, componentId: gatewayComponent.id,
       identity: gateway.gatewayIdentity, vmid: String(gateway.vmid), nodeScope: templateNodeScope(node),
-      actorId: c.user.id, fromVersion: gateway.gatewayVersion, toVersion: gatewayComponent.version } });
+      actorId: c.user.id, fromVersion: gateway.gatewayVersion, toVersion: gatewayAgentVersion } });
   c.write(state => log(state, c.user, `提交网关升级任务 #${job.id} (${node.id}/${gateway.vmid})`));
   return { job };
 });

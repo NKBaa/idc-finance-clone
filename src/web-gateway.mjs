@@ -12,14 +12,17 @@ import { addRow, log } from './store.mjs';
 import { templateNodeScope } from './template-delivery.mjs';
 
 export const gatewayComponent = Object.freeze({
-  id: 'idc-web-gateway', version: '0.2.0',
-  path: '/var/lib/vz/idc-gateway/idc-web-gateway-0.2.0.vma.zst',
-  sha256: '8f38f097043e948df0dbf218086a896033942ca9e9c58944fe478f9a1d26c79c',
-  size: 227789165,
+  id: 'idc-web-gateway', version: '0.3.0',
+  path: '/var/lib/vz/idc-gateway/idc-web-gateway-0.3.0.vma.zst',
+  sha256: '9b4355f6be9aca2e8b17332b6c2cb4ede8a60e1b21b3397297b00725ad51d2e4',
+  size: 228535943,
 });
 
+// The downloadable VM image and the in-place agent have independent release cycles.
+export const gatewayAgentVersion = '0.3.0';
+const gatewayVersions = ['0.1.0', '0.1.1', gatewayComponent.version, gatewayAgentVersion];
 export function supportedGatewayVersion(value) {
-  return ['0.1.0', '0.1.1', gatewayComponent.version].includes(value);
+  return gatewayVersions.includes(value);
 }
 
 const gatewayBinaryPath = fileURLToPath(new URL('../tools/web-gateway/idc-gateway-linux-amd64', import.meta.url));
@@ -29,15 +32,8 @@ async function gatewayUpgradeBinary() {
     return await readFile(gatewayBinaryPath);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
+    throw Object.assign(new Error('请先执行 npm run gateway:build 构建网关升级程序'), { retryable: false });
   }
-  const response = await fetch('https://github.com/NKBaa/pve-vm-templates/releases/download/idc-web-gateway-v0.2.0/idc-gateway',
-    { signal: AbortSignal.timeout(30000) });
-  if (!response.ok) throw new Error('网关升级程序下载失败，请稍后重试');
-  const binary = Buffer.from(await response.arrayBuffer());
-  if (binary.length !== 2597016 || createHash('sha256').update(binary).digest('hex') !== '6f00c7e3efe95401aaff36948d212c544842565efd6f6f95007e3dc5db70ed0f') {
-    throw Object.assign(new Error('网关升级程序校验失败，请重新发布模板'), { retryable: false });
-  }
-  return binary;
 }
 
 const operationLocks = new WeakMap();
@@ -50,7 +46,7 @@ export function gatewayUpgradeCommand({ nodeName, vmid, identity, version, binar
   const guestProgram = readFileSync(new URL("../tools/web-gateway/upgrade.py", import.meta.url), "utf8");
   const hostProgram = readFileSync(new URL("../tools/web-gateway/upgrade-host.py", import.meta.url), "utf8");
   const spec = Buffer.from(JSON.stringify({ node: nodeName, vmid: String(vmid), identity, version, binarySha256,
-    network, jobId: String(jobId), supportedVersions: ["0.1.0", "0.1.1", gatewayComponent.version],
+    network, jobId: String(jobId), supportedVersions: gatewayVersions,
     networkProgram: checkGatewayNetwork, guestProgram })).toString("base64");
   const encodedHost = Buffer.from(hostProgram).toString("base64");
   return `python3 -c "import base64;exec(base64.b64decode('${encodedHost}'))" ${spec}`;
@@ -67,7 +63,7 @@ export async function upgradeGateway({ node, gateway, vault, sshRunner = runSshC
   onProgress?.({ phase: 'uploading', bytes: 0, total: payload.length });
   const result = await sshRunner(nodeSshCredentials(node, vault), gatewayUpgradeCommand({
     nodeName: node.pve.nodeName, vmid: gateway.vmid, identity: gateway.gatewayIdentity,
-    version: gatewayComponent.version, binarySha256: digest, network: gateway.gatewayNetwork, jobId,
+    version: gatewayAgentVersion, binarySha256: digest, network: gateway.gatewayNetwork, jobId,
   }), { input: payload.toString('base64'), timeoutMs: 180000, deadlineMs: 240000, onLine: event => {
     if (event?.type === 'progress') onProgress?.(event);
   } }).catch(error => {
@@ -83,7 +79,7 @@ export async function upgradeGateway({ node, gateway, vault, sshRunner = runSshC
     throw error;
   });
   const report = JSON.parse(String(result.stdout || '').trim().split(/\r?\n/).pop());
-  if (report.version !== gatewayComponent.version || report.active !== true || !supportedGatewayVersion(report.oldVersion)
+  if (report.version !== gatewayAgentVersion || report.active !== true || !supportedGatewayVersion(report.oldVersion)
       || !Number.isSafeInteger(report.revision) || !Number.isSafeInteger(report.routes)
       || !/^[a-f0-9]{64}$/.test(report.configDigest)) {
     throw Object.assign(new Error('网关升级结果尚未确认'), { code: 'GATEWAY_UPGRADE_UNCONFIRMED', retryable: false });

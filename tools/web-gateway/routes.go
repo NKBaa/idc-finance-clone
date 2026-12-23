@@ -16,11 +16,15 @@ import (
 // The controller resolves the owner and rate-limited NIC before issuing a full snapshot.
 // No raw Caddy directives or arbitrary URLs cross the guest-agent boundary.
 type route struct {
-	Domain  string
-	Address string
-	Port    uint16
-	HTTPS   bool
-	Proxy   *proxyConfig
+	SiteID      uint64
+	Policy      *sitePolicy
+	HTTPOnly    bool
+	Certificate *certificate
+	Domain      string
+	Address     string
+	Port        uint16
+	HTTPS       bool
+	Proxy       *proxyConfig
 }
 
 type proxyHeader struct {
@@ -63,7 +67,10 @@ var proxyHostPattern = regexp.MustCompile("^[a-zA-Z0-9.-]+$")
 var proxyHeaderNamePattern = regexp.MustCompile("^[!#$%&'*+.^_|~0-9A-Za-z-]+$")
 
 func validProxyHost(value string) bool {
-	if value == "" || len(value) > 253 || strings.ContainsAny(value, "{}\r\n") {
+	if value == "" {
+		return true
+	}
+	if len(value) > 253 || strings.ContainsAny(value, "{}\r\n") {
 		return false
 	}
 	parts := strings.Split(value, ":")
@@ -84,7 +91,9 @@ func validProxyHeaders(headers []proxyHeader) bool {
 		return false
 	}
 	for _, header := range headers {
-		if len(header.Name) == 0 || len(header.Name) > 64 || len(header.Value) == 0 || len(header.Value) > 512 || !proxyHeaderNamePattern.MatchString(header.Name) || strings.ContainsAny(header.Value, "{}\r\n") {
+		if len(header.Name) == 0 || len(header.Name) > 64 || len(header.Value) == 0 || len(header.Value) > 512 ||
+			!proxyHeaderNamePattern.MatchString(header.Name) || strings.ContainsAny(header.Value, "{}\r\n\x00`") ||
+			strings.ContainsAny(header.Name[:1], "#-+") {
 			return false
 		}
 	}
@@ -137,42 +146,18 @@ func (cfg snapshot) render(local map[netip.Addr]bool) ([]byte, error) {
 		if err != nil || !addr.Is4() || !addr.IsPrivate() || local[addr] || r.Port == 0 {
 			return nil, errors.New("invalid origin")
 		}
-		fmt.Fprintf(&b, "%s {\n", r.Domain)
-		if r.Proxy != nil {
-			if r.Proxy.ForceHTTPS {
-				b.WriteString("  @http protocol http\n  redir @http https://{host}{uri} permanent\n")
-			}
-			switch r.Proxy.Compression {
-			case "gzip", "zstd", "gzip zstd":
-				fmt.Fprintf(&b, "  encode %s\n", r.Proxy.Compression)
-			}
-			if r.Proxy.AccessLog {
-				b.WriteString("  log\n")
-			}
+		if err := r.render(&b); err != nil {
+			return nil, err
 		}
-		if strings.HasSuffix(r.Domain, ".test") {
-			b.WriteString("  tls internal\n")
-		}
-		if r.HTTPS {
-			sni := r.Domain
-			if r.Proxy != nil && r.Proxy.UpstreamSNI != "" {
-				sni = r.Proxy.UpstreamSNI
-			}
-			fmt.Fprintf(&b, "  reverse_proxy https://%s:%d {\n", addr, r.Port)
-			writeProxyHeaders(&b, r.Proxy)
-			fmt.Fprintf(&b, "    transport http {\n      tls_server_name %s\n    }\n  }\n", sni)
-		} else {
-			if r.Proxy == nil || (r.Proxy.UpstreamHost == "" && len(r.Proxy.RequestHeaders) == 0 && len(r.Proxy.ResponseHeaders) == 0) {
-				fmt.Fprintf(&b, "  reverse_proxy %s:%d\n", addr, r.Port)
-			} else {
-				fmt.Fprintf(&b, "  reverse_proxy %s:%d {\n", addr, r.Port)
-				writeProxyHeaders(&b, r.Proxy)
-				b.WriteString("  }\n")
-			}
-		}
-		b.WriteString("}\n")
 	}
 	return b.Bytes(), nil
+}
+
+func headerToken(value string) string {
+	if strings.ContainsAny(value, " #\t\"\\") {
+		return "`" + value + "`"
+	}
+	return value
 }
 
 func writeProxyHeaders(b *bytes.Buffer, proxy *proxyConfig) {
@@ -186,9 +171,9 @@ func writeProxyHeaders(b *bytes.Buffer, proxy *proxyConfig) {
 		b.WriteString("    header_up Connection \"\"\n    header_up Upgrade \"\"\n")
 	}
 	for _, header := range proxy.RequestHeaders {
-		fmt.Fprintf(b, "    header_up %s %s\n", header.Name, header.Value)
+		fmt.Fprintf(b, "    header_up %s %s\n", header.Name, headerToken(header.Value))
 	}
 	for _, header := range proxy.ResponseHeaders {
-		fmt.Fprintf(b, "    header_down %s %s\n", header.Name, header.Value)
+		fmt.Fprintf(b, "    header_down %s %s\n", header.Name, headerToken(header.Value))
 	}
 }

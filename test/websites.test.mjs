@@ -8,6 +8,9 @@ import { templateNodeScope } from '../src/template-delivery.mjs';
 import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, siteDomains, websiteOrigin, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
 import { scheduleWebsites, websiteHandlers, reviewWebsite } from '../src/website-sync.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
+import { SecretVault } from '../src/vault.mjs';
+import { accountsFor, changeAccount, changeCertificate, issueCertificate, queueRenewals } from '../src/website-certificates.mjs';
+import { gatewayAgentVersion } from '../src/web-gateway.mjs';
 import { releaseAddress, isAddressAvailable } from '../src/ipam.mjs';
 
 function fixture() {
@@ -46,7 +49,8 @@ function fixture() {
     review: async (_settings, _vault, pages) => {
       service.attempts++;
       if (service.score === null) throw new Error('timeout');
-      assert.equal(pages.filter(page => page.path === '/').length, db.websites[0].domains.length);
+      const site = db.websites[0];
+      assert.equal(pages.filter(page => page.path === '/').length, site.domains.length * (1 + (site.policy?.ports?.length || 0)));
       service.pages = pages;
       return { score: service.score, reason: 'reviewed' };
     } });
@@ -156,6 +160,115 @@ test('production gateways accept public domains and expose public ingress withou
   assert.deepEqual(publicProbe.data, { domain: 'example.com', mode: 'certificate', tlsMode: 'public' });
   const root = routes.get('GET/websites/:id/root-certificate');
   await assert.rejects(root.handler({ db, user: db.users[0], params: { id: site.id } }), /本地根证书暂不可用/);
+});
+
+test('public sites review every origin and publish only validated settings and domain-specific HTTPS', async () => {
+  const { db, change, create, activate, service, snapshots, sync } = fixture();
+  const gateway = db.infraVms[0];
+  Object.assign(gateway, { gatewayMode: 'public', gatewayVersion: gatewayAgentVersion });
+  const policy = { folder: '/news', index: 'index.html', ports: [8080], balance: 'least_conn', username: 'reader',
+    password: 'sample-password', realIp: true, cors: 'https://www.example.com', maxConcurrent: 40 };
+  Object.assign(create, { domains: ['example.com'], policy, proxy: { forceHttps: true, accessLog: true } });
+  await activate();
+  assert.deepEqual(service.pages.map(page => page.port), [80,8080]);
+  const site = db.websites[0];
+  assert.ok(site.policy.passwordHash.startsWith('$2'));
+  const routes = new Map();
+  const accessLogs = async () => ({ entries: [{ domain: 'example.com' }, { domain: 'other.com' }] });
+  registerWebsiteRoutes((method, path, access, description, handler) => routes.set(method + path, handler), () => ({ accessLogs }));
+  const ctx = { db, read: () => db, user: db.users[0], params: { id: site.id } };
+  const panel = routes.get('GET/websites')(ctx);
+  assert.equal(panel.websites[0].policy.hasPassword, true);
+  assert.doesNotMatch(JSON.stringify(panel), /passwordHash|sample-password/);
+  const logs = routes.get('GET/websites/:id/logs');
+  await assert.rejects(logs({ ...ctx, user: db.users[1] }), /网站不存在/);
+  assert.deepEqual(await logs(ctx), { entries: [{ domain: 'example.com' }] });
+  const edit = { ...create, ids: [site.id], action: 'edit' };
+  assert.throws(() => change({ ...edit, policy: { folder: '/../etc' } }), /路径/);
+  assert.throws(() => change({ ...edit, policy: { ports: [80], balance: 'random' } }), /回源端口/);
+  assert.throws(() => change({ ...edit, policy: { ...policy, password: '' }, httpOnlyDomains: site.domains }), /HTTPS/);
+  assert.throws(() => change({ ...edit, generation: 0 }), /刷新/);
+  change({ ...edit, policy: { ...policy, username: '', password: '' }, httpOnlyDomains: site.domains });
+  await sync();
+  assert.equal(snapshots.at(-1).routes[0].httpOnly, true);
+  assert.deepEqual(site.certificates, {});
+  change({ ...edit, policy: { folder: '/new' } });
+  assert.equal(site.review, null);
+});
+
+test('legacy gateways receive concrete proxy hosts and reject unsupported policy changes', async () => {
+  const { db, change, create, activate, snapshots } = fixture();
+  db.infraVms[0].gatewayVersion = '0.2.0';
+  create.proxy = { accessLog: true };
+  await activate();
+  for (const route of snapshots.at(-1).routes) {
+    assert.equal(route.proxy.upstreamHost, route.domain);
+    assert.equal(route.proxy.upstreamSni, route.domain);
+    assert.equal(route.siteId, undefined);
+  }
+  assert.throws(() => change({ ...create, action: 'edit', ids: [db.websites[0].id], policy: { index: 'home.html' } }), /升级/);
+});
+
+test('real self-signed PEM, upload, scoped account access, renewal and stale orders', async () => {
+  const { db, create, activate, sync, snapshots, change } = fixture();
+  const store = { read: () => db, write: fn => fn(db) };
+  const vault = new SecretVault('certificate-fixture');
+  const [owner, other, admin] = db.users;
+  Object.assign(db.infraVms[0], { gatewayVersion: gatewayAgentVersion, gatewayMode: 'public' });
+  create.domains = ['www.example.org','app.example.org'];
+  await activate();
+  const site = db.websites[0];
+  const domain = site.domains[0];
+  const request = { siteId: site.id, domain, mode: 'self' };
+  const update = body => changeCertificate(db, owner, false, vault, { ...request, ...body });
+  assert.throws(() => changeCertificate(db, other, false, vault, request), /不存在/);
+  update({});
+  const job = db.asyncJobs[0];
+  assert.throws(() => update({}), /进行中/);
+  await issueCertificate(store, vault, job);
+  job.status = 'completed';
+  const item = site.tls[domain];
+  const cert = new X509Certificate(item.pem);
+  assert.equal(cert.checkHost(domain), domain);
+  assert.equal(item.fingerprint, cert.fingerprint256);
+  const upload = { mode: 'upload', cert: item.pem, privateKey: vault.decrypt(item.keyEnc) };
+  assert.throws(() => update({ ...upload, domain: site.domains[1] }), /单域名/);
+  assert.throws(() => update({ ...upload, privateKey: 'invalid' }), /私钥/);
+  update(upload);
+  await sync();
+  assert.ok(snapshots.at(-1).routes[0].certificate.keyEnc);
+  const dns = changeAccount(db, owner, vault, { action: 'save', kind: 'dns', name: 'zone', zone: 'example.org', provider: 'aliyun', access: 'access-test', secret: 'secret-test' });
+  const identity = changeAccount(db, owner, vault, { action: 'save', kind: 'acme', name: 'ca', email: 'test@example.org', provider: 'letsencrypt', agreed: true });
+  assert.deepEqual(accountsFor(db, admin), []);
+  const order = { mode: 'dns', acmeId: identity.id, dnsId: dns.id };
+  assert.throws(() => changeCertificate(db, admin, true, vault, { ...request, ...order }), /不存在/);
+  update(order);
+  const first = db.asyncJobs[0];
+  await assert.rejects(issueCertificate(store, vault, first, async () => { throw new Error('secret-test'); }), /申请失败/);
+  first.status = 'failed';
+  assert.equal(site.tls[domain].fingerprint, cert.fingerprint256);
+  update(order);
+  const second = db.asyncJobs[0];
+  await issueCertificate(store, vault, second, async () => ({ cert: item.pem, key: upload.privateKey }));
+  second.status = 'completed';
+  assert.equal(site.tls[domain].mode, 'dns');
+  assert.throws(() => changeAccount(db, owner, vault, { ...dns, action: 'delete' }), /解除/);
+  const routes = new Map();
+  registerWebsiteRoutes((method, path, access, description, handler) => routes.set(method + path, handler));
+  const panel = routes.get('GET/websites')({ db, user: owner });
+  assert.doesNotMatch(JSON.stringify([panel, db.asyncJobs]), /secret-test|access-test|PRIVATE KEY|BEGIN CERTIFICATE|keyEnc|secretEnc/);
+  Object.assign(site.tls[domain], { expires: now(), attemptAt: '' });
+  queueRenewals(db, site);
+  const renewal = db.asyncJobs[0];
+  assert.equal(renewal.type, 'website_issue');
+  queueRenewals(db, site);
+  assert.equal(db.asyncJobs[0], renewal);
+  change({ ...create, action: 'edit', ids: [site.id], domains: [domain] });
+  assert.deepEqual(await issueCertificate(store, vault, renewal), { skipped: true });
+  renewal.status = 'completed';
+  update({ mode: 'off', targets: [{ siteId: site.id, domain, generation: site.generation }] });
+  assert.equal(site.tls[domain].keyEnc, undefined);
+  changeAccount(db, owner, vault, { ...dns, action: 'delete' });
 });
 
 test('a gateway selected for removal cannot receive new websites even after failed-job history is cleared', () => {

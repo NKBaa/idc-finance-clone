@@ -9,8 +9,10 @@ import { withInstanceLock } from './snapshot-backup.mjs';
 import { log, now } from './store.mjs';
 import { trafficNicLimits } from './traffic-policy.mjs';
 import { websiteAgent } from './website-agent.mjs';
-import { gatewayOperationLocks, gatewaySubnetContains } from './web-gateway.mjs';
-import { normalizeWebsiteProxy, normalizeWebsiteReviewCategories, siteDomains, WEBSITE_REVIEW_CATEGORIES, websiteGateway, websiteOrigin } from './website-routes.mjs';
+import { gatewayAgentVersion, gatewayOperationLocks, gatewaySubnetContains } from './web-gateway.mjs';
+import { httpOnly, issueCertificate, queueRenewals } from './website-certificates.mjs';
+import { reviewScope } from './website-policy.mjs';
+import { DEFAULT_WEBSITE_PROXY, normalizeWebsiteProxy, normalizeWebsiteReviewCategories, siteDomains, WEBSITE_REVIEW_CATEGORIES, websiteGateway, websiteOrigin } from './website-routes.mjs';
 
 const resolver = new Resolver({ timeout: 2500, tries: 2 });
 const reviewInterval = 6 * 3600000;
@@ -52,8 +54,9 @@ function binding(db, site, gateway) {
   const vm = db.instances.find(row => row.id === site.instanceId);
   const entry = websiteOrigin(db, vm, gateway);
   if (!entry || site.userId !== vm.userId || site.blocked || !site.enabled || site.removing || site.awaitingMigration) return null;
+  const scope = reviewScope(site);
   const fingerprint = hash([vm.id, vm.userId, vm.pve.identity, vm.pve.vmid, vm.reinstalledAt, entry.id, entry.ip,
-    site.domains, site.port, site.protocol, gateway.gatewayScope, vm.product?.bandwidth]);
+    site.domains, site.port, site.protocol, gateway.gatewayScope, vm.product?.bandwidth, ...(scope.some(Boolean) ? scope : [])]);
   return { vm, entry, fingerprint };
 }
 
@@ -83,7 +86,22 @@ export async function checkedRoutes(db, site, gateway, driver) {
   const nic = await checkedNic(db, vm, entry, driver);
   if (!nic || (gateway.gatewayNetwork && !matchesNetwork(nic, gateway.gatewayNetwork))) return null;
   const proxy = site.proxy ? normalizeWebsiteProxy(site.proxy) : null;
-  const routes = siteDomains(site.domains, gateway.gatewayMode).map(domain => ({ domain, address: entry.ip, port: site.port, https: site.protocol === 'https', ...(proxy && { proxy }) }));
+  const routes = siteDomains(site.domains, gateway.gatewayMode).map(domain => {
+    const tls = site.tls?.[domain];
+    const route = { domain, address: entry.ip, port: site.port, https: site.protocol === 'https', ...(proxy && { proxy }) };
+    if (gateway.gatewayVersion === gatewayAgentVersion) {
+      route.siteId = site.id;
+      if (site.policy) route.policy = site.policy;
+      if (httpOnly(site, domain)) route.httpOnly = true;
+      else if (tls?.keyEnc) route.certificate = { pem: tls.pem, keyEnc: tls.keyEnc };
+    } else {
+      if (site.policy || tls?.keyEnc || httpOnly(site, domain)) throw new Error('网站网关需要升级');
+      // Older agents reject empty Host and SNI, even when the origin is HTTP.
+      if (proxy && JSON.stringify(proxy) === JSON.stringify(DEFAULT_WEBSITE_PROXY)) delete route.proxy;
+      else if (proxy) route.proxy = { ...proxy, upstreamHost: proxy.upstreamHost || domain, upstreamSni: proxy.upstreamSni || domain };
+    }
+    return route;
+  });
   return { ...current, routes };
 }
 
@@ -97,7 +115,7 @@ async function validateSite(db, site, gateway, driver, resolveTxt, migration) {
   if (!binding(db, site, gateway)) return { status: 'offline' };
   let verifiedAt = site.verifiedAt;
   if (!fresh(verifiedAt, reviewInterval)) {
-    const records = await Promise.allSettled(siteDomains(site.domains).map(name => resolveTxt('_idc-verify.' + name)));
+    const records = await Promise.allSettled(siteDomains(site.domains, gateway.gatewayMode).map(name => resolveTxt('_idc-verify.' + name)));
     if (!records.every(result => result.status === 'fulfilled' && result.value.some(parts => parts.join('') === site.token))) {
       return { status: 'dns', verifiedAt: '' };
     }
@@ -132,6 +150,7 @@ async function planMigration(db, instanceId, gateway, driver, ready) {
   let nic;
   for (const target of db.infraVms) {
     if (target.id === gateway.id || !target.gatewayNetwork || target.nodeId !== gateway.nodeId) continue;
+    if (target.gatewayMode !== gateway.gatewayMode || (gateway.gatewayVersion === gatewayAgentVersion && target.gatewayVersion !== gatewayAgentVersion)) continue;
     const entry = websiteOrigin(db, vm, target, gateway.id);
     if (!entry) continue;
     nic ||= await checkedNic(db, vm, entry, driver).catch(() => null);
@@ -248,23 +267,37 @@ async function reconcile(store, gateway, agent, driver, resolveTxt, checkTarget)
       if (result.status === 'migrating' && plans.get(site.instanceId)) migrations.add(site.instanceId);
       if (result.verifiedAt !== undefined) row.verifiedAt = result.verifiedAt;
       if (result.status !== 'active') row.certificates = {};
+      if (result.status === 'active') queueRenewals(state, row);
       if (result.reviewDue) queueReview(state, row);
     }
     for (const id of migrations) migrateInstance(state, id, current, plans.get(id));
   });
   for (const site of sites) {
     if (results.get(site.id)?.status !== 'active') continue;
-    if (fresh(site.certCheckedAt, 3600000) && (site.domains.every(name => Date.parse(site.certificates?.[name]) > Date.now())
-        || Object.keys(site.certificateErrors || {}).length)) continue;
+    const failed = Object.keys(site.certificateErrors || {}).length > 0;
+    if (fresh(site.certCheckedAt, failed ? retryInterval : 3600000) && (failed || site.domains.every(name =>
+      httpOnly(site, name) || Date.parse(site.certificates?.[name]) > Date.now()))) continue;
     const certificates = {};
+    const observedTls = {};
     const certificateErrors = {};
     for (const name of site.domains) {
-      try { certificates[name] = await agent.certificate(name); }
+      if (httpOnly(site, name)) continue;
+      try { certificates[name] = await agent.certificate(name, site.tls?.[name]?.fingerprint, observedTls); }
       catch (error) { certificateErrors[name] = String(error?.message || '证书状态暂不可用').slice(0, 160); }
     }
     store.write(state => {
       const row = state.websites.find(item => item.id === site.id);
-      if (row?.generation === site.generation) Object.assign(row, { certificates, certificateErrors, certCheckedAt: checked });
+      if (row?.generation !== site.generation) return;
+      for (const name of site.domains) {
+        if (httpOnly(site, name)) continue;
+        const message = certificateErrors[name] ? '网关证书验证失败' : '网关证书验证通过';
+        const changed = certificates[name] !== row.certificates?.[name] || certificateErrors[name] !== row.certificateErrors?.[name];
+        if (!changed) continue;
+        row.tls ||= {};
+        const item = row.tls[name] ||= {};
+        item.events = [{ at: checked, message }, ...(item.events || [])].slice(0, 20);
+      }
+      Object.assign(row, { certificates, observedTls, certificateErrors, certCheckedAt: checked });
     });
   }
   return { routes: routes.length };
@@ -278,6 +311,7 @@ export function websiteHandlers({ store, vault, agentFactory = websiteAgent, dri
     return { agent: agentFactory(node, gateway, vault), driver: driverFactory(node, vault) };
   }
   return {
+    website_issue: job => issueCertificate(store, vault, job),
     async website_sync(job) {
       const db = store.read();
       const gateway = db.infraVms.find(row => row.id === Number(job.targetId));
@@ -326,10 +360,13 @@ export function websiteHandlers({ store, vault, agentFactory = websiteAgent, dri
             const latest = store.read();
             const current = latest.websites.find(row => row.id === site.id);
             if (current?.generation !== site.generation || binding(latest, current, gateway)?.fingerprint !== origin.fingerprint) return null;
-            const sample = await agent.inspect(route);
-            if (!sample.pages?.length) throw new Error('网站内容或审核接口暂时不可用');
-            for (const { path, status, text } of sample.pages) {
-              if (path === '/' || (status === 200 && text?.trim())) results.push({ domain: route.domain, path, status, text });
+            for (const port of [site.port, ...(site.policy?.ports || [])]) {
+              const sample = await agent.inspect({ domain: route.domain, address: route.address, https: route.https, port,
+                host: route.proxy?.upstreamHost, sni: route.proxy?.upstreamSni, folder: site.policy?.folder, index: site.policy?.index });
+              if (!sample.pages?.length) throw new Error('网站内容或审核接口暂时不可用');
+              for (const { path, status, text } of sample.pages) {
+                if (path === '/' || (status === 200 && text?.trim())) results.push({ domain: route.domain, port, path, status, text });
+              }
             }
           }
           return results;

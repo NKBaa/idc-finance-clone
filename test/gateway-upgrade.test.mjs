@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { gatewayComponent, gatewayOperationLocks, gatewayUpgradeCommand, supportedGatewayVersion, upgradeGateway } from '../src/web-gateway.mjs';
+import { gatewayAgentVersion, gatewayOperationLocks, gatewayUpgradeCommand, supportedGatewayVersion, upgradeGateway } from '../src/web-gateway.mjs';
 import { createNodeComponentJobHandlers } from '../src/node-components.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
 import { once } from 'node:events';
@@ -68,7 +68,7 @@ test('gateway upgrade transfers the binary intact and validates the acknowledgem
   const node = { id: 'n', enabled: true, driverType: 'pve', ssh: { enabled: true }, pve: { nodeName: 'pve' } };
   const gateway = { id: 1, nodeId: 'n', vmid: '301', gatewayScope: templateNodeScope(node), gatewayIdentity: 'a'.repeat(64) };
   const binary = Buffer.from([0, 255, 13, 10, 1, 128]);
-  const report = { version: gatewayComponent.version, oldVersion: '0.1.0', active: true, revision: 4, routes: 2, configDigest: 'b'.repeat(64) };
+  const report = { version: gatewayAgentVersion, oldVersion: '0.1.0', active: true, revision: 4, routes: 2, configDigest: 'b'.repeat(64) };
   const sshRunner = async (_, command, options) => {
     assert.deepEqual(Buffer.from(options.input, 'base64'), binary);
     const spec = JSON.parse(Buffer.from(command.split(' ').at(-1), 'base64'));
@@ -85,7 +85,7 @@ test('gateway upgrade transfers the binary intact and validates the acknowledgem
 
 test('PVE upgrade transport unwraps guest results and refuses a changed VM identity', () => {
   const command = gatewayUpgradeCommand({ nodeName: 'pve', vmid: '301', identity: 'a'.repeat(64),
-    version: gatewayComponent.version, binarySha256: 'b'.repeat(64), jobId: 77 });
+    version: gatewayAgentVersion, binarySha256: 'b'.repeat(64), jobId: 77 });
   const spec = command.split(' ').at(-1);
   const source = readFileSync(new URL('../tools/web-gateway/upgrade-host.py', import.meta.url), 'utf8');
   const harness = String.raw`import base64,io,json,pathlib,socket,subprocess,sys,types
@@ -124,7 +124,7 @@ test('upgrade jobs pin target identity and defer while website synchronization o
   const store = { read: () => db, write: fn => fn(db) };
   const job = { id: 77, targetId: node.id, payload: { nodeId: node.id, gatewayId: gateway.id,
     nodeScope: templateNodeScope(node), identity: gateway.gatewayIdentity, vmid: gateway.vmid,
-    fromVersion: '0.1.0', toVersion: gatewayComponent.version } };
+    fromVersion: '0.1.0', toVersion: gatewayAgentVersion } };
   const handler = createNodeComponentJobHandlers({ store, sshRunner: () => assert.fail('SSH must stay idle') }).node_gateway_upgrade;
   gatewayOperationLocks(store).add(gateway.id);
   assert.equal((await handler(job)).deferred, true);

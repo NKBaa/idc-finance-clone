@@ -34,6 +34,7 @@ import { createInstanceTransferJobHandlers } from './src/instance-transfer.mjs';
 const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const assets = new Map([
   ['/websites.js', 'text/javascript'],
+  ['/website-certificates.js', 'text/javascript'],
   ['/app.js', 'text/javascript'], ['/app-core.js', 'text/javascript'], ['/app-home.js', 'text/javascript'], ['/app-customer.js', 'text/javascript'], ['/app-admin.js', 'text/javascript'], ['/app-router.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
   ['/console.html', 'text/html'], ['/console.js', 'text/javascript'], ['/console.css', 'text/css'],
   ['/terminal.html', 'text/html'], ['/terminal.js', 'text/javascript'], ['/remote-ui.js', 'text/javascript'],

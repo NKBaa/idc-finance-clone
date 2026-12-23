@@ -6,7 +6,7 @@ import { downloadNodeImage } from './node-images.mjs';
 import { cacheKeyFor, confirmedTemplate, importedTemplateName, rememberTemplateCatalog, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
 import { WINDOWS_RELEASE_TEMPLATES, registeredMultipartAsset } from './windows-release-templates.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
-import { deployGateway, gatewayComponent, gatewayOperationLocks, removeGatewayComponent, upgradeGateway } from './web-gateway.mjs';
+import { deployGateway, gatewayAgentVersion, gatewayComponent, gatewayOperationLocks, removeGatewayComponent, upgradeGateway } from './web-gateway.mjs';
 
 const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   {
@@ -946,7 +946,7 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
         && job.targetId === currentNode.id && templateNodeScope(currentNode) === job.payload.nodeScope
         && current.nodeId === currentNode.id && current.gatewayIdentity === job.payload.identity
         && String(current.vmid) === job.payload.vmid && current.gatewayScope === job.payload.nodeScope
-        && job.payload.toVersion === gatewayComponent.version
+        && job.payload.toVersion === gatewayAgentVersion
         && [job.payload.fromVersion, job.payload.toVersion].includes(current.gatewayVersion);
       if (!unchanged(node, gateway)) throw Object.assign(new Error('网关升级目标已变更'), { retryable: false });
       const locks = gatewayOperationLocks(store);

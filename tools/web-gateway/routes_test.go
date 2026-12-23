@@ -2,9 +2,49 @@ package main
 
 import (
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestSitePolicy(t *testing.T) {
+	p := &sitePolicy{Folder: "/app", Index: "home.html", RewriteFrom: "/legacy", RewriteTo: "/login", MaxBodyMB: 5, MaxConcurrent: 10, Ports: []uint16{8081, 8082}, Balance: "least_conn", RealIP: true, HSTS: true, Cors: "https://app.example.org", Username: "member", PasswordHash: "$2b$10$" + strings.Repeat("a", 53)}
+	r := route{Domain: "site.example.org", Address: "10.0.0.5", Port: 8080, SiteID: 55, Policy: p, Proxy: &proxyConfig{AccessLog: true, ForceHTTPS: true, ResponseHeaders: []proxyHeader{{"X-Example", "two words"}}}}
+	alias := r
+	alias.Domain = "other.example.org"
+	alias.HTTPS = true
+	cfg := snapshot{3, []route{r, alias,
+		{Domain: "plain.example.org", Address: r.Address, Port: 80, HTTPOnly: true},
+		{Domain: "local.example.test", Address: r.Address, Port: 8080, Proxy: &proxyConfig{Websocket: true}},
+	}}
+	data, err := cfg.render(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"idc-site-55.log", "rewrite / /home.html", "rewrite * /app{uri}", "10.0.0.5:8082", "lb_policy least_conn", "unhealthy_request_count 10", "header_up -Authorization", "http://plain.example.org"} {
+		if !strings.Contains(string(data), s) {
+			t.Fatal(s)
+		}
+	}
+	if caddy, err := exec.LookPath("caddy"); err == nil {
+		path := filepath.Join(t.TempDir(), "Caddyfile")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(caddy, "adapt", "--config", path, "--adapter", "caddyfile")
+
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v", out, err)
+		}
+	}
+	for _, bad := range []sitePolicy{{Folder: "/../admin"}, {Ports: []uint16{8080}, Balance: "random"}, {Cors: "*\n}"}, {Username: "member"}, {RewriteTo: "/x"}} {
+		if bad.valid(r) {
+			t.Errorf("invalid policy accepted: %+v", bad)
+		}
+	}
+}
 
 func TestSnapshot(t *testing.T) {
 	input := `{"revision":42,"routes":[{"domain":"b.gateway.test","address":"10.0.0.2","port":80},{"domain":"a.example.org","address":"192.168.1.20","port":443,"https":true}]}`
