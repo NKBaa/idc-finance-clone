@@ -23,12 +23,24 @@ const defaultWebsiteReviewCategories = WEBSITE_REVIEW_CATEGORIES.map(([id]) => i
 export const DEFAULT_WEBSITE_PROXY = Object.freeze({
   forceHttps: false,
   compression: 'off',
+  path: '',
+  modifier: 'prefix',
   upstreamHost: '',
   upstreamSni: '',
+  tlsVerify: true,
   requestHeaders: [],
   responseHeaders: [],
   accessLog: false,
   websocket: true,
+  cors: false,
+  allowOrigins: '*',
+  allowMethods: 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
+  allowHeaders: 'Authorization, Content-Type',
+  allowCredentials: false,
+  preflight: true,
+  browserCache: 'noModify',
+  browserCacheTime: 0,
+  browserCacheUnit: 'h',
 });
 
 const headerName = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/;
@@ -48,6 +60,11 @@ export function normalizeWebsiteProxy(input, existing = null) {
   const base = existing && typeof existing === 'object' ? existing : DEFAULT_WEBSITE_PROXY;
   const src = input && typeof input === 'object' ? input : {};
   const compression = ['off', 'gzip', 'zstd', 'gzip zstd'].includes(src.compression) ? src.compression : (base.compression || 'off');
+  const path = String(src.path ?? base.path ?? '').trim().replace(/\/+$/, '');
+  if (path && (path.length > 160 || !/^\/[a-zA-Z0-9._~/-]+$/.test(path) || path.includes('//') || path.split('/').some(segment => ['.', '..'].includes(segment)))) {
+    reject('反向代理路径格式错误', 400);
+  }
+  const modifier = ['prefix', 'exact'].includes(src.modifier) ? src.modifier : (base.modifier || 'prefix');
   const requestHeaders = normalizeHeaderList(src.requestHeaders ?? base.requestHeaders);
   const hostHeader = requestHeaders.findLast(header => header.name.toLowerCase() === 'host');
   const host = String(hostHeader?.value ?? src.upstreamHost ?? base.upstreamHost ?? '').trim();
@@ -55,15 +72,41 @@ export function normalizeWebsiteProxy(input, existing = null) {
   const validHost = value => !value || /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$/i.test(value);
   const port = Number(host.split(':')[1] || 1);
   if (host.length > 253 || !validHost(host) || port < 1 || port > 65535 || !validHost(sni) || sni.includes(':')) reject('高级代理中的回源 Host 或 SNI 格式错误', 400);
+  const cors = bool(src.cors, base.cors ?? false);
+  const allowOrigins = String(src.allowOrigins ?? base.allowOrigins ?? '*').trim();
+  const allowMethods = String(src.allowMethods ?? base.allowMethods ?? '').trim();
+  const allowHeaders = String(src.allowHeaders ?? base.allowHeaders ?? '').trim();
+  const allowCredentials = cors && bool(src.allowCredentials, base.allowCredentials ?? false);
+  for (const [value, label, max] of [[allowOrigins, '跨域来源', 512], [allowMethods, '跨域方法', 256], [allowHeaders, '跨域请求头', 512]]) {
+    if (value.length > max || /[\r\n{}\x00`]/.test(value)) reject(label + '格式错误', 400);
+  }
+  if (cors && allowOrigins !== '*' && !/^https?:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/i.test(allowOrigins)) reject('跨域来源应为完整的 HTTP 或 HTTPS 来源，或 *', 400);
+  if (cors && allowCredentials && allowOrigins === '*') reject('允许携带凭据时不能使用 * 作为跨域来源', 400);
+  const browserCache = ['enable', 'disable', 'noModify'].includes(src.browserCache) ? src.browserCache : (base.browserCache || 'noModify');
+  const browserCacheTime = Number(src.browserCacheTime ?? base.browserCacheTime ?? 0);
+  const browserCacheUnit = ['s', 'm', 'h', 'd', 'w'].includes(src.browserCacheUnit) ? src.browserCacheUnit : (base.browserCacheUnit || 'h');
+  if (!Number.isInteger(browserCacheTime) || browserCacheTime < 0 || browserCacheTime > 3650) reject('浏览器缓存时间应为 0 至 3650', 400);
   return {
     forceHttps: bool(src.forceHttps, base.forceHttps ?? false),
     compression,
+    path,
+    modifier,
     upstreamHost: host,
     upstreamSni: sni,
+    tlsVerify: bool(src.tlsVerify, base.tlsVerify ?? true),
     requestHeaders: requestHeaders.filter(header => header.name.toLowerCase() !== 'host'),
     responseHeaders: normalizeHeaderList(src.responseHeaders ?? base.responseHeaders),
     accessLog: bool(src.accessLog, base.accessLog ?? false),
     websocket: bool(src.websocket, base.websocket ?? true),
+    cors,
+    allowOrigins: cors ? allowOrigins : '',
+    allowMethods: cors ? allowMethods : '',
+    allowHeaders: cors ? allowHeaders : '',
+    allowCredentials,
+    preflight: cors && bool(src.preflight, base.preflight ?? true),
+    browserCache,
+    browserCacheTime: browserCache === 'enable' ? browserCacheTime : 0,
+    browserCacheUnit,
   };
 }
 

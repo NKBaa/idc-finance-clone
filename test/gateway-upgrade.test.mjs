@@ -81,6 +81,7 @@ test('gateway upgrade transfers the binary intact and validates the acknowledgem
   await assert.rejects(upgradeGateway({ node, gateway, binary, jobId: 77,
     sshRunner: async () => ({ stdout: JSON.stringify({ ...report, active: false }) }) }), /尚未确认/);
   assert.equal(supportedGatewayVersion('99.0.0'), false);
+  assert.equal(supportedGatewayVersion('0.3.0'), true);
 });
 
 test('PVE upgrade transport unwraps guest results and refuses a changed VM identity', () => {

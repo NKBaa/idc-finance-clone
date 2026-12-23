@@ -42,7 +42,7 @@ function editAccount(path, kind, row) {
   modal(title, `<div class="site-account">
     ${field('名称', input('name', { required: true, value: row?.name, maxlength: 64 }))}
     ${field('类型', select('provider', options, provider))}
-    ${dns ? field('托管域名', input('zone', { required: true, value: row?.zone, placeholder: 'example.com', maxlength: 253 }))
+    ${dns ? '<small class="muted">用于自动申请和续签证书，申请时会根据证书域名自动识别 DNS 区域。</small>'
       : field('邮箱', input('email', { type: 'email', required: true, value: row?.email, maxlength: 254 }))}
     <div data-credentials></div>
     ${dns ? '' : '<label class="site-terms"><input type="checkbox" name="agreed" required>我已阅读并同意<a target="_blank" rel="noopener noreferrer" data-terms>证书服务条款</a></label>'}
@@ -50,7 +50,6 @@ function editAccount(path, kind, row) {
     save(path + '/accounts', { action: 'save', id: row?.id, kind, ...values, agreed: Boolean(form.elements.agreed?.checked) }, '账户已保存');
   }, { draft: false });
   const form = dialog.querySelector('form');
-  if (row && dns) form.elements.zone.readOnly = true;
   function renderCredentials() {
     const type = form.elements.provider.value;
     const labels = { aliyun: ['Access Key ID','Access Key Secret'], cloudflare: ['Zone ID','API Token'], zerossl: ['EAB Key ID','EAB HMAC Key'] };
@@ -66,7 +65,7 @@ function editAccount(path, kind, row) {
 export function accountRows(data, kind) {
   return data.accounts.filter(row => row.kind === kind).map(row => {
     const provider = providers[kind].find(([id]) => id === row.provider)?.[1] || row.provider;
-    return record({ ...row, provider }, [e(row.name), e(provider), e(row.zone || row.email), date(row.createdAt),
+    return record({ ...row, provider }, [e(row.name), e(provider), e(row.zone || row.email || '自动识别域名'), date(row.createdAt),
       btn('编辑','text-btn', 'data-account="edit" data-id="' + row.id + '"') + btn('删除','text-btn danger', 'data-account="delete" data-id="' + row.id + '"')]);
   });
 }
@@ -140,9 +139,9 @@ function configureCertificate(path, data, mode, selected, domain, url) {
     const site = data.websites.find(row => row.status !== 'removing' && row.domains.includes(name));
     let message = '';
     if (mode === 'dns') {
-      const matches = dns.filter(row => name === row.zone || name.endsWith('.' + row.zone));
-      form.elements.dnsId.replaceChildren(...matches.map(row => new Option(row.name + ' · ' + row.zone, row.id, false, item?.dnsId === row.id)));
-      if (!matches.length || !acme.length) message = '请先创建 ACME 账户和匹配此域名的 DNS 账户。';
+      const matches = dns.filter(row => !row.zone || name === row.zone || name.endsWith('.' + row.zone));
+      form.elements.dnsId.replaceChildren(...matches.map(row => new Option(row.name + (row.zone ? ' · ' + row.zone : ' · 自动识别域名'), row.id, false, item?.dnsId === row.id)));
+      if (!matches.length || !acme.length) message = '请先创建 ACME 账户和可用于此域名的 DNS 账户。';
     }
     form.querySelector('[data-cert-notice]').innerHTML = message ? alertBox(e(t(message)), 'warning') : '';
     form.querySelector('[type=submit]').disabled = Boolean(message);

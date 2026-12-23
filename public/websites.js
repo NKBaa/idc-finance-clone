@@ -84,9 +84,16 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
     ['limits', '流量限制', 'transfer', limit('单次请求体上限（MiB）', 'maxBodyMB', 10240) + limit('每个上游最大并发请求数', 'maxConcurrent', 10000)
       + '<small>填 0 取消限制。带宽上限沿用服务器配置。</small>'],
     ['proxy', '反向代理', 'network', `
+      ${field('匹配路径', input('proxyPath', { value: proxy.path, placeholder: '留空代理整个网站，例如 /api' }))}
+      ${field('路径匹配方式', select('proxyModifier', [['prefix','前缀匹配'],['exact','精确匹配']], proxy.modifier || 'prefix', '', { ariaLabel: '路径匹配方式' }))}
       ${field('压缩响应', select('proxyCompression', [['off','关闭'],['gzip','Gzip'],['zstd','Zstandard'],['gzip zstd','Gzip + Zstandard']], proxy.compression || 'off', '', { ariaLabel: '压缩响应' }))}
       ${field('上游 Host', input('proxyUpstreamHost', { value: proxy.upstreamHost, placeholder: '保留原始 Host', maxlength: 253 }))}
       ${field('上游 TLS SNI', input('proxyUpstreamSni', { value: proxy.upstreamSni, placeholder: 'HTTPS 回源时可覆盖', maxlength: 253 }))}
+      ${toggle('proxyTlsVerify', '验证上游 TLS 证书', proxy.tlsVerify !== false)}
+      <small>上游使用 HTTPS 时生效。关闭校验只适合使用自签证书的回源服务。</small>
+      ${field('浏览器缓存', select('proxyBrowserCache', [['noModify','跟随源站'],['enable','启用缓存'],['disable','禁止缓存']], proxy.browserCache || 'noModify', '', { ariaLabel: '浏览器缓存' }))}
+      ${field('缓存时间', input('proxyBrowserCacheTime', { type: 'number', value: proxy.browserCacheTime || 0, min: 0, max: 3650, placeholder: '0' }))}
+      ${field('缓存时间单位', select('proxyBrowserCacheUnit', [['s','秒'],['m','分钟'],['h','小时'],['d','天'],['w','周']], proxy.browserCacheUnit || 'h', '', { ariaLabel: '缓存时间单位' }))}
       <div class="site-switches">
         ${toggle('proxyAccessLog', '记录访问日志', proxy.accessLog)}
         ${toggle('proxyWebsocket', '允许 WebSocket 升级', proxy.websocket !== false)}
@@ -102,7 +109,14 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
       + field('访问密码', input('password', { type: 'password', autocomplete: 'new-password', minlength: 10, maxlength: 72,
         placeholder: policy.hasPassword ? '留空保留原密码' : '至少 10 个字符' }))
       + '<small>开启后自动启用 HTTPS 跳转。所有域名都需要开启 HTTPS。</small>'],
-    ['cors', '跨域访问', 'globe', text('允许的来源', 'cors', 'https://app.example.com', 300) + '<small>填写一个完整来源，* 允许所有来源，留空关闭。</small>'],
+    ['cors', '跨域访问', 'globe', `
+      ${toggle('proxyCors', '启用跨域访问', proxy.cors || Boolean(site?.policy?.cors))}
+      ${field('允许来源', input('allowOrigins', { value: proxy.allowOrigins || site?.policy?.cors || '*', placeholder: '* 或 https://app.example.com', maxlength: 512 }))}
+      ${field('允许方法', input('allowMethods', { value: proxy.allowMethods || 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS', maxlength: 256 }))}
+      ${field('允许请求头', input('allowHeaders', { value: proxy.allowHeaders || 'Authorization, Content-Type', maxlength: 512 }))}
+      ${toggle('allowCredentials', '允许携带凭据', proxy.allowCredentials)}
+      ${toggle('proxyPreflight', '自动响应 OPTIONS 预检', proxy.preflight !== false)}
+      <small>来源填写单个完整来源或 *。启用后网关会统一返回 CORS 响应头。</small>`],
     ['https', 'HTTPS', 'shield', `<div class="site-switches">
       ${toggle('proxyForceHttps', 'HTTP 自动跳转 HTTPS', proxy.forceHttps)}
       ${toggle('hsts', '启用 HSTS（180 天）', policy.hsts)}</div>
@@ -166,11 +180,16 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
       port: Number(values.port), protocol: values.protocol, group: values.group, notes: values.notes,
       policy: { folder: values.folder, index: values.index, rewriteFrom: values.rewriteFrom, rewriteTo: values.rewriteTo,
         maxBodyMB: values.maxBodyMB, maxConcurrent: values.maxConcurrent, ports, balance: values.balance, username: values.username,
-        password: values.password, cors: values.cors, realIp: form.elements.realIp.checked, hsts },
+        password: values.password, cors: form.elements.proxyCors.checked ? values.allowOrigins : '', realIp: form.elements.realIp.checked, hsts },
       proxy: { forceHttps: Boolean(values.username || hsts || form.elements.proxyForceHttps.checked), compression: values.proxyCompression,
+        path: values.proxyPath, modifier: values.proxyModifier, tlsVerify: form.elements.proxyTlsVerify.checked,
         upstreamHost: values.proxyUpstreamHost, upstreamSni: values.proxyUpstreamSni,
         requestHeaders: parseHeaders(values.proxyRequestHeaders), responseHeaders: parseHeaders(values.proxyResponseHeaders),
-        accessLog: form.elements.proxyAccessLog.checked, websocket: form.elements.proxyWebsocket.checked },
+        accessLog: form.elements.proxyAccessLog.checked, websocket: form.elements.proxyWebsocket.checked,
+        cors: form.elements.proxyCors.checked, allowOrigins: values.allowOrigins, allowMethods: values.allowMethods,
+        allowHeaders: values.allowHeaders, allowCredentials: form.elements.allowCredentials.checked,
+        preflight: form.elements.proxyPreflight.checked, browserCache: values.proxyBrowserCache,
+        browserCacheTime: Number(values.proxyBrowserCacheTime || 0), browserCacheUnit: values.proxyBrowserCacheUnit },
     });
   }, {
     draftKey: site ? 'website-edit:' + site.id + ':' + site.generation : 'website-create:' + (selectedId || 'all'),

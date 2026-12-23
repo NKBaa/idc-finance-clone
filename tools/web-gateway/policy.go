@@ -125,51 +125,108 @@ func (r route) render(b *bytes.Buffer) error {
 	if p.HSTS {
 		b.WriteString("  @secure protocol https\n  header @secure Strict-Transport-Security max-age=15552000\n")
 	}
-	if p.Cors != "" {
-		fmt.Fprintf(b, "  header {\n    Access-Control-Allow-Origin %s\n    Access-Control-Allow-Methods \"GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\"\n    Access-Control-Allow-Headers \"Authorization, Content-Type\"\n  }\n", p.Cors)
-		b.WriteString("  @preflight {\n    method OPTIONS\n    header Access-Control-Request-Method *\n  }\n")
+	if r.Proxy != nil && r.Proxy.Path != "" {
+		b.WriteString("  @idc_proxy_path path ")
+		if r.Proxy.Modifier == "exact" {
+			b.WriteString(r.Proxy.Path)
+		} else {
+			b.WriteString(r.Proxy.Path + "*")
+		}
+		b.WriteString("\n  route {\n    handle @idc_proxy_path {\n")
+		renderRouteHandlers(b, r, p, "      ")
+		b.WriteString("    }\n    handle {\n      respond 404\n    }\n  }\n}\n")
+		return nil
 	}
 	b.WriteString("  route {\n")
-	if p.Cors != "" {
-		b.WriteString("    respond @preflight 204\n")
+	renderRouteHandlers(b, r, p, "    ")
+	b.WriteString("  }\n}\n")
+	return nil
+}
+
+func renderRouteHandlers(b *bytes.Buffer, r route, p sitePolicy, indent string) {
+	if p.Cors != "" && (r.Proxy == nil || !r.Proxy.Cors) {
+		fmt.Fprintf(b, "%sheader {\n%s  Access-Control-Allow-Origin %s\n%s  Access-Control-Allow-Methods \"GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\"\n%s  Access-Control-Allow-Headers \"Authorization, Content-Type\"\n%s}\n", indent, indent, p.Cors, indent, indent, indent)
+		fmt.Fprintf(b, "%s@preflight {\n%s  method OPTIONS\n%s  header Access-Control-Request-Method *\n%s}\n", indent, indent, indent, indent)
+	}
+	if r.Proxy != nil && r.Proxy.Cors {
+		fmt.Fprintf(b, "%sheader {\n%s  Access-Control-Allow-Origin %s\n", indent, indent, headerToken(r.Proxy.AllowOrigins))
+		if r.Proxy.AllowMethods != "" {
+			fmt.Fprintf(b, "%s  Access-Control-Allow-Methods %s\n", indent, headerToken(r.Proxy.AllowMethods))
+		}
+		if r.Proxy.AllowHeaders != "" {
+			fmt.Fprintf(b, "%s  Access-Control-Allow-Headers %s\n", indent, headerToken(r.Proxy.AllowHeaders))
+		}
+		if r.Proxy.AllowCredentials {
+			fmt.Fprintf(b, "%s  Access-Control-Allow-Credentials true\n", indent)
+		}
+		fmt.Fprintf(b, "%s  Vary Origin\n%s}\n", indent, indent)
+		if r.Proxy.Preflight {
+			fmt.Fprintf(b, "%s@preflight {\n%s  method OPTIONS\n%s  header Access-Control-Request-Method *\n%s}\n", indent, indent, indent, indent)
+		}
+	}
+	if p.Cors != "" || (r.Proxy != nil && r.Proxy.Cors && r.Proxy.Preflight) {
+		fmt.Fprintf(b, "%srespond @preflight 204\n", indent)
 	}
 	if p.Username != "" {
-		fmt.Fprintf(b, "    basicauth {\n      %s %s\n    }\n", p.Username, p.PasswordHash)
+		fmt.Fprintf(b, "%sbasicauth {\n%s  %s %s\n%s}\n", indent, indent, p.Username, p.PasswordHash, indent)
 	}
 	if p.RewriteFrom != "" {
-		fmt.Fprintf(b, "    rewrite %s %s\n", p.RewriteFrom, p.RewriteTo)
+		fmt.Fprintf(b, "%srewrite %s %s\n", indent, p.RewriteFrom, p.RewriteTo)
 	}
 	if p.Index != "" {
-		fmt.Fprintf(b, "    rewrite / /%s\n", p.Index)
+		fmt.Fprintf(b, "%srewrite / /%s\n", indent, p.Index)
 	}
 	if p.Folder != "" {
-		fmt.Fprintf(b, "    rewrite * %s{uri}\n", p.Folder)
+		fmt.Fprintf(b, "%srewrite * %s{uri}\n", indent, p.Folder)
 	}
-	b.WriteString("    reverse_proxy")
+	if r.Proxy != nil {
+		switch r.Proxy.BrowserCache {
+		case "enable":
+			fmt.Fprintf(b, "%sheader Cache-Control %s\n", indent, headerToken(fmt.Sprintf("public, max-age=%d", cacheSeconds(r.Proxy.BrowserCacheTime, r.Proxy.BrowserCacheUnit))))
+		case "disable":
+			fmt.Fprintf(b, "%sheader Cache-Control %s\n%sheader Pragma no-cache\n%sheader Expires 0\n", indent, headerToken("no-store, no-cache, must-revalidate"), indent, indent)
+		}
+	}
+	fmt.Fprintf(b, "%sreverse_proxy", indent)
 	for _, port := range append([]uint16{r.Port}, p.Ports...) {
 		fmt.Fprintf(b, " %s:%d", r.Address, port)
 	}
 	b.WriteString(" {\n")
+	inner := indent + "  "
 	if len(p.Ports) > 0 {
-		fmt.Fprintf(b, "      lb_policy %s\n", p.Balance)
+		fmt.Fprintf(b, "%slb_policy %s\n", inner, p.Balance)
 	}
 	if p.MaxConcurrent > 0 {
-		fmt.Fprintf(b, "      unhealthy_request_count %d\n", p.MaxConcurrent)
+		fmt.Fprintf(b, "%sunhealthy_request_count %d\n", inner, p.MaxConcurrent)
 	}
-	writeProxyHeaders(b, r.Proxy)
+	writeProxyHeaders(b, r.Proxy, inner)
 	if p.Username != "" {
-		b.WriteString("      header_up -Authorization\n")
+		fmt.Fprintf(b, "%sheader_up -Authorization\n", inner)
 	}
 	if p.RealIP {
-		b.WriteString("      header_up X-Real-IP {remote_host}\n")
+		fmt.Fprintf(b, "%sheader_up X-Real-IP {remote_host}\n", inner)
 	}
 	if r.HTTPS {
 		sni := r.Domain
 		if r.Proxy != nil && r.Proxy.UpstreamSNI != "" {
 			sni = r.Proxy.UpstreamSNI
 		}
-		fmt.Fprintf(b, "      transport http {\n        tls\n        tls_server_name %s\n      }\n", sni)
+		fmt.Fprintf(b, "%stransport http {\n%stls\n%stls_server_name %s\n", inner, inner+"  ", inner+"  ", sni)
+		if r.Proxy != nil && r.Proxy.TLSVerify != nil && !*r.Proxy.TLSVerify {
+			fmt.Fprintf(b, "%stls_insecure_skip_verify\n", inner+"  ")
+		}
+		fmt.Fprintf(b, "%s}\n", inner)
 	}
-	b.WriteString("    }\n  }\n}\n")
-	return nil
+	fmt.Fprintf(b, "%s}\n", indent)
+}
+
+func cacheSeconds(value int, unit string) int {
+	if value <= 0 {
+		return 0
+	}
+	multiplier := map[string]int{"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+	if multiplier == 0 {
+		multiplier = 3600
+	}
+	return value * multiplier
 }

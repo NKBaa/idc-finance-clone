@@ -54,8 +54,8 @@ export function changeAccount(db, user, vault, input) {
   }
   if (kind === 'dns') {
     if (!['aliyun','cloudflare'].includes(provider)) invalid('DNS 服务商无效');
-    const zone = String(input.zone || '').toLowerCase().trim();
-    if (zone.length > 253 || !/^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(zone) || (current && current.zone !== zone)) invalid('请核对 DNS 托管域名');
+    const zone = Object.hasOwn(input, 'zone') ? String(input.zone || '').toLowerCase().trim() : String(current?.zone || '');
+    if (zone && (zone.length > 253 || !/^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(zone))) invalid('请核对 DNS 托管域名');
     Object.assign(values, { zone, accessEnc: encrypted('access'), secretEnc: encrypted('secret') });
     if (provider === 'cloudflare' && !/^[a-f0-9]{32}$/i.test(vault.decrypt(values.accessEnc))) invalid('Cloudflare Zone ID 无效');
   } else {
@@ -77,9 +77,20 @@ export function dnsProvider(row, vault) {
   if (row.provider === 'aliyun') {
     const client = new RPCClient({ accessKeyId: access, accessKeySecret: secret, endpoint: 'https://alidns.aliyuncs.com', apiVersion: '2015-01-09' });
     const call = (name, args) => client.request(name, args, { method: 'POST', timeout: 15000 });
+    let zone = row.zone || '';
+    const resolveZone = async domain => {
+      if (zone) return zone;
+      const result = await call('DescribeDomainInfo', { DomainName: domain });
+      zone = String(result?.DomainName || result?.PunyCode || '').toLowerCase().replace(/\.$/, '');
+      if (!zone) throw new Error('无法识别 DNS 托管区域');
+      return zone;
+    };
     return {
       async add(host, value) {
-        const result = await call('AddDomainRecord', { DomainName: row.zone, RR: host.slice(0, -(row.zone.length + 1)), Type: 'TXT', Value: value });
+        const resolved = await resolveZone(host.replace(/^_acme-challenge\./, '').replace(/^\./, ''));
+        const suffix = '.' + resolved;
+        const rr = host === resolved ? '@' : host.endsWith(suffix) ? host.slice(0, -suffix.length) : host;
+        const result = await call('AddDomainRecord', { DomainName: resolved, RR: rr, Type: 'TXT', Value: value });
         return result.RecordId;
       },
       remove: id => call('DeleteDomainRecord', { RecordId: id }),
@@ -167,7 +178,7 @@ function changeStandaloneCertificate(db, user, vault, input) {
   const item = { mode, notes: previous.notes, events: previous.events };
   if (mode === 'dns') {
     const dns = account(db, user.id, input.dnsId, 'dns');
-    if (!covers(domain, dns.zone)) invalid('DNS 账户未托管该域名');
+    if (dns.zone && !covers(domain, dns.zone)) invalid('DNS 账户未托管该域名');
     const identity = account(db, user.id, input.acmeId, 'acme');
     Object.assign(item, { dnsId: dns.id, acmeId: identity.id, accountOwner: user.id });
   } else installPair(item, domain, input.cert, input.privateKey, vault);
@@ -298,7 +309,7 @@ export function changeCertificate(db, user, admin, vault, input) {
     const options = { mode };
     if (gateway.gatewayMode !== 'public' || !site.verifiedAt || site.blocked || !site.enabled) invalid('请先完成生产域名验证并启用网站');
     const dns = account(db, user.id, input.dnsId, 'dns');
-    if (!covers(domain, dns.zone)) invalid('DNS 账户未托管该域名');
+    if (dns.zone && !covers(domain, dns.zone)) invalid('DNS 账户未托管该域名');
     const acmeRow = account(db, user.id, input.acmeId, 'acme');
     Object.assign(options, { dnsId: dns.id, acmeId: acmeRow.id, accountOwner: user.id });
     queueIssue(db, site, domain, previous, options);
@@ -337,7 +348,7 @@ export async function requestDnsCertificate({ domain, dns, identity, vault, acco
   try {
     const cert = await client.auto({ csr, email: identity.email, termsOfServiceAgreed: true, challengePriority: ['dns-01'],
       async challengeCreateFn(auth, challenge, value) {
-        if (auth.identifier.value !== domain || challenge.type !== 'dns-01' || !covers(domain, dns.zone)) invalid('域名验证请求不匹配');
+        if (auth.identifier.value !== domain || challenge.type !== 'dns-01') invalid('域名验证请求不匹配');
         recordId = await records.add('_acme-challenge.' + domain, value);
         if (!recordId) invalid('DNS 服务未返回记录编号');
         notify('已添加 DNS 验证记录，等待签发');

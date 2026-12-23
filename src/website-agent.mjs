@@ -24,7 +24,10 @@ class Text(HTMLParser):
             link = urlsplit(urljoin(base, href))
         except ValueError:
             return
-        if (link.scheme == scheme and link.netloc.lower() == domain and not link.query
+        proxy_path = request.get('path') or '/'
+        modifier = request.get('modifier') or 'prefix'
+        matches_proxy = proxy_path == '/' or link.path == proxy_path or (modifier == 'prefix' and link.path.startswith(proxy_path))
+        if (link.scheme == scheme and link.netloc.lower() == domain and not link.query and matches_proxy
                 and 1 < len(link.path) <= 512 and not link.path.startswith('//')):
             self.links.add(quote(link.path, safe='/%-._~'))
     def handle_data(self, data):
@@ -90,6 +93,9 @@ if request['mode'] == 'root':
         print(json.dumps({'pem':cert.read(16384)}))
     sys.exit(0)
 domain = request['domain']
+probe_path = request.get('path') or '/'
+if not probe_path.startswith('/') or '\x00' in probe_path:
+    raise ValueError('Invalid probe path')
 if request['mode'] == 'certificate':
     if request.get('fingerprint'):
         ca = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -105,8 +111,8 @@ if request['mode'] == 'certificate':
             'pem':ssl.DER_cert_to_PEM_cert(secure.getpeercert(binary_form=True))}))
 else:
     scheme = 'https' if request['https'] else 'http'
-    base = scheme + '://' + domain + '/'
-    homepage, links = sample('/', 8)
+    base = scheme + '://' + domain + probe_path
+    homepage, links = sample(probe_path, 8)
     pages = [homepage]
     for path in random.sample(sorted(links), min(2, len(links))):
         try:

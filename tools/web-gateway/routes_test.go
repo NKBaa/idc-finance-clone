@@ -72,7 +72,7 @@ func TestSnapshot(t *testing.T) {
 }
 
 func TestAdvancedProxyOptions(t *testing.T) {
-	input := "{\"revision\":9,\"routes\":[{\"domain\":\"app.example.org\",\"address\":\"10.0.0.2\",\"port\":443,\"https\":true,\"proxy\":{\"forceHttps\":true,\"compression\":\"gzip zstd\",\"upstreamHost\":\"origin.example.org\",\"upstreamSni\":\"origin.example.org\",\"requestHeaders\":[{\"name\":\"X-Forwarded-Proto\",\"value\":\"https\"}],\"responseHeaders\":[{\"name\":\"X-Frame-Options\",\"value\":\"DENY\"}],\"accessLog\":true,\"websocket\":true}}]}"
+	input := "{\"revision\":9,\"routes\":[{\"domain\":\"app.example.org\",\"address\":\"10.0.0.2\",\"port\":443,\"https\":true,\"proxy\":{\"forceHttps\":true,\"compression\":\"gzip zstd\",\"path\":\"/api\",\"modifier\":\"prefix\",\"upstreamHost\":\"origin.example.org\",\"upstreamSni\":\"origin.example.org\",\"tlsVerify\":false,\"requestHeaders\":[{\"name\":\"X-Forwarded-Proto\",\"value\":\"https\"}],\"responseHeaders\":[{\"name\":\"X-Frame-Options\",\"value\":\"DENY\"}],\"accessLog\":true,\"websocket\":true,\"cors\":true,\"allowOrigins\":\"https://app.example.org\",\"allowMethods\":\"GET, POST\",\"allowHeaders\":\"Authorization\",\"allowCredentials\":true,\"preflight\":true,\"browserCache\":\"enable\",\"browserCacheTime\":1,\"browserCacheUnit\":\"h\"}}]}"
 	cfg, err := decodeSnapshot(strings.NewReader(input))
 	if err != nil {
 		t.Fatal(err)
@@ -82,10 +82,22 @@ func TestAdvancedProxyOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	rendered := string(data)
-	for _, part := range []string{"redir @http https://{host}{uri} permanent", "encode gzip zstd", "log", "header_up Host origin.example.org", "header_up X-Forwarded-Proto https", "header_down X-Frame-Options DENY", "tls_server_name origin.example.org"} {
+	for _, part := range []string{"redir @http https://{host}{uri} permanent", "encode gzip zstd", "log", "@idc_proxy_path path /api*", "handle @idc_proxy_path", "Cache-Control", "max-age=3600", "header_up Host origin.example.org", "header_up X-Forwarded-Proto https", "header_down X-Frame-Options DENY", "tls_server_name origin.example.org", "tls_insecure_skip_verify", "Access-Control-Allow-Origin https://app.example.org", "Access-Control-Allow-Credentials true", "respond @preflight 204"} {
 		if !strings.Contains(rendered, part) {
 			t.Errorf("missing %q in %s", part, rendered)
 		}
+	}
+}
+
+func TestExactProxyPath(t *testing.T) {
+	proxy := &proxyConfig{Path: "/api", Modifier: "exact", Websocket: true}
+	cfg := snapshot{Revision: 10, Routes: []route{{Domain: "app.example.org", Address: "10.0.0.2", Port: 8080, Proxy: proxy}}}
+	data, err := cfg.render(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "@idc_proxy_path path /api\n") || strings.Contains(string(data), "@idc_proxy_path path /api*\n") {
+		t.Fatal(string(data))
 	}
 }
 

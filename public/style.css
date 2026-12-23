@@ -1747,7 +1747,7 @@ dialog .form-error:not(:empty){margin:10px 0 0}
 .review-category{display:flex;min-width:0;min-height:42px;align-items:center;gap:9px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--panel);cursor:pointer;transition:border-color .15s,background-color .15s}
 .review-category:has(input:checked){border-color:color-mix(in srgb,var(--blue) 55%,var(--line));background:var(--tint)}
 .review-category input{width:17px;height:17px;flex:none;margin:0}
-dialog:has(.site-editor){width:min(920px,95vw);max-width:100%;height:min(740px,94dvh);max-height:100dvh;padding:0}
+dialog:has(.site-editor){width:min(920px,95vw);max-width:100%;height:min(740px,calc(100dvh - 48px));max-height:calc(100dvh - 48px);padding:0}
 dialog:has(.site-editor):not(.wizard-dialog,.notifications-dialog)>form{height:100%;max-height:none}
 dialog:has(.site-editor) .modal-head{padding:16px 22px}
 dialog:has(.site-editor) .modal-content{flex:1;padding:0 24px 18px}
@@ -1805,7 +1805,7 @@ dialog:has(.site-dns){width:min(820px,calc(100% - 28px))}
 .site-dns-value{display:flex;align-items:center;justify-content:space-between;gap:6px}
 .site-dns-value .btn{color:var(--blue);flex:none}
 @media(max-width:640px){
-  dialog:has(.site-editor){width:100%;height:100dvh;border-radius:0}
+  dialog:has(.site-editor){width:100%;height:calc(100dvh - 32px);max-height:calc(100dvh - 32px);border-radius:0}
   .site-editor-body{display:block;margin-top:8px}
   .site-editor-menu,.site-editor-menu[hidden]+.site-editor-picker,.site-editor [data-wizard-pane]>strong{display:none}
   .site-editor-picker{display:block;margin-bottom:14px}

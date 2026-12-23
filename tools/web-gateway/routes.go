@@ -33,14 +33,26 @@ type proxyHeader struct {
 }
 
 type proxyConfig struct {
-	ForceHTTPS      bool
-	Compression     string
-	UpstreamHost    string
-	UpstreamSNI     string
-	RequestHeaders  []proxyHeader
-	ResponseHeaders []proxyHeader
-	AccessLog       bool
-	Websocket       bool
+	ForceHTTPS       bool
+	Compression      string
+	Path             string
+	Modifier         string
+	UpstreamHost     string
+	UpstreamSNI      string
+	TLSVerify        *bool
+	RequestHeaders   []proxyHeader
+	ResponseHeaders  []proxyHeader
+	AccessLog        bool
+	Websocket        bool
+	Cors             bool
+	AllowOrigins     string
+	AllowMethods     string
+	AllowHeaders     string
+	AllowCredentials bool
+	Preflight        bool
+	BrowserCache     string
+	BrowserCacheTime int
+	BrowserCacheUnit string
 }
 
 type snapshot struct {
@@ -65,6 +77,8 @@ func validDomain(name string) bool {
 
 var proxyHostPattern = regexp.MustCompile("^[a-zA-Z0-9.-]+$")
 var proxyHeaderNamePattern = regexp.MustCompile("^[!#$%&'*+.^_|~0-9A-Za-z-]+$")
+var proxyPathPattern = regexp.MustCompile("^/[a-zA-Z0-9._~/-]{1,159}$")
+var proxyOriginPattern = regexp.MustCompile("^https?://[a-z0-9.-]+(?::[0-9]{1,5})?$")
 
 func validProxyHost(value string) bool {
 	if value == "" {
@@ -104,7 +118,26 @@ func validProxy(proxy *proxyConfig) bool {
 	if proxy == nil {
 		return true
 	}
+	if proxy.Path != "" && (!proxyPathPattern.MatchString(proxy.Path) || strings.Contains(proxy.Path, "//") || strings.Contains(proxy.Path+"/", "/../") || strings.Contains(proxy.Path+"/", "/./")) {
+		return false
+	}
+	if proxy.Path != "" && proxy.Modifier != "" && proxy.Modifier != "prefix" && proxy.Modifier != "exact" {
+		return false
+	}
 	if proxy.Compression != "" && proxy.Compression != "off" && proxy.Compression != "gzip" && proxy.Compression != "zstd" && proxy.Compression != "gzip zstd" || !validProxyHost(proxy.UpstreamHost) || !validProxyHost(proxy.UpstreamSNI) || !validProxyHeaders(proxy.RequestHeaders) || !validProxyHeaders(proxy.ResponseHeaders) {
+		return false
+	}
+	if proxy.Cors {
+		if proxy.AllowOrigins == "" || (proxy.AllowOrigins != "*" && !proxyOriginPattern.MatchString(proxy.AllowOrigins)) ||
+			len(proxy.AllowOrigins) > 512 || len(proxy.AllowMethods) > 256 || len(proxy.AllowHeaders) > 512 ||
+			strings.ContainsAny(proxy.AllowOrigins+proxy.AllowMethods+proxy.AllowHeaders, "{}\r\n\x00") || strings.Contains(proxy.AllowOrigins+proxy.AllowMethods+proxy.AllowHeaders, string(rune(96))) {
+			return false
+		}
+		if proxy.AllowCredentials && proxy.AllowOrigins == "*" {
+			return false
+		}
+	}
+	if proxy.BrowserCache != "" && proxy.BrowserCache != "enable" && proxy.BrowserCache != "disable" && proxy.BrowserCache != "noModify" || proxy.BrowserCacheTime < 0 || proxy.BrowserCacheTime > 3650 {
 		return false
 	}
 	return true
@@ -160,20 +193,20 @@ func headerToken(value string) string {
 	return value
 }
 
-func writeProxyHeaders(b *bytes.Buffer, proxy *proxyConfig) {
+func writeProxyHeaders(b *bytes.Buffer, proxy *proxyConfig, indent string) {
 	if proxy == nil {
 		return
 	}
 	if proxy.UpstreamHost != "" {
-		fmt.Fprintf(b, "    header_up Host %s\n", proxy.UpstreamHost)
+		fmt.Fprintf(b, "%sheader_up Host %s\n", indent, proxy.UpstreamHost)
 	}
 	if !proxy.Websocket {
-		b.WriteString("    header_up Connection \"\"\n    header_up Upgrade \"\"\n")
+		fmt.Fprintf(b, "%sheader_up Connection \"\"\n%sheader_up Upgrade \"\"\n", indent, indent)
 	}
 	for _, header := range proxy.RequestHeaders {
-		fmt.Fprintf(b, "    header_up %s %s\n", header.Name, headerToken(header.Value))
+		fmt.Fprintf(b, "%sheader_up %s %s\n", indent, header.Name, headerToken(header.Value))
 	}
 	for _, header := range proxy.ResponseHeaders {
-		fmt.Fprintf(b, "    header_down %s %s\n", header.Name, headerToken(header.Value))
+		fmt.Fprintf(b, "%sheader_down %s %s\n", indent, header.Name, headerToken(header.Value))
 	}
 }

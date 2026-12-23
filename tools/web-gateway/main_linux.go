@@ -20,7 +20,7 @@ import (
 
 const configPath = "/etc/caddy/Caddyfile"
 
-var version = "0.3.0"
+var version = "0.3.1"
 
 func reload(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

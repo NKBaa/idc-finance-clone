@@ -74,5 +74,9 @@ export function publicPolicy(policy) {
 
 export function reviewScope(site) {
   const { folder, index, rewriteFrom, rewriteTo, ports } = site.policy || {};
-  return [folder, index, rewriteFrom, rewriteTo, ports, site.proxy?.upstreamHost, site.proxy?.upstreamSni].map(value => value || null);
+  const proxy = site.proxy || {};
+  return [folder, index, rewriteFrom, rewriteTo, ports, proxy.path, proxy.modifier, proxy.upstreamHost, proxy.upstreamSni,
+    proxy.tlsVerify, proxy.requestHeaders, proxy.responseHeaders, proxy.cors, proxy.allowOrigins, proxy.allowMethods,
+    proxy.allowHeaders, proxy.allowCredentials, proxy.preflight, proxy.browserCache, proxy.browserCacheTime, proxy.browserCacheUnit]
+    .map(value => value || null);
 }

@@ -95,14 +95,22 @@ export async function checkedRoutes(db, site, gateway, driver) {
       if (httpOnly(site, domain)) route.httpOnly = true;
       else if (tls?.keyEnc) route.certificate = { pem: tls.pem, keyEnc: tls.keyEnc };
     } else {
-      if (site.policy || tls?.keyEnc || httpOnly(site, domain)) throw new Error('网站网关需要升级');
+      if (site.policy || tls?.keyEnc || httpOnly(site, domain) || (proxy && unsupportedLegacyProxy(proxy))) throw new Error('网站网关需要升级');
       // Older agents reject empty Host and SNI, even when the origin is HTTP.
       if (proxy && JSON.stringify(proxy) === JSON.stringify(DEFAULT_WEBSITE_PROXY)) delete route.proxy;
-      else if (proxy) route.proxy = { ...proxy, upstreamHost: proxy.upstreamHost || domain, upstreamSni: proxy.upstreamSni || domain };
+      else if (proxy) route.proxy = { forceHttps: proxy.forceHttps, compression: proxy.compression,
+        upstreamHost: proxy.upstreamHost || domain, upstreamSni: proxy.upstreamSni || domain,
+        requestHeaders: proxy.requestHeaders, responseHeaders: proxy.responseHeaders,
+        accessLog: proxy.accessLog, websocket: proxy.websocket };
     }
     return route;
   });
   return { ...current, routes };
+}
+
+function unsupportedLegacyProxy(proxy) {
+  return Boolean(proxy.path || proxy.modifier === 'exact' || proxy.tlsVerify === false || proxy.cors
+    || proxy.browserCache === 'enable' || proxy.browserCache === 'disable' || proxy.browserCacheTime);
 }
 
 async function validateSite(db, site, gateway, driver, resolveTxt, migration) {
@@ -363,6 +371,7 @@ export function websiteHandlers({ store, vault, agentFactory = websiteAgent, dri
             if (current?.generation !== site.generation || binding(latest, current, gateway)?.fingerprint !== origin.fingerprint) return null;
             for (const port of [site.port, ...(site.policy?.ports || [])]) {
               const sample = await agent.inspect({ domain: route.domain, address: route.address, https: route.https, port,
+                path: route.proxy?.path || '/', modifier: route.proxy?.modifier || 'prefix',
                 host: route.proxy?.upstreamHost, sni: route.proxy?.upstreamSni, folder: site.policy?.folder, index: site.policy?.index });
               if (!sample.pages?.length) throw new Error('网站内容或审核接口暂时不可用');
               for (const { path, status, text } of sample.pages) {

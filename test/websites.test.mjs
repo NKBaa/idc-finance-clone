@@ -6,7 +6,7 @@ import { rootCertificates } from 'node:tls';
 import selfsigned from 'selfsigned';
 import { createEmptyState, now } from '../src/store.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
-import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, resolveWebsiteLimit, siteDomains, websiteOrigin, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
+import { changeSites, normalizeWebsiteProxy, normalizeWebsiteReviewCategories, registerWebsiteRoutes, resolveWebsiteLimit, siteDomains, websiteOrigin, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
 import { scheduleWebsites, websiteHandlers, reviewWebsite } from '../src/website-sync.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
 import { SecretVault } from '../src/vault.mjs';
@@ -115,6 +115,22 @@ test('isolated sites enforce tenant ownership, canonical names, origin selection
   }
 });
 
+test('reverse proxy settings normalize path, TLS, CORS and browser cache options', () => {
+  const proxy = normalizeWebsiteProxy({ path: '/api/', modifier: 'exact', upstreamHost: 'origin.example.com:8443', upstreamSni: 'origin.example.com', tlsVerify: false,
+    cors: true, allowOrigins: 'https://app.example.com', allowMethods: 'GET, POST', allowHeaders: 'Authorization', allowCredentials: true,
+    preflight: false, browserCache: 'enable', browserCacheTime: 2, browserCacheUnit: 'h' });
+  assert.equal(proxy.path, '/api');
+  assert.equal(proxy.modifier, 'exact');
+  assert.equal(proxy.tlsVerify, false);
+  assert.equal(proxy.cors, true);
+  assert.equal(proxy.allowCredentials, true);
+  assert.equal(proxy.preflight, false);
+  assert.deepEqual([proxy.browserCache, proxy.browserCacheTime, proxy.browserCacheUnit], ['enable', 2, 'h']);
+  assert.throws(() => normalizeWebsiteProxy({ path: '/api?token=1' }), /路径格式错误/);
+  assert.throws(() => normalizeWebsiteProxy({ cors: true, allowOrigins: 'javascript:alert(1)' }), /跨域来源/);
+  assert.throws(() => normalizeWebsiteProxy({ cors: true, allowCredentials: true, allowOrigins: '*' }), /不能使用/);
+});
+
 test('website quotas inherit from instance, product and node, with zero meaning unlimited', () => {
   const instance = { productId: 7, product: { maxWebsites: 4 } };
   const node = { maxWebsitesPerInstance: 2 };
@@ -220,6 +236,8 @@ test('legacy gateways receive concrete proxy hosts and reject unsupported policy
   for (const route of snapshots.at(-1).routes) {
     assert.equal(route.proxy.upstreamHost, route.domain);
     assert.equal(route.proxy.upstreamSni, route.domain);
+    assert.equal(route.proxy.path, undefined);
+    assert.equal(route.proxy.cors, undefined);
     assert.equal(route.siteId, undefined);
   }
   assert.throws(() => change({ ...create, action: 'edit', ids: [db.websites[0].id], policy: { index: 'home.html' } }), /升级/);
@@ -248,7 +266,7 @@ test('certificate upload, scoped account access, renewal and stale orders', asyn
   assert.equal(site.tls[domain].fingerprint, cert.fingerprint256);
   await sync();
   assert.ok(snapshots.at(-1).routes[0].certificate.keyEnc);
-  const dns = changeAccount(db, owner, vault, { action: 'save', kind: 'dns', name: 'zone', zone: 'example.org', provider: 'aliyun', access: 'access-test', secret: 'secret-test' });
+  const dns = changeAccount(db, owner, vault, { action: 'save', kind: 'dns', name: 'zone', provider: 'aliyun', access: 'access-test', secret: 'secret-test' });
   const identity = changeAccount(db, owner, vault, { action: 'save', kind: 'acme', name: 'ca', email: 'test@example.org', provider: 'letsencrypt', agreed: true });
   assert.deepEqual(accountsFor(db, admin), []);
   const order = { mode: 'dns', acmeId: identity.id, dnsId: dns.id };
@@ -732,6 +750,8 @@ class Connection:
     def makefile(self, mode):
         if self.path == b'/':
             return io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nhello<a href="/slow">slow</a><a href="/about">about</a><a href="http://other.test/bad">other</a><a href="/skip?key=value">skip</a>')
+        if self.path == b'/api':
+            return io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"route":"api"}')
         if self.path == b'/slow': raise socket.timeout('slow child')
         assert self.path == b'/about'
         return io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"ok":true}')
@@ -749,6 +769,8 @@ with patch.object(socket,'create_connection',connect): exec(program,{})`;
   const { pages } = await agent.inspect({ address: '192.168.9.11', port: 80, domain: 'example.test', https: false });
   assert.deepEqual(pages.map(page => page.path), ['/', '/about']);
   assert.equal(pages[1].text, '{"ok":true}');
+  const proxy = await agent.inspect({ address: '192.168.9.11', port: 80, domain: 'example.test', https: false, path: '/api' });
+  assert.deepEqual(proxy.pages, [{ path: '/api', status: 200, text: '{"route":"api"}' }]);
 });
 
 test('guest verifies Caddy runtime against the adapted file before acknowledging a snapshot', async () => {
