@@ -2,7 +2,7 @@ import { api, bindConfigErrors, copyTextSafe, createPollingRefresh, dialog, flas
 import { adminNav } from './admin-nav.js';
 import { alertBox, area, btn, date, e, empty, field, icon, input, link, select } from './ui.js';
 import { t } from './i18n.js';
-import { accountRows, certificateAction, certificateInfo, certificateRows, certificateToolbar, httpsOff, removeCertificates } from './website-certificates.js';
+import { accountRows, certificateAction, certificateInfo, certificateRows, certificateToolbar, httpsOff, removeCertificates, standaloneCertificateRows } from './website-certificates.js';
 
 const states = {
   pending: '等待同步', dns: '待验证域名', network: '检查回源网络和限速', review: '等待审核', review_failed: '审核失败', active: '运行中',
@@ -48,8 +48,7 @@ function failureNotice(site) {
 }
 
 function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
-  const choices = instances.filter(vm => vm.used < vm.limit).map(vm => [vm.id, '#' + vm.id + ' ' + vm.name + ' · ' + vm.ip + ' · '
-    + t(vm.gatewayMode === 'public' ? '生产网关' : '测试网关') + ' · ' + vm.used + '/' + vm.limit]);
+  const choices = instances.filter(vm => vm.used < vm.limit).map(vm => [vm.id, '#' + vm.id + ' ' + vm.name + ' · ' + vm.ip + ' · ' + vm.used + '/' + vm.limit]);
   const proxy = site?.proxy || {};
   const headerText = rows => (rows || []).map(row => row.name + ': ' + row.value).join('\n');
   const toggle = (name, label, checked) => `<label class="site-switch switch-check"><span>${e(t(label))}</span>
@@ -57,7 +56,8 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
     <span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label>`;
   const server = site
     ? `<div class="site-bound-server">${icon('server')}<strong>#${e(site.instanceId)} ${e(site.name)}</strong>${stateBadge(site)}</div>`
-    : field('关联服务器', select('instanceId', choices, selectedId, '', { ariaLabel: '关联服务器' }));
+    : field('关联服务器', select('instanceId', choices, selectedId, '', { ariaLabel: '关联服务器' }))
+      + (!choices.length ? `<div data-no-site-server>${alertBox(t('当前没有可创建网站的服务器，请检查网关状态、实例 NAT 地址和网站数量限制。'), 'info')}</div>` : '');
   const policy = site?.policy || {};
   const names = site?.domains.slice() || [];
   const disabled = new Set(names.filter(name => httpsOff(site, name)));
@@ -177,6 +177,10 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
     draftExclude: ['proxyRequestHeaders', 'proxyResponseHeaders', 'panel', ...(selectedId !== null ? ['instanceId'] : [])],
   });
   const form = dialog.querySelector('form');
+  if (!site && form.elements.instanceId) {
+    form.elements.instanceId.required = true;
+    form.elements.instanceId.disabled = choices.length === 0;
+  }
   const menu = form.querySelector('.site-editor-menu');
   names.splice(0, names.length, ...form.elements.boundDomains.value.split(',').filter(Boolean));
   disabled.clear();
@@ -285,14 +289,15 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
     form.querySelector('[data-origin-preview]').textContent = ip && port.value ? `${protocol.value}://${ip}:${port.value}` : '—';
     form.querySelector('[data-domain-help]').textContent = t((site?.gatewayMode || vm?.gatewayMode) === 'isolated'
       ? '测试网关仅支持 .test 域名和本地证书。' : '域名变更后需要重新配置 TXT 验证记录。');
+    const hasGateway = Boolean(site || vm);
     const advanced = site?.advanced ?? vm?.advanced;
-    form.querySelector('[data-upgrade-note]').hidden = Boolean(advanced);
+    form.querySelector('[data-upgrade-note]').hidden = !hasGateway || Boolean(advanced);
     for (const [i, button] of [...menu.children].entries()) {
-      button.disabled = !advanced && !['basic','proxy','headers','https'].includes(button.dataset.sitePanel);
+      button.disabled = hasGateway && !advanced && !['basic','proxy','headers','https'].includes(button.dataset.sitePanel);
       form.elements.panel.options[i].disabled = button.disabled;
     }
-    form.elements.hsts.disabled = !advanced;
-    for (const control of bindings.querySelectorAll('[data-https]')) control.disabled = !advanced;
+    form.elements.hsts.disabled = hasGateway && !advanced;
+    for (const control of bindings.querySelectorAll('[data-https]')) control.disabled = hasGateway && !advanced;
   }
   form.addEventListener('input', updateOrigin);
   renderDomains();
@@ -537,7 +542,7 @@ export async function websitesPage(admin = false) {
       if (!admin) cells.push(certificateSummary(site));
       cells.push(group, notes, siteActions(site));
       return record({ ...row, origin }, cells);
-    });
+    }).concat(section === 'certificates' ? standaloneCertificateRows(data.standaloneCertificates || []) : []);
   }
   let creation = creationState();
   function creationNote() {

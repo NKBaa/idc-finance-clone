@@ -30,6 +30,20 @@ test('website management is the last item under Product and Services', () => {
   assert.ok(navigation.indexOf("menuLink('/websites', '网站管理'") > navigation.indexOf("navGroup('服务变更'"));
 });
 
+test('SSL certificate requests no longer offer self-signed certificates and accept a standalone domain', () => {
+  const certificateSource = readFileSync(new URL('../public/website-certificates.js', import.meta.url), 'utf8');
+  const toolbarStart = certificateSource.indexOf('export function certificateToolbar');
+  const toolbarEnd = certificateSource.indexOf('export function certificateRows', toolbarStart);
+  const configureStart = certificateSource.indexOf('function configureCertificate');
+  const configureEnd = certificateSource.indexOf('export function certificateAction', configureStart);
+  assert.ok(toolbarStart >= 0 && toolbarEnd > toolbarStart && configureStart >= 0 && configureEnd > configureStart);
+  const toolbar = certificateSource.slice(toolbarStart, toolbarEnd);
+  const configure = certificateSource.slice(configureStart, configureEnd);
+  assert.doesNotMatch(toolbar, /self|自签证书/);
+  assert.ok(configure.includes("input('domain'"));
+  assert.doesNotMatch(configure, /请先创建网站/);
+});
+
 test('website review settings show selectable categories and submit only selected category ids', () => {
   const websiteSource = readFileSync(new URL('../public/websites.js', import.meta.url), 'utf8');
   const start = websiteSource.indexOf('function reviewSettings(settings)');

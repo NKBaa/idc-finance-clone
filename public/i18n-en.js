@@ -5,6 +5,7 @@ export const en = {
   '搜索域名或申诉内容': 'Search domains or appeals',
   '请在反向代理中开启访问日志并保存。': 'Enable access logging under Reverse proxy and save.',
   '请先选择证书': 'Select a certificate first.',
+  '运营网站管理仅支持查看和审核操作': 'Website management in the operations workspace is read-only except for review actions.',
   '已提交证书申请': 'Certificate request queued',
   '证书签发成功，等待网关部署': 'Certificate issued, awaiting gateway deployment',
   '单域名 PEM 证书链': 'Single-domain PEM chain',

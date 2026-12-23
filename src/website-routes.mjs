@@ -1,6 +1,6 @@
 import { domainToASCII } from 'node:url';
 import { gatewayAgentVersion, gatewaySubnetContains, privateGatewayIp } from './web-gateway.mjs';
-import { accountsFor, certificateView, changeAccount, changeCertificate, httpOnly, setHttpOnly } from './website-certificates.mjs';
+import { accountsFor, attachStandaloneCertificate, certificateView, changeAccount, changeCertificate, httpOnly, setHttpOnly, standaloneCertificatesFor } from './website-certificates.mjs';
 import { publicPolicy, reviewScope, websitePolicy } from './website-policy.mjs';
 import { websiteAgent } from './website-agent.mjs';
 import { queueWebsites } from './jobs.mjs';
@@ -168,7 +168,7 @@ function websitePanel(db, user, admin, instanceId = null) {
       ...(admin && { userId: site.userId, gatewayId: site.gatewayId,
         history: (site.history || []).filter(item => Date.parse(item.at) > Date.now() - 30 * 86400000) }) };
   });
-  return { websites, instances, accounts: admin ? [] : accountsFor(db, user), agentVersion: gatewayAgentVersion, ...(admin && { settings: websiteReviewSettingsView(db.websiteReview),
+  return { websites, instances, accounts: admin ? [] : accountsFor(db, user), standaloneCertificates: admin ? [] : standaloneCertificatesFor(db, user), agentVersion: gatewayAgentVersion, ...(admin && { settings: websiteReviewSettingsView(db.websiteReview),
     gateways: gateways.map(({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, gatewayNetwork, gatewayIngress, gatewayMode }) =>
       ({ id, nodeId, vmid, name, gatewayVersion, gatewayCheckedAt, gatewayError, ip: gatewayNetwork?.ip, publicIngress: gatewayNetwork?.publicIngress, gatewayIngress, gatewayMode })) }) };
 }
@@ -212,11 +212,19 @@ function saveSite(db, user, admin, body, site) {
     Object.assign(row, { domains, protocol: body.protocol, port: body.port, review: null, appeal: '', lastAttempt: '' });
     delete row.reviewFailure;
   }
+  let attachedCertificate = false;
+  for (const domain of domains) attachedCertificate = attachStandaloneCertificate(db, row, domain, gateway) || attachedCertificate;
   setHttpOnly(db, row, disabled, gateway);
   row.notes = String(body.notes || '').trim().slice(0, 200);
   row.group = String(body.group || '').trim().slice(0, 40);
   row.proxy = proxy;
   row.policy = policy;
+  if (attachedCertificate) {
+    row.generation++;
+    row.status = row.removing ? 'removing' : 'pending';
+    row.updatedAt = now();
+    queueWebsites(db, row.gatewayId);
+  }
   return row;
 }
 

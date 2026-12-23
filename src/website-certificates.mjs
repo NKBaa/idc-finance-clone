@@ -1,5 +1,6 @@
 import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { createSecureContext } from 'node:tls';
+import { domainToASCII } from 'node:url';
 import acme from 'acme-client';
 import selfsigned from 'selfsigned';
 import RPCClient from '@alicloud/pop-core';
@@ -31,6 +32,7 @@ export function changeAccount(db, user, vault, input) {
   const current = input.id ? account(db, user.id, input.id, kind) : null;
   if (current && input.action === 'delete') {
     if (db.websites.some(site => Object.values(site.tls || {}).some(item => item.dnsId === current.id || item.acmeId === current.id))
+        || db.websiteCertificates?.some(row => [row.tls?.dnsId, row.tls?.acmeId].includes(current.id))
         || db.asyncJobs.some(job => job.type === 'website_issue' && running(job) && [job.payload.dnsId, job.payload.acmeId].includes(current.id))) {
       invalid('请先解除证书与此账户的关联', 409);
     }
@@ -144,6 +146,50 @@ function queueIssue(db, site, domain, item, options) {
   event(item, '已提交证书申请');
 }
 
+function standaloneDomain(input, mode) {
+  if (typeof input !== 'string') invalid('域名格式错误', 400);
+  const raw = input.trim();
+  const domain = domainToASCII(raw).toLowerCase().replace(/\.$/, '');
+  if (/[\s\x00-\x1f%/\\?#:@]/.test(raw) || domain.length > 253 || !/\.[a-z0-9-]*[a-z][a-z0-9-]*$/.test(domain)
+      || (mode === 'dns' && domain.endsWith('.test'))
+      || !domain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) invalid('域名格式错误', 400);
+  return domain;
+}
+
+function changeStandaloneCertificate(db, user, vault, input) {
+  const { mode } = input;
+  if (!['dns', 'upload'].includes(mode)) invalid('请选择证书方式');
+  const domain = standaloneDomain(input.domain, mode);
+  db.websiteCertificates ||= [];
+  let certificate = db.websiteCertificates.find(row => row.userId === user.id && row.domain === domain);
+  const previous = certificate?.tls || {};
+  if (previous.jobId && db.asyncJobs.some(job => job.id === previous.jobId && running(job))) invalid('证书申请进行中', 409);
+  const item = { mode, notes: previous.notes, events: previous.events };
+  if (mode === 'dns') {
+    const dns = account(db, user.id, input.dnsId, 'dns');
+    if (!covers(domain, dns.zone)) invalid('DNS 账户未托管该域名');
+    const identity = account(db, user.id, input.acmeId, 'acme');
+    Object.assign(item, { dnsId: dns.id, acmeId: identity.id, accountOwner: user.id });
+  } else installPair(item, domain, input.cert, input.privateKey, vault);
+  if (!certificate) certificate = addRow(db, 'websiteCertificates', { userId: user.id, domain, createdAt: now() });
+  if (mode === 'dns') {
+    const job = addPendingJob(db, { type: 'website_issue', targetType: 'website_certificate', targetId: String(certificate.id),
+      payload: { certificateId: certificate.id, domain, owner: user.id, mode, dnsId: item.dnsId, acmeId: item.acmeId, accountOwner: user.id } });
+    item.jobId = job.id;
+    item.attemptAt = now();
+    event(item, '已提交证书申请');
+  } else event(item, '证书校验通过，等待关联网站');
+  if (mode === 'dns' && previous.keyEnc) Object.assign(item, { pem: previous.pem, keyEnc: previous.keyEnc, issuer: previous.issuer, expires: previous.expires, fingerprint: previous.fingerprint });
+  certificate.tls = item;
+  certificate.updatedAt = now();
+  if (mode === 'upload') {
+    const site = db.websites.find(row => row.userId === user.id && !row.removing && row.domains.includes(domain));
+    if (site && attachStandaloneCertificate(db, site, domain, db.infraVms.find(gateway => gateway.id === site.gatewayId))) deploy(db, site, domain);
+  }
+  log(db, user, '保存未关联网站的证书 ' + domain + ' · ' + mode);
+  return { domain, certificateId: certificate.id };
+}
+
 export function certificateView(db, site, user) {
   return Object.fromEntries(site.domains.map(domain => {
     const item = site.tls?.[domain] || {};
@@ -156,9 +202,33 @@ export function certificateView(db, site, user) {
   }));
 }
 
+export function standaloneCertificatesFor(db, user) {
+  return (db.websiteCertificates || []).filter(row => row.userId === user.id).map(row => {
+    const item = row.tls || {};
+    const job = item.jobId && db.asyncJobs.find(candidate => candidate.id === item.jobId);
+    return { id: row.id, domain: row.domain, createdAt: row.createdAt, updatedAt: row.updatedAt,
+      tls: { mode: item.mode, issuer: item.issuer, expires: item.expires, fingerprint: item.fingerprint, events: item.events, notes: item.notes,
+        issueError: item.issueError, pending: running(job), acmeId: item.accountOwner === user.id ? item.acmeId : undefined,
+        dnsId: item.accountOwner === user.id ? item.dnsId : undefined } };
+  });
+}
+
 export function httpOnly(site, domain) {
   const item = site?.tls?.[domain];
   return item?.mode === 'off' || Boolean(item?.disabled);
+}
+
+export function attachStandaloneCertificate(db, site, domain, gateway) {
+  if (!gateway || site.removing || httpOnly(site, domain) || site.tls?.[domain]?.keyEnc) return false;
+  const rows = db.websiteCertificates || [];
+  const index = rows.findIndex(row => row.userId === site.userId && row.domain === domain && row.tls?.keyEnc
+    && Date.parse(row.tls.expires) > Date.now() && !db.asyncJobs.some(job => job.id === row.tls.jobId && running(job)));
+  if (index < 0) return false;
+  try { needAgent(gateway); } catch { return false; }
+  site.tls ||= {};
+  site.tls[domain] = rows[index].tls;
+  rows.splice(index, 1);
+  return true;
 }
 
 export function setHttpOnly(db, site, domains, gateway) {
@@ -192,11 +262,22 @@ export function changeCertificate(db, user, admin, vault, input) {
   if (input.targets) {
     if (input.mode !== 'off' || !Array.isArray(input.targets) || !input.targets.length || input.targets.length > 100) invalid('每次请选择 1 至 100 个证书');
     const targets = input.targets.map(target => {
+      if (target.certificateId && !target.siteId) {
+        const row = db.websiteCertificates?.find(item => item.id === Number(target.certificateId) && (admin || item.userId === user.id));
+        if (!row || row.domain !== target.domain) invalid('网站或域名不存在', 404);
+        return { certificate: row };
+      }
       const row = certificateTarget(db, user, admin, target);
       return { siteId: row.id, domain: target.domain, mode: 'off' };
     });
-    for (const target of targets) changeCertificate(db, user, admin, vault, target);
+    for (const target of targets) if (!target.certificate) changeCertificate(db, user, admin, vault, target);
+    const deleted = new Set(targets.map(target => target.certificate?.id).filter(id => id != null));
+    if (deleted.size) db.websiteCertificates = db.websiteCertificates.filter(row => !deleted.has(row.id));
     return { count: targets.length };
+  }
+  if (!input.siteId) {
+    if (admin) invalid('运营网站管理仅支持查看和审核操作', 403);
+    return changeStandaloneCertificate(db, user, vault, input);
   }
   const site = certificateTarget(db, user, admin, input);
   const { domain } = input;
@@ -209,19 +290,17 @@ export function changeCertificate(db, user, admin, vault, input) {
     site.tls[domain] = previous;
     return { domain };
   }
-  if (!['auto','off','upload','self','dns'].includes(mode)) invalid('请选择证书方式');
+  if (!['auto','off','upload','dns'].includes(mode)) invalid('请选择证书方式');
   if (mode !== 'auto') needAgent(gateway);
   if (db.asyncJobs.some(job => job.type === 'website_issue' && job.targetId === String(site.id) && job.payload.domain === domain && running(job))) invalid('证书申请进行中', 409);
   const item = { mode, notes: previous.notes, events: previous.events };
-  if (mode === 'dns' || mode === 'self') {
+  if (mode === 'dns') {
     const options = { mode };
-    if (mode === 'dns') {
-      if (gateway.gatewayMode !== 'public' || !site.verifiedAt || site.blocked || !site.enabled) invalid('请先完成生产域名验证并启用网站');
-      const dns = account(db, user.id, input.dnsId, 'dns');
-      if (!covers(domain, dns.zone)) invalid('DNS 账户未托管该域名');
-      const acmeRow = account(db, user.id, input.acmeId, 'acme');
-      Object.assign(options, { dnsId: dns.id, acmeId: acmeRow.id, accountOwner: user.id });
-    }
+    if (gateway.gatewayMode !== 'public' || !site.verifiedAt || site.blocked || !site.enabled) invalid('请先完成生产域名验证并启用网站');
+    const dns = account(db, user.id, input.dnsId, 'dns');
+    if (!covers(domain, dns.zone)) invalid('DNS 账户未托管该域名');
+    const acmeRow = account(db, user.id, input.acmeId, 'acme');
+    Object.assign(options, { dnsId: dns.id, acmeId: acmeRow.id, accountOwner: user.id });
     queueIssue(db, site, domain, previous, options);
     site.tls[domain] = previous;
   } else {
@@ -272,15 +351,18 @@ export async function requestDnsCertificate({ domain, dns, identity, vault, acco
 }
 
 export async function issueCertificate(store, vault, job, issue = requestDnsCertificate) {
-  const { domain, mode, owner, dnsId, acmeId, accountOwner } = job.payload;
-  const current = db => db.websites.find(site => site.id === Number(job.targetId) && site.userId === owner
-    && !site.removing && site.tls?.[domain]?.jobId === job.id && site.domains.includes(domain));
+  const { domain, mode, owner, dnsId, acmeId, accountOwner, certificateId } = job.payload;
+  const standalone = Boolean(certificateId);
+  const current = db => standalone
+    ? db.websiteCertificates?.find(row => row.id === Number(certificateId) && row.userId === owner && row.tls?.jobId === job.id && row.domain === domain)
+    : db.websites.find(site => site.id === Number(job.targetId) && site.userId === owner
+      && !site.removing && site.tls?.[domain]?.jobId === job.id && site.domains.includes(domain));
+  const itemFor = row => standalone ? row?.tls : row?.tls?.[domain];
   const notify = message => store.write(db => {
-    const site = current(db);
-    if (site) event(site.tls[domain], message);
+    const row = current(db);
+    if (row) event(itemFor(row), message);
   });
-  const site = current(store.read());
-  if (!site) return { skipped: true };
+  if (!current(store.read())) return { skipped: true };
   try {
     let result;
     if (mode === 'self') {
@@ -290,7 +372,8 @@ export async function issueCertificate(store, vault, job, issue = requestDnsCert
       });
       result = { cert: pair.cert, key: pair.private };
     } else {
-      if (!site.verifiedAt || site.blocked || !site.enabled) invalid('域名状态已变化');
+      const site = current(store.read());
+      if (!standalone && (!site?.verifiedAt || site.blocked || !site.enabled)) invalid('域名状态已变化');
       const identity = account(store.read(), accountOwner, acmeId, 'acme');
       if (!identity.keyEnc) {
         const key = await acme.crypto.createPrivateEcdsaKey();
@@ -305,6 +388,18 @@ export async function issueCertificate(store, vault, job, issue = requestDnsCert
     store.write(db => {
       const row = current(db);
       if (!row) return;
+      if (standalone) {
+        const previous = row.tls;
+        const item = { mode, events: previous.events, notes: previous.notes, dnsId, acmeId, accountOwner, attemptAt: now() };
+        installPair(item, domain, result.cert, result.key, vault);
+        event(item, '证书签发成功，等待关联网站');
+        delete item.jobId;
+        row.tls = item;
+        row.updatedAt = now();
+        const site = db.websites.find(candidate => candidate.userId === owner && !candidate.removing && candidate.domains.includes(domain));
+        if (site && attachStandaloneCertificate(db, site, domain, db.infraVms.find(gateway => gateway.id === site.gatewayId))) deploy(db, site, domain);
+        return;
+      }
       if (mode === 'dns' && (!row.verifiedAt || row.blocked || !row.enabled)) invalid('域名状态已变化');
       const { events, notes } = row.tls[domain];
       const item = { mode, events, notes, dnsId, acmeId, accountOwner, attemptAt: now() };
@@ -317,7 +412,7 @@ export async function issueCertificate(store, vault, job, issue = requestDnsCert
   } catch {
     const message = mode === 'self' ? '自签证书生成失败' : '证书申请失败，请检查账户凭据、解析权限和 DNS 生效情况';
     store.write(db => {
-      const item = current(db)?.tls[domain];
+      const item = itemFor(current(db));
       if (item) {
         item.issueError = message;
         event(item, message);

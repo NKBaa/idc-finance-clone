@@ -73,7 +73,7 @@ export function accountRows(data, kind) {
 
 export function certificateToolbar(section, url) {
   if (titles[section]) return btn(t('创建') + ' ' + titles[section], 'primary', 'data-account="new"', 'plus') + link(url('certificates'), '返回证书', 'secondary');
-  return ['dns','upload','self'].map(mode => btn(modes[mode], mode === 'dns' ? 'primary' : 'secondary', 'data-cert="' + mode + '"', mode === 'dns' ? 'plus' : '')).join('')
+  return ['dns','upload'].map(mode => btn(modes[mode], mode === 'dns' ? 'primary' : 'secondary', 'data-cert="' + mode + '"', mode === 'dns' ? 'plus' : '')).join('')
     + link(url('acme'), titles.acme, 'secondary') + link(url('dns'), titles.dns, 'secondary');
 }
 
@@ -82,32 +82,40 @@ export function certificateRows(site) {
     const item = site.tls?.[domain] || {};
     const info = certificateInfo(site, domain);
     const issuer = item.issuer?.match(/(?:^|\n)(?:O|CN)=([^\n]+)/)?.[1] || item.issuer;
-    const action = (id, label) => btn(label, 'text-btn', `data-cert="${id}" data-domain="${e(domain)}" data-site="${site.id}"`);
+    const target = site.certificateId ? `data-certificate-id="${site.certificateId}"` : `data-site="${site.id}"`;
+    const action = (id, label) => btn(label, 'text-btn', `data-cert="${id}" data-domain="${e(domain)}" ${target}`);
     const state = `<span class="site-state is-${info.tone}">${e(t(info.label))}</span>`;
-    const actions = action('details', '详情') + action('logs', '日志') + (site.status === 'removing' ? '' : action('notes', '备注'));
-    return record({ id: site.id + '-' + domain, siteId: site.id, generation: site.generation, domain, issuer, notes: item.notes, mode: modeName(site, domain), status: info.label },
+    const actions = site.certificateId ? action('details', '详情')
+      : action('details', '详情') + action('logs', '日志') + (site.status === 'removing' ? '' : action('notes', '备注'));
+    return record({ id: (site.certificateId ? 'certificate-' + site.certificateId : site.id) + '-' + domain, siteId: site.certificateId ? undefined : site.id, certificateId: site.certificateId, generation: site.generation, domain, issuer, notes: item.notes, mode: modeName(site, domain), status: info.label },
       [e(domain), e(modeName(site, domain)), state, info.expiry ? date(info.expiry).slice(0,10) : '—', e(issuer || '—'),
         `<span class="site-notes" title="${e(item.notes)}">${e(item.notes || '—')}</span>`, actions]);
   });
 }
 
+export function standaloneCertificateRows(certificates) {
+  return certificates.flatMap(certificate => certificateRows({
+    id: 'certificate-' + certificate.id, certificateId: certificate.id, domains: [certificate.domain], status: 'active', gatewayMode: 'public',
+    tls: { [certificate.domain]: certificate.tls }, certificates: { [certificate.domain]: certificate.tls.expires },
+  }));
+}
+
 export function removeCertificates(path, rows) {
   if (!rows.length) return flash(t('请先选择证书'), true);
-  const targets = rows.map(({ siteId, domain, generation }) => ({ siteId, domain, generation }));
-  localAction('删除证书并关闭 HTTPS', t('将移除已配置的证书并仅保留 HTTP 访问。') + ' ' + targets.map(row => row.domain).join('、'),
-    () => save(path + '/certificates', { mode: 'off', targets }, '已提交网关同步任务'));
+  const targets = rows.map(({ siteId, certificateId, domain, generation }) => ({ siteId, certificateId, domain, generation }));
+  const standaloneOnly = rows.every(row => row.certificateId && !row.siteId);
+  const title = standaloneOnly ? '删除未关联证书' : '删除证书并关闭 HTTPS';
+  const description = standaloneOnly ? '将从证书列表移除这些尚未关联网站的证书。' : t('将移除已配置的证书并仅保留 HTTP 访问。');
+  localAction(title, description + ' ' + targets.map(row => row.domain).join('、'),
+    () => save(path + '/certificates', { mode: 'off', targets }, '删除任务已提交'));
 }
 
 function configureCertificate(path, data, mode, selected, domain, url) {
-  const options = (selected ? [selected] : data.websites).filter(site => site.status !== 'removing').flatMap(site =>
-    site.domains.filter(name => !domain || name === domain).map(name => ({ name, site })));
-  if (!options.length) return flash(t('请先创建网站'), true);
   const accounts = kind => data.accounts.filter(row => row.kind === kind);
   const acme = accounts('acme');
   const dns = accounts('dns');
   const item = selected?.tls?.[domain];
   const fields = {
-    self: alertBox(t('自签证书有效期为一年，浏览器默认不信任该证书。'), 'warning'),
     upload: field('单域名 PEM 证书链', area('cert','-----BEGIN CERTIFICATE-----'))
       + '<input type="file" data-pem="cert" accept=".pem,.crt,.cer" aria-label="选择证书文件">'
       + field('PEM 私钥', area('privateKey','-----BEGIN PRIVATE KEY-----'))
@@ -119,24 +127,23 @@ function configureCertificate(path, data, mode, selected, domain, url) {
     auto: alertBox(t('将替换当前配置，由网关自动管理此域名的证书。'), 'warning'),
   };
   modal(modes[mode], `<div class="site-cert-form">
-    ${field('域名', select('domain', options.map(row => row.name), domain))}
+    ${field('域名', input('domain', { required: true, value: domain, placeholder: 'example.com', maxlength: 253 }))}
     <div data-cert-notice></div>${fields[mode]}
   </div>`, '确认', values => {
-    const { site } = options.find(row => row.name === values.domain);
-    save(path + '/certificates', { ...values, mode, siteId: site.id, generation: site.generation },
-      mode === 'notes' ? '备注已保存' : ['self','dns'].includes(mode) ? '已提交证书申请' : '已提交网关同步任务');
+    const site = !selected?.certificateId && selected?.domains.includes(values.domain) ? selected : null;
+    save(path + '/certificates', { ...values, mode, ...(site && { siteId: site.id, generation: site.generation }) },
+      mode === 'notes' ? '备注已保存' : mode === 'dns' ? '已提交证书申请' : site ? '已提交网关同步任务' : '证书已保存，可在创建网站后关联');
   }, { draft: false });
   const form = dialog.querySelector('form');
   function update() {
-    const { name, site } = options.find(row => row.name === form.elements.domain.value);
+    const name = form.elements.domain.value.trim().toLowerCase();
+    const site = data.websites.find(row => row.status !== 'removing' && row.domains.includes(name));
     let message = '';
     if (mode === 'dns') {
       const matches = dns.filter(row => name === row.zone || name.endsWith('.' + row.zone));
       form.elements.dnsId.replaceChildren(...matches.map(row => new Option(row.name + ' · ' + row.zone, row.id, false, item?.dnsId === row.id)));
       if (!matches.length || !acme.length) message = '请先创建 ACME 账户和匹配此域名的 DNS 账户。';
-      if (site.gatewayMode !== 'public' || !site.verifiedAt || !site.enabled || site.blocked) message = '请先完成生产域名验证并启用网站';
     }
-    if (!site.advanced && !['notes','auto'].includes(mode)) message = t('高级设置需要升级网站网关至') + ' ' + data.agentVersion;
     form.querySelector('[data-cert-notice]').innerHTML = message ? alertBox(e(t(message)), 'warning') : '';
     form.querySelector('[type=submit]').disabled = Boolean(message);
   }
@@ -165,7 +172,11 @@ export function certificateAction(target, { path, data, section, url, rootCertif
     return;
   }
   const { cert: action, domain } = target.dataset;
-  const site = data.websites.find(row => row.id === Number(target.dataset.site));
+  const certificate = data.standaloneCertificates?.find(row => row.id === Number(target.dataset.certificateId));
+  const site = data.websites.find(row => row.id === Number(target.dataset.site)) || (certificate ? {
+    id: 'certificate-' + certificate.id, certificateId: certificate.id, domains: [certificate.domain], status: 'active', gatewayMode: 'public',
+    tls: { [certificate.domain]: certificate.tls }, certificates: { [certificate.domain]: certificate.tls.expires },
+  } : null);
   if (domain && !site?.domains.includes(domain)) return flash(t('网站配置已更新，请刷新后重试'), true);
   const configure = mode => configureCertificate(path, data, mode, site, domain, url);
   if (modes[action]) return configure(action);
@@ -174,21 +185,22 @@ export function certificateAction(target, { path, data, section, url, rootCertif
   const error = item.issueError || site.certificateErrors?.[domain];
   const lines = (item.events || []).map(row => `<p>${date(row.at)} · ${e(row.message)}</p>`).join('');
   const detail = action === 'details';
-  const options = ['dns','upload','self','auto'];
-  if (site.gatewayMode === 'isolated' && site.status === 'active') options.push('root');
-  if (item.mode !== 'off') options.push('off');
+  const options = certificate ? ['dns','upload','delete-certificate'] : ['dns','upload','auto'];
+  if (!certificate && site.gatewayMode === 'isolated' && site.status === 'active') options.push('root');
+  if (!certificate && item.mode !== 'off') options.push('off');
   modal(detail ? '证书详情' : '证书日志', `<div class="site-info">
     ${field('域名', e(domain))}
     ${field('状态', e(t(info.label)) + ' · ' + e(modeName(site, domain)))}
     ${error ? alertBox(e(error),'error') : ''}
     ${detail ? field('有效期至', date(info.expiry)) + field('颁发组织', e(item.issuer || '—'))
       + field('SHA-256', e(item.fingerprint || '—')) + field('备注', e(item.notes || '—')) : lines || e(t('暂无记录'))}
-    ${detail && site.status !== 'removing' ? '<div class="site-cert-actions">' + options.map(mode => btn(mode === 'root' ? '本地根证书' : modes[mode],
+    ${detail && site.status !== 'removing' ? '<div class="site-cert-actions">' + options.map(mode => btn(mode === 'root' ? '本地根证书' : mode === 'delete-certificate' ? '删除证书' : modes[mode],
       mode === 'off' ? 'secondary danger' : 'secondary', 'data-mode="' + mode + '"')).join('') + '</div>' : ''}
   </div>`, '关闭', () => dialog.close(), { draft: false });
   for (const button of dialog.querySelectorAll('[data-mode]')) button.onclick = () => {
     const mode = button.dataset.mode;
     if (mode === 'root') return rootCertificate(site, button);
+    if (mode === 'delete-certificate') return removeCertificates(path, [{ certificateId: certificate.id, domain }]);
     if (mode === 'off') return removeCertificates(path, [{ siteId: site.id, domain, generation: site.generation }]);
     configure(mode);
   };

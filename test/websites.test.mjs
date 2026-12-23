@@ -3,6 +3,7 @@ import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { rootCertificates } from 'node:tls';
+import selfsigned from 'selfsigned';
 import { createEmptyState, now } from '../src/store.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
 import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, siteDomains, websiteOrigin, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
@@ -214,7 +215,7 @@ test('legacy gateways receive concrete proxy hosts and reject unsupported policy
   assert.throws(() => change({ ...create, action: 'edit', ids: [db.websites[0].id], policy: { index: 'home.html' } }), /升级/);
 });
 
-test('real self-signed PEM, upload, scoped account access, renewal and stale orders', async () => {
+test('certificate upload, scoped account access, renewal and stale orders', async () => {
   const { db, create, activate, sync, snapshots, change } = fixture();
   const store = { read: () => db, write: fn => fn(db) };
   const vault = new SecretVault('certificate-fixture');
@@ -224,22 +225,17 @@ test('real self-signed PEM, upload, scoped account access, renewal and stale ord
   await activate();
   const site = db.websites[0];
   const domain = site.domains[0];
-  const request = { siteId: site.id, domain, mode: 'self' };
+  const request = { siteId: site.id, domain };
   const update = body => changeCertificate(db, owner, false, vault, { ...request, ...body });
-  assert.throws(() => changeCertificate(db, other, false, vault, request), /不存在/);
-  update({});
-  const job = db.asyncJobs[0];
-  assert.throws(() => update({}), /进行中/);
-  await issueCertificate(store, vault, job);
-  job.status = 'completed';
-  const item = site.tls[domain];
-  const cert = new X509Certificate(item.pem);
+  const pair = await selfsigned.generate([{ name: 'commonName', value: domain }], { extensions: [{ name: 'subjectAltName', altNames: [{ type: 2, value: domain }] }] });
+  const cert = new X509Certificate(pair.cert);
   assert.equal(cert.checkHost(domain), domain);
-  assert.equal(item.fingerprint, cert.fingerprint256);
-  const upload = { mode: 'upload', cert: item.pem, privateKey: vault.decrypt(item.keyEnc) };
+  const upload = { mode: 'upload', cert: pair.cert, privateKey: pair.private };
+  assert.throws(() => changeCertificate(db, other, false, vault, { ...request, ...upload }), /不存在/);
   assert.throws(() => update({ ...upload, domain: site.domains[1] }), /单域名/);
   assert.throws(() => update({ ...upload, privateKey: 'invalid' }), /私钥/);
   update(upload);
+  assert.equal(site.tls[domain].fingerprint, cert.fingerprint256);
   await sync();
   assert.ok(snapshots.at(-1).routes[0].certificate.keyEnc);
   const dns = changeAccount(db, owner, vault, { action: 'save', kind: 'dns', name: 'zone', zone: 'example.org', provider: 'aliyun', access: 'access-test', secret: 'secret-test' });
@@ -254,6 +250,7 @@ test('real self-signed PEM, upload, scoped account access, renewal and stale ord
   assert.equal(site.tls[domain].fingerprint, cert.fingerprint256);
   update(order);
   const second = db.asyncJobs[0];
+  const item = site.tls[domain];
   await issueCertificate(store, vault, second, async () => ({ cert: item.pem, key: upload.privateKey }));
   second.status = 'completed';
   assert.equal(site.tls[domain].mode, 'dns');
@@ -274,6 +271,38 @@ test('real self-signed PEM, upload, scoped account access, renewal and stale ord
   update({ mode: 'off', targets: [{ siteId: site.id, domain, generation: site.generation }] });
   assert.equal(site.tls[domain].keyEnc, undefined);
   changeAccount(db, owner, vault, { ...dns, action: 'delete' });
+});
+
+test('certificates can be requested or uploaded before a website exists and are adopted when one is created', async () => {
+  const { db, change, create } = fixture();
+  Object.assign(db.infraVms[0], { gatewayMode: 'public', gatewayVersion: gatewayAgentVersion });
+  const [owner] = db.users;
+  const vault = new SecretVault('standalone-certificate-fixture');
+  const domain = 'future.example.org';
+  const pair = await selfsigned.generate([{ name: 'commonName', value: domain }], { extensions: [{ name: 'subjectAltName', altNames: [{ type: 2, value: domain }] }] });
+  const upload = changeCertificate(db, owner, false, vault, { domain, mode: 'upload', cert: pair.cert, privateKey: pair.private });
+  assert.equal(upload.domain, domain);
+  assert.equal(db.websites.some(site => site.domains.includes(domain)), false);
+  assert.equal(db.websiteCertificates.length, 1);
+  const routes = new Map();
+  registerWebsiteRoutes((method, path, access, description, handler) => routes.set(method + path, handler));
+  const panel = routes.get('GET/websites')({ db, user: owner });
+  assert.equal(panel.standaloneCertificates[0].domain, domain);
+  assert.doesNotMatch(JSON.stringify(panel.standaloneCertificates), /PRIVATE KEY|BEGIN CERTIFICATE|keyEnc/);
+
+  const dns = changeAccount(db, owner, vault, { action: 'save', kind: 'dns', name: 'zone', zone: 'example.org', provider: 'aliyun', access: 'access-test', secret: 'secret-test' });
+  const identity = changeAccount(db, owner, vault, { action: 'save', kind: 'acme', name: 'ca', email: 'test@example.org', provider: 'letsencrypt', agreed: true });
+  changeCertificate(db, owner, false, vault, { domain, mode: 'dns', dnsId: dns.id, acmeId: identity.id });
+  const job = db.asyncJobs.find(row => row.type === 'website_issue');
+  const store = { read: () => db, write: fn => fn(db) };
+  await issueCertificate(store, vault, job, async () => ({ cert: pair.cert, key: pair.private }));
+  job.status = 'completed';
+  const fingerprint = new X509Certificate(pair.cert).fingerprint256;
+  assert.equal(db.websiteCertificates[0].tls.fingerprint, fingerprint);
+
+  change({ ...create, domains: [domain] });
+  assert.equal(db.websiteCertificates.length, 0);
+  assert.equal(db.websites[0].tls[domain].fingerprint, fingerprint);
 });
 
 test('a gateway selected for removal cannot receive new websites even after failed-job history is cleared', () => {
