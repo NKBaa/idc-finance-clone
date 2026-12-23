@@ -300,7 +300,8 @@ export async function adminPage(section = 'overview') {
         : instanceManageMenu(`instance-manage-${row.id}`,
           btn(row.canEditClaim ? '编辑认领资料' : '实例设置', 'text-btn', `data-register-ip="${row.id}"`)
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
-          + (row.canRemoveIpv6 ? btn('删除 IPv6', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''));
+          + (row.canRemoveIpv6 ? btn('删除 IPv6', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''))
+          + (row.canDestroy ? btn('删除', 'text-btn danger', `data-destroy-instance="${row.id}"`) : '');
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
@@ -313,6 +314,27 @@ export async function adminPage(section = 'overview') {
       afterMount: (root, replaceRows) => {
         bindInstanceManageMenus(root);
         root.addEventListener('click', event => {
+          const destroyInstance = event.target.closest('[data-destroy-instance]');
+          if (destroyInstance) {
+            const row = rows.find(item => item.id === Number(destroyInstance.dataset.destroyInstance));
+            if (!row?.canDestroy) return;
+            const target = row.pve?.vmid ? t('关联虚拟机 #{vmid} 将关机并永久删除，磁盘与快照无法恢复。', { vmid: row.pve.vmid }) : '';
+            modal('删除实例（高危操作）', zNoticeCard(t('将删除「{name}」并从台账移除。{target}同步释放 NAT 端口映射与 IP 地址，备份按节点策略处理。', { name: row.name || ('#' + row.id), target }), [], 'danger')
+              + field('强制删除', '<label><input type="checkbox" name="force" value="1"> 解除销毁锁并放弃待核对配置，虚拟机已确认不存在时清理残留记录</label>')
+              + field('请输入 DELETE 以确认销毁', input('confirmText', { required: true, autocomplete: 'off', placeholder: '输入 DELETE 确认' })),
+            '确认删除', async values => {
+              if (String(values.confirmText || '').trim().toUpperCase() !== 'DELETE') throw new Error('请输入 DELETE 确认删除实例');
+              submitBackgroundTask(() => api(`/admin/instances/${row.id}/destroy`, 'POST', { force: values.force === '1' }), {
+                pending: '实例删除已提交，正在后台执行',
+                success: t('实例 #{id} 及关联资源已删除', { id: row.id }),
+                failure: '实例删除失败，请检查节点任务与虚拟机状态',
+                refresh: () => rerender({ preserveScroll: true }),
+              });
+            }, { draft: false });
+            dialog.querySelector('[type="submit"]')?.classList.add('danger-solid');
+            dialog.querySelector('[name="confirmText"]')?.focus();
+            return;
+          }
           const removeIpv6 = event.target.closest('[data-admin-remove-ipv6]');
           if (removeIpv6) {
             const row = rows.find(item => item.id === Number(removeIpv6.dataset.adminRemoveIpv6));
@@ -3969,7 +3991,7 @@ export async function nodeComponentsModal(nodeId) {
   const showTemplateFeedback = feedback => {
     templateDeleteFeedback = feedback;
     const status = isCurrent() && dialog.querySelector('[data-template-feedback]');
-    if (!status) return flash(feedback.message, feedback.error);
+    if (!status) return flash(feedback.message, feedback.error, componentFeedbackContext);
     status.textContent = feedback.message;
     status.classList.toggle('negative', Boolean(feedback.error));
   };
@@ -4403,7 +4425,7 @@ export async function nodeComponentsModal(nodeId) {
         if (imageAction) return;
         if (activeTab === 'images') await refreshImages();
         else await renderModal();
-      }, { draft: false });
+      }, { draft: false, preserveFeedback: true });
     dialog.classList.add('wizard-dialog');
     const closeBtn = dialog.querySelector('.modal-footer [data-close-dialog]');
     if (closeBtn) closeBtn.textContent = showGateway ? t('关闭窗口') : '关闭';
@@ -4561,12 +4583,12 @@ export async function nodeComponentsModal(nodeId) {
       imageAction = true;
       try {
         const res = await api(imageUrl, 'POST', { url, filename, storage });
-        flash(`镜像下载任务已提交 #${res.job.id}`);
+        flash(`镜像下载任务已提交 #${res.job.id}`, false, componentFeedbackContext);
         compData.jobs = [res.job, ...(compData.jobs || []).filter(job => job.id !== res.job.id)];
         Object.assign(imageDraft, { url: '', filename: '', storage });
         if (content.isConnected) await renderImagesAtScroll();
       } finally { imageAction = false; }
-    }, '提交中...'));
+    }, '提交中...', componentFeedbackContext));
     const repoEl = content.querySelector('#gh-template-repo');
     if (repoEl) repoEl.addEventListener('input', () => { ghRepo = repoEl.value.trim(); });
     const fetchBtn = content.querySelector('[data-fetch-gh]');
@@ -4591,7 +4613,7 @@ export async function nodeComponentsModal(nodeId) {
         if (fromCatalog && previous && !await confirmAction(t('将「{name}」切换到 {tag}？', { name: cloudName(previous), tag: item.tag }))) return;
         const name = prompt(t('设置云端模板的自定义名称（用于商品系统选项）'), previous ? cloudName(previous) : alias)?.trim();
         if (name === undefined) return;
-        if (!name || name.length > 80) { flash('自定义名称须为 1–80 个字符', true); return; }
+        if (!name || name.length > 80) { flash('自定义名称须为 1–80 个字符', true, componentFeedbackContext); return; }
         if (renaming && name === alias) return;
         body.bindingAlias = name;
         if (previous) body.previousKey = previous.key;
@@ -4602,14 +4624,14 @@ export async function nodeComponentsModal(nodeId) {
         const result = await api(path, 'POST', body);
         if (op === 'prefetch') {
           activeTab = 'jobs';
-          flash(`已提交节点模板下载任务 #${result.job.id}`);
+          flash(`已提交节点模板下载任务 #${result.job.id}`, false, componentFeedbackContext);
         } else if (renaming) {
-          flash(t('云端模板已改名为「{name}」', { name: cloudName(result.binding) }));
+          flash(t('云端模板已改名为「{name}」', { name: cloudName(result.binding) }), false, componentFeedbackContext);
         } else if (op === 'bind-cloud') {
-          if (result.job) flash(t('已绑定「{name}」，下载任务 #{id}', { name: cloudName(result.binding), id: result.job.id }));
-          else flash(t('已绑定「{name}」', { name: cloudName(result.binding) }));
+          if (result.job) flash(t('已绑定「{name}」，下载任务 #{id}', { name: cloudName(result.binding), id: result.job.id }), false, componentFeedbackContext);
+          else flash(t('已绑定「{name}」', { name: cloudName(result.binding) }), false, componentFeedbackContext);
         } else {
-          flash(t('已解除「{name}」的云端映射', { name: alias }));
+          flash(t('已解除「{name}」的云端映射', { name: alias }), false, componentFeedbackContext);
         }
         await renderModal();
       } catch (error) { flash(error.message, true, componentFeedbackContext); }
@@ -4622,7 +4644,7 @@ export async function nodeComponentsModal(nodeId) {
       const alias = item.archiveKind === 'multipart' ? item.alias : prompt('请确认系统映射名称（用于匹配商品可选系统，例如 Ubuntu-22.04）：', item.alias || '');
       if (alias === null) return;
       const cleanAlias = alias.trim();
-      if (!cleanAlias) { flash('请输入系统映射名称', true); return; }
+      if (!cleanAlias) { flash('请输入系统映射名称', true, componentFeedbackContext); return; }
       const vmidInput = prompt('目标模板 VMID（留空则自动从 PVE 分配可用 ID）：', item.recommendedVmid || '');
       if (vmidInput === null) return;
       const asDefault = await confirmAction('是否同时将导入后的模板设为本节点默认模板？', {
@@ -4642,7 +4664,7 @@ export async function nodeComponentsModal(nodeId) {
           async: true,
         });
         activeTab = 'jobs';
-        flash(`已提交 GitHub 模板下载导入任务 #${res.job?.id || ''}`);
+        flash(`已提交 GitHub 模板下载导入任务 #${res.job?.id || ''}`, false, componentFeedbackContext);
         await renderModal();
       } catch (err) {
         flash(err.message, true, componentFeedbackContext);
@@ -4658,36 +4680,36 @@ export async function nodeComponentsModal(nodeId) {
       button.disabled = true;
       try {
         const result = await api('/admin/jobs/' + id + '/' + op, 'POST', {});
-        flash(op === 'template-cleanup' ? `已清理 ${result.deleted} 个暂存文件` : op === 'retry' ? '任务已重新入队' : result.status === 'cancelled' ? '任务已取消' : '已请求取消');
+        flash(op === 'template-cleanup' ? `已清理 ${result.deleted} 个暂存文件` : op === 'retry' ? '任务已重新入队' : result.status === 'cancelled' ? '任务已取消' : '已请求取消', false, componentFeedbackContext);
         await renderModal();
       } catch (error) { flash(error.message, true, componentFeedbackContext); }
       finally { button.disabled = false; }
     }));
-    content.querySelectorAll('[data-bind-template]').forEach(button => button.addEventListener('click', async () => {
+    content.querySelectorAll('[data-bind-template]').forEach(button => button.addEventListener('click', () => runAction(button, async () => {
       const vmid = button.dataset.bindTemplate;
       const suggested = button.dataset.bindName || '';
       const alias = prompt(`为模板 #${vmid} 指定商品系统名称（例如 Ubuntu 24.04 LTS、Debian 13）：`, suggested);
       if (alias === null) return;
       const clean = alias.trim();
-      if (!clean) { flash('请输入系统映射名称', true); return; }
+      if (!clean) { flash('请输入系统映射名称', true, componentFeedbackContext); return; }
       const previous = templates.find(template => template.vmid !== vmid && template.aliases.includes(clean));
       if (previous && !await confirmAction(`「${clean}」已绑定到模板 #${previous.vmid}，确定改绑到 #${vmid}？`)) return;
       await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/templates/bind`, 'POST', { vmid, alias: clean });
-      flash(`已绑定 ${clean} → template:${vmid}`);
+      flash(`已绑定 ${clean} → template:${vmid}`, false, componentFeedbackContext);
       await renderModal();
-    }));
-    content.querySelectorAll('[data-default-template]').forEach(button => button.addEventListener('click', async () => {
+    }, '', componentFeedbackContext)));
+    content.querySelectorAll('[data-default-template]').forEach(button => button.addEventListener('click', () => runAction(button, async () => {
       const vmid = button.dataset.defaultTemplate;
       await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/templates/bind`, 'POST', { vmid, asDefault: true });
-      flash(`已将 #${vmid} 设为节点默认模板`);
+      flash(`已将 #${vmid} 设为节点默认模板`, false, componentFeedbackContext);
       await renderModal();
-    }));
-    content.querySelectorAll('[data-unbind-alias]').forEach(button => button.addEventListener('click', async () => {
+    }, '', componentFeedbackContext)));
+    content.querySelectorAll('[data-unbind-alias]').forEach(button => button.addEventListener('click', () => runAction(button, async () => {
       const alias = button.dataset.unbindAlias;
       await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/templates/unbind`, 'POST', { alias });
-      flash(`已解除映射 ${alias}`);
+      flash(`已解除映射 ${alias}`, false, componentFeedbackContext);
       await renderModal();
-    }));
+    }, '', componentFeedbackContext)));
     content.querySelectorAll('[data-delete-node-template]').forEach(button => {
       const vmid = button.dataset.deleteNodeTemplate;
       const tpl = templates.find(row => String(row.vmid) === vmid);
@@ -4725,7 +4747,7 @@ export async function nodeComponentsModal(nodeId) {
       const button = ev.currentTarget;
       const url = content.querySelector('#linux-rescue-url')?.value?.trim() || '';
       const filename = content.querySelector('#linux-rescue-filename')?.value?.trim() || 'linux-rescue.iso';
-      if (!url) { flash('请填写 Linux 救援 ISO 直链地址', true); return; }
+      if (!url) { flash('请填写 Linux 救援 ISO 直链地址', true, componentFeedbackContext); return; }
       button.disabled = true;
       try {
         const res = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
@@ -4736,7 +4758,7 @@ export async function nodeComponentsModal(nodeId) {
           applyToNode: true,
           async: true,
         });
-        flash(res.result ? 'Linux 救援镜像已就绪并配置到节点' : `已入队 Linux 救援镜像下载任务 #${res.job?.id || ''}`);
+        flash(res.result ? 'Linux 救援镜像已就绪并配置到节点' : `已入队 Linux 救援镜像下载任务 #${res.job?.id || ''}`, false, componentFeedbackContext);
         await renderModal();
       } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
     });
@@ -4744,7 +4766,7 @@ export async function nodeComponentsModal(nodeId) {
       const button = ev.currentTarget;
       const url = content.querySelector('#win-pe-url')?.value?.trim() || '';
       const filename = content.querySelector('#win-pe-filename')?.value?.trim() || 'winpe-rescue.iso';
-      if (!url) { flash('请填写 Windows PE ISO 直链地址', true); return; }
+      if (!url) { flash('请填写 Windows PE ISO 直链地址', true, componentFeedbackContext); return; }
       button.disabled = true;
       try {
         const res = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
@@ -4755,7 +4777,7 @@ export async function nodeComponentsModal(nodeId) {
           applyToNode: true,
           async: true,
         });
-        flash(res.result ? 'Windows PE 救援镜像已就绪并配置到节点' : `已入队 Windows PE 下载任务 #${res.job?.id || ''}`);
+        flash(res.result ? 'Windows PE 救援镜像已就绪并配置到节点' : `已入队 Windows PE 下载任务 #${res.job?.id || ''}`, false, componentFeedbackContext);
         await renderModal();
       } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
     });
@@ -4763,17 +4785,17 @@ export async function nodeComponentsModal(nodeId) {
       const osType = button.dataset.activateRescue;
       const volid = button.dataset.rescueVol;
       await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/rescue-iso`, 'POST', { osType, volid });
-      flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`);
+      flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`, false, componentFeedbackContext);
       await renderModal();
-    }, '切换中...')));
+    }, '切换中...', componentFeedbackContext)));
     content.querySelectorAll('[data-pick-rescue-iso]').forEach(button => button.addEventListener('click', () => runAction(button, async () => {
       const osType = button.dataset.pickRescueIso;
       const volid = content.querySelector(`[name="pickIso-${osType}"]`)?.value || '';
-      if (!volid) { flash('请先选择镜像', true); return; }
+      if (!volid) { flash('请先选择镜像', true, componentFeedbackContext); return; }
       await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/rescue-iso`, 'POST', { osType, volid });
-      flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`);
+      flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`, false, componentFeedbackContext);
       await renderModal();
-    }, '切换中...')));
+    }, '切换中...', componentFeedbackContext)));
     const removeGateway = async (button, vm, force = false) => {
       if (confirmingTemplateDeletion || gatewayRemovalPending || removingGateway) return;
       confirmingTemplateDeletion = true;
@@ -4834,7 +4856,7 @@ export async function nodeComponentsModal(nodeId) {
         const result = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/gateways/' + encodeURIComponent(vm.id) + '/upgrade', 'POST', {});
         if (result.upToDate) return;
         const jobId = result.job.id;
-        flash('网关升级任务已提交 #' + jobId);
+        flash('网关升级任务已提交 #' + jobId, false, componentFeedbackContext);
         while (true) {
           await new Promise(resolve => setTimeout(resolve, 2000));
           const { jobs } = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/jobs');
@@ -4852,9 +4874,9 @@ export async function nodeComponentsModal(nodeId) {
       const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
         componentId: gateway.downloadId, applyToNode: false, async: true,
       });
-      flash(t('网关模板下载任务已提交') + ' #' + result.job.id);
+      flash(t('网关模板下载任务已提交') + ' #' + result.job.id, false, componentFeedbackContext);
       if (content.isConnected && dialog.open) await renderModal();
-    }));
+    }, '', componentFeedbackContext));
     content.querySelector('[data-inspect-gateway]')?.addEventListener('click', () => {
       dialog.close();
       goTo(`/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(gatewayJob.payload.vmid)}&from=vms`);
@@ -4911,15 +4933,15 @@ export async function nodeComponentsModal(nodeId) {
         if (!content.isConnected || !Object.hasOwn(fields, error.field)) throw error;
         return showConfigError(fields[error.field], t(error.message));
       }
-      flash(t('网关部署任务已提交') + ' #' + result.job.id);
+      flash(t('网关部署任务已提交') + ' #' + result.job.id, false, componentFeedbackContext);
       if (content.isConnected && dialog.open) await renderModal({ resetGateway: true });
-    }));
+    }, '', componentFeedbackContext));
     content.querySelectorAll('[data-install-comp]').forEach(button => button.addEventListener('click', async () => {
       button.disabled = true;
       const cid = button.dataset.installComp;
       try {
         const res = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', { componentId: cid, applyToNode: true, async: true });
-        flash(res.result ? '组件已就绪并应用到节点' : `已入队下载任务 #${res.job?.id || ''}`);
+        flash(res.result ? '组件已就绪并应用到节点' : `已入队下载任务 #${res.job?.id || ''}`, false, componentFeedbackContext);
         await renderModal();
       } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
     }));
@@ -4940,11 +4962,11 @@ export async function nodeComponentsModal(nodeId) {
           for (const job of nextJobs) {
             if (job.type === 'node_component_delete' && ['completed', 'failed'].includes(job.status)
                 && previousJobs.some(previous => previous.id === job.id && ['pending', 'running'].includes(previous.status))) {
-              flash(job.status === 'completed' ? '服务组件已删除' : job.error || '服务组件删除失败', job.status === 'failed');
+              flash(job.status === 'completed' ? '服务组件已删除' : job.error || '服务组件删除失败', job.status === 'failed', componentFeedbackContext);
             }
             if (job.type === 'node_gateway_upgrade' && ['completed', 'failed'].includes(job.status)
                 && previousJobs.some(previous => previous.id === job.id && ['pending', 'running'].includes(previous.status))) {
-              flash(job.status === 'completed' ? '网关升级已完成，服务校验通过' : job.error || '网关升级失败，已反馈恢复结果', job.status === 'failed');
+              flash(job.status === 'completed' ? '网关升级已完成，服务校验通过' : job.error || '网关升级失败，已反馈恢复结果', job.status === 'failed', componentFeedbackContext);
             }
           }
           const prevActive = previousJobs.some(j => ['pending', 'running'].includes(j.status));

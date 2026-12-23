@@ -1146,7 +1146,20 @@ export class PveDriver {
       throw new PveError('节点未确认虚拟机编号已释放', { status: 502, code: 'PVE_VM_ABSENCE_UNCONFIRMED' });
     }
   }
-  async destroy(vmid) {
+  async destroy(vmid, { removeProtection = false } = {}) {
+    if (removeProtection) {
+      const config = await this.config(vmid);
+      if (Number(config.protection)) {
+        if (!config.digest) {
+          throw new PveError('无法核对虚拟机配置版本，请刷新后重试删除', { status: 409, code: 'PVE_CONFIG_UNVERIFIED' });
+        }
+        await this.configure(vmid, { digest: config.digest, protection: 0 });
+        const updated = await this.config(vmid);
+        if (Number(updated.protection)) {
+          throw new PveError('PVE 删除保护尚未解除，请核对虚拟机选项后重试', { status: 409, code: 'PVE_VM_PROTECTED' });
+        }
+      }
+    }
     const task = await this.client.deleteVm(this.nodeName, vmid);
     if (typeof task !== 'string' || !task.startsWith('UPID:')) {
       throw new PveError('PVE 删除虚拟机响应无效，未确认删除任务', { status: 502, code: 'PVE_INVALID_RESPONSE' });

@@ -5067,7 +5067,48 @@ function unlinkInfraVm(db, infra, keepNodeId) {
   }
 }
 
-async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templateOnly = false, forcePendingChanges = false }) {
+function checkAdminInstanceDeletion(db, instance, { forceDelete = false, forcePendingChanges = false } = {}) {
+  if (instance.lifecycleAction === TRANSFER_LIFECYCLE) conflict('实例转移正在处理或待核对');
+  if (activeProvisionJobs(db, instance.orderId).length
+      || db.orders.some(order => order.refundStatus === 'processing' && (order.instanceIds?.includes(instance.id) || order.refundPlan?.instanceIds?.includes(instance.id)))) {
+    conflict('实例开通或退款正在处理，请等待完成后再删除');
+  }
+  if (instance.deletionLocked === true && !forceDelete) throw fail(409, 'VM_DELETION_LOCKED', '虚拟机已锁定，请先解除销毁保护或选择强制删除');
+  if (!forceDelete && !forcePendingChanges && (instance.pendingBillingChange || instance.pendingNetworkChange)) {
+    throw fail(409, 'INSTANCE_BUSY', '仍有需要核对的配置变更，暂不能销毁');
+  }
+}
+
+async function cleanupAdminInstanceResources(c, instance, purgeBackups = true) {
+  c.vncBroker?.revokeInstance(instance.id);
+  const rules = c.store.read().natRules.filter(rule => rule.instanceId === instance.id);
+  for (const rule of rules) await removeNatMapping(c.store, target => createIkuaiClient(target, c.vault), rule);
+  if (purgeBackups) {
+    const cleanup = await cleanupInstanceBackups({ store: c.store, vault: c.vault, directPve: c.directPve }, instance.id, { reason: 'admin_delete_vm', lockHeld: true });
+    if (cleanup.errors.length) throw fail(502, 'BACKUP_CLEANUP_FAILED', cleanup.errors.map(item => item.message).join('；').slice(0, 1000));
+  }
+  await c.store.persist?.();
+}
+
+function finalizeAdminInstanceDeletion(db, instanceId, { removeRecord = false, forceDelete = false } = {}) {
+  const row = get(db, 'instances', instanceId);
+  cancelPendingInstanceOperations(db, row.id);
+  Object.assign(row, { status: 'deleted', deletedAt: row.deletedAt || now(), lifecycleAction: '', lifecycleActionAt: '',
+    lifecycleError: '', autoRenew: false, autoTrafficPurchase: false, updatedAt: now() });
+  delete row.pendingBillingChange;
+  delete row.pendingNetworkChange;
+  if (forceDelete) row.deletionLocked = false;
+  if (removeRecord) row.recordRemovedAt ||= now();
+  for (const request of [...db.transfers, ...db.ipChanges]) {
+    if (request.instanceId === row.id && request.status === 'pending') Object.assign(request, { status: 'cancelled', processedAt: now() });
+  }
+  returnInstanceStock(db, row);
+  db.natRules = db.natRules.filter(rule => rule.instanceId !== row.id);
+  db.instanceSnapshots = db.instanceSnapshots.filter(snapshot => snapshot.instanceId !== row.id);
+  releaseAddressesForInstance(db, row.id);
+}
+
+async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templateOnly = false, forcePendingChanges = false, forceDelete = false, removeRecord = false, expectedInstanceId = null }) {
   c = { ...c, db: c.store.read() };
   if (c.db.asyncJobs.some(job => job.type === VM_CREATE_JOB && job.targetId === nodeId
       && job.payload?.vmid === vmid && ['pending', 'running'].includes(job.status))) {
@@ -5091,6 +5132,7 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
     String(row.pve?.vmid) === vmid &&
     (row.pve?.nodeId === nodeId || (!row.pve?.nodeId && row.pve?.node === (node?.pve?.nodeName || driver.nodeName)))
   );
+  if (expectedInstanceId !== null && linkedInst?.id !== expectedInstanceId) conflict('实例关联虚拟机已变更，请刷新后重试');
   const destroy = async () => {
     const creationJobs = c.store.read().asyncJobs.filter(job => job.type === VM_CREATE_JOB && job.targetId === nodeId
       && job.payload?.vmid === vmid && job.reservedIpIds?.length);
@@ -5099,15 +5141,13 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
       const identity = job.payload.assignment?.identity;
       return identity && matchesVmIdentity(creationConfig, identity);
     }).map(job => job.id));
+    let vmExists = true;
     if (linkedInst) {
       const current = get(c.store.read(), 'instances', linkedInst.id);
       if (current.status === 'deleted') return { nodeId, vmid, deleted: true, instanceId: linkedInst.id };
-      if (current.lifecycleAction === TRANSFER_LIFECYCLE) conflict('实例转移正在处理或待核对');
-      if (current.deletionLocked === true) throw fail(409, 'VM_DELETION_LOCKED', '虚拟机已锁定，请先解除销毁保护');
-      if (!forcePendingChanges && (current.pendingBillingChange || current.pendingNetworkChange)) {
-        throw fail(409, 'INSTANCE_BUSY', '仍有需要核对的配置变更，暂不能销毁');
-      }
-      await verifyVmBinding(c.store.read(), current, driver);
+      checkAdminInstanceDeletion(c.store.read(), current, { forceDelete, forcePendingChanges });
+      vmExists = Boolean(await verifyVmBinding(c.store.read(), current, driver, { allowMissing: forceDelete }));
+      if (!vmExists) await driver.confirmVmAbsent?.(vmid);
     }
     if (templateOnly) {
       if (linkedInst || infraEntry) {
@@ -5118,16 +5158,9 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
       if (!vm.template) throw fail(409, 'PVE_VM_NOT_TEMPLATE', `#${vmid} 当前不是模板，请刷新列表`);
     }
     if (linkedInst) {
-      c.vncBroker?.revokeInstance(linkedInst.id);
-      const rules = c.store.read().natRules.filter(rule => rule.instanceId === linkedInst.id);
-      for (const rule of rules) await removeNatMapping(c.store, target => createIkuaiClient(target, c.vault), rule);
-      if (purgeBackups) {
-        const backupCleanup = await cleanupInstanceBackups({ store: c.store, vault: c.vault, directPve: c.directPve }, linkedInst.id, { reason: 'admin_delete_vm', lockHeld: true });
-        if (backupCleanup.errors.length) throw fail(502, 'BACKUP_CLEANUP_FAILED', backupCleanup.errors.map(item => item.message).join('；').slice(0, 1000));
-      }
-      await c.store.persist?.();
+      await cleanupAdminInstanceResources(c, linkedInst, purgeBackups);
     }
-    const st = templateOnly ? null : await driver.status?.(vmid).catch(() => null);
+    const st = templateOnly || !vmExists ? null : await driver.status?.(vmid).catch(() => null);
     if (st?.status === 'running' && typeof driver.stop === 'function') {
       await driver.stop(vmid);
       let next;
@@ -5138,8 +5171,10 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
       }
       if (next?.status !== 'stopped') throw fail(409, 'PVE_STOP_NOT_CONFIRMED', '无法确认虚拟机已关机，已阻止销毁');
     }
-    if (typeof driver.destroy !== 'function') throw fail(503, 'PVE_DESTROY_UNSUPPORTED', '当前驱动不支持销毁虚拟机');
-    await driver.destroy(vmid);
+    if (vmExists) {
+      if (typeof driver.destroy !== 'function') throw fail(503, 'PVE_DESTROY_UNSUPPORTED', '当前驱动不支持销毁虚拟机');
+      await driver.destroy(vmid, { removeProtection: true });
+    }
 
     c.write((db) => {
       for (const job of db.asyncJobs) {
@@ -5180,22 +5215,8 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
         }
       }
       if (linkedInst) {
-        const row = (db.instances || []).find((item) => item.id === linkedInst.id);
-        if (row) {
-          cancelPendingInstanceOperations(db, row.id);
-          row.status = 'deleted';
-          row.deletedAt = now();
-          row.lifecycleAction = '';
-          row.lifecycleActionAt = '';
-          delete row.pendingBillingChange;
-          delete row.pendingNetworkChange;
-          row.updatedAt = now();
-          returnInstanceStock(db, row);
-        }
-        db.natRules = (db.natRules || []).filter((rule) => rule.instanceId !== linkedInst.id);
-        db.instanceSnapshots = (db.instanceSnapshots || []).filter((s) => s.instanceId !== linkedInst.id);
-        releaseAddressesForInstance(db, linkedInst.id);
-        log(db, c.user, `管理员销毁虚拟机 ${nodeId}/${vmid}（同步释放关联实例 #${linkedInst.id}、NAT 与 IP）`, { instanceId: linkedInst.id });
+        finalizeAdminInstanceDeletion(db, linkedInst.id, { removeRecord, forceDelete });
+        log(db, c.user, `管理员${forceDelete ? '强制' : ''}销毁虚拟机 ${nodeId}/${vmid}（同步释放关联实例 #${linkedInst.id}、NAT 与 IP）`, { instanceId: linkedInst.id });
       } else if (templateOnly) {
         log(db, c.user, `管理员删除节点模板 ${nodeId}/${vmid}`);
       } else if (infraEntry) {
@@ -5207,7 +5228,7 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
 
     return { nodeId, vmid, deleted: true, instanceId: linkedInst?.id || null };
   };
-  return linkedInst ? withInstanceLock(c.store, linkedInst.id, destroy) : destroy();
+  return linkedInst ? withInstanceLock(c.store, linkedInst.id, destroy, { includePending: !forceDelete }) : destroy();
 }
 
 addRoute('DELETE', '/admin/pve/vms/:nodeId/:vmid', 'admin', '路径 nodeId, vmid，查询 templateOnly=1 可选 → { nodeId, vmid, deleted, instanceId }', async c => {
@@ -5958,6 +5979,7 @@ addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => {
       diskIoAvailable: canManage && diskIoAvailable(c, instance, node),
       canRemoveIpv6: canRemoveInstanceIpv6(c.db, instance, c.user, allocatedInstanceIds),
       canRemoveRecord: canManage && instance.status === 'deleted',
+      canDestroy: canManage && instance.status !== 'deleted' && (Boolean(instance.pve?.vmid) || !isLegacyUpstreamInstance(instance)),
       ownerName: owner?.name ?? '',
       effectiveLimits: {
         maxNatRules: resolveNatRuleLimit(instance, node, c.db),
@@ -5977,6 +5999,47 @@ addRoute('GET', '/admin/instances/:id', 'admin', '路径 id → AdminInstance', 
   return adminInstanceEditView(c, c.db, instance);
 });
 addRoute('PATCH', '/admin/instances/:id', 'admin', adminInstanceFields, updateAdminInstance);
+addRoute('POST', '/admin/instances/:id/destroy', 'admin', '{ force?: boolean } → { id, deleted, instanceId, vmid? }', async c => {
+  if (c.body.force !== undefined && typeof c.body.force !== 'boolean') invalid('force');
+  const forceDelete = c.body.force === true;
+  const instance = get(c.store.read(), 'instances', c.params.id);
+  assertUserVmRole(c.user, get(c.store.read(), 'users', instance.userId));
+  if (instance.status === 'unclaimed') notFound();
+  if (instance.status !== 'deleted' && instance.pve?.vmid) {
+    const node = instanceNodeFor(c.store.read(), instance);
+    const nodeId = node?.id || instance.pve.nodeId || (c.directPve?.nodeName === instance.pve.node ? 'direct' : instance.node || 'direct');
+    const vmid = String(instance.pve.vmid);
+    if (!/^[1-9]\d{2,8}$/.test(vmid)) invalid('vmid');
+    const result = await withRawVmLock(c.store, nodeId, vmid, () => destroyAdminPveVm(c, {
+      nodeId, vmid, forceDelete, removeRecord: true, expectedInstanceId: instance.id,
+    }));
+    return { ...result, id: instance.id };
+  }
+  const remove = async () => {
+    const current = get(c.store.read(), 'instances', instance.id);
+    assertUserVmRole(c.user, get(c.store.read(), 'users', current.userId));
+    if (current.status === 'deleted') {
+      return c.write(db => {
+        const row = get(db, 'instances', current.id);
+        if (!row.recordRemovedAt) {
+          row.recordRemovedAt = now();
+          log(db, c.user, `从列表删除实例记录 #${row.id}`, { instanceId: row.id });
+        }
+        return { id: row.id, instanceId: row.id, deleted: true };
+      });
+    }
+    checkAdminInstanceDeletion(c.store.read(), current, { forceDelete });
+    if (current.pve?.vmid) conflict('实例关联虚拟机已变更，请刷新后重试');
+    if (isLegacyUpstreamInstance(current)) conflict('请先核对上游实例的实际销毁结果');
+    await cleanupAdminInstanceResources(c, current);
+    c.write(db => {
+      finalizeAdminInstanceDeletion(db, current.id, { removeRecord: true, forceDelete });
+      log(db, c.user, `管理员${forceDelete ? '强制' : ''}删除实例 #${current.id} 并释放关联资源`, { instanceId: current.id });
+    });
+    return { id: current.id, instanceId: current.id, deleted: true };
+  };
+  return withInstanceLock(c.store, instance.id, remove, { includePending: !forceDelete });
+});
 addRoute('DELETE', '/admin/instances/:id', 'admin', '路径 id → { id }（移除已删除实例的列表记录）', c => c.write(db => {
   const instance = get(db, 'instances', c.params.id);
   assertUserVmRole(c.user, get(db, 'users', instance.userId));

@@ -484,6 +484,8 @@ async function ensureGatewayPortMappings({ store, ikuaiFactory, node, network, g
   if (!isIPv4(publicIp)) throw Object.assign(new Error('节点 NAT 公网入口必须配置为有效的 IPv4 地址'), { retryable: false });
   const wanInterface = node.ikuai.wanInterface || 'wan1';
   for (const port of [80, 443]) {
+    // iKuai limits rule names to 15 characters. Keep the port within that limit.
+    const routerComment = 'GW' + gatewayIdentity.slice(0, 9) + '-' + port;
     let rule = store.write(db => {
       db.natRules ||= [];
       const existing = db.natRules.find(row => row.gatewayIdentity === gatewayIdentity && row.publicPort === port && row.protocol === 'tcp');
@@ -500,7 +502,7 @@ async function ensureGatewayPortMappings({ store, ikuaiFactory, node, network, g
         throw Object.assign(new Error('iKuai 公网端口已被占用，无法映射到网关'), { retryable: false });
       }
       const created = normalizeNatRule({ nodeId: node.id, wanInterface, publicIp, publicPort: port, privateIp: network.ip, privatePort: port, protocol: 'tcp', status: 'pending' });
-      Object.assign(created, { gatewayIdentity, routerComment: 'IDCGW-' + gatewayIdentity.slice(0, 12) + '-' + port });
+      Object.assign(created, { gatewayIdentity, routerComment });
       db.natRules.push(created);
       return created;
     });
@@ -509,7 +511,8 @@ async function ensureGatewayPortMappings({ store, ikuaiFactory, node, network, g
       await store.persist?.();
       const remoteRules = await client.getDnatRules();
       const expectedComment = client.ruleComment?.(rule.routerComment) ?? rule.routerComment;
-      const owned = remoteRules.filter(remote => String(remote.comment || '').toLowerCase() === String(expectedComment).toLowerCase());
+      const owned = remoteRules.filter(remote => String(remote.comment || '').toLowerCase() === String(expectedComment).toLowerCase()
+        && remote.interfaceName === wanInterface && Number(remote.wanPort) === port);
       let remote;
       if (owned.length) {
         if (owned.length !== 1 || !owned[0].id) throw new Error('无法确认网关映射归属');
@@ -523,8 +526,12 @@ async function ensureGatewayPortMappings({ store, ikuaiFactory, node, network, g
           catch { return false; }
         });
         if (conflict) throw new Error('iKuai 公网端口已被占用，无法映射到网关');
+        // Retain old comments when adopting existing rules, and persist the new name
+        // before creation so retries can reconcile a lost router acknowledgement.
+        store.write(db => { db.natRules.find(row => row.id === rule.id).routerComment = routerComment; });
+        await store.persist?.();
         remote = await client.addDnat({ interfaceName: wanInterface, srcAddr: node.ikuai.srcAddr || '', lanAddr: network.ip,
-          lanPort: port, wanPort: port, protocol: 'tcp', comment: rule.routerComment });
+          lanPort: port, wanPort: port, protocol: 'tcp', comment: routerComment });
       }
       if (!remote?.id) throw new Error('iKuai 未确认网关映射结果');
       store.write(db => { const current = db.natRules.find(row => row.id === rule.id); if (current) Object.assign(current, { ikuaiRuleId: remote.id, status: 'active', error: '', updatedAt: now() }); });

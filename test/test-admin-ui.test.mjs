@@ -83,12 +83,13 @@ test('the instance ledger removes an archived record only after confirmation', a
   const end = source.indexOf("  if (section === 'backups') {", start);
   assert.ok(start >= 0 && end > start);
   const calls = [];
-  let onClick, submit, displayed;
+  let onClick, submit, displayed, deletionNotice, background;
   const ledger = await vm.runInNewContext(`${instanceManageSource}\n(async () => { const section = 'instances'; ${source.slice(start, end)} })()`, {
-    api(path, method) {
+    api(path, method, body) {
       if (method === 'DELETE') { calls.push(path); return { id: 2 }; }
+      if (method === 'POST') { calls.push({ path, method, body }); return { id: 1 }; }
       return [
-        { id: 1, status: 'active', canRemoveIpv6: true, resourceLimitsTarget: 'node-1', pve: { vmid: 101 } },
+        { id: 1, name: '当前实例', status: 'active', canDestroy: true, canRemoveIpv6: true, resourceLimitsTarget: 'node-1', pve: { vmid: 101 } },
         { id: 2, status: 'deleted', canRemoveRecord: true, name: '历史实例', productId: 0, region: '美国' },
         { id: 3, status: 'deleted', canRemoveRecord: false, productId: 7, region: '香港' },
       ];
@@ -98,11 +99,18 @@ test('the instance ledger removes an archived record only after confirmation', a
     record: (row, cells) => ({ ...row, cells }),
     e: String, expiryDate: String, empty: String, instanceBillingBadge: row => row.status,
     icon: () => '', resourceLimitsButton: () => 'data-resource-limits="node-1:101"',
-    t: (message, { name, id } = {}) => message.replace('{name}', name).replace('{id}', id),
-    dialog: { close() {} }, flash() {},
-    modal(_title, html, _button, confirm) { assert.match(html, /历史实例.*#2/); submit = confirm; },
+    t: (message, params = {}) => Object.entries(params).reduce((text, [key, value]) => text.replaceAll('{' + key + '}', String(value)), message),
+    dialog: { close() {}, querySelector() { return null; } }, flash() {},
+    zNoticeCard: message => message, field: (label, html) => label + html, input: name => name,
+    submitBackgroundTask(task, options) { background = { task, options }; },
+    modal(title, html, _button, confirm) {
+      if (title === '删除实例（高危操作）') deletionNotice = html;
+      else assert.match(html, /历史实例.*#2/);
+      submit = confirm;
+    },
   });
   assert.match(ledger.rows[0].cells.at(-1), /data-register-ip=/);
+  assert.match(ledger.rows[0].cells.at(-1), /data-destroy-instance="1"/);
   assert.match(ledger.rows[0].cells.at(-1), /popovertarget="instance-manage-1"[^>]*>管理/);
   assert.match(ledger.rows[0].cells.at(-1), /popover="auto">[\s\S]*data-register-ip="1"[\s\S]*data-resource-limits=[\s\S]*data-admin-remove-ipv6="1"[\s\S]*<\/div>/);
   assert.match(ledger.rows[1].cells.at(-1), /data-remove-instance-record="2"/);
@@ -115,6 +123,16 @@ test('the instance ledger removes an archived record only after confirmation', a
   await submit();
   assert.deepEqual(calls, ['/admin/instances/2']);
   assert.deepEqual(Array.from(displayed, row => row.id), [1, 3]);
+  onClick({ target: { closest: selector => selector === '[data-destroy-instance]' ? { dataset: { destroyInstance: '1' } } : null } });
+  assert.match(deletionNotice, /当前实例.*关联虚拟机 #101/);
+  assert.match(deletionNotice, /强制删除.*name="force"/);
+  await assert.rejects(() => submit({ confirmText: '' }), /DELETE/);
+  assert.equal(background, undefined);
+  await submit({ confirmText: 'DELETE', force: '1' });
+  assert.equal(calls.length, 1);
+  assert.match(background.options.pending, /后台/);
+  await background.task();
+  assert.equal(JSON.stringify(calls[1]), JSON.stringify({ path: '/admin/instances/1/destroy', method: 'POST', body: { force: true } }));
 });
 
 test('revoking VM ownership requires confirmation and explains the effect on the VM and orders', async () => {
@@ -229,7 +247,7 @@ test('the template bind prompt opens with the standard name and confirms replaci
   const mappingHelpers = source.slice(source.indexOf('const OS_FAMILIES = ['), source.indexOf('\nconst osIconImage ='));
   await vm.runInNewContext(helpers + mappingHelpers + modalSource + 'nodeComponentsModal("pve-test")', {
     dialog, ...componentFormHelpers, btn: (label, _style, attrs) => `<button ${attrs}>${label}</button>`,
-    alertBox: message => message, flash() {}, templateOsLabel: label => label, pveGiB: () => '1',
+    alertBox: message => message, flash() {}, runAction: (_button, action) => action(), templateOsLabel: label => label, pveGiB: () => '1',
     modal(_title, html) {
       const buttons = Array.from(html.matchAll(/data-bind-template="([^"]+)" data-bind-name="([^"]*)"/g), ([, bindTemplate, bindName]) => ({
         dataset: { bindTemplate, bindName },

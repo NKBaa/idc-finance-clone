@@ -37,7 +37,10 @@ test('claim without a product preserves customer access and enforces deletion pr
     status: async () => ({ status: 'stopped' }),
     config: async () => ({ ...config }),
     configure: async (_vmid, patch) => Object.assign(config, patch),
-    destroy: async vmid => destroyed.push(vmid),
+    destroy: async (vmid, options) => {
+      assert.deepEqual(options, { removeProtection: true });
+      destroyed.push(vmid);
+    },
   };
   const app = createApp({ store, directPve, vault, pve: {}, epay: { options: { enabled: false } }, email: { enabled: false, configured: false, operatorAddresses: [] } });
   const server = createServer(app);
@@ -109,6 +112,9 @@ test('claim without a product preserves customer access and enforces deletion pr
   assert.equal(deletedInstance.status, 'deleted');
   assert.equal(deletedInstance.pendingNetworkChange, undefined);
   assert.deepEqual(destroyed, ['103']);
+  const batchDeleted = await call(base, '/admin/pve/vms/batch-delete', { method: 'POST', body: { targets: [{ nodeId: 'direct', vmid: '104' }] } }, admin);
+  assert.equal(batchDeleted.data.data.count, 1, JSON.stringify(batchDeleted.data));
+  assert.deepEqual(destroyed, ['103', '104']);
 });
 
 test('admin can scan and claim an existing PVE VM once', async () => {

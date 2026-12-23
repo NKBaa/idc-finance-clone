@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { IKuaiClient } from '../src/ikuai.mjs';
 import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayDeploymentCommand, gatewayRemovalCommand, gatewayNetwork, gatewayReleaseTarget, productionGatewayNetwork, productionGatewayResources, recoverGateway, releaseGatewayAddress } from '../src/web-gateway.mjs';
 import { previewLogCleanup } from '../src/log-cleanup.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
@@ -101,6 +104,96 @@ test('production gateway deployment creates TCP 80 and 443 mappings to the selec
   ]);
   assert.ok(db.natRules.every(row => row.gatewayIdentity === db.infraVms[0].gatewayIdentity));
 });
+
+for (const mode of ['legacy', 'v4']) {
+  for (const previous of ['none', 'partial', 'lost-acknowledgement', 'lost-new-acknowledgement', 'conflicting-target']) {
+    test(mode + ' gateway mappings have distinct short names and recover ' + previous, async t => {
+      const { store, db, node, job } = fixture();
+      const remoteRules = [];
+      let nextId = 1;
+      let fail443 = previous !== 'none';
+      const server = createServer(async (req, res) => {
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        const request = raw ? JSON.parse(raw) : {};
+        res.setHeader('Content-Type', 'application/json');
+        const reply = body => res.end(JSON.stringify(body));
+        if (req.url === '/Action/login') return reply({ Result: 10000 });
+        const action = mode === 'legacy' ? request.action : req.method === 'GET' ? 'show' : 'add';
+        if (action === 'show') return reply({ code: 0, results: { total: remoteRules.length, data: remoteRules } });
+        const fields = mode === 'legacy' ? request.param : request;
+        if (!fields?.tagname || fields.tagname.length > 15 || remoteRules.some(row => row.tagname === fields.tagname)) {
+          return reply({ code: 10002, message: '请求参数不合法' });
+        }
+        if (fields.wan_port === '443' && fail443) {
+          fail443 = false;
+          if (previous !== 'partial') remoteRules.push({ id: nextId++, ...fields });
+          return reply({ code: 10002, message: '模拟提交失败' });
+        }
+        const row = { id: nextId++, ...fields };
+        remoteRules.push(row);
+        return reply({ code: 0, rowid: row.id });
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      t.after(() => new Promise(resolve => server.close(resolve)));
+      const client = new IKuaiClient({ mode, baseUrl: 'http://127.0.0.1:' + server.address().port,
+        username: 'test', password: 'test', apiToken: 'test', timeoutMs: 3000 });
+      Object.assign(node, { ikuai: { mode, publicHost: '203.0.113.10', wanInterface: 'wan1', srcAddr: '' } });
+      Object.assign(job.payload, { nodeScope: templateNodeScope(node), gatewayMode: 'public',
+        network: { ...job.payload.network, gateway: '192.168.9.1', dnsServers: ['1.1.1.1'], publicIngress: 'gateway.example.com' },
+        resources: { cpus: 2, memoryGB: 1, diskGB: 8 } });
+      let restores = 0;
+      const handlers = createNodeComponentJobHandlers({ store, ikuaiFactory: () => client,
+        driverFactory: () => ({ nextVmId: async () => '301' }),
+        sshRunner: async (_credentials, command) => {
+          restores++;
+          const spec = JSON.parse(Buffer.from(command.split(' ')[2], 'base64'));
+          return { stdout: JSON.stringify({ vmid: spec.vmid, name: 'idc-web-gateway-' + spec.vmid,
+            version: spec.version, identity: spec.identity, ingress: 'guest' }) };
+        },
+      });
+      const deploy = () => handlers.node_component_install(structuredClone(job));
+      if (previous !== 'none') {
+        await assert.rejects(deploy, /443.*模拟提交失败/);
+        assert.equal(db.infraVms.length, 0);
+        assert.equal(db.natRules[0].status, 'active');
+        assert.equal(db.natRules[1].status, 'failed');
+        // Reproduce records written before port names were shortened.
+        for (const rule of previous === 'lost-new-acknowledgement' ? [] : db.natRules) {
+          rule.routerComment = 'IDCGW-' + rule.gatewayIdentity.slice(0, 12) + '-' + rule.publicPort;
+          const remote = remoteRules.find(row => Number(row.wan_port) === rule.publicPort);
+          if (remote) {
+            remote.tagname = rule.routerComment.slice(0, 15);
+            remote.comment = mode === 'v4' ? remote.tagname : rule.routerComment;
+          }
+        }
+      }
+      if (previous === 'conflicting-target') {
+        remoteRules.find(row => row.wan_port === '443').lan_addr = '192.168.9.99';
+        const snapshot = structuredClone(remoteRules);
+        await assert.rejects(deploy, /现有网关映射目标不一致/);
+        assert.deepEqual(remoteRules, snapshot);
+        assert.equal(db.natRules[1].status, 'failed');
+        assert.equal(db.infraVms.length, 0);
+        return;
+      }
+      await deploy();
+      const completedRestores = restores;
+      await deploy();
+      assert.equal(restores, completedRestores);
+      assert.equal(job.payload.vmid, '301');
+      assert.equal(db.infraVms.length, 1);
+      assert.equal(db.natRules.length, 2);
+      assert.deepEqual(remoteRules.map(row => [row.wan_port, row.lan_addr, row.lan_port]), [
+        ['80', '192.168.9.8', '80'], ['443', '192.168.9.8', '443'],
+      ]);
+      assert.ok(db.natRules.every(row => row.status === 'active' && row.ikuaiRuleId));
+      assert.ok(remoteRules.every(row => row.tagname.length <= 15));
+      if (previous !== 'lost-acknowledgement') assert.notEqual(remoteRules[0].tagname, remoteRules[1].tagname);
+    });
+  }
+}
 
 test('an unconfirmed gateway VM fails immediately and retains its VMID and address for inspection', async () => {
   const { store, db, job, node } = fixture();

@@ -95,6 +95,65 @@ test('PVE driver imports a cloud image, configures network and runs lifecycle', 
   } finally { env.server.close(); }
 });
 
+test('explicit PVE deletion clears protection with the current digest before deleting', async () => {
+  const calls = [];
+  const config = { protection: 1, digest: 'original' };
+  const client = Object.assign(new PveClient(), {
+    vmConfig: async () => { calls.push('config'); return { ...config }; },
+    configureVm: async (node, vmid, patch) => {
+      assert.equal(node, 'pve');
+      assert.equal(vmid, '106');
+      assert.deepEqual(patch, { digest: 'original', protection: 0 });
+      calls.push('unprotect');
+      Object.assign(config, { protection: 0, digest: 'updated' });
+      return 'UPID:configure';
+    },
+    deleteVm: async () => { calls.push('delete'); return 'UPID:delete'; },
+    waitForTask: async (_node, task) => { calls.push(task); },
+  });
+  const driver = new PveDriver({ nodeName: 'pve', client });
+  assert.deepEqual(await driver.destroy('106', { removeProtection: true }), { vmid: '106', deleted: true });
+  assert.deepEqual(calls, ['config', 'unprotect', 'UPID:configure', 'config', 'delete', 'UPID:delete']);
+});
+
+for (const scenario of ['unprotected', 'default', 'missing-digest', 'still-protected', 'read-failed', 'update-failed']) {
+  test('PVE deletion protection handling ' + scenario, async () => {
+    const calls = [];
+    const config = { protection: scenario === 'unprotected' ? 0 : 1, digest: scenario === 'missing-digest' ? '' : 'original' };
+    const client = Object.assign(new PveClient(), {
+      vmConfig: async () => {
+        calls.push('config');
+        if (scenario === 'read-failed') throw new Error('config unavailable');
+        return { ...config };
+      },
+      configureVm: async () => {
+        calls.push('unprotect');
+        if (scenario === 'update-failed') throw new Error('digest changed');
+        return null;
+      },
+      deleteVm: async () => {
+        calls.push('delete');
+        if (config.protection) throw new Error('protection mode enabled');
+        return 'UPID:delete';
+      },
+      waitForTask: async () => {},
+    });
+    const driver = new PveDriver({ nodeName: 'pve', client });
+    const deletion = () => scenario === 'default' ? driver.destroy('106') : driver.destroy('106', { removeProtection: true });
+    if (scenario === 'unprotected') {
+      assert.equal((await deletion()).deleted, true);
+      assert.deepEqual(calls, ['config', 'delete']);
+    } else {
+      const errors = { default: /protection mode enabled/, 'missing-digest': /配置版本/, 'still-protected': /删除保护尚未解除/,
+        'read-failed': /config unavailable/, 'update-failed': /digest changed/ };
+      await assert.rejects(deletion, errors[scenario]);
+      assert.equal(calls.includes('delete'), scenario === 'default');
+      if (scenario === 'default') assert.deepEqual(calls, ['delete']);
+      if (scenario === 'missing-digest') assert.deepEqual(calls, ['config']);
+    }
+  });
+}
+
 test('PVE driver handles guest powerdown timeout without forcing a running VM off', async () => {
   const calls = [];
   let state = 'running';

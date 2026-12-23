@@ -157,17 +157,41 @@ function showLocalError(context, message) {
   return true;
 }
 
-export function flash(message, err = false, context = null) {
-  if (err) {
-    const active = typeof context === 'function' ? context()
-      : context || (dialog?.open ? dialog.querySelector('form')
-        : typeof document !== 'undefined' ? document.activeElement : null);
-    if (showLocalError(active, message)) {
-      status.textContent = '';
-      status.className = '';
-      clearTimeout(statusTimer);
-      return;
-    }
+function showLocalFeedback(context, message, err) {
+  if (!context || context.isConnected === false) return false;
+  const form = localErrorForm(context);
+  const owner = form?.closest('dialog') || (context.matches?.('dialog') ? context : context.closest?.('dialog'));
+  if (owner?.open === false) return false;
+  const box = (owner || form)?.querySelector('.dialog-feedback');
+  if (box) {
+    clearTimeout(box.feedbackTimer);
+    box.textContent = '';
+  }
+  if (err && showLocalError(context, message)) return true;
+  if (!box) return false;
+  if (form) {
+    clearConfigError(form);
+    form.querySelector('.form-error').textContent = '';
+  }
+  box.className = err ? 'dialog-feedback error' : 'dialog-feedback';
+  box.setAttribute('role', err ? 'alert' : 'status');
+  box.setAttribute('aria-live', err ? 'assertive' : 'polite');
+  box.textContent = t(message);
+  if (!err) box.feedbackTimer = setTimeout(() => { box.textContent = ''; }, 4200);
+  return true;
+}
+
+export function flash(message, err = false, context = undefined) {
+  const openDialogs = typeof document !== 'undefined' ? document.querySelectorAll?.('dialog[open]') : null;
+  const activeDialog = openDialogs?.length ? openDialogs[openDialogs.length - 1] : dialog?.open ? dialog : null;
+  const active = typeof context === 'function' ? context()
+    : context === undefined ? (activeDialog ? activeDialog.querySelector('.modal-content') || activeDialog
+      : typeof document !== 'undefined' ? document.activeElement : null) : context;
+  if (showLocalFeedback(active, message, err)) {
+    status.textContent = '';
+    status.className = '';
+    clearTimeout(statusTimer);
+    return;
   }
   status.className = err ? 'toast error' : 'toast';
   status.textContent = t(message);
@@ -175,16 +199,17 @@ export function flash(message, err = false, context = null) {
   statusTimer = setTimeout(() => { status.textContent = ''; status.className = ''; }, 4200);
 }
 export function submitBackgroundTask(task, { pending = '任务已提交，正在后台执行', success = '任务已完成', failure = '任务执行失败，请检查实例状态', refresh = rerender, closeDialog = true, context = null } = {}) {
+  const feedbackContext = context || (closeDialog ? null : dialog.querySelector('form') || dialog.querySelector('.modal-content'));
   if (closeDialog) dialog.close();
-  flash(pending);
+  flash(pending, false, feedbackContext);
   void Promise.resolve().then(task).then(async result => {
     try {
-      flash(typeof success === 'function' ? success(result) : success);
       if (refresh) await refresh(result);
+      flash(typeof success === 'function' ? success(result) : success, false, feedbackContext);
     } catch (error) {
-      flash(error?.message || failure, true, context);
+      flash(error?.message || failure, true, feedbackContext);
     }
-  }, error => flash(error?.message || failure, true, context));
+  }, error => flash(error?.message || failure, true, feedbackContext));
 }
 export function fallbackExecCopy(str) {
   try {
@@ -205,26 +230,27 @@ export function fallbackExecCopy(str) {
   }
 }
 export async function copyTextSafe(value, okMsg = '已复制到剪贴板') {
+  const context = dialog?.open ? dialog.querySelector('.modal-content') : null;
   const str = String(value ?? '');
-  if (!str) { flash('暂无可复制内容', true); return false; }
+  if (!str) { flash('暂无可复制内容', true, context); return false; }
   // Preserve synchronous user gesture for HTTP origins (where navigator.clipboard is disabled/blocked)
   const canUseAsyncClipboard = typeof navigator !== 'undefined' && navigator.clipboard?.writeText && (typeof window === 'undefined' || window.isSecureContext !== false);
   if (!canUseAsyncClipboard && fallbackExecCopy(str)) {
-    flash(okMsg);
+    flash(okMsg, false, context);
     return true;
   }
   if (canUseAsyncClipboard) {
     try {
       await navigator.clipboard.writeText(str);
-      flash(okMsg);
+      flash(okMsg, false, context);
       return true;
     } catch { /* fallback below */ }
   }
   if (fallbackExecCopy(str)) {
-    flash(okMsg);
+    flash(okMsg, false, context);
     return true;
   }
-  flash('当前环境限制自动复制，请手动复制：' + str, true);
+  flash('当前环境限制自动复制，请手动复制：' + str, true, context);
   return false;
 }
 export function setBtnLoading(button, loading, loadingText = '') {
@@ -247,9 +273,8 @@ export function setBtnLoading(button, loading, loadingText = '') {
     }
   }
 }
-export async function runAction(button, fn, loadingText = '') {
+export async function runAction(button, fn, loadingText = '', context = button?.closest?.('form') || button) {
   if (button?.disabled) return;
-  const context = button?.closest?.('dialog') || button;
   setBtnLoading(button, true, loadingText);
   try {
     return await fn();
@@ -561,10 +586,12 @@ export function clearModalDraft(key) {
 export function modal(title, fields, submitTitle, onSubmit, options = {}) {
   formHandler = onSubmit;
   const replacing = dialog.open;
+  const previousFeedback = replacing && options.preserveFeedback ? dialog.querySelector('.dialog-feedback') : null;
   dialog.classList.remove('notifications-dialog', 'wizard-dialog');
   dialog.setAttribute('aria-labelledby', 'dialog-title');
-  dialog.innerHTML = `<form><div class="modal-head"><h2 id="dialog-title" tabindex="-1">${e(title)}</h2>${btn('', 'bare', 'data-close-dialog aria-label="关闭"', 'close')}</div><div class="modal-content">${fields}</div><div class="modal-footer">${btn('取消', 'secondary', 'data-close-dialog')}<button class="btn primary" type="submit">${e(submitTitle)}</button></div><p class="form-error" role="alert"></p></form>`;
+  dialog.innerHTML = `<form><div class="modal-head"><h2 id="dialog-title" tabindex="-1">${e(title)}</h2>${btn('', 'bare', 'data-close-dialog aria-label="关闭"', 'close')}</div><div class="modal-content">${fields}</div><p class="dialog-feedback" role="status" aria-live="polite" aria-atomic="true"></p><div class="modal-footer">${btn('取消', 'secondary', 'data-close-dialog')}<button class="btn primary" type="submit">${e(submitTitle)}</button></div><p class="form-error" role="alert"></p></form>`;
   const form = dialog.querySelector('form');
+  if (previousFeedback) form.querySelector('.dialog-feedback').replaceWith(previousFeedback);
   bindConfigErrors(form);
   if (replacing) dialog.querySelector('#dialog-title')?.focus();
   else dialog.showModal();
@@ -625,7 +652,7 @@ export async function notifications() {
   formHandler = null;
   dialog.classList.add('notifications-dialog');
   dialog.setAttribute('aria-labelledby', 'dialog-title');
-  dialog.innerHTML = `<div class="modal-head"><h2 id="dialog-title">运维通知</h2>${btn('', 'bare', 'data-close-dialog aria-label="关闭"', 'close')}</div><div class="modal-content" aria-live="polite">${empty('加载中')}</div>`;
+  dialog.innerHTML = `<div class="modal-head"><h2 id="dialog-title">运维通知</h2>${btn('', 'bare', 'data-close-dialog aria-label="关闭"', 'close')}</div><div class="modal-content" aria-live="polite">${empty('加载中')}</div><p class="dialog-feedback" role="status" aria-live="polite" aria-atomic="true"></p>`;
   if (!dialog.open) dialog.showModal();
   const content = dialog.querySelector('.modal-content');
   let state = 'pending', rows;
@@ -664,7 +691,7 @@ export function confirmAction(message, { title = '确认操作', confirmTitle = 
   const confirmation = document.createElement('dialog');
   confirmation.className = 'confirmation-dialog';
   confirmation.setAttribute('aria-label', title);
-  confirmation.innerHTML = `<form method="dialog"><div class="modal-head"><h2>${e(title)}</h2><button type="submit" class="btn bare" value="cancel" aria-label="关闭">${icon('close')}</button></div><div class="modal-content">${zNoticeCard(message, [], tone)}</div><div class="modal-footer"><button type="submit" class="btn secondary" value="cancel" autofocus>${e(cancelTitle)}</button><button type="submit" class="btn primary${tone === 'danger' ? ' danger' : ''}" value="confirm">${e(confirmTitle)}</button></div></form>`;
+  confirmation.innerHTML = `<form method="dialog"><div class="modal-head"><h2>${e(title)}</h2><button type="submit" class="btn bare" value="cancel" aria-label="关闭">${icon('close')}</button></div><div class="modal-content">${zNoticeCard(message, [], tone)}</div><p class="dialog-feedback" role="status" aria-live="polite" aria-atomic="true"></p><div class="modal-footer"><button type="submit" class="btn secondary" value="cancel" autofocus>${e(cancelTitle)}</button><button type="submit" class="btn primary${tone === 'danger' ? ' danger' : ''}" value="confirm">${e(confirmTitle)}</button></div></form>`;
   return new Promise(resolve => {
     const controller = new AbortController();
     if (requireDelete) {

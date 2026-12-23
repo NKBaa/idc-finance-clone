@@ -1410,6 +1410,10 @@ select option,select optgroup{background-color:var(--card);color:var(--text)}
 .auth-card .auth-form-error:empty{display:block;position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
 .auth-card .auth-form-error:not(:empty){margin:12px 0 0;padding:8px 10px;border-color:color-mix(in srgb,var(--bad) 20%,var(--line));background:color-mix(in srgb,var(--bad) 5%,var(--card));overflow-wrap:anywhere}
 dialog .form-error:not(:empty){margin:10px 0 0}
+dialog .dialog-feedback:empty{display:none}
+dialog .dialog-feedback:not(:empty){flex-shrink:0;max-height:20dvh;overflow-y:auto;overflow-wrap:anywhere;margin:12px 0 0;padding:10px 12px;border:1px solid color-mix(in srgb,var(--blue) 36%,var(--line));border-radius:7px;background:color-mix(in srgb,var(--blue) 10%,var(--card));color:var(--text);font-size:13px;line-height:1.5}
+dialog .dialog-feedback.error{border-color:color-mix(in srgb,var(--bad) 36%,var(--line));background:color-mix(in srgb,var(--bad) 10%,var(--card));color:var(--bad)}
+dialog:has(.site-editor) .dialog-feedback:not(:empty){margin:12px 24px 0}
 
 /* Products overview hub (/products) */
 .products-hub{display:grid;gap:20px;padding-bottom:24px}
