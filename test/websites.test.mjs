@@ -6,7 +6,7 @@ import { rootCertificates } from 'node:tls';
 import selfsigned from 'selfsigned';
 import { createEmptyState, now } from '../src/store.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
-import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, siteDomains, websiteOrigin, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
+import { changeSites, normalizeWebsiteReviewCategories, registerWebsiteRoutes, resolveWebsiteLimit, siteDomains, websiteOrigin, WEBSITE_REVIEW_CATEGORIES } from '../src/website-routes.mjs';
 import { scheduleWebsites, websiteHandlers, reviewWebsite } from '../src/website-sync.mjs';
 import { websiteAgent } from '../src/website-agent.mjs';
 import { SecretVault } from '../src/vault.mjs';
@@ -113,6 +113,16 @@ test('isolated sites enforce tenant ownership, canonical names, origin selection
   for (const action of ['create', 'edit', 'start', 'stop', 'delete', 'check']) {
     assert.throws(() => adminChange({ user: admin, body: { action, ids: action === 'create' ? [] : [db.websites[0].id] }, write: fn => fn(db) }), /仅支持查看和审核操作/);
   }
+});
+
+test('website quotas inherit from instance, product and node, with zero meaning unlimited', () => {
+  const instance = { productId: 7, product: { maxWebsites: 4 } };
+  const node = { maxWebsitesPerInstance: 2 };
+  const db = { products: [{ id: 7, maxWebsites: 5 }] };
+  assert.equal(resolveWebsiteLimit(instance, node, db), 5);
+  assert.equal(resolveWebsiteLimit({ ...instance, maxWebsites: 1 }, node, db), 1);
+  assert.equal(resolveWebsiteLimit({ ...instance, maxWebsites: 0 }, node, db), 0);
+  assert.equal(resolveWebsiteLimit({}, {}, { products: [] }), 3);
 });
 
 test('server detail limits websites to the selected instance and its current owner', async () => {

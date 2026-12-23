@@ -249,6 +249,7 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
   const capacity = { ...(existing?.capacity || {}), ...(input.capacity || {}) };
   const bandwidth = { ...(existing?.bandwidth || {}), ...(input.bandwidth || {}) };
   const maxNatRules = Object.hasOwn(input, 'maxNatRulesPerInstance') ? input.maxNatRulesPerInstance : existing?.maxNatRulesPerInstance;
+  const maxWebsites = Object.hasOwn(input, 'maxWebsitesPerInstance') ? input.maxWebsitesPerInstance : existing?.maxWebsitesPerInstance;
   const ipCooldown = Object.hasOwn(input, 'ipCooldownMinutes') ? input.ipCooldownMinutes : existing?.ipCooldownMinutes;
   const autoProvision = Object.hasOwn(input, 'autoProvision') ? input.autoProvision : existing?.autoProvision;
   if (autoProvision != null && typeof autoProvision !== 'boolean') throw invalid('自动开通设置无效');
@@ -388,6 +389,7 @@ export function normalizeComputeNode(input = {}, existing = null, { vault = null
       maxMbps: optionalInteger(bandwidth.maxMbps, '带宽上限', 1, 1000000),
     },
     maxNatRulesPerInstance: optionalInteger(maxNatRules, '端口映射上限', 0, 1000),
+    maxWebsitesPerInstance: optionalInteger(maxWebsites, '网站数量上限', 0, 1000),
     ipCooldownMinutes: optionalInteger(ipCooldown, 'IP 回收冷却时间', 0, 525600),
     autoProvision: autoProvision ?? null,
     availabilityProbe: availabilityProbe ?? null,

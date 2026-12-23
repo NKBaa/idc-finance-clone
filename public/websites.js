@@ -48,7 +48,7 @@ function failureNotice(site) {
 }
 
 function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
-  const choices = instances.filter(vm => vm.used < vm.limit).map(vm => [vm.id, '#' + vm.id + ' ' + vm.name + ' · ' + vm.ip + ' · ' + vm.used + '/' + vm.limit]);
+  const choices = instances.filter(vm => vm.limit === 0 || vm.used < vm.limit).map(vm => [vm.id, '#' + vm.id + ' ' + vm.name + ' · ' + vm.ip + ' · ' + vm.used + '/' + (vm.limit === 0 ? '∞' : vm.limit)]);
   const proxy = site?.proxy || {};
   const headerText = rows => (rows || []).map(row => row.name + ': ' + row.value).join('\n');
   const toggle = (name, label, checked) => `<label class="site-switch switch-check"><span>${e(t(label))}</span>
@@ -461,10 +461,10 @@ export async function websitesPage(admin = false) {
   const listPath = selected === null ? path : path + '?instance=' + encodeURIComponent(selected);
   let data = await api(listPath);
   function creationState() {
-    if (selected === null) return { enabled: data.instances.some(vm => vm.used < vm.limit) };
+    if (selected === null) return { enabled: data.instances.some(vm => vm.limit === 0 || vm.used < vm.limit) };
     const instance = data.instances.find(vm => String(vm.id) === selected);
     if (!instance) return { enabled: false, reason: '当前服务器暂不可用' };
-    if (instance.used >= instance.limit) return { enabled: false, reason: '当前服务器的网站数量已达上限' };
+    if (instance.limit > 0 && instance.used >= instance.limit) return { enabled: false, reason: '当前服务器的网站数量已达上限' };
     return { enabled: true };
   }
   const submit = body => submitBackgroundTask(() => api(path, 'POST', body), { success: '已提交网关同步任务' });

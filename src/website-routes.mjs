@@ -136,6 +136,21 @@ export function websiteGateway(db, instance) {
   return db.infraVms.find(row => row.gatewayNetwork && websiteOrigin(db, instance, row, assigned)) || null;
 }
 
+export function resolveWebsiteLimit(instance = null, node = null, db = null) {
+  const values = [
+    instance?.maxWebsites,
+    (db?.products || []).find(row => row.id === instance?.productId)?.maxWebsites,
+    instance?.product?.maxWebsites,
+    node?.maxWebsitesPerInstance,
+  ];
+  for (const value of values) {
+    if (value !== undefined && value !== null && value !== '' && Number.isFinite(Number(value)) && Number(value) >= 0) {
+      return Math.trunc(Number(value));
+    }
+  }
+  return 3;
+}
+
 function websitePanel(db, user, admin, instanceId = null) {
   const matchesInstance = id => instanceId === null || String(id) === instanceId;
   const gateways = db.infraVms.filter(row => ['isolated', 'public'].includes(row.gatewayMode));
@@ -144,8 +159,9 @@ function websitePanel(db, user, admin, instanceId = null) {
     if (!matchesInstance(vm.id) || (!admin && vm.userId !== user.id)) continue;
     const gateway = websiteGateway(db, vm);
     if (!gateway) continue;
+    const node = db.computeNodes.find(row => row.id === vm.pve?.nodeId || row.id === vm.node);
     instances.push({ id: vm.id, userId: vm.userId, name: vm.name, ip: vm.ip || vm.ipv4, gatewayMode: gateway.gatewayMode, advanced: gateway.gatewayVersion === gatewayAgentVersion,
-      used: (db.websites || []).filter(row => row.instanceId === vm.id).length, limit: 3 });
+      used: (db.websites || []).filter(row => row.instanceId === vm.id).length, limit: resolveWebsiteLimit(vm, node, db) });
   }
   const websites = (db.websites || []).filter(row => matchesInstance(row.instanceId) && (admin || row.userId === user.id)).flatMap(site => {
     const vm = db.instances.find(row => row.id === site.instanceId);
@@ -190,7 +206,12 @@ function saveSite(db, user, admin, body, site) {
   if (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535 || !['http','https'].includes(body.protocol)
       || ['ip','address','origin','privateIp','gatewayId','userId'].some(key => key in body)) reject('请检查回源协议和端口', 400);
   db.websites ||= [];
-  if (!site && db.websites.filter(row => row.instanceId === instance.id).length >= 3) reject('每台实例最多创建 3 个网站');
+  if (!site) {
+    const node = db.computeNodes.find(row => row.id === instance.pve?.nodeId || row.id === instance.node);
+    const limit = resolveWebsiteLimit(instance, node, db);
+    const used = db.websites.filter(row => row.instanceId === instance.id).length;
+    if (limit > 0 && used >= limit) reject(`每台实例最多创建 ${limit} 个网站`);
+  }
   if (db.websites.some(other => other.id !== site?.id && other.domains.some(domain => domains.includes(domain)))) reject('域名已被绑定');
   const platform = URL.parse(db.branding?.serverUrl)?.hostname;
   if (platform && domains.some(domain => domain === platform || domain.endsWith('.' + platform))) reject('平台保留域名');

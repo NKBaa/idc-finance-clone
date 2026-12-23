@@ -1621,6 +1621,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
         ${explicitLimitField('traffic', '流量配额（GB）', 0, { max: 100000000 })}
         ${field('数据盘单价（元 / 100 GB）', input('dataDiskUnitPrice', { type: 'number', min: 0, max: 1000000, step: 0.01, placeholder: '沿用商品价格' }))}
         <fieldset class="claim-fields" data-claim-nat-limit>${explicitLimitField('maxNatRules', '端口映射上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}</fieldset>
+        ${explicitLimitField('maxWebsites', '网站数量上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}
         ${explicitLimitField('maxSnapshots', '快照上限', null, { inherit: true, max: 1000 })}
         ${explicitLimitField('maxBackups', '备份上限', null, { inherit: true, max: 1000 })}
         <div class="claim-wide">${toggle('applyPveBandwidth', '同步带宽上限到 PVE 网卡')}</div>`), d.cpus ? '' : 'open')
@@ -1703,6 +1704,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
       image: values.image || '',
       ...(values.networkMode === 'nat' && values.maxNatRulesMode !== 'inherit'
         ? { maxNatRules: readExplicitLimit(values, 'maxNatRules') } : {}),
+      ...(values.maxWebsitesMode !== 'inherit' ? { maxWebsites: readExplicitLimit(values, 'maxWebsites') } : {}),
       ...(values.maxSnapshotsMode !== 'inherit' ? { maxSnapshots: readExplicitLimit(values, 'maxSnapshots') } : {}),
       ...(values.maxBackupsMode !== 'inherit' ? { maxBackups: readExplicitLimit(values, 'maxBackups') } : {}),
       applyPveBandwidth: values.applyPveBandwidth === 'on',
@@ -2197,6 +2199,7 @@ function readNodeSettings(values, form, backupSwitches, section) {
   if (include('network')) {
     body.bandwidth = { maxMbps: values.bandwidthMaxMbps === '' ? null : Number(values.bandwidthMaxMbps) };
     body.maxNatRulesPerInstance = readExplicitLimit(values, 'maxNatRulesPerInstance');
+    body.maxWebsitesPerInstance = readExplicitLimit(values, 'maxWebsitesPerInstance');
     body.ipCooldownMinutes = values.ipCooldownMinutes === '' ? null : Number(values.ipCooldownMinutes);
     body.ikuai = {
       endpoint: values.ikuaiEndpoint,
@@ -2338,6 +2341,7 @@ export function nodeModal(existing, modernPreset) {
   </details>`)}
       ${fieldGroup('网络配额', `<div class="modal-grid">
         ${explicitLimitField('maxNatRulesPerInstance', '单机 NAT 映射上限', existing?.maxNatRulesPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
+        ${explicitLimitField('maxWebsitesPerInstance', '单机网站数量上限', existing?.maxWebsitesPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
         ${field('单机升降级带宽上限（Mbps）', input('bandwidthMaxMbps', { type: 'number', min: 1, max: 1000000, value: existing?.bandwidth?.maxMbps ?? '', placeholder: '未设置' }))}
         ${field('IP 回收冷却（分钟，0 立即释放）', input('ipCooldownMinutes', { type: 'number', min: 0, max: 525600, value: existing?.ipCooldownMinutes ?? '', placeholder: '跟随全局' }))}
       </div>`)}
@@ -3274,7 +3278,7 @@ function flashDiskIoResult(result) {
 
 export function adminInstanceEditModal(instance, path, { userScoped = false, products = [] } = {}) {
   if (instance.canEditClaim) return claimedInstanceEditModal(instance, path, products);
-  const limitField = name => explicitLimitField(name, name === 'maxNatRules' ? '端口映射上限' : name === 'maxSnapshots' ? '快照上限' : '备份上限', instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' });
+  const limitField = name => explicitLimitField(name, name === 'maxNatRules' ? '端口映射上限' : name === 'maxWebsites' ? '网站数量上限' : name === 'maxSnapshots' ? '快照上限' : '备份上限', instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' });
   const nat = (instance.networkMode || instance.product?.networkMode) !== 'dedicated';
   const canExtend = (instance.kind === 'cloud' || instance.pve?.vmid) && Number.isFinite(Date.parse(instance.expiresAt));
   const fields = [
@@ -3282,6 +3286,7 @@ export function adminInstanceEditModal(instance, path, { userScoped = false, pro
       field('备注', input('remark', { value: instance.remark || '', maxlength: 120 }))] : []),
     field('登记 IP（留空清除）', input('ip', { value: instance.ip, maxlength: 45 })),
     ...(nat ? [limitField('maxNatRules')] : []),
+    limitField('maxWebsites'),
     limitField('maxSnapshots'),
     limitField('maxBackups'),
     ...(canExtend ? [field('延长有效期（天）', input('extendDays', { type: 'number', min: 1, max: 36500, step: 1, placeholder: '留空则不延期' }))] : []),
@@ -3291,12 +3296,12 @@ export function adminInstanceEditModal(instance, path, { userScoped = false, pro
       + `<div class="modal-grid">${fields.join('')}</div>`,
     '保存', async (values, form) => {
       const patch = { ...values };
-      for (const key of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
+      for (const key of ['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups']) {
         if (Object.hasOwn(values, `${key}Mode`)) patch[key] = readExplicitLimit(values, key);
         delete patch[`${key}Mode`];
         delete patch[`${key}Value`];
       }
-      for (const key of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
+      for (const key of ['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups']) {
         if (Object.hasOwn(values, key)) patch[key] = values[key] === '' ? null : Number(values[key]);
       }
       if (!instance.ip && !patch.ip) delete patch.ip;
@@ -3343,6 +3348,7 @@ function claimedInstanceEditModal(instance, path, products) {
   const moneyInput = (name, cents) => input(name, { type: 'number', min: 0, max: 1000000, step: 0.01, value: ((cents || 0) / 100).toFixed(2), required: true });
   const quotaFields = [
     ...((instance.networkMode || product.networkMode) !== 'dedicated' ? [['maxNatRules', '端口映射上限']] : []),
+    ['maxWebsites', '网站数量上限'],
     ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限'],
   ];
   const password = instance.hasInitialPassword ? '••••••••••••••••' : '';
@@ -3394,6 +3400,7 @@ function claimedInstanceEditModal(instance, path, products) {
     const deletionLocked = values.deletionLocked === 'on';
     if (deletionLocked !== Boolean(instance.deletionLocked)) patch.deletionLocked = deletionLocked;
     for (const [name] of quotaFields) {
+      if (!Object.hasOwn(values, `${name}Mode`)) continue;
       const limit = readExplicitLimit(values, name);
       if (limit !== (instance[name] ?? null)) patch[name] = limit;
     }
@@ -6432,6 +6439,7 @@ export async function productModal(existing, onSaved, trigger) {
   <section ${pane('advanced')} class="product-options"><div class="section-label">网络与服务限制</div><div class="modal-grid">
     ${field('允许 NAT 切换独立 IP',select('allowDedicatedSwitch',[[false,'不允许（仅 NAT）'],[true,'允许用户切换为独立公网 IP']],Boolean(p.allowDedicatedSwitch)))}
     ${explicitLimitField('maxNatRules', '端口映射上限', p.maxNatRules, { inherit: true, max: 1000, inheritLabel: '跟随节点' })}
+    ${explicitLimitField('maxWebsites', '允许创建网站数量', p.maxWebsites, { inherit: true, max: 1000, inheritLabel: '跟随节点' })}
     ${explicitLimitField('maxSnapshots', '快照上限', p.maxSnapshots, { inherit: true, max: 1000 })}
     ${explicitLimitField('maxBackups', '备份上限', p.maxBackups, { inherit: true, max: 1000 })}
     ${field('DDoS 防护等级（仅标注）',select('ddosProtectionLevel',[['','不标注'], ...[10,20,50,100].map(level => [String(level), `${level} Gbps`])],String(p.ddosProtectionLevel ?? '')))}
@@ -6455,7 +6463,7 @@ export async function productModal(existing, onSaved, trigger) {
       showConfigError(control, t('请至少选择一个系统模板'));
       return false;
     }
-    const body = { name, kind, region, family, billingMode, description, nodeId:values.nodeId || null, networkMode:values.networkMode || 'nat', allowDedicatedSwitch: values.allowDedicatedSwitch === 'true', maxNatRules: readExplicitLimit(values, 'maxNatRules'), maxSnapshots: readExplicitLimit(values, 'maxSnapshots'), maxBackups: readExplicitLimit(values, 'maxBackups'), monthlyPrice, stock:Number(values.stock), images: selectedImages,active:values.active==='on', cpuVendor:values.cpuVendor, cpuFrequency:values.cpuFrequency, ssd:Number(values.ssd), hdd:Number(values.hdd), deliveryTime:values.deliveryTime };
+    const body = { name, kind, region, family, billingMode, description, nodeId:values.nodeId || null, networkMode:values.networkMode || 'nat', allowDedicatedSwitch: values.allowDedicatedSwitch === 'true', maxNatRules: readExplicitLimit(values, 'maxNatRules'), maxWebsites: readExplicitLimit(values, 'maxWebsites'), maxSnapshots: readExplicitLimit(values, 'maxSnapshots'), maxBackups: readExplicitLimit(values, 'maxBackups'), monthlyPrice, stock:Number(values.stock), images: selectedImages,active:values.active==='on', cpuVendor:values.cpuVendor, cpuFrequency:values.cpuFrequency, ssd:Number(values.ssd), hdd:Number(values.hdd), deliveryTime:values.deliveryTime };
     for (const [key] of resourceFields) body[key] = key === 'traffic' && (dynamic ? values.trafficDefaultMode === 'unlimited' : values.trafficMode === 'unlimited') ? 0 : Number(values[dynamic ? `${key}-default` : key]);
     body.cpuModel = values.cpuModel;
     body.ddosProtectionLevel = values.ddosProtectionLevel === '' ? null : Number(values.ddosProtectionLevel);
@@ -6491,7 +6499,7 @@ export async function productModal(existing, onSaved, trigger) {
   bindExplicitLimitFields(form);
   const productErrorField = fieldName => {
     const controls = form.elements;
-    if (['maxNatRules', 'maxSnapshots', 'maxBackups'].includes(fieldName)) {
+    if (['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups'].includes(fieldName)) {
       return [controls[`${fieldName}Mode`]];
     }
     if (fieldName === 'images') {

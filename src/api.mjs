@@ -16,7 +16,7 @@ import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selec
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
 import { checkGatewayRemoval, confirmGatewayAbsent, gatewayAgentVersion, gatewayComponent, gatewayNetwork, gatewayNetworkChoices, gatewayReleaseTarget, productionGatewayNetwork, productionGatewayResources, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
 import { websiteAgent } from './website-agent.mjs';
-import { registerWebsiteRoutes } from './website-routes.mjs';
+import { registerWebsiteRoutes, resolveWebsiteLimit } from './website-routes.mjs';
 import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
 import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, canonicalIpAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
 import { normalizeCoupon, couponAvailable } from './coupons.mjs';
@@ -153,6 +153,7 @@ function productInput(body, old = {}) {
     networkMode: value.networkMode == null || value.networkMode === '' ? 'nat' : choose(value.networkMode, 'networkMode', ['nat', 'dedicated']),
     allowDedicatedSwitch: choose(value.allowDedicatedSwitch ?? false, 'allowDedicatedSwitch', [true, false]),
     maxNatRules: optionalLimit(value.maxNatRules, 'maxNatRules'),
+    maxWebsites: optionalLimit(value.maxWebsites, 'maxWebsites'),
     maxSnapshots: optionalLimit(value.maxSnapshots, 'maxSnapshots'),
     maxBackups: optionalLimit(value.maxBackups, 'maxBackups'),
     diskIoLimits: normalizeDiskIoLimits(value.diskIoLimits),
@@ -5499,6 +5500,7 @@ async function claimAdminVm(c, vmid) {
     ? integer(Number(c.body.monthlyPrice), 'monthlyPrice', 0) : product.monthlyPrice;
   const actualImage = text(c.body.image ?? '', 'image', 0, 80) || detached?.image || product.images?.[0] || '';
   const claimMaxNat = optionalLimit(c.body.maxNatRules, 'maxNatRules');
+  const claimMaxWebsites = optionalLimit(c.body.maxWebsites, 'maxWebsites');
   const claimMaxSnaps = optionalLimit(c.body.maxSnapshots, 'maxSnapshots');
   const claimMaxBackups = optionalLimit(c.body.maxBackups, 'maxBackups');
 
@@ -5626,6 +5628,7 @@ async function claimAdminVm(c, vmid) {
       initialUser: detected.cloudUser || 'root',
       ...(encryptedPassword ? { initialPasswordEnc: encryptedPassword } : {}),
       ...(claimMaxNat !== null ? { maxNatRules: claimMaxNat } : {}),
+      ...(claimMaxWebsites !== null ? { maxWebsites: claimMaxWebsites } : {}),
       ...(claimMaxSnaps !== null ? { maxSnapshots: claimMaxSnaps } : {}),
       ...(claimMaxBackups !== null ? { maxBackups: claimMaxBackups } : {}),
       networkMode, bridge: effectiveBridge,
@@ -5958,13 +5961,14 @@ addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => {
       ownerName: owner?.name ?? '',
       effectiveLimits: {
         maxNatRules: resolveNatRuleLimit(instance, node, c.db),
+        maxWebsites: resolveWebsiteLimit(instance, node, c.db),
         maxSnapshots: resolveSnapshotLimit(node, instance, c.db),
         maxBackups: resolveBackupLimit(node, instance, c.db),
       },
     };
   });
 });
-const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim?: { productId?, expiryMode?, expiresAt?, monthlyPrice?, traffic?, dataDiskUnitPrice?, image?, initialUser?, currentPassword? } } → Instance';
+const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxWebsites?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim?: { productId?, expiryMode?, expiresAt?, monthlyPrice?, traffic?, dataDiskUnitPrice?, image?, initialUser?, currentPassword? } } → Instance';
 addRoute('GET', '/admin/instances/:id', 'admin', '路径 id → AdminInstance', c => {
   const instance = get(c.db, 'instances', c.params.id);
   if (instance.recordRemovedAt) notFound();
@@ -6240,7 +6244,7 @@ async function updateAdminInstance(c) {
     ip = text(c.body.ip, 'ip', 0, 45);
     if (ip && !isIP(ip)) invalid('ip');
   }
-  const quotaFields = [['maxNatRules', '端口映射上限'], ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限']]
+  const quotaFields = [['maxNatRules', '端口映射上限'], ['maxWebsites', '网站数量上限'], ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限']]
     .filter(([field]) => Object.hasOwn(c.body, field))
     .map(([field, label]) => [field, label, optionalLimit(c.body[field], field)]);
   if (Object.hasOwn(c.body, 'bandwidth')) invalid('bandwidth');
@@ -6248,7 +6252,7 @@ async function updateAdminInstance(c) {
     const instance = lookup(db);
     const checkedQuotas = new Map(quotaFields.map(([field, , value]) => [field, value]));
     if (claim && claim.productId !== instance.productId) {
-      for (const field of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
+      for (const field of ['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups']) {
         if (!checkedQuotas.has(field) && instance[field] == null) checkedQuotas.set(field, null);
       }
     }

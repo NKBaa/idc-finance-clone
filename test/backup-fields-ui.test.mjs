@@ -253,7 +253,7 @@ test('node section patches separate PVE connection, VM defaults, secrets and quo
     basic: ['name', 'driverType', 'pve', 'pveAuthMethod', 'pvePassword'],
     'vm-prefs': ['pve'],
     ssh: ['ssh', 'sshPassword'],
-    network: ['ikuai', 'ikuaiAuthMethod', 'ikuaiToken', 'bandwidth', 'ipCooldownMinutes', 'maxNatRulesPerInstance'],
+    network: ['ikuai', 'ikuaiAuthMethod', 'ikuaiToken', 'bandwidth', 'ipCooldownMinutes', 'maxNatRulesPerInstance', 'maxWebsitesPerInstance'],
     backup: ['backup', 'backupAccessKey'],
     capacity: ['enabled', 'availabilityProbe', 'capacity'],
   };

@@ -234,6 +234,7 @@ export const en = {
   '隔离环境仅支持 .test 测试域名': 'Use a .test domain in isolated mode.', '域名重复': 'Duplicate domain.',
   '请检查隔离网关和实例 NAT 地址分配': 'Check the isolated gateway and the server NAT address.',
   '请检查回源协议和端口': 'Check the origin protocol and port.', '每台实例最多创建 3 个网站': 'Each server supports up to three sites.',
+  '网站数量上限': 'Website limit', '允许创建网站数量': 'Allowed website count', '单机网站数量上限': 'Website limit per server',
   '域名已被绑定': 'Domain already bound.', '平台保留域名': 'Reserved platform domain.', '请检查网站选择': 'Check the selected websites.',
   '网站不存在': 'Website not found.', '正在清理网关配置': 'Removing gateway configuration.', '请选择单个网站': 'Select one website.',
   '请检查申诉信息': 'Check the appeal details.', '暂停中的网站需要管理员复审': 'Suspended sites require administrator review.',
