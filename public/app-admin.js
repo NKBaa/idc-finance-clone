@@ -4247,7 +4247,7 @@ export async function nodeComponentsModal(nodeId) {
           ${field('DNS 服务器', input('gatewayDnsServers', { required: true, placeholder: '1.1.1.1, 8.8.8.8' }))}
           ${field('公网入口（IPv4 或域名）', input('gatewayPublicIngress', { required: true, placeholder: 'gateway.example.com' }))}
         </div>
-        <p class="nc-gateway-hint">${icon('info')}<span>将域名解析到公网入口，并将 TCP 80、443 端口转发到网关内网地址。</span></p>
+        <p class="nc-gateway-hint">${icon('info')}<span>部署成功后，将通过节点 iKuai 自动把 TCP 80、443 端口映射到所选网关内网地址。请确认节点 iKuai 已配置公网入口和 WAN 网口。</span></p>
       </fieldset>
       <fieldset>
         <legend>${icon('server')}虚拟机资源</legend>

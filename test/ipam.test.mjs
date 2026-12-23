@@ -104,6 +104,19 @@ test('IPAM imports node-scoped addresses and NAT rules enforce uniqueness', asyn
     assert.equal(imported.data.data.length, 3);
     const list = await call(base, '/admin/ip-addresses', {}, admin);
     assert.equal(list.data.data.addresses.length, 3);
+    const gatewayAddress = list.data.data.addresses[0];
+    store.write(db => db.infraVms.push({
+      id: 301, nodeId: 'hk-1', vmid: '301', name: 'idc-web-gateway-301',
+      gatewayNetwork: { addressId: gatewayAddress.id },
+    }));
+    const withGateway = await call(base, '/admin/ip-addresses', {}, admin);
+    const owned = withGateway.data.data.addresses.find(row => row.id === gatewayAddress.id);
+    assert.deepEqual(owned.gatewayOwner, { id: 301, name: 'idc-web-gateway-301', vmid: '301' });
+    const websiteAddress = withGateway.data.data.addresses[1];
+    store.write(db => { db.ipAddresses.find(row => row.id === websiteAddress.id).websiteGatewayId = 301; });
+    const withWebsiteGateway = await call(base, '/admin/ip-addresses', {}, admin);
+    const websiteOwned = withWebsiteGateway.data.data.addresses.find(row => row.id === websiteAddress.id);
+    assert.deepEqual(websiteOwned.gatewayOwner, { id: 301, name: 'idc-web-gateway-301', vmid: '301' });
     const rule = await call(base, '/admin/nat-rules', { method: 'POST', body: { nodeId: 'hk-1', wanInterface: 'wan1', publicIp: '203.0.113.1', publicPort: 30001, privateIp: '192.168.9.200', privatePort: 22, protocol: 'tcp+udp' } }, admin);
     assert.equal(rule.response.status, 200);
     assert.equal(rule.data.data.protocol, 'tcp+udp');

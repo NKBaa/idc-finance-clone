@@ -1403,6 +1403,10 @@ export const en = {
   "订单的模板与当前节点连接不匹配，请核对订单和节点": "The order's template is bound to a different node connection. Check the order and node.",
   "NAT 映射的路由配置已变更，请核对原规则": "The router configuration has changed. Check the original NAT rule.",
   "节点未确认映射创建结果": "The node did not confirm creation of the NAT rule.",
+  "无法确认网关映射归属": "Unable to confirm ownership of the gateway port mapping.",
+  "现有网关映射目标不一致": "The existing gateway port mapping targets a different address.",
+  "iKuai 公网端口已被占用，无法映射到网关": "An iKuai public port is already in use and cannot be mapped to the gateway.",
+  "iKuai 未确认网关映射结果": "iKuai did not confirm the gateway port mapping.",
   "PVE 串口终端连接失败，请检查节点与虚拟机串口配置。": "The PVE serial terminal connection failed. Check the node and VM serial port configuration.",
   "{name} - 实例控制台": "{name} - Server console",
   // 资金对账：停机后补跑

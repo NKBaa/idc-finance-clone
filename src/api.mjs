@@ -3941,14 +3941,33 @@ addRoute('GET', '/admin/ip-addresses', 'admin', '?pool=public|nat&node= → IpAd
   const pool = c.url.searchParams.get('pool');
   if (pool && !['public', 'nat', 'ipv6'].includes(pool)) invalid('pool');
   const node = c.url.searchParams.get('node');
+  const gatewayOwner = vm => ({ id: vm.id, name: vm.name, vmid: vm.vmid });
+  const gatewayById = new Map((c.db.infraVms || [])
+    .filter(vm => vm.id != null)
+    .map(vm => [String(vm.id), gatewayOwner(vm)]));
+  const gatewayByAddress = new Map((c.db.infraVms || [])
+    .filter(vm => vm.gatewayNetwork?.addressId)
+    .map(vm => [String(vm.gatewayNetwork.addressId), gatewayOwner(vm)]));
+  const gatewayJobByAddress = new Map((c.db.asyncJobs || [])
+    .filter(job => job.payload?.componentId === gatewayComponent.id && job.payload?.network?.addressId)
+    .map(job => [String(job.payload.network.addressId), job]));
+  const decorateGatewayOwner = row => {
+    const gateway = gatewayByAddress.get(String(row.id)) || gatewayById.get(String(row.websiteGatewayId));
+    if (gateway) return { ...row, gatewayOwner: gateway };
+    const job = gatewayJobByAddress.get(String(row.id));
+    if (job && String(row.gatewayReservation) === String(job.id)) {
+      return { ...row, gatewayOwner: { vmid: job.payload.vmid, pending: true } };
+    }
+    return row;
+  };
   return {
     addresses: (c.db.ipAddresses || []).filter((row) => (!pool || row.poolType === pool) && (!node || row.nodeId === node))
       .map(row => {
         if (row.gatewayReservation) {
           const { gatewayTarget, ...address } = row;
-          return { ...address, status: 'reserved', canReleaseGateway: Boolean(gatewayReleaseTarget(c.db, row)) };
+          return decorateGatewayOwner({ ...address, status: 'reserved', canReleaseGateway: Boolean(gatewayReleaseTarget(c.db, row)) });
         }
-        return row.websiteGatewayId && !row.instanceId ? { ...row, status: 'gateway' } : row;
+        return decorateGatewayOwner(row.websiteGatewayId && !row.instanceId ? { ...row, status: 'gateway' } : row);
       }),
     nodes: (c.db.computeNodes || []).map((row) => ({ id: row.id, name: row.name }))
   };

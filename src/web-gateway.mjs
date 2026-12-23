@@ -5,11 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { isIP, isIPv4 } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import { domainToASCII } from 'node:url';
-import { isAddressAvailable, releaseAddress } from './ipam.mjs';
+import { isAddressAvailable, normalizeNatRule, releaseAddress } from './ipam.mjs';
 import { runSshCommand } from './node-ssh.mjs';
 import { nodeSshCredentials } from './node-management.mjs';
 import { addRow, log, now } from './store.mjs';
 import { templateNodeScope } from './template-delivery.mjs';
+import { natPortInUse, natRulesOverlap, normalizeImportedDnat, removeNatMapping, sameNatRouter } from './nat-service.mjs';
 
 export const gatewayComponent = Object.freeze({
   id: 'idc-web-gateway', version: '0.3.0',
@@ -473,6 +474,69 @@ function registerGateway(db, node, report, network, actorId, mode = 'isolated', 
   });
 }
 
+async function ensureGatewayPortMappings({ store, ikuaiFactory, node, network, gatewayIdentity }) {
+  if (!node.ikuai?.publicHost || !ikuaiFactory || !['mock', 'v4', 'legacy'].includes(node.ikuai.mode)) {
+    throw Object.assign(new Error('请先配置节点 iKuai 连接和 NAT 公网入口，才能自动映射网关 80、443 端口'), { retryable: false });
+  }
+  const client = ikuaiFactory(node);
+  if (client.configured === false) throw Object.assign(new Error('iKuai 连接尚未配置，无法自动映射网关端口'), { retryable: false });
+  const publicIp = node.ikuai.publicHost;
+  if (!isIPv4(publicIp)) throw Object.assign(new Error('节点 NAT 公网入口必须配置为有效的 IPv4 地址'), { retryable: false });
+  const wanInterface = node.ikuai.wanInterface || 'wan1';
+  for (const port of [80, 443]) {
+    let rule = store.write(db => {
+      db.natRules ||= [];
+      const existing = db.natRules.find(row => row.gatewayIdentity === gatewayIdentity && row.publicPort === port && row.protocol === 'tcp');
+      if (existing) {
+        if (existing.nodeId !== node.id || existing.wanInterface !== wanInterface || existing.publicIp !== publicIp
+            || existing.privateIp !== network.ip || existing.privatePort !== port) {
+          throw Object.assign(new Error('网关端口映射与当前节点配置不一致，请核对 iKuai 规则'), { retryable: false });
+        }
+        return existing;
+      }
+      const routerNodes = new Set(db.computeNodes.filter(target => sameNatRouter(node, target)).map(target => target.id));
+      routerNodes.add(node.id);
+      if (db.natRules.some(row => routerNodes.has(row.nodeId) && (row.wanInterface || 'wan1') === wanInterface && natPortInUse(row, port, 'tcp'))) {
+        throw Object.assign(new Error('iKuai 公网端口已被占用，无法映射到网关'), { retryable: false });
+      }
+      const created = normalizeNatRule({ nodeId: node.id, wanInterface, publicIp, publicPort: port, privateIp: network.ip, privatePort: port, protocol: 'tcp', status: 'pending' });
+      Object.assign(created, { gatewayIdentity, routerComment: 'IDCGW-' + gatewayIdentity.slice(0, 12) + '-' + port });
+      db.natRules.push(created);
+      return created;
+    });
+    if (rule.status === 'active' && rule.ikuaiRuleId) continue;
+    try {
+      await store.persist?.();
+      const remoteRules = await client.getDnatRules();
+      const expectedComment = client.ruleComment?.(rule.routerComment) ?? rule.routerComment;
+      const owned = remoteRules.filter(remote => String(remote.comment || '').toLowerCase() === String(expectedComment).toLowerCase());
+      let remote;
+      if (owned.length) {
+        if (owned.length !== 1 || !owned[0].id) throw new Error('无法确认网关映射归属');
+        const actual = normalizeImportedDnat(owned[0], node, publicIp);
+        if (actual.wanInterface !== wanInterface || actual.publicPort !== port || actual.privatePort !== port
+            || actual.privateIp !== network.ip || actual.protocol !== 'tcp' || owned[0].enabled === 'no') throw new Error('现有网关映射目标不一致');
+        remote = owned[0];
+      } else {
+        const conflict = remoteRules.some(item => {
+          try { const actual = normalizeImportedDnat(item, node, publicIp); return actual.wanInterface === wanInterface && natRulesOverlap(actual, rule); }
+          catch { return false; }
+        });
+        if (conflict) throw new Error('iKuai 公网端口已被占用，无法映射到网关');
+        remote = await client.addDnat({ interfaceName: wanInterface, srcAddr: node.ikuai.srcAddr || '', lanAddr: network.ip,
+          lanPort: port, wanPort: port, protocol: 'tcp', comment: rule.routerComment });
+      }
+      if (!remote?.id) throw new Error('iKuai 未确认网关映射结果');
+      store.write(db => { const current = db.natRules.find(row => row.id === rule.id); if (current) Object.assign(current, { ikuaiRuleId: remote.id, status: 'active', error: '', updatedAt: now() }); });
+      await store.persist?.();
+    } catch (error) {
+      store.write(db => { const current = db.natRules.find(row => row.id === rule.id); if (current) Object.assign(current, { status: 'failed', error: String(error.message).slice(0, 1000), updatedAt: now() }); });
+      await store.persist?.();
+      throw Object.assign(new Error('网关 ' + port + ' 端口自动映射失败：' + error.message), { retryable: false, cause: error });
+    }
+  }
+}
+
 function matchesGatewayNetwork(network, saved) {
   return network && saved && Object.keys(network).every(key => isDeepStrictEqual(network[key], saved[key]));
 }
@@ -515,7 +579,7 @@ export async function recoverGateway({ store, addressId, reservation, actor, ver
   });
 }
 
-export async function deployGateway({ store, vault, node, job, driverFactory, sshRunner, onProgress }) {
+export async function deployGateway({ store, vault, node, job, driverFactory, sshRunner, ikuaiFactory, onProgress }) {
   checkNode(node, job);
   const vmid = String(job.payload.vmid || await driverFactory(node, vault).nextVmId());
   if (!/^[1-9]\d{2,8}$/.test(vmid) || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(node.pve.storage)) {
@@ -525,24 +589,31 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
   const mode = job.payload.gatewayMode || 'isolated';
   const resources = mode === 'public' ? productionGatewayResources(job.payload.resources) : { cpus: 2, memoryGB: 1, diskGB: 8 };
   if (!resources) throw Object.assign(new Error('生产网关资源配置无效'), { retryable: false });
+  let alreadyRegistered = false;
   const network = store.write(db => {
-    if (checkBinding(db, node, vmid, identity)) return null;
+    const existingGateway = checkBinding(db, node, vmid, identity);
+    alreadyRegistered = Boolean(existingGateway);
     const payload = db.asyncJobs.find(row => row.id === job.id).payload;
-    const selected = mode === 'public'
+    const selected = existingGateway?.gatewayNetwork || (mode === 'public'
       ? productionGatewayNetwork(db, node, payload.network, { reservation: payload.vmid ? job.id : null })
-      : gatewayNetwork(db, node, { reservation: payload.vmid ? job.id : null, addressId: payload.network?.addressId });
+      : gatewayNetwork(db, node, { reservation: payload.vmid ? job.id : null, addressId: payload.network?.addressId }));
     if (!matchesGatewayNetwork(selected, payload.network)) {
       throw Object.assign(new Error(mode === 'public'
         ? '请核对生产网关网络、默认网关、DNS 和公网入口配置'
         : '请核对隔离 NAT 网桥和可用内网地址'), { retryable: false });
     }
-    const entry = db.ipAddresses.find(row => row.id === selected.addressId);
-    Object.assign(entry, { status: 'reserved', gatewayReservation: job.id, cooldownUntil: '',
-      gatewayTarget: { vmid, scope: job.payload.nodeScope, identity } });
+    if (!existingGateway) {
+      const entry = db.ipAddresses.find(row => row.id === selected.addressId);
+      Object.assign(entry, { status: 'reserved', gatewayReservation: job.id, cooldownUntil: '',
+        gatewayTarget: { vmid, scope: job.payload.nodeScope, identity } });
+    }
     payload.vmid = vmid;
     return selected;
   });
-  if (!network) return { vmid, name: 'idc-web-gateway-' + vmid, version: gatewayComponent.version };
+  if (alreadyRegistered) {
+    if (mode === 'public') await ensureGatewayPortMappings({ store, ikuaiFactory, node, network, gatewayIdentity: identity });
+    return { vmid, name: 'idc-web-gateway-' + vmid, version: gatewayComponent.version };
+  }
   await store.persist?.();
   checkNode(store.read().computeNodes.find(row => row.id === node.id), job);
   const command = gatewayDeploymentCommand({ nodeName: node.pve.nodeName, storage: node.pve.storage, vmid, identity, network, resources });
@@ -567,6 +638,7 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
       || report.name !== 'idc-web-gateway-' + vmid || !['node', 'guest'].includes(report.ingress)) {
     throw new Error('网关部署结果尚未确认');
   }
+  if (mode === 'public') await ensureGatewayPortMappings({ store, ikuaiFactory, node, network, gatewayIdentity: identity });
   store.write(db => {
     checkNode(db.computeNodes.find(row => row.id === node.id), job);
     if (checkBinding(db, node, vmid, identity)) return;
@@ -650,7 +722,7 @@ with contextlib.ExitStack() as stack:
 PY`;
 }
 
-export async function removeGatewayComponent({ store, vault, node, job, sshRunner }) {
+export async function removeGatewayComponent({ store, vault, node, job, sshRunner, ikuaiFactory }) {
   const gateway = job.payload.gateway;
   const force = job.payload.force === true;
   if (templateNodeScope(node) !== job.payload.nodeScope) {
@@ -667,6 +739,10 @@ export async function removeGatewayComponent({ store, vault, node, job, sshRunne
   });
   const report = JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
   if (report.deleted !== true || report.identity !== (gateway?.gatewayIdentity || '')) throw new Error('网关删除结果尚未确认');
+  if (gateway?.gatewayIdentity && ikuaiFactory) {
+    const rules = (store.read().natRules || []).filter(row => row.gatewayIdentity === gateway.gatewayIdentity);
+    for (const rule of rules) await removeNatMapping(store, ikuaiFactory, rule);
+  }
   store.write(db => {
     const currentNode = db.computeNodes.find(row => row.id === node.id);
     if (templateNodeScope(currentNode) !== job.payload.nodeScope) throw new Error('网关部署目标已变更或停用');

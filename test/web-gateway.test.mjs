@@ -35,6 +35,8 @@ function fixture() {
 
 test('production gateway deployment validates and records administrator network and VM settings', async () => {
   const { node, db, job } = fixture();
+  Object.assign(node, { ikuai: { mode: 'mock', publicHost: '203.0.113.10', wanInterface: 'wan1', srcAddr: '' } });
+  job.payload.nodeScope = templateNodeScope(node);
   const base = gatewayNetwork(db, node);
   const network = { ...base, gateway: '192.168.9.1', dnsServers: ['1.1.1.1', '2001:4860:4860::8888'], publicIngress: 'gateway.example.com' };
   const resources = { cpus: 4, memoryGB: 8, diskGB: 32 };
@@ -82,6 +84,22 @@ test('gateway retries use one VMID and register exactly one protected infrastruc
   assert.equal(db.infraVms[0].role, 'gateway');
   assert.equal(job.progress.percent, 100);
   assert.equal(db.logs.length, 1);
+});
+
+test('production gateway deployment creates TCP 80 and 443 mappings to the selected address', async () => {
+  const { deploy, db, node, job } = fixture();
+  Object.assign(node, { createdAt: new Date().toISOString(), ikuai: { mode: 'mock', publicHost: '203.0.113.10', wanInterface: 'wan1', srcAddr: '' } });
+  job.payload.nodeScope = templateNodeScope(node);
+  db.asyncJobs[0].payload.gatewayMode = 'public';
+  db.asyncJobs[0].payload.network = { ...db.asyncJobs[0].payload.network, gateway: '192.168.9.1', dnsServers: ['1.1.1.1'], publicIngress: 'gateway.example.com' };
+  db.asyncJobs[0].payload.resources = { cpus: 2, memoryGB: 1, diskGB: 8 };
+  await assert.rejects(deploy, /connection lost/);
+  await deploy();
+  assert.deepEqual(db.natRules.map(row => [row.publicPort, row.privateIp, row.privatePort, row.protocol, row.status]), [
+    [80, '192.168.9.8', 80, 'tcp', 'active'],
+    [443, '192.168.9.8', 443, 'tcp', 'active'],
+  ]);
+  assert.ok(db.natRules.every(row => row.gatewayIdentity === db.infraVms[0].gatewayIdentity));
 });
 
 test('an unconfirmed gateway VM fails immediately and retains its VMID and address for inspection', async () => {

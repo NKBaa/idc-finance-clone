@@ -2922,6 +2922,9 @@ export async function adminIpPoolPage(section) {
   const poolSummary = () => `全库 ${poolName} · 可用 ${addresses.filter(row => row.status === 'available').length} 个 · 已分配或预留 ${addresses.filter(row => ['allocated', 'reserved'].includes(row.status)).length} 个`;
   const makeRows = () => addresses.map(row => {
     const nodeName = nodes.get(row.nodeId);
+    const ownership = row.gatewayOwner
+      ? `<div>网关 #${e(row.gatewayOwner.vmid || '—')}${row.gatewayOwner.name ? `<small>${e(row.gatewayOwner.name)}</small>` : ''}</div>`
+      : row.instanceId ? '实例 #' + row.instanceId : '—';
     return record({ ...row, nodeName }, [
       ipv6 ? `<span class="z-value-text">${e(row.ip)}</span>` : e(row.ip),
       e(nodeLabel(row.nodeId)),
@@ -2929,7 +2932,7 @@ export async function adminIpPoolPage(section) {
       e(row.gateway || '—'),
       ...(ipv6 ? [e(row.bridgeOverride || '跟随节点 IPv6 网桥')] : []),
       statusBadge(row.status === 'available' ? 'active' : row.status === 'disabled' ? 'pending' : 'warning', ipPoolStatuses[row.status] || row.status),
-      row.instanceId ? '实例 #' + row.instanceId : '—',
+      ownership,
       row.canReleaseGateway ? btn('核验并接管', 'text-btn', `data-recover-gateway="${e(row.id)}"`)
         + btn('核验并释放', 'text-btn', `data-release-gateway="${e(row.id)}"`)
         : row.status === 'available' ? btn('删除', 'text-btn danger', `data-delete-ip="${e(row.id)}"`) : '—'

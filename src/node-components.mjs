@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { runSshCommand } from './node-ssh.mjs';
-import { createNodeDriver, nodeSshCredentials } from './node-management.mjs';
+import { createIkuaiClient, createNodeDriver, nodeSshCredentials } from './node-management.mjs';
 import { addRow, now } from './store.mjs';
 import { downloadNodeImage } from './node-images.mjs';
 import { cacheKeyFor, confirmedTemplate, importedTemplateName, rememberTemplateCatalog, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
@@ -933,7 +933,7 @@ export async function importGitHubTemplate({
   };
 }
 
-export function createNodeComponentJobHandlers({ store, vault = null, sshRunner = runSshCommand, driverFactory = createNodeDriver } = {}) {
+export function createNodeComponentJobHandlers({ store, vault = null, sshRunner = runSshCommand, driverFactory = createNodeDriver, ikuaiFactory = createIkuaiClient } = {}) {
   return {
     node_gateway_upgrade: async (job) => {
       const db = store.read();
@@ -1099,7 +1099,7 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
       if (gatewayId && locks.has(gatewayId)) return { deferred: true, retryAfterMs: 5000 };
       if (gatewayId) locks.add(gatewayId);
       try {
-        return await removeGatewayComponent({ store, vault, node, job, sshRunner });
+        return await removeGatewayComponent({ store, vault, node, job, sshRunner, ikuaiFactory });
       } finally {
         if (gatewayId) locks.delete(gatewayId);
       }
@@ -1109,7 +1109,7 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
       if (!node) throw Object.assign(new Error('计算节点不存在'), { status: 404, code: 'NODE_NOT_FOUND' });
       const onProgress = createJobProgressUpdater(store, job.id);
       if (job.payload?.componentId === gatewayComponent.id) {
-        return deployGateway({ store, vault, node, job, driverFactory, sshRunner, onProgress });
+        return deployGateway({ store, vault, node, job, driverFactory, sshRunner, ikuaiFactory, onProgress });
       }
       if (job.payload?.componentId === gatewayImageComponent.id && (!node.enabled || templateNodeScope(node) !== job.payload.nodeScope)) {
         throw Object.assign(new Error('网关下载目标已变更或停用'), { retryable: false });

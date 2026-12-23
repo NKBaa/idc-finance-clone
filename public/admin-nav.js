@@ -45,7 +45,7 @@ export const adminGroups = [
   ['catalog', '商品与营销', 'cart', ['products', 'coupons']],
   ['instances', '实例管理', 'server', ['instances', 'vms', 'nodes', 'backups', 'config:templates']],
   ['network', '网络管理', 'network', ['ipam', 'ipv6-pool', 'nat', 'ip-changes'], 'ipChanges'],
-  ['websites', '网站管理', 'network', ['websites']],
+  ['websites', '网站管理', 'globe', ['websites']],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
   ['settings', '系统设置', 'cog', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
   ['logs', '日志中心', 'file', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]

@@ -80,7 +80,7 @@ export function createApp({
     ...createInstanceReinstallJobHandlers({ store, directPve: resolveDirectPve, vault }),
     ...createProvisionJobHandlers({ store, directPve: resolveDirectPve, vault, email }),
     ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }),
-    ...createNodeComponentJobHandlers({ store, vault }),
+    ...createNodeComponentJobHandlers({ store, vault, ikuaiFactory: node => createIkuaiClient(node, vault) }),
     ...websiteHandlers({ store, vault }),
     ...createAdminVmJobHandlers({ store, vault, directPve: resolveDirectPve }),
     ...createInstanceTransferJobHandlers({ store, vault, directPve: resolveDirectPve, revokeConsole: id => vncBroker.revokeInstance(id) }),
