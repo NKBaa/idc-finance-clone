@@ -4294,12 +4294,6 @@ export async function nodeComponentsModal(nodeId) {
           </div>
           ${downloadingGateway ? statusBadge('warning', '下载中...') : gateway.installed ? statusBadge('active', '网关模板已就绪') : statusBadge('pending', '未下载网关模板')}
         </header>
-        <dl class="nc-gateway-specs">
-          <div><dt>CPU</dt><dd>2 <span>vCPU</span></dd></div>
-          <div><dt>内存</dt><dd>1 <span>GiB</span></dd></div>
-          <div><dt>系统盘</dt><dd>8 <span>GiB</span></dd></div>
-          <div><dt>模板大小</dt><dd>${formatBytes(gateway.size)}</dd></div>
-        </dl>
         <dl class="nc-gateway-config">
           <div><dt>存储</dt><dd>${e(gateway.storage)}</dd></div>
           <div><dt>网络</dt><dd>${gateway.network ? `${e(gateway.network.bridge)} · ${e(gateway.network.ip)}/${e(gateway.network.prefix)}${gateway.network.vlanTag ? ' · VLAN ' + e(gateway.network.vlanTag) : ''}` : '—'}</dd></div>

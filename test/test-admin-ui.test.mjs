@@ -614,7 +614,7 @@ test('gateway services enable deployment after downloading and link failed resto
   assert.match(markup, /data-deploy-gateway disabled/);
   assert.match(markup, /<section class="nc-card-block nc-gateway">/);
   assert.match(markup, /<header class="nc-gateway-head">[\s\S]*<span class="badge warning">未下载网关模板<\/span>[\s\S]*<\/header>/);
-  assert.match(markup, /<dl class="nc-gateway-specs">[\s\S]*<dt>CPU<\/dt>[\s\S]*<dt>内存<\/dt>[\s\S]*<dt>系统盘<\/dt>[\s\S]*<dt>模板大小<\/dt>/);
+  assert.doesNotMatch(markup, /nc-gateway-specs|<dt>模板大小<\/dt>/);
   assert.match(markup, /<footer class="nc-gateway-footer">[\s\S]*data-download-gateway>[\s\S]*data-deploy-gateway disabled/);
   await content.querySelector('[data-download-gateway]').click();
   assert.deepEqual(requests, [{ method: 'POST', body: { componentId: gateway.downloadId, applyToNode: false, async: true } }]);
