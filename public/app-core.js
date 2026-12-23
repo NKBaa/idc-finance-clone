@@ -142,7 +142,8 @@ export const instancesLink = instance => `${instance.kind === 'cloud' ? '/cloud-
 function localErrorForm(context) {
   const element = context && typeof context.closest === 'function' ? context : null;
   if (!element) return null;
-  const form = element.matches?.('form') ? element : element.closest('form');
+  const form = element.matches?.('form') ? element
+    : element.closest('form') || element.closest('dialog')?.querySelector('form');
   if (!form || form.isConnected === false) return null;
   const ownerDialog = form.closest?.('dialog');
   if (ownerDialog?.open === false) return null;
@@ -158,25 +159,32 @@ function showLocalError(context, message) {
 
 export function flash(message, err = false, context = null) {
   if (err) {
-    const active = context || (typeof document !== 'undefined' ? document.activeElement : null);
-    if (showLocalError(active, message)) return;
+    const active = typeof context === 'function' ? context()
+      : context || (dialog?.open ? dialog.querySelector('form')
+        : typeof document !== 'undefined' ? document.activeElement : null);
+    if (showLocalError(active, message)) {
+      status.textContent = '';
+      status.className = '';
+      clearTimeout(statusTimer);
+      return;
+    }
   }
   status.className = err ? 'toast error' : 'toast';
   status.textContent = t(message);
   clearTimeout(statusTimer);
   statusTimer = setTimeout(() => { status.textContent = ''; status.className = ''; }, 4200);
 }
-export function submitBackgroundTask(task, { pending = '任务已提交，正在后台执行', success = '任务已完成', failure = '任务执行失败，请检查实例状态', refresh = rerender } = {}) {
-  dialog.close();
+export function submitBackgroundTask(task, { pending = '任务已提交，正在后台执行', success = '任务已完成', failure = '任务执行失败，请检查实例状态', refresh = rerender, closeDialog = true, context = null } = {}) {
+  if (closeDialog) dialog.close();
   flash(pending);
   void Promise.resolve().then(task).then(async result => {
     try {
       flash(typeof success === 'function' ? success(result) : success);
       if (refresh) await refresh(result);
     } catch (error) {
-      flash(error?.message || failure, true);
+      flash(error?.message || failure, true, context);
     }
-  }, error => flash(error?.message || failure, true));
+  }, error => flash(error?.message || failure, true, context));
 }
 export function fallbackExecCopy(str) {
   try {
@@ -241,11 +249,12 @@ export function setBtnLoading(button, loading, loadingText = '') {
 }
 export async function runAction(button, fn, loadingText = '') {
   if (button?.disabled) return;
+  const context = button?.closest?.('dialog') || button;
   setBtnLoading(button, true, loadingText);
   try {
     return await fn();
   } catch (error) {
-    flash(error?.message || '操作失败，请稍后重试', true, button);
+    flash(error?.message || '操作失败，请稍后重试', true, context);
   } finally {
     setBtnLoading(button, false);
   }

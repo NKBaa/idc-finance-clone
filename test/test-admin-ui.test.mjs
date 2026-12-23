@@ -679,12 +679,44 @@ test('gateway services enable deployment after downloading and link failed resto
   extraJobs = [{ id: 1606, type: 'node_component_delete', status: 'completed', payload: { componentId: gateway.downloadId } }];
   await tick();
   assert.doesNotMatch(markup, /#1606/);
+  extraJobs.push({ id: 1607, type: 'node_gateway_upgrade', status: 'failed', payload: { vmid: '301' }, error: '旧网关升级失败' });
+  await tick();
+  assert.match(markup, /升级网关 · #1607/);
+  extraJobs.push({ id: 1608, type: 'node_gateway_upgrade', status: 'completed', payload: { vmid: '301' } });
+  await tick();
+  assert.doesNotMatch(markup, /#1607|旧网关升级失败/);
+  assert.match(markup, /data-inspect-gateway>查看虚拟机/);
   await content.querySelector('[data-inspect-gateway]').click();
   assert.equal(destination, '/cloud-servers/server?nodeId=edge&vmid=108&from=vms');
   assert.equal(dialog.open, false);
 });
 
-test('gateway upgrade closes the modal immediately and reports background completion or verified rollback', async () => {
+test('successful gateway work clears recovered failure cards on every render', () => {
+  const start = source.indexOf('    const gateway = data.gateway;', source.indexOf('async function nodeComponentsModal('));
+  const end = source.indexOf('    const gatewayNetworkOptions =', start);
+  const failedUpgrade = { id: 10, type: 'node_gateway_upgrade', status: 'failed',
+    payload: { gatewayId: 7, vmid: '301' }, updatedAt: '2026-12-19T01:00:00Z' };
+  const failedDeployment = { id: 11, type: 'node_component_install', status: 'failed',
+    payload: { componentId: 'idc-web-gateway', vmid: '301' }, updatedAt: failedUpgrade.updatedAt };
+  const success = { id: 12, type: 'node_component_install', status: 'completed',
+    payload: { componentId: 'idc-web-gateway', vmid: '301' }, updatedAt: '2026-12-19T02:00:00Z' };
+  const visible = (jobs, instances = [{ id: 7, vmid: '301' }]) => Array.from(vm.runInNewContext(
+    source.slice(start, end) + 'jobsList.map(job => job.id)',
+    { data: { gateway: { id: 'idc-web-gateway', instances }, jobs } },
+  ));
+  assert.deepEqual(visible([failedUpgrade, failedDeployment]), [10, 11]);
+  assert.deepEqual(visible([failedUpgrade, failedDeployment, success]), [12]);
+  assert.deepEqual(visible([failedUpgrade, { ...success, status: 'running' }]), [10, 12]);
+  assert.deepEqual(visible([failedUpgrade, { ...success, type: 'node_gateway_upgrade' }]), [12]);
+  const otherVm = { ...success, payload: { ...success.payload, vmid: '302' } };
+  assert.deepEqual(visible([failedUpgrade, failedDeployment, otherVm]), [10, 11, 12]);
+  assert.deepEqual(visible([failedUpgrade, otherVm], [{ id: 8, vmid: '302' }]), [12]);
+  assert.deepEqual(visible([{ ...failedUpgrade, updatedAt: '2026-12-19T03:00:00Z' }, success]), [10, 12]);
+  assert.deepEqual(visible([failedUpgrade, { ...success, id: 9 }]), [9]);
+  assert.deepEqual(visible([{ ...failedUpgrade, updatedAt: '' }, { ...success, updatedAt: '' }]), [12]);
+});
+
+test('gateway upgrade keeps the component modal open and reports background completion or verified rollback', async () => {
   const start = source.indexOf("    content.querySelectorAll('[data-upgrade-gateway]')");
   const end = source.indexOf("    content.querySelector('[data-download-gateway]')", start);
   const background = source.slice(source.indexOf('function submitBackgroundTask('), source.indexOf('function fallbackExecCopy('));
@@ -696,11 +728,12 @@ test('gateway upgrade closes the modal immediately and reports background comple
     vm.runInNewContext(background + source.slice(start, end), {
       dialog, nodeId: 'edge', gateway: { instances: [{ id: 9, vmid: '301' }] },
       content: { querySelectorAll: () => [button] },
-      confirmAction: async () => true, rerender() {},
+      confirmAction: async () => true, isCurrent: () => dialog.open,
+      componentFeedbackContext: () => dialog.open ? {} : null, renderModal: async () => {},
       flash: (message, error = false) => messages.push({ message, error }),
       setTimeout: resolve => resolve(),
       async api(path, method) {
-        assert.equal(dialog.open, false);
+        assert.equal(dialog.open, true);
         if (method === 'POST') {
           assert.equal(path, '/admin/compute-nodes/edge/gateways/9/upgrade');
           return { job: { id: 77 } };
@@ -711,7 +744,7 @@ test('gateway upgrade closes the modal immediately and reports background comple
       },
     });
     await listener();
-    assert.equal(dialog.open, false);
+    assert.equal(dialog.open, true);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(polls, 2);
     assert.equal(messages.at(-1).error, terminal === 'failed');

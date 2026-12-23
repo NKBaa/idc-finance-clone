@@ -3947,6 +3947,7 @@ export async function nodeComponentsModal(nodeId) {
   let pollTimer = null;
   let pollingBusy = false;
   let confirmingTemplateDeletion = false;
+  let gatewayRemovalPending = false;
   const deletions = templateDeletesByNode.get(nodeId) || { vmids: new Set() };
   let templateDeleteFeedback = null;
   const clearPoll = () => {
@@ -3957,6 +3958,7 @@ export async function nodeComponentsModal(nodeId) {
   dialog.classList.add('wizard-dialog');
   let componentContent = dialog.querySelector('.modal-content');
   const isCurrent = () => dialog.open && dialog.querySelector('.modal-content') === componentContent;
+  const componentFeedbackContext = () => isCurrent() ? componentContent : null;
   const showTemplateFeedback = feedback => {
     templateDeleteFeedback = feedback;
     const status = isCurrent() && dialog.querySelector('[data-template-feedback]');
@@ -4193,8 +4195,24 @@ export async function nodeComponentsModal(nodeId) {
     };
     const linuxCompRows = renderCompRows((data.components || []).filter(item => item.osFamily !== 'windows'));
     const winCompRows = renderCompRows((data.components || []).filter(item => item.osFamily === 'windows'));
-    const jobsList = data.jobs || [];
     const gateway = data.gateway;
+    const successfulGatewayJobs = (data.jobs || []).filter(job => job.status === 'completed'
+      && (job.type === 'node_gateway_upgrade' || (job.type === 'node_component_install' && job.payload?.componentId === gateway?.id)));
+    const jobsList = (data.jobs || []).filter(job => {
+      if (job.status !== 'failed' || !(job.type === 'node_gateway_upgrade'
+          || (job.type === 'node_component_install' && job.payload?.componentId === gateway?.id))) return true;
+      const vmid = job.payload?.vmid;
+      const retiredUpgrade = job.type === 'node_gateway_upgrade' && Array.isArray(gateway?.instances)
+        && !gateway.instances.some(vm => String(vm.id) === String(job.payload?.gatewayId) || String(vm.vmid) === String(vmid));
+      return !successfulGatewayJobs.some(success => {
+        const completedAt = Date.parse(success.updatedAt || success.createdAt);
+        const failedAt = Date.parse(job.updatedAt || job.createdAt);
+        const newer = Number.isFinite(completedAt) && Number.isFinite(failedAt)
+          ? completedAt > failedAt : Number(success.id) > Number(job.id);
+        const sameGateway = vmid && String(vmid) === String(success.payload?.vmid || success.result?.vmid);
+        return newer && (sameGateway || retiredUpgrade || (job.type === 'node_component_install' && !vmid));
+      });
+    });
     const gatewayNetworkOptions = gateway?.networkOptions?.length ? gateway.networkOptions : gateway?.network ? [gateway.network] : [];
     const gatewayAddressOptions = gatewayNetworkOptions.map(network => [network.addressId, `${network.bridge} · ${network.ip}/${network.prefix}${network.vlanTag ? ` · VLAN ${network.vlanTag}` : ''}`]);
     const gatewayJob = gateway && jobsList.find(job => job.type === 'node_component_install' && job.payload?.componentId === gateway.id);
@@ -4203,7 +4221,7 @@ export async function nodeComponentsModal(nodeId) {
     const gatewayRemovals = jobsList.filter(job => job.type === 'node_component_delete');
     const visibleGatewayJob = job => job && !['completed', 'cancelled'].includes(job.status) ? job : null;
     const visibleJobs = jobsList.filter(job => !['completed', 'cancelled'].includes(job.status));
-    const removingGateway = gatewayRemovals.some(job => ['pending', 'running'].includes(job.status));
+    const removingGateway = gatewayRemovalPending || gatewayRemovals.some(job => ['pending', 'running'].includes(job.status));
     const downloadingGateway = ['pending', 'running'].includes(gatewayDownloadJob?.status);
     const deploying = ['pending', 'running'].includes(gatewayJob?.status);
     const upgrading = ['pending', 'running'].includes(gatewayUpgradeJob?.status);
@@ -4370,6 +4388,7 @@ export async function nodeComponentsModal(nodeId) {
     // Only carry the draft across renders of this node's component dialog.
     const previousFields = componentContent.querySelector('.nc-gateway-deployment-fields');
     const gatewayDetailsOpen = componentContent.querySelector('.nc-gateway-details')?.open;
+    const previousError = isCurrent() ? dialog.querySelector('.form-error')?.textContent : '';
     const showGateway = gateway && activeTab === 'services';
     modal(`节点模板与组件 · ${nodeId}`,
       `<div class="nc-modal-body">${showGateway ? '' : statusSummary}${subTabs}${templatesPanel}${rescuePanel}${imagePanel}${gatewayPanel}${jobsPanel}</div>`,
@@ -4383,6 +4402,8 @@ export async function nodeComponentsModal(nodeId) {
     if (closeBtn) closeBtn.textContent = showGateway ? t('关闭窗口') : '关闭';
     const content = dialog.querySelector('.modal-content');
     componentContent = content;
+    const errorBox = dialog.querySelector('.form-error');
+    if (errorBox && previousError) errorBox.textContent = previousError;
     const deployButton = content.querySelector('[data-deploy-gateway]');
     const refreshButton = dialog.querySelector('.modal-footer [type="submit"]');
     if (refreshButton && gateway) refreshButton.formNoValidate = true;
@@ -4584,7 +4605,7 @@ export async function nodeComponentsModal(nodeId) {
           flash(t('已解除「{name}」的云端映射', { name: alias }));
         }
         await renderModal();
-      } catch (error) { flash(error.message, true, button); }
+      } catch (error) { flash(error.message, true, componentFeedbackContext); }
       finally { button.disabled = false; }
     }));
     content.querySelectorAll('[data-import-gh]').forEach(button => button.addEventListener('click', async () => {
@@ -4617,7 +4638,7 @@ export async function nodeComponentsModal(nodeId) {
         flash(`已提交 GitHub 模板下载导入任务 #${res.job?.id || ''}`);
         await renderModal();
       } catch (err) {
-        flash(err.message, true, button);
+        flash(err.message, true, componentFeedbackContext);
         button.disabled = false;
       }
     }));
@@ -4632,7 +4653,7 @@ export async function nodeComponentsModal(nodeId) {
         const result = await api('/admin/jobs/' + id + '/' + op, 'POST', {});
         flash(op === 'template-cleanup' ? `已清理 ${result.deleted} 个暂存文件` : op === 'retry' ? '任务已重新入队' : result.status === 'cancelled' ? '任务已取消' : '已请求取消');
         await renderModal();
-      } catch (error) { flash(error.message, true, button); }
+      } catch (error) { flash(error.message, true, componentFeedbackContext); }
       finally { button.disabled = false; }
     }));
     content.querySelectorAll('[data-bind-template]').forEach(button => button.addEventListener('click', async () => {
@@ -4710,7 +4731,7 @@ export async function nodeComponentsModal(nodeId) {
         });
         flash(res.result ? 'Linux 救援镜像已就绪并配置到节点' : `已入队 Linux 救援镜像下载任务 #${res.job?.id || ''}`);
         await renderModal();
-      } catch (err) { flash(err.message, true, button); button.disabled = false; }
+      } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
     });
     content.querySelector('[data-install-winpe]')?.addEventListener('click', async (ev) => {
       const button = ev.currentTarget;
@@ -4729,7 +4750,7 @@ export async function nodeComponentsModal(nodeId) {
         });
         flash(res.result ? 'Windows PE 救援镜像已就绪并配置到节点' : `已入队 Windows PE 下载任务 #${res.job?.id || ''}`);
         await renderModal();
-      } catch (err) { flash(err.message, true, button); button.disabled = false; }
+      } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
     });
     content.querySelectorAll('[data-activate-rescue]').forEach(button => button.addEventListener('click', () => runAction(button, async () => {
       const osType = button.dataset.activateRescue;
@@ -4747,7 +4768,7 @@ export async function nodeComponentsModal(nodeId) {
       await renderModal();
     }, '切换中...')));
     const removeGateway = async (button, vm, force = false) => {
-      if (confirmingTemplateDeletion || removingGateway) return;
+      if (confirmingTemplateDeletion || gatewayRemovalPending || removingGateway) return;
       confirmingTemplateDeletion = true;
       let confirmed;
       try {
@@ -4760,20 +4781,34 @@ export async function nodeComponentsModal(nodeId) {
         });
       } finally { confirmingTemplateDeletion = false; }
       if (!confirmed || !isCurrent()) return;
+      gatewayRemovalPending = true;
+      button.disabled = true;
       submitBackgroundTask(async () => {
-        const componentId = vm ? gateway.id : gateway.downloadId;
-        const query = vm ? '?gatewayId=' + encodeURIComponent(vm.id) + (force ? '&force=1' : '') : '';
-        const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/${encodeURIComponent(componentId)}${query}`, 'DELETE');
-        while (true) {
-          await new Promise(resolve => setTimeout(resolve, 2000));
-          const { jobs } = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/jobs');
-          const job = jobs.find(row => row.id === result.job.id);
-          if (!job) throw new Error('网关删除任务状态暂不可用，请查看任务列表');
-          if (job.status === 'completed') return;
-          if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error || '网关删除失败，请查看任务列表');
+        try {
+          const componentId = vm ? gateway.id : gateway.downloadId;
+          const query = vm ? '?gatewayId=' + encodeURIComponent(vm.id) + (force ? '&force=1' : '') : '';
+          const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/${encodeURIComponent(componentId)}${query}`, 'DELETE');
+          if (isCurrent()) await renderModal();
+          while (true) {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            const { jobs } = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/jobs');
+            const job = jobs.find(row => row.id === result.job.id);
+            if (!job) throw new Error('网关删除任务状态暂不可用，请查看任务列表');
+            if (job.status === 'completed') return;
+            if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error || '网关删除失败，请查看任务列表');
+          }
+        } catch (error) {
+          gatewayRemovalPending = false;
+          if (isCurrent()) await renderModal();
+          throw error;
+        } finally {
+          gatewayRemovalPending = false;
+          if (button.isConnected !== false) button.disabled = false;
         }
       }, { pending: '正在提交服务组件删除任务', success: vm ? (force ? '网关及关联网站配置已删除' : '网关已删除') : '网关模板已删除',
-        failure: '网关删除状态暂不可用，请查看任务列表' });
+        failure: '网关删除状态暂不可用，请查看任务列表', closeDialog: false,
+        context: componentFeedbackContext,
+        refresh: async () => { if (isCurrent()) await renderModal(); } });
     };
     content.querySelector('[data-delete-gateway-template]')?.addEventListener('click', event => removeGateway(event.currentTarget));
     content.querySelectorAll('[data-delete-gateway]').forEach(button => button.addEventListener('click', () => {
@@ -4802,7 +4837,9 @@ export async function nodeComponentsModal(nodeId) {
           if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error || '网关升级失败，请查看恢复结果');
         }
       }, { pending: '正在提交网关升级任务', success: '网关升级已完成，服务校验通过',
-        failure: '网关升级状态暂不可用，请查看任务列表' });
+        failure: '网关升级状态暂不可用，请查看任务列表', closeDialog: false,
+        context: componentFeedbackContext,
+        refresh: async () => { if (isCurrent()) await renderModal(); } });
     }));
     content.querySelector('[data-download-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
       const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
@@ -4877,7 +4914,7 @@ export async function nodeComponentsModal(nodeId) {
         const res = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', { componentId: cid, applyToNode: true, async: true });
         flash(res.result ? '组件已就绪并应用到节点' : `已入队下载任务 #${res.job?.id || ''}`);
         await renderModal();
-      } catch (err) { flash(err.message, true, button); button.disabled = false; }
+      } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
     }));
 
     const hasActiveNodeJobs = (data.jobs || []).some(j => ['pending', 'running'].includes(j.status));
