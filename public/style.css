@@ -1613,7 +1613,7 @@ dialog:has(.site-editor) .dialog-feedback:not(:empty){margin:12px 24px 0}
 .website-list .toolbar-extra>:is([data-site-new],[data-site-settings],[data-cert],[data-account],a){order:-2}
 .website-list .bulk-menu{order:-1}
 .website-list .bulk-actions{right:auto;left:0}
-.website-list .filters{display:flex;flex-direction:row;margin-left:auto;gap:9px;min-width:0;align-items:center}
+.website-list .filters{display:flex;flex-direction:row;margin-left:0;gap:9px;min-width:0;align-items:center}
 .website-list .filters .search-field{width:clamp(215px,18vw,300px);min-width:0}
 .website-list .filters select{width:118px;text-overflow:ellipsis}
 .website-list :is([data-clear],[data-site-refresh]){padding:0;width:37px;height:37px}
