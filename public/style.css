@@ -1770,6 +1770,14 @@ dialog:has(.site-editor) .form-error:not(:empty){padding:0 24px 16px;margin:0}
 .site-editor-menu .btn[aria-pressed=true],.site-editor-menu .btn:hover{color:var(--blue);background:var(--tint)}
 .site-editor-main{flex:1;min-width:0;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:0 4px 16px 0}
 .site-editor-picker{display:none}
+.site-editor-main [data-wizard-pane]>strong{display:block;margin:0 0 2px;color:var(--ink);font-size:18px;letter-spacing:-.02em}
+.site-editor-section-intro{display:grid;gap:4px;padding:2px 0 8px;border-bottom:1px solid var(--line)}
+.site-editor-section-intro>strong,.site-editor-subsection>strong{font-size:14px;color:var(--ink)}
+.site-editor-section-intro>small,.site-editor-subsection>small{color:var(--muted);line-height:1.5}
+.site-editor-subsection{display:grid;gap:12px;padding:14px;border:1px solid var(--line);border-radius:10px;background:color-mix(in srgb,var(--head) 38%,var(--card))}
+.site-editor-subsection>small{margin-top:-6px}
+.site-editor-menu .btn{transition:background-color .16s ease,color .16s ease}
+.site-editor-main [data-wizard-pane]>.site-switches{padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--card)}
 .site-bindings .switch-check:has(input:disabled){opacity:.55;cursor:not-allowed}
 .site-editor-main pre{padding:16px;background:var(--head);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;margin:0}
 .site-log-head,.site-domain-entry{display:flex;align-items:center;justify-content:space-between;gap:10px}

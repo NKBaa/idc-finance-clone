@@ -62,9 +62,8 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
   const names = site?.domains.slice() || [];
   const disabled = new Set(names.filter(name => httpsOff(site, name)));
   const text = (label, name, placeholder, maxlength = 160) => field(label, input(name, { value: policy[name], placeholder, maxlength }));
-  const limit = (label, name, max) => field(label, input(name, { type: 'number', value: policy[name], placeholder: '0', min: 0, max }));
   const panels = [
-    ['basic', '域名设置', 'globe', `
+    ['basic', '基础设置', 'globe', `
       ${server}
       <div class="site-domain-entry">${field('绑定域名（最多 5 个）', input('domains', { placeholder: 'example.com, www.example.com' }))}
         ${btn('添加', 'secondary', 'data-add-domain', 'plus')}</div>
@@ -79,11 +78,8 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
       <div class="site-origin-preview">${icon('transfer')}<span>回源地址</span><code data-origin-preview></code></div>
       <div class="site-pair">${field('分组', input('group', { value: site?.group, maxlength: 40 }))}
         ${field('备注', input('notes', { value: site?.notes, maxlength: 200 }))}</div>`],
-    ['folder', '网站目录', 'file', text('源站路径前缀', 'folder', '/app') + '<small>填写源站 URL 路径。例如 /app 会将 /news 转发至 /app/news。留空使用根目录。</small>'],
-    ['index', '默认文档', 'file', text('默认文档', 'index', 'index.html', 96) + '<small>访问首页时请求此文件，留空由源站处理。</small>'],
-    ['limits', '流量限制', 'transfer', limit('单次请求体上限（MiB）', 'maxBodyMB', 10240) + limit('每个上游最大并发请求数', 'maxConcurrent', 10000)
-      + '<small>填 0 取消限制。带宽上限沿用服务器配置。</small>'],
     ['proxy', '反向代理', 'network', `
+      <div class="site-editor-section-intro"><strong>代理规则</strong><small>配置请求路径、上游连接和转发行为。</small></div>
       ${field('匹配路径', input('proxyPath', { value: proxy.path, placeholder: '留空代理整个网站，例如 /api' }))}
       ${field('路径匹配方式', select('proxyModifier', [['prefix','前缀匹配'],['exact','精确匹配']], proxy.modifier || 'prefix', '', { ariaLabel: '路径匹配方式' }))}
       ${field('压缩响应', select('proxyCompression', [['off','关闭'],['gzip','Gzip'],['zstd','Zstandard'],['gzip zstd','Gzip + Zstandard']], proxy.compression || 'off', '', { ariaLabel: '压缩响应' }))}
@@ -91,40 +87,43 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
       ${field('上游 TLS SNI', input('proxyUpstreamSni', { value: proxy.upstreamSni, placeholder: 'HTTPS 回源时可覆盖', maxlength: 253 }))}
       ${toggle('proxyTlsVerify', '验证上游 TLS 证书', proxy.tlsVerify !== false)}
       <small>上游使用 HTTPS 时生效。关闭校验只适合使用自签证书的回源服务。</small>
-      ${field('浏览器缓存', select('proxyBrowserCache', [['noModify','跟随源站'],['enable','启用缓存'],['disable','禁止缓存']], proxy.browserCache || 'noModify', '', { ariaLabel: '浏览器缓存' }))}
-      ${field('缓存时间', input('proxyBrowserCacheTime', { type: 'number', value: proxy.browserCacheTime || 0, min: 0, max: 3650, placeholder: '0' }))}
-      ${field('缓存时间单位', select('proxyBrowserCacheUnit', [['s','秒'],['m','分钟'],['h','小时'],['d','天'],['w','周']], proxy.browserCacheUnit || 'h', '', { ariaLabel: '缓存时间单位' }))}
       <div class="site-switches">
         ${toggle('proxyAccessLog', '记录访问日志', proxy.accessLog)}
         ${toggle('proxyWebsocket', '允许 WebSocket 升级', proxy.websocket !== false)}
-      </div>`],
-    ['headers', 'HTTP 头', 'file', `
+      </div>
+      <div class="site-editor-subsection"><strong>负载均衡</strong><small>同一服务器上的额外回源端口会加入此站点的上游池。</small>
+        ${field('额外回源端口', input('ports', { value: policy.ports?.join(', '), placeholder: '8081, 8082' }))}
+        ${field('均衡策略', select('balance', [['round_robin','轮询'],['least_conn','最少连接'],['ip_hash','按 IP 分配'],['random','随机']], policy.balance))}</div>
+      <div class="site-editor-subsection"><strong>请求与响应头</strong>
       ${field('请求头（每行 Name: value）', area('proxyRequestHeaders', 'X-Forwarded-Proto: https', headerText(proxy.requestHeaders), false))}
-      ${field('响应头（每行 Name: value）', area('proxyResponseHeaders', 'X-Frame-Options: SAMEORIGIN', headerText(proxy.responseHeaders), false))}`],
-
-    ['balance', '负载均衡', 'network', field('额外回源端口', input('ports', { value: policy.ports?.join(', '), placeholder: '8081, 8082' }))
-      + '<small>与主端口共用关联服务器，最多添加 4 个端口。保存后将逐一审核。</small>'
-      + field('均衡策略', select('balance', [['round_robin','轮询'],['least_conn','最少连接'],['ip_hash','按 IP 分配'],['random','随机']], policy.balance))],
-    ['auth', '密码访问', 'shield', text('访问用户名', 'username', '留空关闭密码访问', 48)
-      + field('访问密码', input('password', { type: 'password', autocomplete: 'new-password', minlength: 10, maxlength: 72,
-        placeholder: policy.hasPassword ? '留空保留原密码' : '至少 10 个字符' }))
-      + '<small>开启后自动启用 HTTPS 跳转。所有域名都需要开启 HTTPS。</small>'],
-    ['cors', '跨域访问', 'globe', `
+      ${field('响应头（每行 Name: value）', area('proxyResponseHeaders', 'X-Frame-Options: SAMEORIGIN', headerText(proxy.responseHeaders), false))}</div>`],
+    ['security', '安全与 HTTPS', 'shield', `
+      <div class="site-editor-section-intro"><strong>访问保护</strong><small>控制 HTTPS、访客认证和源站可见的客户端信息。</small></div>
+      <div class="site-switches">${toggle('proxyForceHttps', 'HTTP 自动跳转 HTTPS', proxy.forceHttps)}
+        ${toggle('hsts', '启用 HSTS（180 天）', policy.hsts)}</div>
+      <small>HSTS 生效后，浏览器将在有效期内强制使用 HTTPS。请先确认所有证书有效。</small>
+      ${site ? link(path + '?tab=certificates&instance=' + site.instanceId, '管理域名证书', 'secondary') : '<small>创建后可在 SSL 证书中管理各域名的 HTTPS。</small>'}
+      <div class="site-editor-subsection"><strong>密码访问</strong>
+      ${text('访问用户名', 'username', '留空关闭密码访问', 48)}
+      ${field('访问密码', input('password', { type: 'password', autocomplete: 'new-password', minlength: 10, maxlength: 72,
+        placeholder: policy.hasPassword ? '留空保留原密码' : '至少 10 个字符' }))}
+      <small>开启后自动启用 HTTPS 跳转。所有域名都需要开启 HTTPS。</small></div>
+      <div class="site-editor-subsection"><strong>跨域访问</strong>
       ${toggle('proxyCors', '启用跨域访问', proxy.cors || Boolean(site?.policy?.cors))}
       ${field('允许来源', input('allowOrigins', { value: proxy.allowOrigins || site?.policy?.cors || '*', placeholder: '* 或 https://app.example.com', maxlength: 512 }))}
       ${field('允许方法', input('allowMethods', { value: proxy.allowMethods || 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS', maxlength: 256 }))}
       ${field('允许请求头', input('allowHeaders', { value: proxy.allowHeaders || 'Authorization, Content-Type', maxlength: 512 }))}
       ${toggle('allowCredentials', '允许携带凭据', proxy.allowCredentials)}
       ${toggle('proxyPreflight', '自动响应 OPTIONS 预检', proxy.preflight !== false)}
-      <small>来源填写单个完整来源或 *。启用后网关会统一返回 CORS 响应头。</small>`],
-    ['https', 'HTTPS', 'shield', `<div class="site-switches">
-      ${toggle('proxyForceHttps', 'HTTP 自动跳转 HTTPS', proxy.forceHttps)}
-      ${toggle('hsts', '启用 HSTS（180 天）', policy.hsts)}</div>
-      <small>HSTS 生效后，浏览器将在有效期内强制使用 HTTPS。请先确认所有证书有效。</small>
-      ${site ? link(path + '?tab=certificates&instance=' + site.instanceId, '管理域名证书', 'secondary') : '<small>创建后可在 SSL 证书中管理各域名的 HTTPS。</small>'}`],
-    ['realIp', '真实 IP', 'network', toggle('realIp', '向源站发送 X-Real-IP', policy.realIp) + '<small>使用直连网关的客户端地址。</small>'],
-    ['rewrite', '伪静态', 'file', text('匹配路径', 'rewriteFrom', '/news') + text('重写到', 'rewriteTo', '/news.html')
-      + '<small>精确匹配 URL 路径，先执行重写，再拼接网站目录。</small>'],
+      <small>来源填写单个完整来源或 *。启用后网关会统一返回 CORS 响应头。</small></div>
+      ${toggle('realIp', '向源站发送 X-Real-IP', policy.realIp)}<small>使用直连网关的客户端地址。</small>`],
+    ['advanced', '高级选项', 'cog', `
+      <div class="site-editor-section-intro"><strong>请求限制与缓存</strong><small>只暴露网关实际支持的转发选项。</small></div>
+      ${field('单次请求体上限（MiB）', input('maxBodyMB', { type: 'number', value: policy.maxBodyMB, placeholder: '0', min: 0, max: 10240 }))}
+      <small>填 0 不限制请求体大小。带宽上限沿用关联服务器配置。</small>
+      ${field('浏览器缓存', select('proxyBrowserCache', [['noModify','跟随源站'],['enable','设置缓存时间'],['disable','禁用缓存']], proxy.browserCache || 'noModify', '', { ariaLabel: '浏览器缓存' }))}
+      ${field('缓存时间', input('proxyBrowserCacheTime', { type: 'number', value: proxy.browserCacheTime || 0, min: 0, max: 3650, placeholder: '0' }))}
+      ${field('缓存时间单位', select('proxyBrowserCacheUnit', [['s','秒'],['m','分钟'],['h','小时'],['d','天'],['w','周']], proxy.browserCacheUnit || 'h', '', { ariaLabel: '缓存时间单位' }))}`],
   ];
   const tabs = [['basic','基本设置','cog']];
   if (site) tabs.push(['logs','日志','file'], ['config','配置文件','file']);
@@ -178,8 +177,7 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
     submit({ action: site ? 'edit' : 'create', ids: site ? [site.id] : [], instanceId: site?.instanceId ?? Number(values.instanceId),
       generation: site?.generation, domains: names, httpOnlyDomains: names.filter(name => disabled.has(name)),
       port: Number(values.port), protocol: values.protocol, group: values.group, notes: values.notes,
-      policy: { folder: values.folder, index: values.index, rewriteFrom: values.rewriteFrom, rewriteTo: values.rewriteTo,
-        maxBodyMB: values.maxBodyMB, maxConcurrent: values.maxConcurrent, ports, balance: values.balance, username: values.username,
+      policy: { maxBodyMB: values.maxBodyMB, ports, balance: values.balance, username: values.username,
         password: values.password, cors: form.elements.proxyCors.checked ? values.allowOrigins : '', realIp: form.elements.realIp.checked, hsts },
       proxy: { forceHttps: Boolean(values.username || hsts || form.elements.proxyForceHttps.checked), compression: values.proxyCompression,
         path: values.proxyPath, modifier: values.proxyModifier, tlsVerify: form.elements.proxyTlsVerify.checked,

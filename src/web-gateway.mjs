@@ -13,14 +13,14 @@ import { templateNodeScope } from './template-delivery.mjs';
 import { natPortInUse, natRulesOverlap, normalizeImportedDnat, removeNatMapping, sameNatRouter } from './nat-service.mjs';
 
 export const gatewayComponent = Object.freeze({
-  id: 'idc-web-gateway', version: '0.3.1',
-  path: '/var/lib/vz/idc-gateway/idc-web-gateway-0.3.1.vma.zst',
-  sha256: '05d6222c61179f6d90a5521b38261ce6b86c70f7d2479643455fae069f2f8828',
-  size: 228563941,
+  id: 'idc-web-gateway', version: '0.3.2',
+  path: '/var/lib/vz/idc-gateway/idc-web-gateway-0.3.2.vma.zst',
+  sha256: 'cc282b85bcd3a1e9ba074d667d42598cfe59269d4e82d31e40b70dfcf9303cf2',
+  size: 228552691,
 });
 
 // The downloadable VM image and the in-place agent have independent release cycles.
-export const gatewayAgentVersion = '0.3.1';
+export const gatewayAgentVersion = '0.3.2';
 const gatewayVersions = ['0.1.0', '0.1.1', '0.3.0', gatewayComponent.version, gatewayAgentVersion];
 export function supportedGatewayVersion(value) {
   return gatewayVersions.includes(value);
