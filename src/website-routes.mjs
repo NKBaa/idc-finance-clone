@@ -337,6 +337,10 @@ export function changeSites(db, user, admin, body) {
     queueWebsites(db, row.gatewayId);
     log(db, user, '网站 #' + row.id + ' · ' + action, { instanceId: row.instanceId });
   }
+  if (action === 'delete') {
+    const deletedIds = new Set(selected.map(row => row.id));
+    db.websites = db.websites.filter(row => !deletedIds.has(row.id));
+  }
   return { ids: selected.map(row => row.id) };
 }
 

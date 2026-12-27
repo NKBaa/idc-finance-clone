@@ -18,6 +18,7 @@ const resolver = new Resolver({ timeout: 2500, tries: 2 });
 const reviewInterval = 6 * 3600000;
 const retryInterval = 5 * 60000;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const emptyRoutesDigest = hash([]);
 const fresh = (date, interval) => Date.parse(date) + interval > Date.now();
 const sitesFor = (db, id) => (db.websites || []).filter(site => site.gatewayId === id);
 
@@ -323,7 +324,9 @@ export function websiteHandlers({ store, vault, agentFactory = websiteAgent, dri
     async website_sync(job) {
       const db = store.read();
       const gateway = db.infraVms.find(row => row.id === Number(job.targetId));
-      if (!gateway || !sitesFor(db, gateway.id).length) return { skipped: true };
+      if (!gateway) return { skipped: true };
+      if (!sitesFor(db, gateway.id).length
+          && !gateway.gatewayDigest && !gateway.gatewayRevision && !gateway.gatewayConfigDigest) return { skipped: true };
       if (syncing.has(gateway.id) || db.asyncJobs.some(row => ['pending', 'running'].includes(row.status)
           && ((row.type === 'node_gateway_upgrade' && row.payload?.gatewayId === gateway.id)
             || (row.type === 'node_component_delete' && row.payload?.gateway?.id === gateway.id)))) {
@@ -422,6 +425,11 @@ export async function scheduleWebsites(store, sync) {
     const gateway = db.infraVms.find(row => row.id === site.gatewayId);
     return !vm || vm.userId !== site.userId || vm.status === 'deleted' || (!gateway?.gatewayNetwork && websiteGateway(db, vm));
   }).map(row => row.gatewayId));
+  for (const gateway of db.infraVms || []) {
+    const hasSites = (db.websites || []).some(site => site.gatewayId === gateway.id);
+    const hasPreviousConfig = Boolean(gateway.gatewayDigest || gateway.gatewayRevision || gateway.gatewayConfigDigest);
+    if (!hasSites && hasPreviousConfig && gateway.gatewayDigest !== emptyRoutesDigest) gatewayIds.add(gateway.id);
+  }
   for (const id of gatewayIds) {
     const targetId = String(id);
     if (store.read().asyncJobs.some(job => job.type === 'website_sync' && job.targetId === targetId

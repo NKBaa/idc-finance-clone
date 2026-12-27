@@ -67,7 +67,7 @@ function fixture() {
     await sync();
     assert.equal(db.websites[0].status, 'active');
   }
-  return { db, vm, entry, config, driver, service, snapshots, sync, review, change, create, activate };
+  return { db, vm, entry, config, driver, service, snapshots, store, sync, review, change, create, activate };
 }
 
 test('isolated sites enforce tenant ownership, canonical names, origin selection and quotas', () => {
@@ -440,7 +440,7 @@ test('legacy sites and new siblings switch together only after the old gateway c
   await activate();
   const site = db.websites[0];
   const old = db.infraVms[0];
-  const replacement = { ...old, id: 9, vmid: '302', gatewayIdentity: 'new', gatewayDigest: '' };
+  const replacement = { ...old, id: 9, vmid: '302', gatewayIdentity: 'new', gatewayDigest: '', gatewayRevision: 0, gatewayConfigDigest: '' };
   delete old.gatewayNetwork;
   db.infraVms.push(replacement);
   const routes = new Map();
@@ -523,7 +523,7 @@ test('gateway ACK loss holds the old address across deletion and a higher revisi
   assert.equal(isAddressAvailable(entry), false);
   service.online = false;
   await assert.rejects(sync, /同步失败/);
-  assert.equal(db.websites.length, 1);
+  assert.equal(db.websites.length, 0);
   assert.equal(isAddressAvailable(entry), false);
   service.online = true;
   await sync();
@@ -532,25 +532,37 @@ test('gateway ACK loss holds the old address across deletion and a higher revisi
   assert.equal(db.websites.length, 0);
 });
 
-test('a website stuck in failed gateway cleanup can queue deletion again', () => {
-  const { db, change, create } = fixture();
+test('website deletion removes the record immediately and retries gateway cleanup after failure', async () => {
+  const { db, change, create, store, service, sync } = fixture();
   const { ids } = change(create);
+  const entry = db.ipAddresses[0];
+  const site = db.websites[0];
+  site.status = 'active';
+  db.infraVms[0].gatewayDigest = 'old-routes';
+  db.infraVms[0].gatewayRevision = 4;
+  db.infraVms[0].gatewayConfigDigest = 'old-config';
+  db.ipAddresses[0].websiteGatewayId = db.infraVms[0].id;
+  releaseAddress(db, entry);
   change({ action: 'delete', ids });
-  const site = db.websites.find(row => row.id === ids[0]);
-  site.status = 'error';
   const routes = new Map();
   registerWebsiteRoutes((method, path, _access, _description, handler) => routes.set(method + path, handler));
-  assert.equal(routes.get('GET/websites')({ db, user: db.users[0] }).websites[0].removing, true);
+  assert.equal(routes.get('GET/websites')({ db, user: db.users[0] }).websites.length, 0);
+  assert.equal(db.websites.length, 0);
+  assert.equal(isAddressAvailable(entry), false);
   const failedSync = db.asyncJobs.find(job => job.type === 'website_sync');
+  assert.equal(failedSync.status, 'pending');
+  service.online = false;
+  await assert.rejects(sync, /同步失败/);
+  assert.equal(isAddressAvailable(entry), false);
   failedSync.status = 'failed';
-  const previousGeneration = site.generation;
-
-  change({ action: 'delete', ids });
-
-  assert.equal(site.removing, true);
-  assert.equal(site.status, 'removing');
-  assert.equal(site.generation, previousGeneration + 1);
-  assert.equal(db.asyncJobs.filter(job => job.type === 'website_sync' && job.status === 'pending').length, 1);
+  service.online = true;
+  let scheduled = 0;
+  await scheduleWebsites(store, async () => { scheduled++; });
+  assert.equal(scheduled, 1);
+  await sync();
+  assert.equal(isAddressAvailable(entry), true);
+  assert.ok(db.infraVms[0].gatewayDigest);
+  assert.notEqual(db.infraVms[0].gatewayDigest, 'old-routes');
 });
 
 test('review outages preserve approved sites, high risk blocks them and new origins must be reviewed', async () => {
@@ -723,7 +735,7 @@ test('runtime drift forces reapply even at equal revision and route count, and m
   service.apply = async ({ revision }) => ({ revision, routes: 0 });
   await assert.rejects(sync, /同步失败/);
   assert.equal(isAddressAvailable(entry), false);
-  assert.equal(db.websites.length, 1);
+  assert.equal(db.websites.length, 0);
 });
 
 test('first review failures show their stage and retry time and clear after recovery', async () => {
