@@ -533,6 +533,15 @@ test('gateway ACK loss holds the old address across deletion and a higher revisi
   assert.equal(db.websites.length, 0);
 });
 
+test('gateway sync errors preserve the diagnostic at the end of long command output', async () => {
+  const { db, activate, service, sync } = fixture();
+  await activate();
+  service.digest = 'changed';
+  service.apply = async () => { throw new Error('Caddy output '.repeat(50) + 'actual reload failure'); };
+  await assert.rejects(sync, /actual reload failure/);
+  assert.match(db.infraVms[0].gatewayError, /actual reload failure/);
+});
+
 test('website deletion removes the record immediately and retries gateway cleanup after failure', async () => {
   const { db, change, create, store, service, sync } = fixture();
   const { ids } = change(create);

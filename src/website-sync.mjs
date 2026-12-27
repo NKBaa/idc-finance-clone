@@ -341,7 +341,7 @@ export function websiteHandlers({ store, vault, agentFactory = websiteAgent, dri
         };
         return await reconcile(store, gateway, agent, driver, resolveTxt, checkTarget);
       } catch (error) {
-        const detail = String(error?.message || '未知错误').replace(/\s+/g, ' ').slice(0, 240);
+        const detail = String(error?.message || '未知错误').replace(/\s+/g, ' ').slice(-900);
         const message = '网关同步失败：' + detail;
         store.write(state => {
           const row = state.infraVms.find(item => item.id === gateway.id);
