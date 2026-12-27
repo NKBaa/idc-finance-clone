@@ -238,7 +238,8 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
       button.setAttribute('aria-pressed', String(button.dataset.sitePanel === selected));
     }
     for (const pane of form.querySelectorAll('[data-wizard-pane]')) pane.hidden = pane.dataset.wizardPane !== id;
-    form.querySelector('.modal-content').scrollTop = 0;
+    form.querySelector('.site-editor-main').scrollTop = 0;
+    menu.scrollTop = 0;
     if (id === 'logs') void loadLogs();
   }
   form.addEventListener('click', event => {

@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { appSource, i18nStubs } from './app-source.mjs';
 
 const source = appSource;
+const styles = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
 const instanceManageSource = source.slice(source.indexOf('function instanceManageMenu('), source.indexOf('async function adminUserVmsPage('));
 const guest = { user: null, csrf: null };
 const restricted = { user: { id: 1001, name: '平台管理员', username: 'admin', role: 'admin', mustChangePassword: true }, csrf: 'initial-csrf' };
@@ -31,6 +32,13 @@ test('website management is the last item under Product and Services', () => {
   assert.ok(navigation.includes("menuLink('/websites', '网站管理', 'globe')"));
   const directory = source.slice(source.indexOf('const platformShortcuts ='), source.indexOf('function platformDirectory('));
   assert.ok(directory.includes("['websites', 'globe']"));
+});
+
+test('website editor keeps the left menu and right settings pane on separate scroll areas', () => {
+  assert.match(styles, /.site-editor-body{[^}]*overflow:hidden/);
+  assert.match(styles, /.site-editor-menu{[^}]*overflow-y:auto[^}]*overscroll-behavior:contain/);
+  assert.match(styles, /.site-editor-main{[^}]*overflow-y:auto[^}]*overscroll-behavior:contain/);
+  assert.match(styles, /.site-editor-body{display:block;min-height:auto;overflow:visible/);
 });
 
 test('website creation follows the server, origin and publish steps before submitting deployment', () => {
