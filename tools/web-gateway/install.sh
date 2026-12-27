@@ -21,6 +21,10 @@ EOF
     caddy validate --config "$config.new" --adapter caddyfile
     mv "$config.new" "$config"
 fi
+install -d -o caddy -g caddy -m 0750 /var/lib/caddy
+install -d -o caddy -g caddy -m 0750 /var/lib/caddy/.local
+install -d -o caddy -g caddy -m 0750 /var/lib/caddy/.local/share
+install -d -o caddy -g caddy -m 0750 /var/lib/caddy/.local/share/caddy
 install -m 0755 idc-gateway /usr/local/bin/idc-gateway.new
 mv /usr/local/bin/idc-gateway.new /usr/local/bin/idc-gateway
 systemctl enable --now caddy

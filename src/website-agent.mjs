@@ -123,7 +123,7 @@ else:
     print(json.dumps({'pages':pages},ensure_ascii=False))`;
 
 // Run alongside the agent so installed 0.1.0 images also attest the live Caddy config.
-const attest = String.raw`import fcntl, hashlib, http.client, json, os, pathlib, subprocess, sys
+const attest = String.raw`import fcntl, grp, hashlib, http.client, json, os, pathlib, pwd, subprocess, sys
 operation = sys.argv[1]
 env = {**os.environ, 'HOME': '/root', 'XDG_CONFIG_HOME': '/root/.config'}
 maintenance = open('/run/idc-gateway-maintenance.lock', 'a')
@@ -131,6 +131,12 @@ fcntl.flock(maintenance, fcntl.LOCK_EX)
 journal = pathlib.Path('/usr/local/bin/.idc-gateway-upgrade.json')
 if journal.exists() and json.loads(journal.read_text()).get('phase') == 'installing':
     sys.exit('Gateway upgrade recovery required')
+caddy_uid = pwd.getpwnam('caddy').pw_uid
+caddy_gid = grp.getgrnam('caddy').gr_gid
+for directory in ('/var/lib/caddy', '/var/lib/caddy/.local', '/var/lib/caddy/.local/share', '/var/lib/caddy/.local/share/caddy'):
+    os.makedirs(directory, mode=0o750, exist_ok=True)
+    os.chown(directory, caddy_uid, caddy_gid)
+    os.chmod(directory, 0o750)
 try:
     result = json.loads(subprocess.check_output(
         ['/usr/local/bin/idc-gateway', operation], stdin=sys.stdin, env=env, stderr=subprocess.PIPE))

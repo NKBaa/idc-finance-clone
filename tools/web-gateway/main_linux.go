@@ -20,8 +20,9 @@ import (
 )
 
 const configPath = "/etc/caddy/Caddyfile"
+const caddyDataDir = "/var/lib/caddy"
 
-var version = "0.3.1"
+var version = "0.3.3"
 
 func reload(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -43,6 +44,22 @@ func reload(path string) error {
 		return fmt.Errorf("Caddy reload failed: %w: %s", err, output)
 	}
 	return fmt.Errorf("Caddy reload failed: %w", err)
+}
+
+func ensureCaddyStorage(root string, uid, gid int) error {
+	paths := []string{root, filepath.Join(root, ".local"), filepath.Join(root, ".local", "share"), filepath.Join(root, ".local", "share", "caddy")}
+	for _, path := range paths {
+		if err := os.MkdirAll(path, 0750); err != nil {
+			return err
+		}
+		if err := os.Chown(path, uid, gid); err != nil {
+			return err
+		}
+		if err := os.Chmod(path, 0750); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func install(path string, previous, next []byte, gid int, activate func(string) error) error {
@@ -81,12 +98,23 @@ func install(path string, previous, next []byte, gid int, activate func(string) 
 }
 
 func apply(cfg snapshot, previous, next []byte) error {
+	caddyUser, err := user.Lookup("caddy")
+	if err != nil {
+		return err
+	}
+	uid, err := strconv.Atoi(caddyUser.Uid)
+	if err != nil {
+		return err
+	}
 	group, err := user.LookupGroup("caddy")
 	if err != nil {
 		return err
 	}
 	gid, err := strconv.Atoi(group.Gid)
 	if err != nil {
+		return err
+	}
+	if err = ensureCaddyStorage(caddyDataDir, uid, gid); err != nil {
 		return err
 	}
 	if err = os.MkdirAll(certDir, 0750); err != nil {

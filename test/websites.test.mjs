@@ -710,6 +710,7 @@ test('guest transport pins the node, sends the snapshot through stdin and verifi
     assert.match(nodeProgram, /Gateway operation failed \(exitcode /);
     assert.match(input.program, /Gateway agent failed \(exitcode /);
     assert.match(input.program, /Caddy configuration validation failed/);
+    assert.match(input.program, /var\/lib\/caddy\/\.local\/share\/caddy/);
     assert.equal(input.vmid, gateway.vmid);
     assert.deepEqual(input.data, snapshot);
     assert.ok(!command.includes('green.test'));
@@ -823,10 +824,13 @@ with patch.object(socket,'create_connection',connect): exec(program,{})`;
 test('guest verifies Caddy runtime against the adapted file before acknowledging a snapshot', async () => {
   const { db } = fixture();
   const gateway = { ...db.infraVms[0], gatewayIdentity: 'a'.repeat(64) };
-  const harness = String.raw`import http.client, io, json, pathlib, subprocess, sys
+  const harness = String.raw`import http.client, io, json, os, pathlib, subprocess, sys
 from unittest.mock import patch, mock_open
 import types
 sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=2, flock=lambda *args: None)
+sys.modules['grp'] = types.SimpleNamespace(getgrnam=lambda name: types.SimpleNamespace(gr_gid=0))
+sys.modules['pwd'] = types.SimpleNamespace(getpwnam=lambda name: types.SimpleNamespace(pw_uid=0))
+import grp, pwd
 operation, program, runtime, *flags = sys.argv[1:]
 sys.argv = [sys.argv[0], operation, *flags]
 def agent(args, **options):
@@ -844,7 +848,7 @@ class Connection:
         response = io.BytesIO(runtime.encode())
         response.status = 200
         return response
-with patch('builtins.open',mock_open()), patch.object(pathlib.Path,'exists',return_value=False), patch.object(http.client,'HTTPConnection',Connection), patch.object(pathlib.Path,'read_bytes',return_value=b'unchanged'), patch.object(subprocess,'check_output',agent):
+with patch('builtins.open',mock_open()), patch.object(pathlib.Path,'exists',return_value=False), patch.object(http.client,'HTTPConnection',Connection), patch.object(pathlib.Path,'read_bytes',return_value=b'unchanged'), patch.object(os,'makedirs'), patch.object(os,'chown',create=True), patch.object(os,'chmod'), patch.object(subprocess,'check_output',agent):
     exec(program,{})`;
   let runtime = '{"apps":{}}';
   const agent = websiteAgent(db.computeNodes[0], gateway, null, async (_, command, options) => {

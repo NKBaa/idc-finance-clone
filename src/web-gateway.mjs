@@ -20,8 +20,8 @@ export const gatewayComponent = Object.freeze({
 });
 
 // The downloadable VM image and the in-place agent have independent release cycles.
-export const gatewayAgentVersion = '0.3.2';
-const gatewayVersions = ['0.1.0', '0.1.1', '0.3.0', '0.3.1', gatewayComponent.version, gatewayAgentVersion];
+export const gatewayAgentVersion = '0.3.3';
+const gatewayVersions = ['0.1.0', '0.1.1', '0.3.0', '0.3.1', '0.3.2', gatewayComponent.version, gatewayAgentVersion];
 export function supportedGatewayVersion(value) {
   return gatewayVersions.includes(value);
 }
