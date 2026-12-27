@@ -1765,8 +1765,8 @@ dialog:has(.site-editor) .form-error:not(:empty){padding:0 24px 16px;margin:0}
 .site-editor [data-wizard-pane]{display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
 .site-editor .field>span{font-size:13px}
 .site-editor-body{display:flex;flex:1;min-height:0;align-items:stretch;gap:26px;margin-top:18px;overflow:hidden}
-.site-editor-menu{display:grid;align-content:start;gap:3px;flex:0 0 156px;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;border-right:1px solid var(--line);padding:0 16px 12px 0}
-.site-editor-menu .btn{justify-content:flex-start;gap:10px;min-height:36px;color:var(--muted);font-weight:500;font-size:14px}
+.site-editor-menu{display:grid;align-content:start;gap:3px;flex:0 0 156px;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;border-right:1px solid var(--line);padding:0 16px 12px 0}
+.site-editor-menu .btn{width:100%;min-width:0;justify-content:flex-start;gap:10px;min-height:36px;color:var(--muted);font-weight:500;font-size:14px}
 .site-editor-menu .btn[aria-pressed=true],.site-editor-menu .btn:hover{color:var(--blue);background:var(--tint)}
 .site-editor-main{flex:1;min-width:0;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:0 4px 16px 0}
 .site-editor-picker{display:none}
