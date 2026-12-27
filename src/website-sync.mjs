@@ -340,16 +340,18 @@ export function websiteHandlers({ store, vault, agentFactory = websiteAgent, dri
           return agentFactory(node, target, vault).status({ verify: true });
         };
         return await reconcile(store, gateway, agent, driver, resolveTxt, checkTarget);
-      } catch {
+      } catch (error) {
+        const detail = String(error?.message || '未知错误').replace(/\s+/g, ' ').slice(0, 240);
+        const message = '网关同步失败：' + detail;
         store.write(state => {
           const row = state.infraVms.find(item => item.id === gateway.id);
-          if (row) row.gatewayError = '网关同步失败';
+          if (row) row.gatewayError = message;
           for (const site of sitesFor(state, gateway.id)) {
             const vm = state.instances.find(row => row.id === site.instanceId);
             site.status = !site.removing && !gateway.gatewayNetwork && websiteGateway(state, vm) ? 'migrating' : 'error';
           }
         });
-        throw new Error('网关同步失败，请检查节点和来宾服务');
+        throw new Error(message, { cause: error });
       } finally {
         syncing.delete(gateway.id);
       }

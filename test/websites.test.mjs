@@ -522,7 +522,8 @@ test('gateway ACK loss holds the old address across deletion and a higher revisi
   releaseAddress(db, entry);
   assert.equal(isAddressAvailable(entry), false);
   service.online = false;
-  await assert.rejects(sync, /同步失败/);
+  await assert.rejects(sync, /网关同步失败：Lost ACK/);
+  assert.equal(db.infraVms[0].gatewayError, '网关同步失败：Lost ACK');
   assert.equal(db.websites.length, 0);
   assert.equal(isAddressAvailable(entry), false);
   service.online = true;
