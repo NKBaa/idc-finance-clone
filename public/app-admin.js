@@ -4265,7 +4265,9 @@ export async function nodeComponentsModal(nodeId) {
         : j.payload?.componentId === 'idc-web-gateway' ? t('部署反向代理网关')
         : j.payload?.componentId === 'idc-web-gateway-image' ? t('下载网关模板') : e(j.payload?.componentId || j.type);
       const bar = jobProgressHtml(j);
-      return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(jobErrorText(j))}</small>` : ''}</div><div class="comp-actions">${multipartJobActions(j)}</div></div>`;
+      const retryGateway = j.status === 'failed' && j.type === 'node_component_install' && j.payload?.componentId === gateway?.id
+        ? btn('继续任务', 'text-btn', `data-retry-node-job="${j.id}"`) : '';
+      return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(jobErrorText(j))}</small>` : ''}</div><div class="comp-actions">${retryGateway}${multipartJobActions(j)}</div></div>`;
     }).join('');
     const gatewayDeploymentFields = `<div class="nc-gateway-deployment-fields">
       <fieldset>
@@ -4274,9 +4276,9 @@ export async function nodeComponentsModal(nodeId) {
           ${field('网关内网地址', select('gatewayAddressId', gatewayAddressOptions, gatewayAddressOptions[0]?.[0] || ''))}
           ${field('默认网关', input('gatewayDefaultGateway', { inputmode: 'decimal', required: true, placeholder: '192.168.9.1' }))}
           ${field('DNS 服务器', input('gatewayDnsServers', { required: true, placeholder: '1.1.1.1, 8.8.8.8' }))}
-          ${field('公网入口（IPv4 或域名）', input('gatewayPublicIngress', { required: true, placeholder: 'gateway.example.com' }))}
+          ${field('公网入口（自动获取）', input('gatewayPublicIngress', { value: gateway?.publicIngress || '', placeholder: '从 iKuai 所选 WAN 自动获取' }))}
         </div>
-        <p class="nc-gateway-hint">${icon('info')}<span>部署成功后，将通过节点 iKuai 自动把 TCP 80、443 端口映射到所选网关内网地址。请确认节点 iKuai 已配置公网入口和 WAN 网口。</span></p>
+        <p class="nc-gateway-hint">${icon('info')}<span>公网 IPv4 将从节点 iKuai 所选 WAN 自动获取，也可填入域名。部署时自动映射 TCP 80、443 到网关内网地址。</span></p>
       </fieldset>
       <fieldset>
         <legend>${icon('server')}虚拟机资源</legend>
@@ -4944,6 +4946,17 @@ export async function nodeComponentsModal(nodeId) {
         flash(res.result ? '组件已就绪并应用到节点' : `已入队下载任务 #${res.job?.id || ''}`, false, componentFeedbackContext);
         await renderModal();
       } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
+    }));
+    content.querySelectorAll('[data-retry-node-job]').forEach(button => button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        const result = await api(`/admin/jobs/${button.dataset.retryNodeJob}/retry`, 'POST', {});
+        flash(`网关任务已继续 #${result.id}`, false, componentFeedbackContext);
+        await renderModal();
+      } catch (error) {
+        flash(error.message, true, componentFeedbackContext);
+        button.disabled = false;
+      }
     }));
 
     const hasActiveNodeJobs = (data.jobs || []).some(j => ['pending', 'running'].includes(j.status));

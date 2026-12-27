@@ -105,6 +105,61 @@ test('production gateway deployment creates TCP 80 and 443 mappings to the selec
   assert.ok(db.natRules.every(row => row.gatewayIdentity === db.infraVms[0].gatewayIdentity));
 });
 
+test('production gateway mapping automatically uses the public IPv4 reported by the selected iKuai WAN', async () => {
+  const { node, db, job } = fixture();
+  node.ikuai = { mode: 'mock', wanInterface: 'wan2', publicHost: '' };
+  job.payload.gatewayMode = 'public';
+  job.payload.network = { ...job.payload.network, gateway: '192.168.9.1', dnsServers: ['1.1.1.1'], publicIngress: '198.51.100.28' };
+  job.payload.resources = { cpus: 2, memoryGB: 1, diskGB: 8 };
+  const mappings = [];
+  const handler = createNodeComponentJobHandlers({
+    store: { read: () => db, write: fn => fn(db) },
+    driverFactory: () => ({ nextVmId: async () => '301' }),
+    ikuaiFactory: () => ({ configured: true, getWanInterfaces: async () => [
+      { name: 'wan1', enabled: true, publicAddress: '198.51.100.10' },
+      { name: 'wan2', enabled: true, publicAddress: '198.51.100.28' },
+    ], getDnatRules: async () => [], addDnat: async rule => { mappings.push(rule); return { id: mappings.length }; } }),
+    sshRunner: async (_credentials, command) => {
+      const spec = JSON.parse(Buffer.from(command.split(' ')[2], 'base64'));
+      return { stdout: JSON.stringify({ vmid: spec.vmid, name: 'idc-web-gateway-' + spec.vmid, version: spec.version, identity: spec.identity, ingress: 'guest' }) };
+    },
+  }).node_component_install;
+  await handler(structuredClone(job));
+  assert.equal(db.natRules.length, 2);
+  assert.deepEqual(db.natRules.map(row => row.publicIp), ['198.51.100.28', '198.51.100.28']);
+  assert.deepEqual(mappings.map(row => row.interfaceName), ['wan2', 'wan2']);
+});
+
+test('gateway deployment resumes the same VM after a public port conflict is released', async () => {
+  const { node, db, job } = fixture();
+  node.ikuai = { mode: 'mock', publicHost: '203.0.113.10', wanInterface: 'wan1' };
+  job.payload.gatewayMode = 'public';
+  job.payload.network = { ...job.payload.network, gateway: '192.168.9.1', dnsServers: ['1.1.1.1'], publicIngress: '203.0.113.10' };
+  job.payload.resources = { cpus: 2, memoryGB: 1, diskGB: 8 };
+  db.natRules = [{ nodeId: node.id, wanInterface: 'wan1', publicIp: '203.0.113.10', publicPort: 80, privateIp: '192.168.9.2', privatePort: 8080, protocol: 'tcp', status: 'active' }];
+  const mappings = [];
+  const requests = [];
+  const handler = createNodeComponentJobHandlers({
+    store: { read: () => db, write: fn => fn(db) },
+    driverFactory: () => ({ nextVmId: async () => '301' }),
+    ikuaiFactory: () => ({ configured: true, getWanInterfaces: async () => [], getDnatRules: async () => [],
+      addDnat: async rule => { mappings.push(rule); return { id: mappings.length }; } }),
+    sshRunner: async (_credentials, command) => {
+      const spec = JSON.parse(Buffer.from(command.split(' ')[2], 'base64'));
+      requests.push(spec.vmid);
+      return { stdout: JSON.stringify({ vmid: spec.vmid, name: 'idc-web-gateway-' + spec.vmid, version: spec.version, identity: spec.identity, ingress: 'guest' }) };
+    },
+  }).node_component_install;
+  await assert.rejects(handler(structuredClone(job)), /公网端口已被占用/);
+  assert.equal(job.payload.vmid, '301');
+  assert.equal(db.infraVms.length, 0);
+  db.natRules.shift();
+  await handler(structuredClone(job));
+  assert.deepEqual(requests, ['301', '301']);
+  assert.equal(db.infraVms.length, 1);
+  assert.equal(mappings.length, 2);
+});
+
 for (const mode of ['legacy', 'v4']) {
   for (const previous of ['none', 'partial', 'lost-acknowledgement', 'lost-new-acknowledgement', 'conflicting-target']) {
     test(mode + ' gateway mappings have distinct short names and recover ' + previous, async t => {
@@ -576,11 +631,14 @@ with tempfile.TemporaryDirectory() as folder:
 
 test('a rejected PVE gateway restore fails once with a readable error', async () => {
   const { store, job } = fixture();
+  const commands = [];
   const handlers = createNodeComponentJobHandlers({
     store,
     driverFactory: () => ({ nextVmId: async () => '301' }),
-    sshRunner: async () => {
-      throw Object.assign(new Error('Traceback: qmrestore failed'), { code: 'GATEWAY_RESTORE_FAILED' });
+    sshRunner: async (_credentials, command) => {
+      commands.push(command);
+      if (commands.length === 1) throw Object.assign(new Error('Traceback: qmrestore failed'), { code: 'GATEWAY_RESTORE_FAILED' });
+      return { stdout: '{"deleted":true}' };
     },
   });
   await runJobs(store, handlers, { limit: 1 });
@@ -588,6 +646,12 @@ test('a rejected PVE gateway restore fails once with a readable error', async ()
   assert.equal(job.attempts, 1);
   assert.match(job.error, /PVE 恢复网关失败.*VM 301/);
   assert.doesNotMatch(job.error, /Traceback/);
+  assert.equal(commands.length, 2);
+  const cleanupSpec = JSON.parse(Buffer.from(commands[1].split(' ')[2], 'base64'));
+  assert.equal(cleanupSpec.vmid, '301');
+  assert.equal(cleanupSpec.keepTemplate, true);
+  assert.equal(cleanupSpec.allowUnconfigured, true);
+  assert.equal(cleanupSpec.allowRetry, true);
 });
 
 test('restore script exercises a clean restore, resume, foreign VM and partial resize without a PVE host', () => {

@@ -709,6 +709,7 @@ test('gateway services enable deployment after downloading and link failed resto
   job.status = 'failed';
   job.error = '网关虚拟机身份未确认，请先核对上次恢复结果';
   await tick();
+  assert.match(markup, /data-retry-node-job="13">继续任务/);
   assert.match(markup, /网关虚拟机身份未确认，请先核对上次恢复结果/);
   assert.match(markup, /data-inspect-gateway>查看虚拟机/);
   extraJobs = [{ id: 1606, type: 'node_component_delete', status: 'completed', payload: { componentId: gateway.downloadId } }];

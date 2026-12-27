@@ -3848,6 +3848,16 @@ addRoute('POST', '/admin/jobs/:id/retry', 'admin', '{} → AsyncJob', async c =>
       }
       return addPendingJob(db, { type: row.type, targetType: row.targetType, targetId: row.targetId, payload: { ...row.payload } });
     }
+    if (row.type === 'node_component_install' && row.payload?.componentId === gatewayComponent.id) {
+      const node = db.computeNodes.find(item => item.id === row.targetId);
+      if (!node || templateNodeScope(node) !== row.payload.nodeScope || row.payload.gatewayMode !== 'public') {
+        conflict('网关部署节点或网络配置已变化，请重新提交部署任务');
+      }
+      if (db.asyncJobs.some(other => other.id !== row.id && other.targetId === row.targetId
+          && other.payload?.componentId === gatewayComponent.id && ['pending', 'running'].includes(other.status))) {
+        conflict('该节点已有网关部署任务正在执行');
+      }
+    }
     if (row.payload?.archiveKind === 'multipart') {
       if (db.asyncJobs.some(other => other.id !== row.id && other.payload?.cacheKey === row.payload.cacheKey && ['pending','running'].includes(other.status))) conflict('相同版本已有导入任务');
       if (row.status === 'cancelled') {
@@ -4310,6 +4320,12 @@ addRoute('GET', '/admin/compute-nodes/:id/components', 'admin', '无 → NodeCom
   const current = get(db, 'computeNodes', node.id);
   const jobs = nodeJobs(db, node.id);
   if (status.gateway) {
+    const wanName = current.ikuai?.wanInterface || 'wan1';
+    const wan = current.ikuai && typeof createIkuaiClient(current, c.vault).getWanInterfaces === 'function'
+      ? await createIkuaiClient(current, c.vault).getWanInterfaces().catch(() => [])
+      : [];
+    status.gateway.publicIngress = wan.find(row => row.name === wanName && row.enabled)?.publicAddress
+      || current.ikuai?.publicHost || '';
     status.gateway.network = gatewayNetwork(db, current, { interfaces: status.pve.bridges });
     status.gateway.networkOptions = gatewayNetworkChoices(db, current, { interfaces: status.pve.bridges });
     status.gateway.instances = db.infraVms.filter(row => row.nodeId === node.id && row.gatewayIdentity)
@@ -4409,7 +4425,14 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   }
   const duplicate = (c.db.asyncJobs || []).find((j) => j.type === 'node_component_install' && j.targetId === node.id && j.payload?.componentId === componentId && ['pending', 'running'].includes(j.status));
   if (duplicate) return { job: duplicate };
-  const network = gateway && productionGatewayNetwork(c.db, node, c.body.network, { invalid });
+  let requestedNetwork = c.body.network;
+  if (gateway && !String(requestedNetwork?.publicIngress || '').trim()) {
+    const wanName = node.ikuai?.wanInterface || 'wan1';
+    const wan = node.ikuai ? await createIkuaiClient(node, c.vault).getWanInterfaces().catch(() => []) : [];
+    requestedNetwork = { ...requestedNetwork, publicIngress: wan.find(row => row.name === wanName && row.enabled)?.publicAddress
+      || node.ikuai?.publicHost || '' };
+  }
+  const network = gateway && productionGatewayNetwork(c.db, node, requestedNetwork, { invalid });
   const resources = gateway && productionGatewayResources(c.body.resources, invalid);
   const job = enqueueJob(c.store, {
     type: 'node_component_install',

@@ -475,14 +475,19 @@ function registerGateway(db, node, report, network, actorId, mode = 'isolated', 
 }
 
 async function ensureGatewayPortMappings({ store, ikuaiFactory, node, network, gatewayIdentity }) {
-  if (!node.ikuai?.publicHost || !ikuaiFactory || !['mock', 'v4', 'legacy'].includes(node.ikuai.mode)) {
-    throw Object.assign(new Error('请先配置节点 iKuai 连接和 NAT 公网入口，才能自动映射网关 80、443 端口'), { retryable: false });
+  if (!node.ikuai || !ikuaiFactory || !['mock', 'v4', 'legacy'].includes(node.ikuai.mode)) {
+    throw Object.assign(new Error('请先配置节点 iKuai 连接，才能自动映射网关 80、443 端口'), { retryable: false });
   }
   const client = ikuaiFactory(node);
   if (client.configured === false) throw Object.assign(new Error('iKuai 连接尚未配置，无法自动映射网关端口'), { retryable: false });
-  const publicIp = node.ikuai.publicHost;
-  if (!isIPv4(publicIp)) throw Object.assign(new Error('节点 NAT 公网入口必须配置为有效的 IPv4 地址'), { retryable: false });
   const wanInterface = node.ikuai.wanInterface || 'wan1';
+  let publicIp = '';
+  if (typeof client.getWanInterfaces === 'function') {
+    const wan = (await client.getWanInterfaces()).find(row => row.name === wanInterface && row.enabled);
+    publicIp = wan?.publicAddress || '';
+  }
+  publicIp ||= node.ikuai.publicHost;
+  if (!isIPv4(publicIp)) throw Object.assign(new Error('未能从所选 iKuai WAN 获取公网 IPv4 地址，请检查 WAN 连接和配置'), { retryable: false });
   for (const port of [80, 443]) {
     // iKuai limits rule names to 15 characters. Keep the port within that limit.
     const routerComment = 'GW' + gatewayIdentity.slice(0, 9) + '-' + port;
@@ -586,6 +591,18 @@ export async function recoverGateway({ store, addressId, reservation, actor, ver
   });
 }
 
+async function cleanupFailedGatewayVm({ node, vault, vmid, identity, sshRunner }) {
+  const gateway = { vmid, gatewayIdentity: identity, name: 'idc-web-gateway-' + vmid };
+  await sshRunner(nodeSshCredentials(node, vault), gatewayRemovalCommand(node, gateway, { keepTemplate: true, allowUnconfigured: true, allowRetry: true }), {
+    timeoutMs: 600000, deadlineMs: 900000,
+  });
+}
+
+function gatewayDeploymentWasInterrupted(error) {
+  return ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'SSH_CONNECTION_CLOSED', 'SSH_TIMEOUT'].includes(error?.code)
+    || /connection lost|timed? out|socket|disconnected/i.test(String(error?.message || ''));
+}
+
 export async function deployGateway({ store, vault, node, job, driverFactory, sshRunner, ikuaiFactory, onProgress }) {
   checkNode(node, job);
   const vmid = String(job.payload.vmid || await driverFactory(node, vault).nextVmId());
@@ -637,13 +654,38 @@ export async function deployGateway({ store, vault, node, job, driverFactory, ss
       GATEWAY_UNPACK_FAILED: '网关模板解压失败，请检查节点的 zstd 和临时磁盘空间',
       GATEWAY_RESTORE_FAILED: 'PVE 恢复网关失败，请在节点任务日志中查看 VM ' + vmid + ' 的恢复记录',
     }[error.code];
-    if (message) throw Object.assign(new Error(message), { code: error.code, retryable: false, cause: error });
+    if (message) {
+      if (['GATEWAY_RESTORE_FAILED', 'GATEWAY_VMA_INVALID', 'GATEWAY_UNPACK_FAILED'].includes(error.code)) {
+        return cleanupFailedGatewayVm({ node, vault, vmid, identity, sshRunner }).then(() => { throw Object.assign(new Error(message), { code: error.code, retryable: false, cause: error }); }, cleanupError => {
+          throw Object.assign(new Error(message + '；自动清理未确认，请重试任务并核对虚拟机'), { code: error.code, retryable: false, cause: cleanupError });
+        });
+      }
+      throw Object.assign(new Error(message), { code: error.code, retryable: false, cause: error });
+    }
+    if (!gatewayDeploymentWasInterrupted(error)) {
+      return cleanupFailedGatewayVm({ node, vault, vmid, identity, sshRunner }).then(() => { throw error; }, cleanupError => {
+        throw Object.assign(error, { message: error.message + '；自动清理未确认，请重试任务并核对虚拟机', cleanupError });
+      });
+    }
     throw error;
   });
-  const report = JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
+  let report;
+  try {
+    report = JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
+  } catch {
+    const error = new Error('网关部署结果尚未确认');
+    await cleanupFailedGatewayVm({ node, vault, vmid, identity, sshRunner }).catch(() => {
+      error.message += '；自动清理未确认，请重试任务并核对虚拟机';
+    });
+    throw error;
+  }
   if (report.vmid !== vmid || report.identity !== identity || report.version !== gatewayComponent.version
       || report.name !== 'idc-web-gateway-' + vmid || !['node', 'guest'].includes(report.ingress)) {
-    throw new Error('网关部署结果尚未确认');
+    const error = new Error('网关部署结果尚未确认');
+    await cleanupFailedGatewayVm({ node, vault, vmid, identity, sshRunner }).catch(cleanupError => {
+      error.message += '；自动清理未确认，请重试任务并核对虚拟机';
+    });
+    throw error;
   }
   if (mode === 'public') await ensureGatewayPortMappings({ store, ikuaiFactory, node, network, gatewayIdentity: identity });
   store.write(db => {
@@ -678,9 +720,10 @@ export function checkGatewayRemoval(db, node, gateway, jobId, { force = false } 
   }
 }
 
-export function gatewayRemovalCommand(node, gateway) {
+export function gatewayRemovalCommand(node, gateway, { keepTemplate = true, allowUnconfigured = false, allowRetry = false } = {}) {
   const spec = { node: node.pve.nodeName, path: gatewayComponent.path,
-    ...(gateway && { vmid: String(gateway.vmid), identity: gateway.gatewayIdentity, name: gateway.name }) };
+    ...(gateway && { vmid: String(gateway.vmid), identity: gateway.gatewayIdentity, name: gateway.name,
+      storage: node.pve.storage, keepTemplate, allowUnconfigured, allowRetry }) };
   return `python3 - ${Buffer.from(JSON.stringify(spec)).toString('base64')} <<'PY'
 import base64, contextlib, fcntl, json, pathlib, signal, socket, subprocess, sys
 spec = json.loads(base64.b64decode(sys.argv[1]))
@@ -709,12 +752,18 @@ with contextlib.ExitStack() as stack:
         vmid = spec['vmid']
         if not absent():
             row = json.loads(run('pvesh','get','/nodes/'+spec['node']+'/qemu/'+vmid+'/config','--current','1','--output-format','json'))
-            if (row.get('description','').strip() != 'idc-infrastructure:' + spec['identity']
-                    or row.get('name') != spec['name'] or row.get('template') or row.get('lock')):
+            identified = (row.get('description','').strip() == 'idc-infrastructure:' + spec['identity']
+                    and row.get('name') == spec['name'] and not row.get('template') and not row.get('lock'))
+            pristine = (spec.get('allowUnconfigured') and row.get('name') == 'idc-web-gateway'
+                    and not row.get('description','').strip() and not row.get('template') and not row.get('lock')
+                    and not row.get('net0') and 'cloudinit' in row.get('ide2','')
+                    and row.get('scsi0','').startswith(spec.get('storage','') + ':'))
+            if not (identified or pristine):
                 message = 'Gateway VM identity changed. Inspect VM ' + vmid
                 print(json.dumps({'type':'error','code':'GATEWAY_VM_UNCONFIRMED','message':message}), flush=True)
                 sys.exit(message)
-            archive.with_name('.released-' + spec['identity']).touch()
+            if not spec.get('allowRetry'):
+                archive.with_name('.released-' + spec['identity']).touch()
             run('qm','set',vmid,'--digest',row['digest'],'--protection','0')
             if run('qm','status',vmid) != 'status: stopped':
                 run('qm','stop',vmid)
@@ -723,8 +772,12 @@ with contextlib.ExitStack() as stack:
             run('qm','destroy',vmid,'--purge','1','--destroy-unreferenced-disks','1')
         if not absent():
             sys.exit('Gateway removal unconfirmed')
-        archive.with_name('.released-' + spec['identity']).touch()
+        if not spec.get('allowRetry'):
+            archive.with_name('.released-' + spec['identity']).touch()
         archive.with_name('.restore-' + vmid + '-' + spec['identity']).unlink(missing_ok=True)
+        if not spec.get('keepTemplate'):
+            archive.unlink(missing_ok=True)
+            archive.with_name(archive.name + '.part').unlink(missing_ok=True)
     print(json.dumps({'deleted':True, 'identity':spec.get('identity','')}))
 PY`;
 }
