@@ -33,6 +33,59 @@ test('website management is the last item under Product and Services', () => {
   assert.ok(directory.includes("['websites', 'globe']"));
 });
 
+test('website creation follows the server, origin and publish steps before submitting deployment', () => {
+  const websiteSource = readFileSync(new URL('../public/websites.js', import.meta.url), 'utf8');
+  const start = websiteSource.indexOf('function createWebsiteFlow(');
+  const end = websiteSource.indexOf('\nfunction reviewSettings(', start);
+  assert.ok(start >= 0 && end > start);
+  let handler, markup, submitButton;
+  const panels = ['server', 'origin', 'publish'].map(id => ({ dataset: { deployPanel: id }, hidden: id !== 'server' }));
+  const steps = ['server', 'origin', 'publish'].map(id => ({ dataset: { deployStep: id }, classList: { toggle() {} } }));
+  const summary = { innerHTML: '' };
+  const form = {
+    elements: {
+      instanceId: { value: '7' }, domains: { value: 'example.com, www.example.com' },
+      protocol: { value: 'https' }, port: { value: '8443' }, group: { value: 'Main' }, notes: { value: 'Public site' },
+      forceHttps: { checked: true }, websocket: { checked: true },
+    },
+    querySelectorAll(selector) { return selector === '[data-deploy-panel]' ? panels : selector === '[data-deploy-step]' ? steps : []; },
+    querySelector(selector) { return selector === '[data-deploy-summary]' ? summary : { textContent: '' }; },
+    addEventListener() {},
+  };
+  submitButton = { isConnected: true, textContent: '' };
+  const vmContext = {
+    requests: [],
+    dialog: { querySelector: () => form },
+    modal(_title, html, _submitTitle, callback) { markup = html; handler = callback; },
+    field: (_label, value) => value, input: name => `<input name="${name}">`, btn: () => '<button type="button"></button>',
+    select: name => `<select name="${name}"></select>`, icon: () => '', alertBox: () => '',
+    e: value => String(value ?? ''), t: value => value, showConfigError() {},
+    setTimeout: callback => callback(),
+  };
+  vm.runInNewContext(`${websiteSource.slice(start, end)}\ncreateWebsiteFlow([{ id: 7, name: 'web-01', ip: '192.168.9.7', used: 0, limit: 3 }], '7', body => requests.push(body))`, vmContext);
+  assert.match(markup, /data-deploy-panel="server"/);
+  assert.match(markup, /data-deploy-panel="origin"/);
+  assert.match(markup, /data-deploy-panel="publish"/);
+  assert.equal(handler({ instanceId: '7', domains: 'example.com, www.example.com' }, form, submitButton), false);
+  assert.equal(panels[1].hidden, false);
+  assert.equal(handler({ port: '8443' }, form, submitButton), false);
+  assert.equal(panels[2].hidden, false);
+  assert.match(summary.innerHTML, /https:\/\/192\.168\.9\.7:8443/);
+  handler({ instanceId: '7', domains: 'example.com www.example.com', protocol: 'https', port: '8443', group: 'Main', notes: 'Public site' }, form, submitButton);
+  assert.deepEqual(JSON.parse(JSON.stringify(vmContext.requests[0])), {
+    action: 'create', ids: [], instanceId: 7, domains: ['example.com', 'www.example.com'], protocol: 'https', port: 8443,
+    group: 'Main', notes: 'Public site', policy: { ports: [], balance: 'round_robin', realIp: true },
+    proxy: { forceHttps: true, websocket: true },
+  });
+});
+
+test('a site awaiting gateway cleanup keeps a retry action after sync failure', () => {
+  const websiteSource = readFileSync(new URL('../public/websites.js', import.meta.url), 'utf8');
+  assert.ok(websiteSource.includes("if (!admin && site.removing) return"));
+  assert.ok(websiteSource.includes("operation(site, 'delete', '重试清理', true)"));
+  assert.ok(websiteSource.includes("site.removing || site.status === 'removing'"));
+});
+
 test('SSL certificate requests no longer offer self-signed certificates and accept a standalone domain', () => {
   const certificateSource = readFileSync(new URL('../public/website-certificates.js', import.meta.url), 'utf8');
   const toolbarStart = certificateSource.indexOf('export function certificateToolbar');

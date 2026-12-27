@@ -214,7 +214,7 @@ function websitePanel(db, user, admin, instanceId = null) {
     return { id: site.id, instanceId: site.instanceId, name: owned ? vm.name : '', domains: site.domains,
       ...(instanceId !== null && { originIp: vm.ip || vm.ipv4 }),
       protocol: site.protocol, port: site.port, group: site.group, notes: site.notes, token: site.token,
-      status: owned || site.removing ? site.status : 'offline', enabled: site.enabled, blocked: site.blocked,
+      status: owned || site.removing ? site.status : 'offline', enabled: site.enabled, blocked: site.blocked, removing: Boolean(site.removing),
       verifiedAt: site.verifiedAt, review: site.review && { at: site.review.at, score: site.review.score, manual: site.review.manual, reason: site.review.reason },
       appeal: site.appeal, reviewFailure: site.reviewFailure,
       ...(!admin && { certificates: site.certificates || {} }),
@@ -300,7 +300,7 @@ export function changeSites(db, user, admin, body) {
   const selected = ids.map(id => {
     const site = db.websites?.find(row => row.id === id && (admin || row.userId === user.id));
     if (!site) reject('网站不存在', 404);
-    if (site.removing) reject('正在清理网关配置');
+    if (site.removing && action !== 'delete') reject('正在清理网关配置');
     return site;
   });
   if (action === 'create' || action === 'edit') {

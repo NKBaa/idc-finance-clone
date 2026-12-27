@@ -1792,6 +1792,24 @@ dialog:has(.site-account) .modal-content{flex:1}
 .site-editor textarea{font:13px/1.65 ui-monospace,Consolas,monospace;min-height:80px}
 .site-editor [data-domain-help]{margin-top:-6px}
 .site-pair{display:grid;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.site-deploy-flow{display:grid;gap:20px;max-width:720px;margin:0 auto;padding:8px 0}
+.site-deploy-progress{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;position:relative}
+.site-deploy-step{display:flex;align-items:center;gap:9px;min-width:0;color:var(--muted);font-size:13px}
+.site-deploy-step>span{display:grid;place-items:center;width:28px;height:28px;flex:none;border:1px solid var(--line);border-radius:50%;background:var(--card);font-size:12px}
+.site-deploy-step.is-current{color:var(--blue)}
+.site-deploy-step.is-current>span,.site-deploy-step.is-complete>span{border-color:var(--blue);background:var(--blue);color:white}
+.site-deploy-flow section{display:grid;gap:14px;align-content:start}
+.site-deploy-flow section[hidden]{display:none}
+.site-deploy-flow h3{margin:0;font-size:17px}
+.site-deploy-flow .field{margin:0;gap:7px}
+.site-deploy-summary{display:grid;gap:0;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.site-deploy-summary>div{display:grid;grid-template-columns:140px minmax(0,1fr);gap:14px;padding:12px 14px;overflow-wrap:anywhere}
+.site-deploy-summary>div+div{border-top:1px solid var(--line)}
+.site-deploy-summary span{color:var(--muted);font-size:13px}
+.site-deploy-summary strong{font-weight:550}
+.site-deploy-next{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border:1px solid var(--line);border-radius:9px;background:var(--head);font-size:13px}
+.site-deploy-next>.icon{flex:none;color:var(--blue)}
+.site-deploy-next p{margin:0;line-height:1.55}
 .site-origin-preview,.site-bound-server{display:flex;align-items:center;gap:9px;background:var(--head);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:13px}
 .site-origin-preview{margin-top:-8px;color:var(--muted)}
 .site-origin-preview code,.site-bound-server .site-state{margin-left:auto}

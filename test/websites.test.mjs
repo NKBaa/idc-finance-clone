@@ -532,6 +532,27 @@ test('gateway ACK loss holds the old address across deletion and a higher revisi
   assert.equal(db.websites.length, 0);
 });
 
+test('a website stuck in failed gateway cleanup can queue deletion again', () => {
+  const { db, change, create } = fixture();
+  const { ids } = change(create);
+  change({ action: 'delete', ids });
+  const site = db.websites.find(row => row.id === ids[0]);
+  site.status = 'error';
+  const routes = new Map();
+  registerWebsiteRoutes((method, path, _access, _description, handler) => routes.set(method + path, handler));
+  assert.equal(routes.get('GET/websites')({ db, user: db.users[0] }).websites[0].removing, true);
+  const failedSync = db.asyncJobs.find(job => job.type === 'website_sync');
+  failedSync.status = 'failed';
+  const previousGeneration = site.generation;
+
+  change({ action: 'delete', ids });
+
+  assert.equal(site.removing, true);
+  assert.equal(site.status, 'removing');
+  assert.equal(site.generation, previousGeneration + 1);
+  assert.equal(db.asyncJobs.filter(job => job.type === 'website_sync' && job.status === 'pending').length, 1);
+});
+
 test('review outages preserve approved sites, high risk blocks them and new origins must be reviewed', async () => {
   const { activate, create, change, db, service, review, sync, snapshots } = fixture();
   await activate();

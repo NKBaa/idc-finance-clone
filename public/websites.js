@@ -321,6 +321,109 @@ function editWebsite(site, instances, selectedId, submit, path, agentVersion) {
   form.addEventListener('input', updateOrigin);
   renderDomains();
 }
+
+function createWebsiteFlow(instances, selectedId, submit) {
+  const choices = instances.filter(vm => vm.limit === 0 || vm.used < vm.limit)
+    .map(vm => [vm.id, '#' + vm.id + ' ' + vm.name + ' · ' + vm.ip + ' · ' + vm.used + '/' + (vm.limit === 0 ? '∞' : vm.limit)]);
+  const steps = [
+    ['server', '服务器与域名'],
+    ['origin', '回源服务'],
+    ['publish', '发布设置'],
+  ];
+  const stepMarkup = steps.map(([id, label], index) => `<div class="site-deploy-step${index === 0 ? ' is-current' : ''}" data-deploy-step="${id}"><span>${index + 1}</span><strong>${e(t(label))}</strong></div>`).join('');
+  const fields = `<div class="site-deploy-flow">
+    <div class="site-deploy-progress" aria-label="网站部署步骤">${stepMarkup}</div>
+    <section data-deploy-panel="server">
+      <h3>${e(t('选择服务器和域名'))}</h3>
+      ${field('关联服务器', select('instanceId', choices, selectedId, '', { ariaLabel: '关联服务器' }))}
+      ${field('网站域名', input('domains', { placeholder: 'example.com, www.example.com', autocomplete: 'url' }))}
+      <small>${e(t('可绑定最多 5 个域名。域名需要解析到网关公网入口，稍后可完成 DNS 验证。'))}</small>
+      ${!choices.length ? alertBox(t('当前没有可创建网站的服务器，请检查网关状态、实例 NAT 地址和网站数量限制。'), 'info') : ''}
+    </section>
+    <section data-deploy-panel="origin" hidden>
+      <h3>${e(t('配置回源服务'))}</h3>
+      <p class="muted">${e(t('请求将通过网关转发到所选服务器的 NAT 地址。'))}</p>
+      <div class="site-pair">
+        ${field('回源协议', select('protocol', [['http','HTTP'],['https','HTTPS']], 'http', '', { ariaLabel: '回源协议' }))}
+        ${field('回源端口', input('port', { type: 'number', value: 80, min: 1, max: 65535, inputmode: 'numeric' }))}
+      </div>
+      <div class="site-origin-preview">${icon('transfer')}<span>${e(t('回源地址'))}</span><code data-deploy-origin>—</code></div>
+      ${field('分组', input('group', { maxlength: 40, placeholder: '例如：官网' }))}
+      ${field('备注', input('notes', { maxlength: 200 }))}
+      ${btn('上一步', 'text-btn', 'data-deploy-back')}
+    </section>
+    <section data-deploy-panel="publish" hidden>
+      <h3>${e(t('发布设置'))}</h3>
+      <div class="site-deploy-summary" data-deploy-summary></div>
+      <div class="site-switches">
+        <label class="site-switch switch-check"><span>${e(t('HTTP 自动跳转 HTTPS'))}</span><input type="checkbox" role="switch" name="forceHttps"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label>
+        <label class="site-switch switch-check"><span>${e(t('允许 WebSocket 升级'))}</span><input type="checkbox" role="switch" name="websocket" checked><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span></label>
+      </div>
+      <div class="site-deploy-next">${icon('info')}<p>${e(t('提交后系统会检查回源网络并进行内容审核。域名解析和 TXT 验证可在网站列表中继续完成，通过审核后网关自动发布配置。'))}</p></div>
+      ${btn('上一步', 'text-btn', 'data-deploy-back')}
+    </section>
+  </div>`;
+  let activeStep = 0;
+  modal('创建网站', fields, '下一步', (values, form, button) => {
+    if (activeStep === 0) {
+      const vm = instances.find(row => String(row.id) === String(values.instanceId));
+      const domains = String(values.domains || '').toLowerCase().split(/[\s,，]+/).filter(Boolean);
+      if (!vm) { showConfigError(form.elements.instanceId, t('请选择关联服务器')); return false; }
+      if (!domains.length || domains.length > 5 || new Set(domains).size !== domains.length || domains.some(name => !name.includes('.') || /[/:?#]/.test(name))) {
+        showConfigError(form.elements.domains, t('请填写 1 至 5 个不重复的域名')); return false;
+      }
+      activeStep = 1;
+    } else if (activeStep === 1) {
+      const port = Number(values.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        showConfigError(form.elements.port, t('回源端口须为 1 至 65535 的整数')); return false;
+      }
+      activeStep = 2;
+    } else {
+      const domains = String(values.domains || '').toLowerCase().split(/[\s,，]+/).filter(Boolean);
+      const forceHttps = form.elements.forceHttps.checked;
+      submit({ action: 'create', ids: [], instanceId: Number(values.instanceId), domains, protocol: values.protocol, port: Number(values.port),
+        group: values.group, notes: values.notes, policy: { ports: [], balance: 'round_robin', realIp: true },
+        proxy: { forceHttps, websocket: form.elements.websocket.checked } });
+      return;
+    }
+    form.querySelectorAll('[data-deploy-panel]').forEach(panel => { panel.hidden = panel.dataset.deployPanel !== steps[activeStep][0]; });
+    form.querySelectorAll('[data-deploy-step]').forEach((step, index) => {
+      step.classList.toggle('is-current', index === activeStep);
+      step.classList.toggle('is-complete', index < activeStep);
+    });
+    const nextLabel = activeStep === steps.length - 1 ? t('开始部署') : t('下一步');
+    setTimeout(() => { if (button.isConnected) button.textContent = nextLabel; }, 0);
+    if (activeStep === 2) {
+      const instanceId = form.elements.instanceId.value;
+      const vm = instances.find(row => String(row.id) === String(instanceId));
+      const domains = String(form.elements.domains.value || '').toLowerCase().split(/[\s,，]+/).filter(Boolean);
+      form.querySelector('[data-deploy-summary]').innerHTML = `<div><span>${e(t('关联服务器'))}</span><strong>#${e(instanceId)} ${e(vm?.name || '')}</strong></div><div><span>${e(t('网站域名'))}</span><strong>${domains.map(e).join('<br>')}</strong></div><div><span>${e(t('回源地址'))}</span><strong>${e(form.elements.protocol.value)}://${e(vm?.ip || '—')}:${e(form.elements.port.value)}</strong></div>`;
+    }
+    return false;
+  }, { draftKey: 'website-create-flow:' + (selectedId || 'all') });
+  const form = dialog.querySelector('form');
+  form.elements.instanceId.required = choices.length > 0;
+  form.querySelectorAll('[data-deploy-back]').forEach(back => back.addEventListener('click', () => {
+    activeStep = Math.max(0, activeStep - 1);
+    form.querySelectorAll('[data-deploy-panel]').forEach(panel => { panel.hidden = panel.dataset.deployPanel !== steps[activeStep][0]; });
+    form.querySelectorAll('[data-deploy-step]').forEach((step, index) => {
+      step.classList.toggle('is-current', index === activeStep);
+      step.classList.toggle('is-complete', index < activeStep);
+    });
+    const next = form.querySelector('[type=submit]');
+    if (next) next.textContent = t('下一步');
+  }));
+  const refreshOrigin = () => {
+    const vm = instances.find(row => String(row.id) === String(form.elements.instanceId.value));
+    form.querySelector('[data-deploy-origin]').textContent = vm?.ip && form.elements.port.value
+      ? `${form.elements.protocol.value}://${vm.ip}:${form.elements.port.value}` : '—';
+  };
+  form.addEventListener('input', refreshOrigin);
+  form.addEventListener('change', refreshOrigin);
+  refreshOrigin();
+}
+
 function reviewSettings(settings) {
   const categories = [
     ['adult', '色情内容'], ['gambling', '赌博博彩'], ['phishing', '钓鱼诈骗'], ['malware', '恶意软件'],
@@ -417,7 +520,7 @@ function certificateSummary(site) {
 
 function siteName(site) {
   const [domain, ...aliases] = site.domains;
-  const title = site.status === 'removing' ? e(domain) : btn(domain, 'site-domain', `data-site="${site.id}" data-operation="edit"`);
+  const title = site.removing || site.status === 'removing' ? e(domain) : btn(domain, 'site-domain', `data-site="${site.id}" data-operation="edit"`);
   const scheme = httpsOff(site, domain) ? 'http' : 'https';
   const visit = site.status === 'active' ? `<a href="${scheme}://${e(domain)}/" target="_blank" rel="noopener noreferrer" aria-label="访问网站" title="访问网站">${icon('external')}</a>` : '';
   return `<div class="site-name">${icon('globe')}<div><div>${title}${visit}</div>
@@ -495,6 +598,7 @@ export async function websitesPage(admin = false) {
     return btn(label || actions[action], 'text-btn' + (danger ? ' danger' : ''), 'data-site="' + site.id + '" data-operation="' + action + '"');
   }
   function siteActions(site) {
+    if (!admin && site.removing) return '<div class="site-actions">' + operation(site, 'delete', '重试清理', true) + '</div>';
     if (site.status === 'removing') return '—';
     if (admin) {
       const reviewActions = site.blocked
@@ -641,7 +745,7 @@ export async function websitesPage(admin = false) {
         const target = event.target.closest('button');
         if (!target) return;
         if (target.hasAttribute('data-site-new')) {
-          if (creation.enabled) editWebsite(null, data.instances, selected, submit, path, data.agentVersion);
+          if (creation.enabled) createWebsiteFlow(data.instances, selected, submit);
           return;
         }
         if (target.hasAttribute('data-site-refresh')) return void refresh().catch(error => flash(error.message, true));
