@@ -696,7 +696,9 @@ test('guest transport pins the node, sends the snapshot through stdin and verifi
   const agent = websiteAgent(node, gateway, null, async (_, command, options) => {
     const input = JSON.parse(options.input);
     assert.equal(input.operation, 'apply');
-    assert.match(Buffer.from(command.split("'")[1], 'base64').toString(), /'--current','1'/);
+    const nodeProgram = Buffer.from(command.split("'")[1], 'base64').toString();
+    assert.match(nodeProgram, /'--current','1'/);
+    assert.match(nodeProgram, /Gateway operation failed \(exitcode /);
     assert.equal(input.vmid, gateway.vmid);
     assert.deepEqual(input.data, snapshot);
     assert.ok(!command.includes('green.test'));
