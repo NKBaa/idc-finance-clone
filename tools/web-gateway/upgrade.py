@@ -30,12 +30,13 @@ def fail(code, message):
 
 
 def attest(program):
-    result = json.loads(subprocess.check_output([str(program), 'status'], timeout=20))
+    env = {**os.environ, 'HOME': '/root', 'XDG_CONFIG_HOME': '/root/.config'}
+    result = json.loads(subprocess.check_output([str(program), 'status'], timeout=20, env=env))
     if not result.get('active'):
         raise RuntimeError('Caddy service is inactive')
     config = pathlib.Path('/etc/caddy/Caddyfile').read_bytes()
     expected = json.loads(subprocess.check_output(
-        ['/usr/bin/caddy', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'], timeout=10))
+        ['/usr/bin/caddy', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'], timeout=10, env=env))
     connection = http.client.HTTPConnection('127.0.0.1', 2019, timeout=5)
     try:
         connection.request('GET', '/config/')

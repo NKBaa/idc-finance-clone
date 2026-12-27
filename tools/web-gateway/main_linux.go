@@ -27,6 +27,7 @@ func reload(path string) error {
 	defer cancel()
 	// The running Caddy instance validates and atomically activates a complete config.
 	cmd := exec.CommandContext(ctx, "/usr/bin/caddy", "reload", "--config", path, "--adapter", "caddyfile", "--address", "127.0.0.1:2019")
+	cmd.Env = append(os.Environ(), "HOME=/root", "XDG_CONFIG_HOME=/root/.config")
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }

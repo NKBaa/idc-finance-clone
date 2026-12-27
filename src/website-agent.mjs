@@ -123,14 +123,15 @@ else:
     print(json.dumps({'pages':pages},ensure_ascii=False))`;
 
 // Run alongside the agent so installed 0.1.0 images also attest the live Caddy config.
-const attest = String.raw`import fcntl, hashlib, http.client, json, pathlib, subprocess, sys
+const attest = String.raw`import fcntl, hashlib, http.client, json, os, pathlib, subprocess, sys
 operation = sys.argv[1]
+env = {**os.environ, 'HOME': '/root', 'XDG_CONFIG_HOME': '/root/.config'}
 maintenance = open('/run/idc-gateway-maintenance.lock', 'a')
 fcntl.flock(maintenance, fcntl.LOCK_EX)
 journal = pathlib.Path('/usr/local/bin/.idc-gateway-upgrade.json')
 if journal.exists() and json.loads(journal.read_text()).get('phase') == 'installing':
     sys.exit('Gateway upgrade recovery required')
-result = json.loads(subprocess.check_output(['/usr/local/bin/idc-gateway', operation], stdin=sys.stdin))
+result = json.loads(subprocess.check_output(['/usr/local/bin/idc-gateway', operation], stdin=sys.stdin, env=env))
 path = '/etc/caddy/Caddyfile'
 disk = pathlib.Path(path).read_bytes()
 conn = http.client.HTTPConnection('127.0.0.1', 2019, timeout=3)
@@ -140,7 +141,7 @@ if response.status != 200:
     sys.exit('Caddy runtime unavailable')
 live = json.load(response)
 if operation == 'apply' or sys.argv[2:] == ['verify']:
-    expected = json.loads(subprocess.check_output(['/usr/bin/caddy','adapt','--config',path,'--adapter','caddyfile'],timeout=4))
+    expected = json.loads(subprocess.check_output(['/usr/bin/caddy','adapt','--config',path,'--adapter','caddyfile'],timeout=4,env=env))
     if live != expected:
         sys.exit('Caddy runtime differs from applied configuration')
 result['configDigest'] = hashlib.sha256(disk + b'\0' + json.dumps(live,sort_keys=True).encode()).hexdigest()
