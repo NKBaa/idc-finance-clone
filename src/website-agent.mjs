@@ -131,7 +131,12 @@ fcntl.flock(maintenance, fcntl.LOCK_EX)
 journal = pathlib.Path('/usr/local/bin/.idc-gateway-upgrade.json')
 if journal.exists() and json.loads(journal.read_text()).get('phase') == 'installing':
     sys.exit('Gateway upgrade recovery required')
-result = json.loads(subprocess.check_output(['/usr/local/bin/idc-gateway', operation], stdin=sys.stdin, env=env))
+try:
+    result = json.loads(subprocess.check_output(
+        ['/usr/local/bin/idc-gateway', operation], stdin=sys.stdin, env=env, stderr=subprocess.PIPE))
+except subprocess.CalledProcessError as error:
+    detail = (error.stderr or b'').decode('utf-8', 'replace').strip().replace('\n', ' ')[:700]
+    sys.exit('Gateway agent failed (exitcode ' + str(error.returncode) + '): ' + (detail or 'no error output'))
 path = '/etc/caddy/Caddyfile'
 disk = pathlib.Path(path).read_bytes()
 conn = http.client.HTTPConnection('127.0.0.1', 2019, timeout=3)

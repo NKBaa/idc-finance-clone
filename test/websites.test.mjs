@@ -699,6 +699,7 @@ test('guest transport pins the node, sends the snapshot through stdin and verifi
     const nodeProgram = Buffer.from(command.split("'")[1], 'base64').toString();
     assert.match(nodeProgram, /'--current','1'/);
     assert.match(nodeProgram, /Gateway operation failed \(exitcode /);
+    assert.match(input.program, /Gateway agent failed \(exitcode /);
     assert.match(input.program, /Caddy configuration validation failed/);
     assert.equal(input.vmid, gateway.vmid);
     assert.deepEqual(input.data, snapshot);
