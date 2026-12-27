@@ -112,7 +112,7 @@ test('the instance ledger removes an archived record only after confirmation', a
   assert.match(ledger.rows[0].cells.at(-1), /data-register-ip=/);
   assert.match(ledger.rows[0].cells.at(-1), /data-destroy-instance="1"/);
   assert.match(ledger.rows[0].cells.at(-1), /popovertarget="instance-manage-1"[^>]*>管理/);
-  assert.match(ledger.rows[0].cells.at(-1), /popover="auto">[\s\S]*data-register-ip="1"[\s\S]*data-resource-limits=[\s\S]*data-admin-remove-ipv6="1"[\s\S]*<\/div>/);
+  assert.match(ledger.rows[0].cells.at(-1), /popover="auto">[\s\S]*data-register-ip="1"[\s\S]*data-resource-limits=[\s\S]*data-admin-remove-ipv6="1"[\s\S]*data-destroy-instance="1"[\s\S]*<\/div>/);
   assert.match(ledger.rows[1].cells.at(-1), /data-remove-instance-record="2"/);
   assert.equal(ledger.rows[2].cells.at(-1), '—');
   assert.equal(ledger.rows[1].cells[3], '—');

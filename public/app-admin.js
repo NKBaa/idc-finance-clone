@@ -300,8 +300,8 @@ export async function adminPage(section = 'overview') {
         : instanceManageMenu(`instance-manage-${row.id}`,
           btn(row.canEditClaim ? '编辑认领资料' : '实例设置', 'text-btn', `data-register-ip="${row.id}"`)
           + (row.resourceLimitsTarget ? resourceLimitsButton(row.resourceLimitsTarget, row.pve.vmid, row.name, row.diskIoAvailable ? row.id : '') : '')
-          + (row.canRemoveIpv6 ? btn('删除 IPv6', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : ''))
-          + (row.canDestroy ? btn('删除', 'text-btn danger', `data-destroy-instance="${row.id}"`) : '');
+          + (row.canRemoveIpv6 ? btn('删除 IPv6', 'text-btn danger', `data-admin-remove-ipv6="${row.id}"`) : '')
+          + (row.canDestroy ? btn('删除', 'text-btn danger', `data-destroy-instance="${row.id}"`) : ''));
       const asset = row.pve ? `${row.pve.node} / ${row.pve.vmid}` : '—';
       const assetCell = row.resourceLimitsTarget
         ? btn(asset, 'text-btn', `data-vm-detail="${e(row.resourceLimitsTarget)}:${e(row.pve.vmid)}" data-vm-instance="${e(row.id)}"`) : e(asset);
