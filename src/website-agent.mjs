@@ -141,7 +141,15 @@ if response.status != 200:
     sys.exit('Caddy runtime unavailable')
 live = json.load(response)
 if operation == 'apply' or sys.argv[2:] == ['verify']:
-    expected = json.loads(subprocess.check_output(['/usr/bin/caddy','adapt','--config',path,'--adapter','caddyfile'],timeout=4,env=env))
+    try:
+        expected = json.loads(subprocess.check_output(
+            ['/usr/bin/caddy','adapt','--config',path,'--adapter','caddyfile'],
+            timeout=4, env=env, stderr=subprocess.PIPE))
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or b'').decode('utf-8', 'replace').strip().replace('\n', ' ')[:700]
+        sys.exit('Caddy configuration validation failed (exitcode ' + str(error.returncode) + '): ' + (detail or 'no error output'))
+    except subprocess.TimeoutExpired:
+        sys.exit('Caddy configuration validation timed out')
     if live != expected:
         sys.exit('Caddy runtime differs from applied configuration')
 result['configDigest'] = hashlib.sha256(disk + b'\0' + json.dumps(live,sort_keys=True).encode()).hexdigest()
