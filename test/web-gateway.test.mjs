@@ -36,6 +36,13 @@ function fixture() {
   return { node, db, store, job, requests, deploy: () => handler(structuredClone(job)) };
 }
 
+test('gateway image metadata matches the published 0.3.3 template', () => {
+  assert.equal(gatewayComponent.version, '0.3.3');
+  assert.equal(gatewayComponent.path, '/var/lib/vz/idc-gateway/idc-web-gateway-0.3.3.vma.zst');
+  assert.equal(gatewayComponent.sha256, 'a27593fbf537a628cd01bfc163876f7b1abd57ec78630e8664a7f1fa45f412a7');
+  assert.equal(gatewayComponent.size, 228602411);
+});
+
 test('production gateway deployment validates and records administrator network and VM settings', async () => {
   const { node, db, job } = fixture();
   Object.assign(node, { ikuai: { mode: 'mock', publicHost: '203.0.113.10', wanInterface: 'wan1', srcAddr: '' } });
