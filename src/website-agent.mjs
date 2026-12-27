@@ -171,7 +171,7 @@ if operation == 'status' and request['data'].get('verify'):
 result = json.loads(subprocess.check_output(['qm','guest','exec',vmid,'--timeout','22','--pass-stdin','1','--',*cmd],
                     input=json.dumps(request['data']).encode(),timeout=27))
 if result.get('exitcode') != 0 or result.get('out-truncated'):
-    detail = str(result.get('err-data') or '').strip().replace('\n', ' ').replace('\r', ' ')[:240]
+    detail = str(result.get('err-data') or '').strip().replace('\n', ' ').replace('\r', ' ')[-600:]
     code = result.get('exitcode', 'unknown')
     suffix = ': ' + detail if detail else ''
     if result.get('out-truncated'):

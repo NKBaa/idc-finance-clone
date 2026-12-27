@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -28,8 +29,20 @@ func reload(path string) error {
 	// The running Caddy instance validates and atomically activates a complete config.
 	cmd := exec.CommandContext(ctx, "/usr/bin/caddy", "reload", "--config", path, "--adapter", "caddyfile", "--address", "127.0.0.1:2019")
 	cmd.Env = append(os.Environ(), "HOME=/root", "XDG_CONFIG_HOME=/root/.config")
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	output := stderr.String()
+	if len(output) > 1600 {
+		output = output[len(output)-1600:]
+	}
+	if output = strings.TrimSpace(output); output != "" {
+		return fmt.Errorf("Caddy reload failed: %w: %s", err, output)
+	}
+	return fmt.Errorf("Caddy reload failed: %w", err)
 }
 
 func install(path string, previous, next []byte, gid int, activate func(string) error) error {
