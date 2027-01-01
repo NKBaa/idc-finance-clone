@@ -31,8 +31,7 @@ export const DEFAULT_AUTH_SETTINGS = Object.freeze({
   registrationEnabled: true,
   passwordRegistrationEnabled: true,
   ipRegistrationLimit24h: 0,
-  // 密码登录防爆破：同一账号 + 来源 IP 在窗口内错误达到次数后临时锁定该组合；
-  // 同一来源 IP 不论账号错误达到次数后锁定该来源，防止轮换账号或猜别人的账号。
+  // 密码登录防爆破：账号失败次数跨来源 IP 累计，单 IP 失败次数另行限制。
   loginMaxFailures: 5,
   loginIpMaxFailures: 20,
   loginWindowMinutes: 15,

@@ -1,6 +1,5 @@
 // 密码登录防滥用，用两把锁配合：
-// 1. 「账号 + 来源 IP」：同一来源连续输错才会锁定该账号，别人知道账号也无法从别的 IP 把对方锁住；
-//    换 IP 后账号重新计数，正常的用户仍受保护。
+// 1. 「账号」：跨来源 IP 累计失败次数，避免分布式来源轮换绕过账号保护。
 // 2. 「来源 IP」：不管账号对不对，同一来源在窗口内错误达到上限后锁定该来源的密码登录，
 //    防止分布式或轮换账号的猜测。
 // 计数只保存在内存中：服务重启即清空，避免用户被长期锁死。
@@ -21,7 +20,7 @@ export function loginPolicy(settings) {
 
 export function createLoginGuard({ now = Date.now, maxEntries = 20000 } = {}) {
   const entries = new Map();
-  const accountKey = (key, ip) => `${key}\n${ip || ''}`;
+  const accountKey = key => `account:${key}`;
   const ipKey = ip => `ip:${ip || ''}`;
 
   function current(key, policy, time) {
@@ -64,16 +63,16 @@ export function createLoginGuard({ now = Date.now, maxEntries = 20000 } = {}) {
         const entry = current(k, policy, time);
         return entry && time < entry.lockedUntil ? Math.ceil((entry.lockedUntil - time) / 1000) : 0;
       };
-      return Math.max(policy.maxFailures ? remaining(accountKey(key, ip)) : 0, policy.maxIpFailures ? remaining(ipKey(ip)) : 0);
+      return Math.max(policy.maxFailures ? remaining(accountKey(key)) : 0, policy.maxIpFailures ? remaining(ipKey(ip)) : 0);
     },
     // 记录一次密码错误；本次错误触发账号锁时返回 { account, ip } 中的锁定截止时间戳（未触发为 0）。
     recordFailure(key, policy, ip = '', time = now()) {
-      const account = policy.maxFailures ? bump(accountKey(key, ip), policy, time, policy.maxFailures) : 0;
+      const account = policy.maxFailures ? bump(accountKey(key), policy, time, policy.maxFailures) : 0;
       const source = policy.maxIpFailures ? bump(ipKey(ip), policy, time, policy.maxIpFailures) : 0;
       return { account, ip: source };
     },
-    reset(key, ip = '') {
-      entries.delete(accountKey(key, ip));
+    reset(key) {
+      entries.delete(accountKey(key));
     },
   };
 }

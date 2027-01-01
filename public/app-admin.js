@@ -5977,7 +5977,7 @@ async function adminAuthSettingsPage(section) {
       ${explicitLimitField('ipRegistrationLimit24h', '单 IP 注册上限（24小时）', data.ipRegistrationLimit24h ?? 0, { max: 10000 })}
     </div>
     <div class="brand-field-cell" style="max-width:460px">
-      ${explicitLimitField('loginMaxFailures', '登录失败锁定次数', data.loginMaxFailures ?? 5, { max: 1000, inheritLabel: '关闭账号锁定' })}
+      ${explicitLimitField('loginMaxFailures', '单账号累计失败锁定次数', data.loginMaxFailures ?? 5, { max: 1000, inheritLabel: '关闭账号锁定' })}
     </div>
     <div class="brand-field-cell" style="max-width:460px">
       ${explicitLimitField('loginIpMaxFailures', '单 IP 登录失败上限', data.loginIpMaxFailures ?? 20, { max: 10000 })}
@@ -5988,7 +5988,7 @@ async function adminAuthSettingsPage(section) {
     </div>
     <div class="brand-field-cell" style="max-width:460px">
       ${field('锁定时长（分钟）', input('loginLockMinutes', { type: 'number', min: 1, max: 10080, value: data.loginLockMinutes ?? 10 }))}
-      <small class="muted">锁定期间该账号无法用密码登录，并邮件通知账号已验证的邮箱；服务重启会清除锁定状态</small>
+      <small class="muted">账号失败次数跨来源 IP 累计；锁定期间该账号无法用密码登录，并邮件通知已验证邮箱。服务重启会清除锁定状态</small>
     </div>
     <div class="setting-switch-list">
       ${switchRow('requireEmailVerificationOnRegister', '电子邮件验证', '要求新注册账户先绑定/验证有效邮箱后再登录', data.requireEmailVerificationOnRegister)}

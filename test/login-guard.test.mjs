@@ -10,7 +10,7 @@ import { createTestStore } from './test-store.mjs';
 
 const MINUTE = 60000;
 
-test('login guard locks an account per source and a source across accounts, then forgets it afterwards', () => {
+test('login guard locks an account across sources and a source across accounts, then forgets it afterwards', () => {
   let time = 0;
   const guard = createLoginGuard({ now: () => time });
   const policy = loginPolicy(normalizeAuthSettings({ loginMaxFailures: 3, loginWindowMinutes: 10, loginLockMinutes: 5 }));
@@ -20,18 +20,10 @@ test('login guard locks an account per source and a source across accounts, then
   assert.deepEqual(attempt('user:alice', '1.1.1.1'), { account: 5 * MINUTE, ip: 0 });
   assert.equal(guard.lockedFor('user:alice', policy, '1.1.1.1'), 300);
   assert.equal(guard.lockedFor('user:bob', policy, '1.1.1.1'), 0, 'other accounts from the same source are not affected');
-  assert.equal(guard.lockedFor('user:alice', policy, '2.2.2.2'), 0, 'the real user on another IP can still sign in');
-
-  // 别人知道账号也不能把对方锁住：另一个 IP 的错误只会锁定「该账号 + 攻击者 IP」这个组合，
-  // 真正的用户在自己常用的 IP 上不受影响。
-  for (let i = 1; i < 3; i += 1) assert.equal(attempt('user:alice', '9.9.9.9').account, 0);
-  assert.equal(attempt('user:alice', '9.9.9.9').account, 5 * MINUTE, 'the attacker only locks themselves out of alice');
-  assert.equal(guard.lockedFor('user:alice', policy, '1.1.1.1'), 300, 'lock from the first source is unchanged');
-  assert.equal(guard.lockedFor('user:alice', policy, '1.1.1.2'), 0, 'the real user from a new IP is not locked');
+  assert.equal(guard.lockedFor('user:alice', policy, '2.2.2.2'), 300, 'account lock applies across source IPs');
 
   // 来源 IP 锁：轮换账号也逃不过，达到上限后该来源所有账号的密码登录都被拒绝。
-  // 已累计 3 次（alice + 9.9.9.9），再错 17 次不同账号即达到 20。
-  for (let i = 0; i < 16; i += 1) assert.equal(attempt('user:' + i, '9.9.9.9').ip, 0);
+  for (let i = 0; i < 19; i += 1) assert.equal(attempt('user:' + i, '9.9.9.9').ip, 0);
   assert.equal(guard.lockedFor('user:bob', policy, '9.9.9.9'), 0);
   assert.equal(attempt('user:whoever', '9.9.9.9').ip, 5 * MINUTE);
   assert.equal(guard.lockedFor('user:bob', policy, '9.9.9.9'), 300, 'locked by the source, not by the account');
@@ -43,7 +35,7 @@ test('login guard locks an account per source and a source across accounts, then
   assert.equal(guard.lockedFor('user:alice', policy, '9.9.9.9'), 0);
   assert.deepEqual(attempt('user:alice', '1.1.1.1'), { account: 0, ip: 0 });
 
-  // 成功登录后清零该账号 + 来源组合，来源总数不清零。
+  // 成功登录后清零账号累计失败数，来源总数不清零。
   attempt('user:alice', '1.1.1.1');
   attempt('user:alice', '1.1.1.1');
   guard.reset('user:alice', '1.1.1.1');
@@ -111,9 +103,9 @@ test('password login is blocked while locked, the owner is emailed and admins ca
   assert.equal(shortPassword.status, 400);
   assert.equal(shortPassword.body.error.message, '密码错误');
 
-  // 攻击者知道账号：在同一来源连续输错会锁定「账号 + 攻击者 IP」，Alice 在自己的 IP 上仍可正常登录。
+  // 分布式攻击从不同来源猜同一账号，账号累计次数仍会触发临时锁定。
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const failed = await signIn('alice', 'wrong-password', ATTACKER);
+    const failed = await signIn('alice', 'wrong-password', attempt % 2 ? ATTACKER : '198.51.100.70');
     assert.equal(failed.status, 401);
     assert.equal(failed.body.error.message, '密码错误');
   }
@@ -123,23 +115,21 @@ test('password login is blocked while locked, the owner is emailed and admins ca
   // 用邮箱登录也受同一把锁约束。
   assert.equal((await signIn('alice@example.test', 'correct-password-123', ATTACKER)).status, 423);
   assert.equal(store.read().emailOutbox.filter(row => row.type === 'login_locked' && row.userId === userId).length, 1);
-  // 真正的用户没有被别人锁在门外。
-  assert.equal((await signIn('alice', 'correct-password-123', USER)).status, 200);
+  // 账号锁跨来源生效，正确密码也要等锁定期结束或管理员调整策略。
+  assert.equal((await signIn('alice', 'correct-password-123', USER)).status, 423);
   // 不存在的账号同样会被锁定，响应与真实账号一致。
   for (let attempt = 0; attempt < 5; attempt += 1) await signIn('ghost', 'wrong-password', ATTACKER);
   assert.equal((await signIn('ghost', 'anything', ATTACKER)).status, 423);
   assert.equal(store.read().emailOutbox.filter(row => row.type === 'login_locked').length, 1, 'no email without an owner');
 
   // 来源锁：攻击者换账号继续猜，达到单 IP 上限后，这个来源的任何密码登录都被拒绝，且不再多发邮件。
-  let ipLockedAt;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const result = await signIn(`target-${attempt}`, 'wrong-password', '198.51.100.99');
-    ipLockedAt ??= result.status === 423 ? attempt : undefined;
+    assert.equal(result.status, 401, 'the request that reaches the threshold is still reported as a credential failure');
   }
-  assert.equal(ipLockedAt, undefined);
   const sourceLocked = await signIn('alice', 'correct-password-123', '198.51.100.99');
   assert.equal(sourceLocked.status, 423, 'the source is locked regardless of account');
-  assert.equal((await signIn('alice', 'correct-password-123', USER)).status, 200, 'other sources are unaffected');
+  assert.equal((await signIn('root', 'admin-password-123', '198.51.100.99')).status, 423, 'source lock applies across accounts');
   assert.equal(store.read().emailOutbox.filter(row => row.type === 'login_locked' && row.userId === userId).length, 1, 'source lock does not email account owners');
   // 管理员放宽单 IP 上限后立即生效。
 

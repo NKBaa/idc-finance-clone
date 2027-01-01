@@ -729,7 +729,7 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
   const byEmail = value.includes('@');
   const identifier = byEmail ? address(value) : normalizeUsername(value);
   if (!identifier) invalid(field);
-  // 账号锁按「账号 + 来源 IP」计数，用户名和邮箱两种登录方式共用同一把锁；
+  // 账号锁跨来源 IP 计数，用户名和邮箱两种登录方式共用同一把锁；
   // 不存在的账号按输入的标识计数，锁定与失败提示保持一致，避免被用来探测账号。
   // 另有按来源 IP 的总数锁，轮换账号也逃不过。
   const candidate = c.db.users.find(row => byEmail ? row.email === identifier : row.username === identifier);
@@ -748,8 +748,7 @@ addRoute('POST', '/login', 'guest', '{ account, password, turnstileToken? } 或 
     throw fail(403, 'PASSWORD_LOGIN_DISABLED', '平台已关闭密码登录，请使用 OAuth 第三方登录');
   }
   if (!verified || !candidate || (usingInitialPassword && (candidate.role !== 'admin' || !candidate.mustChangePassword))) {
-    // 账号锁只针对当前来源；别的 IP 猜错不会累计到这里，因此不会把真正的用户锁在门外。
-    // 通知邮件只在账号锁触发时发一次，来源 IP 锁不发（与具体用户无关）。
+    // 账号锁跨来源累计，来源 IP 锁则阻止单一来源轮换账号。通知邮件只在账号锁触发时发一次。
     const { account: lockedUntil } = c.loginGuard.recordFailure(loginKey, policy, c.ip);
     if (lockedUntil && candidate) {
       c.write(db => enqueueEmail(db, c.email, { type: 'login_locked', eventId: `${candidate.id}:${lockedUntil}`, userId: candidate.id }));
