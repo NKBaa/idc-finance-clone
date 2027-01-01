@@ -50,6 +50,7 @@ async function mockPve() {
     };
     if (req.url === '/api2/json/access/ticket' && req.method === 'POST') return send({ ticket: 'ticket', CSRFPreventionToken: 'csrf' });
     if (req.url === '/api2/json/nodes') return send([{ node: 'pve', status: 'online' }]);
+    if (req.url === '/api2/json/nodes/pve/qemu?full=1') return send([{ vmid:100, status:'running', diskread:'4096', diskwrite:0 }]);
     if (req.url === '/api2/json/nodes/pve/qemu' && req.method === 'GET') return send([{ vmid: 100, name: 'existing', status: 'running', cpus: 2, maxmem: 2048, maxdisk: 10240 }]);
     if (req.url === '/api2/json/cluster/nextid') return send('106');
     if (req.url === '/api2/json/nodes/pve/qemu' && req.method === 'POST') return send('UPID:create');
@@ -71,6 +72,18 @@ async function mockPve() {
   await once(server, 'listening');
   return { server, calls, endpoint: `http://127.0.0.1:${server.address().port}` };
 }
+
+test('only live PVE inventory opts in to QMP disk counters, with one request per node', async t => {
+  const {server, endpoint, calls} = await mockPve();
+  t.after(() => server.close());
+  const driver = new PveDriver({ nodeName:'pve', endpoint, apiToken:'test' });
+  const [basic] = await driver.listVms();
+  const [live] = await driver.listVms({full:true});
+  assert.equal(basic.diskread, null);
+  assert.equal(live.diskread, 4096);
+  assert.equal(live.diskwrite, 0);
+  assert.deepEqual(calls.map(call => call.url), ['/api2/json/nodes/pve/qemu', '/api2/json/nodes/pve/qemu?full=1']);
+});
 
 test('PVE client authenticates with ticket, preserves CSRF and polls UPID', async () => {
   const env = await mockPve();

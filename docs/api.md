@@ -227,6 +227,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/admin/nat-rules` | `NatRuleInput` | NAT 规则 |
 | DELETE | `/admin/nat-rules/:id` | 路径 ID | `{ id }` |
 | GET | `/admin/pve/direct-status` | 无 | `PveDirectStatus`，含节点与 VM 清单 |
+| GET | `/admin/pve/inventory?view=load` | `view=load` | 仅管理员可用。返回节点、负载采集时间戳和精简的虚拟机指标。磁盘和网络字段为累计字节，按同节点同 VMID 的两次采样差计算速率。 |
 | GET | `/admin/pve/inventory` | 无 | 跨 PVE 节点直连扫描 `{ nodes, vms }`。`canReassignUser` 表示可转移，`canRevokeOwnership` 表示可撤销归属，以 `userId`、`instanceId` 调用对应接口。撤销后显示为未认领，保留 IP 和销毁保护；`deletionLockTargetId` 用于调整其销毁保护。模板、基础设施与未认领项不支持转移或撤销归属。 |
 | GET | `/admin/pve/create-options` | `?nodeId=` | 节点的 VMID 建议值、存储、网桥、ISO、本地 `templates` 和云端 `cloudTemplates`（`key, name, alias, tag, cached, available`）。已登记节点还返回可选 `ipAddresses`（`id, ip, prefix, poolType`）。 |
 | GET | `/admin/pve/checkout-options` | 可选 `?userId=` | 可开通的商品、归属用户及当前管理员的安全组。指定用户时只返回该用户的安全组。 |

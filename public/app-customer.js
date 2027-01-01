@@ -339,10 +339,9 @@ export function authPage(register = false) {
   const authBody = `<div class="z-auth-split${register ? ' z-auth-split--register' : ''}">
     <div class="z-auth-shell">
       <div class="z-auth-visual">
-        <div><span class="badge" style="background:rgba(255,255,255,.16);color:#fff">${e(brandName())}</span><h2 style="margin-top:20px">云基础设施控制台</h2>
-          ${register ? '' : '<p>高性能云服务器、弹性网络、自动快照与云端容灾备份，一站式全链路交付。</p>'}
-        </div>
-        ${register ? '' : '<div class="z-kv-list"><div class="z-kv"><span style="color:#bfdbfe">高可用基础设施</span><strong>99.95% SLA</strong></div><div class="z-kv"><span style="color:#bfdbfe">交付模式</span><strong>PVE 原生直连</strong></div></div>'}
+        <h2>${e(brandName())}</h2>
+        <p>集中管理服务器、网络与账单</p>
+        <img src="/admin-cloud.svg" alt="">
       </div>
       <div class="z-auth-form-pane">${authFormHtml}</div>
     </div>
@@ -606,12 +605,12 @@ export async function productsIndexPage() {
     '<div class="products-hero tile">',
       '<div class="products-hero-copy">',
               '<h1>产品与服务</h1>',
-        '<p class="muted">按区域与线路灵活选购高性能云服务器与独享物理服务器，支持即时交付与全栈自助运维。</p>',
+        '<p class="muted">按区域、配置和预算选择服务器。</p>',
       '</div>',
       '<div class="products-hero-stats">',
         `<div class="products-stat"><span>云服务器</span><strong>${cloudProducts.length} 款</strong></div>`,
         `<div class="products-stat"><span>物理服务器</span><strong>${dedicatedProducts.length} 款</strong></div>`,
-        `<div class="products-stat"><span>可用区域</span><strong>${regions.length || 1} 个</strong></div>`,
+        `<div class="products-stat"><span>可用区域</span><strong>${regions.length} 个</strong></div>`,
       '</div>',
     '</div>',
     '<div class="products-category-grid">',
@@ -621,7 +620,7 @@ export async function productsIndexPage() {
           '<div><h2>云服务器</h2><small class="muted">Elastic Cloud Server</small></div>',
           cloudProducts.length ? '<span class="badge success">可订购</span>' : '<span class="badge">暂未上架</span>',
         '</div>',
-        '<p class="muted">KVM 全虚拟化独立内核，秒级创建，支持弹性升降级、快照备份、自定义端口映射与在线控制台。</p>',
+        '<p class="muted">按需选择计算、存储与网络配置，支持在线调整规格。</p>',
         '<div class="product-hub-specs">',
           `<span>${icon('pulse')} 支持弹性配置与按月计费</span>`,
           `<span>${icon('shield')} 支持安全组防火墙</span>`,
@@ -638,7 +637,7 @@ export async function productsIndexPage() {
           '<div><h2>物理服务器</h2><small class="muted">Dedicated Bare Metal</small></div>',
           dedicatedProducts.length ? '<span class="badge success">可订购</span>' : '<span class="badge">按需咨询</span>',
         '</div>',
-        '<p class="muted">独享物理机 CPU、内存与 NVMe/SSD 磁盘性能，无虚拟化性能损耗，适合高并发、大流量与核心数据库负载。</p>',
+        '<p class="muted">独享整机计算与存储资源，适合数据库和持续高负载业务。</p>',
         '<div class="product-hub-specs">',
           `<span>${icon('server')} 独享硬件与高主频处理器</span>`,
           `<span>${icon('shield')} 独立网络接入</span>`,
@@ -656,7 +655,7 @@ export async function productsIndexPage() {
       return `<a class="featured-plan" href="${e(href)}"><div class="featured-plan-top"><strong>${e(p.name)}</strong><span class="badge">${e(p.region)}</span></div><small class="muted">${e(p.family)} · ${p.cpu} vCPU / ${p.memory}GB / ${p.disk}GB</small><div class="featured-plan-meta"><span>${p.bandwidth}Mbps · ${e(trafficText)}</span><b>${formatMoney(p.monthlyPrice)}<small>${p.billingMode === 'dynamic' ? ' / 月起' : '/月'}</small></b></div></a>`;
     }).join('')}</div></section>` : '',
   ].join('');
-  return view('产品与服务', `<div class="product-container products-hub">${cardsHtml}</div>`, null, 'product');
+  return view('产品与服务', `<div class="product-container products-hub">${cardsHtml}</div>`, null, session.user ? 'console' : 'product');
 }
 export async function dedicatedCatalog() {
   const products = await api('/products?kind=dedicated');
@@ -729,7 +728,7 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
   const checkoutUsers = adminCheckout ? catalog.users || [] : [];
   const selection = Number(new URLSearchParams(location.search).get('id'));
   const products = adminCheckout ? catalog.products || [] : cloud ? catalog : catalog.filter(product => product.id === selection);
-  const title = adminCheckout ? '按购买流程创建虚拟机' : cloud ? '创建云服务器实例' : '物理服务器';
+  const title = adminCheckout ? '按购买流程创建虚拟机' : cloud ? '创建云服务器实例' : '配置物理服务器';
   const regions = [...new Set(products.map(p => p.region))];
   const families = [...new Set(products.map(p => p.family))];
   const restored = !adminCheckout && purchaseReturnDraft?.path === purchaseRoute ? purchaseReturnDraft : null;
@@ -1268,7 +1267,7 @@ export async function orderDetail(id, { operator = false } = {}) {
     const options = await api('/wallet/recharge-options');
     const pending = row.status === 'awaiting_payment';
     const actions = pending ? `<div class="action-row" style="margin-top:0">${btn('刷新状态','secondary','data-recharge-refresh')}${options.channels.some(channel => channel.id === row.channel) ? rechargeCheckoutButton(row) : ''}</div>` : '';
-    return view('充值订单', pageHead(`充值订单 #${row.id}`, link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>订单详情</h2></div>${zPanel([
+    return view('充值订单', pageHead(`充值订单 #${row.id}`) + `<div class="z-section-stack"><section class="z-section-block record-summary"><div class="z-section-head"><h2>订单详情</h2></div>${zPanel([
       ['状态', statusBadge(row.status)], ['充值金额', `<strong>${formatMoney(row.amount)}</strong>`], ['币种', e(row.currency)], ['支付渠道', e(rechargeChannel(row.channel))],
       ['商户订单号', `<code>${e(row.outTradeNo)}</code>`], ['网关流水号', `<code>${e(row.tradeNo ?? '—')}</code>`], ['创建时间', date(row.createdAt)], ['到账时间', date(row.paidAt)],
       ['钱包流水', row.transactionId ? link('/wallet', `#${row.transactionId}`) : '—'],
@@ -1303,7 +1302,7 @@ export async function orderDetail(id, { operator = false } = {}) {
     return credited;
   };
   const unpaidActions = order.status === 'unpaid' ? `<div class="action-row" style="margin-top:0">${order.legacyDdosRefundRequired || order.legacyUpstreamOrder ? '' : btn(upgrade && order.total === 0 ? '确认变更' : '立即支付','primary','data-pay-order', 'check')}${btn('取消订单','secondary danger','data-cancel-order')}</div>` : '';
-  return view('订单详情', pageHead(`订单 #${order.id}`, operator ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link('/orders','返回订单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
+  return view('订单详情', pageHead(`订单 #${order.id}`, operator ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : '') + `<div class="z-section-stack"><section class="z-section-block record-summary" data-order-delivery><div data-delivery-notice aria-live="polite">${deliveryNotice(order)}</div><div class="z-section-head"><h2>订单概览</h2></div>${zPanel([
     ['商品', `<strong>${e(order.product.name)}</strong>`],
     ...(trafficPackage ? [] : [['计价方式', order.product.billingMode === 'dynamic' ? '自选规格' : '固定规格']]),
     ...(operator ? [['归属用户', `${e(order.ownerName)} #${order.userId}`]] : []),
@@ -1579,7 +1578,6 @@ export async function serviceDetail(id) {
   const sgList = Array.isArray(securityGroupsList) ? securityGroupsList : [];
   const groupLoadError = securityGroupsList?.error;
   const currentSg = item.securityGroupId ? sgList.find(g => Number(g.id) === Number(item.securityGroupId)) : null;
-  const back = item.kind === 'cloud' ? '/cloud-servers' : '/dedicated-servers';
   const sections = [['overview','概要'],['monitor','监控'],['access','访问控制'],['disks','硬盘'],['network','网络与安全'],
     ...(cap.nodeControls ? [['backups','备份与快照']] : []), ['billing','计费'],['activity','日志']];
   const key = search.get('tab');
@@ -1651,7 +1649,9 @@ export async function serviceDetail(id) {
     <summary class="btn secondary">${icon('cog')}<span>管理员选项</span></summary>
     <div class="z-more-dropdown">${adminActions}</div>
   </details>` : '';
-  const heroHeader = `<div class="z-detail-topbar">${ownerId ? link(userVmsPath(ownerId), '返回用户虚拟机', 'secondary', 'back') : fromVms ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : link(back, '返回服务器列表', 'secondary', 'back')}</div>
+  const adminBack = ownerId ? link(userVmsPath(ownerId), '返回用户虚拟机', 'secondary', 'back')
+    : fromVms ? link('/admin/vms', '返回虚拟机列表', 'secondary', 'back') : '';
+  const heroHeader = `${adminBack ? `<div class="z-detail-topbar">${adminBack}</div>` : ''}
   <header class="z-detail-hero">
     <div class="z-hero-left">
       <div class="z-hero-icon-wrap"><div class="z-hero-icon">${vmOsIcon ? osIconImage(vmOsIcon, 56) : icon('server')}</div><span class="z-hero-pulse ${isRunning ? 'is-online' : 'is-offline'}" title="${isRunning ? '运行中' : '已停止'}"><span class="z-hero-pulse-ring"></span><span class="z-hero-pulse-dot"></span></span></div>
@@ -2880,7 +2880,7 @@ export async function serviceDetail(id) {
 }
 export async function ticketDetail(id) {
   const item = await api(`/tickets/${id}`);
-  return view('工单详情', pageHead(item.title, link('/tickets','返回工单','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>工单信息</h2></div>${zPanel([
+  return view('工单详情', pageHead(item.title) + `<div class="z-section-stack"><section class="z-section-block record-summary"><div class="z-section-head"><h2>工单信息</h2></div>${zPanel([
     ['工单编号', `#${item.id} / ${e(item.category)}`],
     ['当前状态', statusBadge(item.status)],
     ['优先级', e(ticketPriorityLabel(item.priority))],
@@ -2895,7 +2895,7 @@ export async function ticketDetail(id) {
 }
 export async function noticeDetail(id) {
   const item = await api(`/notices/${id}`);
-  return view('公告详情', pageHead('公告详情',link('/notices','返回公告','secondary', 'back')) + tile(item.title,`<small>${date(item.createdAt)}</small><p class="prose">${e(item.content)}</p>`));
+  return view('公告详情', pageHead('公告详情') + tile(item.title,`<small>${date(item.createdAt)}</small><p class="prose">${e(item.content)}</p>`));
 }
 export const serviceState = row => ['active', 'running', 'stopped'].includes(row.status) && Date.parse(row.expiresAt) <= Date.now() ? 'expired' : row.status;
 export function instanceBillingBadge(instance) {

@@ -47,14 +47,14 @@ export const adminSections = [
 ];
 export const adminGroups = [
   ['dashboard', '数据看板', 'pulse', ['overview']],
-  ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'billing-settings', 'reconcile', 'insights', 'finance-review'], 'finance'],
+  ['finance', '财务管理', 'wallet', ['orders', 'recharges', 'withdrawals', 'reconcile', 'insights', 'finance-review'], 'finance'],
   ['users', '用户管理', 'user', ['users', 'realname', 'permissions'], 'realnames'],
   ['support', '工单处理', 'tickets', ['tickets'], 'tickets'],
   ['catalog', '商品与营销', 'cart', ['products', 'coupons']],
   ['instances', '实例管理', 'server', ['instances', 'vms', 'vm-load', 'nodes', 'backups', 'plans', 'watch', 'config:templates']],
   ['network', '网络管理', 'network', ['ipam', 'ipv6-pool', 'nat', 'mapping-history', 'ip-changes'], 'ipChanges'],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'cog', ['config:runtime', 'integrations', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'email', 'assistant']],
+  ['settings', '系统设置', 'cog', ['config:runtime', 'integrations', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'billing-settings', 'email', 'assistant']],
   ['logs', '日志中心', 'file', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
 export const adminSidebarGroups = [

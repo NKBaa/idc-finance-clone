@@ -327,6 +327,45 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
   };
 }
 
+test('live VM polling stops offscreen, cancels hidden requests and detaches on navigation', async () => {
+  const document = new EventTarget(), window = new EventTarget(), button = new EventTarget();
+  const root = {isConnected:true}, routeVersion = {}, calls = [], timers = new Map();
+  let intersect, disconnected = false;
+  class IntersectionObserver {
+    constructor(callback) { intersect = isIntersecting => callback([{isIntersecting}]); }
+    observe(element) { assert.equal(element, root); }
+    disconnect() { disconnected = true; }
+  }
+  const code = source.slice(source.indexOf('function pollVisibleVmLoad('), source.indexOf('function mountVmLoad('));
+  const mount = vm.runInNewContext(code + '\npollVisibleVmLoad', {
+    document, window, routeVersion, AbortController, IntersectionObserver,
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+  });
+  mount(root, button, signal => new Promise(resolve => calls.push({signal, resolve})));
+  const toggle = hidden => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); };
+  assert.equal(calls.length, 0);
+  intersect(true);
+  button.dispatchEvent(new Event('click'));
+  assert.equal(calls.length, 1);
+  toggle(true);
+  assert.ok(calls[0].signal.aborted);
+  toggle(false);
+  assert.equal(calls.length, 2);
+  calls[0].resolve(); calls[1].resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...timers.values()], [5000]);
+  intersect(false);
+  assert.equal(timers.size, 0);
+  intersect(true);
+  routeVersion.cleanup();
+  assert.ok(disconnected && calls[2].signal.aborted);
+  calls[2].resolve();
+  toggle(false); window.dispatchEvent(new Event('pageshow')); button.dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 3);
+  assert.equal(timers.size, 0);
+});
+
 test('VM load weights running guests, excludes templates and only rates continuous counters on the same node', () => {
   const helpers = source.slice(source.indexOf('function nodeMetricNumber('), source.indexOf('function vmLoadMeter('));
   const isTemplate = source.slice(source.indexOf('const isTemplateVm ='), source.indexOf('async function adminPage('));

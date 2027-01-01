@@ -10,6 +10,8 @@ import { language, setLanguage, t } from './i18n.js';
 export async function render({ preserveScroll = false, navigation = false } = {}) {
   const scrollX = preserveScroll && typeof window !== 'undefined' ? (window.scrollX || 0) : 0;
   const scrollY = preserveScroll && typeof window !== 'undefined' ? (window.scrollY || 0) : 0;
+  routeVersion.cleanup?.();
+  routeVersion.cleanup = null;
   const version = ++routeVersion.value;
   const loading = document.querySelector('#route-loading');
   if (navigation && loading) loading.hidden = false;
@@ -200,7 +202,9 @@ document.addEventListener('click', async event => {
   if (groupToggle) {
     const group = groupToggle.closest('[data-nav-group]');
     const children = group.querySelector('[data-nav-children]');
-    const open = !group.classList.contains('open');
+    const compact = group.closest('.ops-compact') && matchMedia('(min-width:1024px)').matches;
+    if (compact) document.querySelector('[data-ops-collapse]')?.click();
+    const open = compact || !group.classList.contains('open');
     children.style.maxHeight = open ? '0px' : `${children.scrollHeight}px`;
     requestAnimationFrame(() => {
       group.classList.toggle('open', open);

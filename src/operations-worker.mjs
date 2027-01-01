@@ -61,6 +61,7 @@ export function updateAlerts(db, samples, email, at = Date.now()) {
 
 export async function monitorFleet(app) {
   const samples = [];
+  const observed = new Map();
   const nodes = app.store.read().computeNodes.filter(n => n.enabled && n.driverType === 'pve');
   const direct = app.getDirectPve ? app.getDirectPve() : app.directPve;
   if (direct) nodes.push(null);
@@ -68,18 +69,25 @@ export async function monitorFleet(app) {
     const nodeId = node?.id || 'direct';
     try {
       const driver = node ? createNodeDriver(node, app.vault) : direct;
-      for (const vm of await driver.listVms()) if (!Number(vm.template)) samples.push({ ...vm, nodeId });
+      // Minute-level alerts need no QMP block statistics or per-guest requests.
+      const ids = new Set();
+      for (const vm of await driver.listVms()) {
+        if (Number(vm.template)) continue;
+        ids.add(String(vm.vmid));
+        samples.push({ ...vm, nodeId });
+      }
+      observed.set(nodeId, ids);
     } catch { samples.push({ nodeId, vmid: '节点', missing: true }); }
-    const observed = new Set(samples.filter(v => v.nodeId === nodeId).map(v => String(v.vmid)));
-    for (const vm of app.store.read().instances) {
-      if (vm.pve?.vmid && (vm.pve.nodeId || vm.node || 'direct') === nodeId && !['deleted','unclaimed'].includes(vm.status)
-        && !observed.has(String(vm.pve.vmid)) && !observed.has('节点')) samples.push({ nodeId, vmid: vm.pve.vmid, missing: true });
-    }
   }
   app.store.write(db => {
-    for (const previous of db.vmWatch || []) if (previous.active && previous.key.endsWith('/节点')) {
-      const nodeId = previous.key.slice(0,-3);
-      if (nodes.some(n => (n?.id || 'direct') === nodeId) && !samples.some(r => r.nodeId === nodeId && r.vmid === '节点')) {
+    for (const vm of db.instances) {
+      if (!vm.pve?.vmid || ['deleted','unclaimed'].includes(vm.status)) continue;
+      const nodeId = vm.pve.nodeId || vm.node || 'direct';
+      const ids = observed.get(nodeId);
+      if (ids && !ids.has(String(vm.pve.vmid))) samples.push({ nodeId, vmid: vm.pve.vmid, missing: true });
+    }
+    for (const previous of db.vmWatch || []) {
+      if (previous.active && previous.key.endsWith('/节点') && observed.has(previous.key.slice(0,-3))) {
         alert(db,app.email,previous.key + ' 已恢复采样');
       }
     }

@@ -991,16 +991,24 @@ addRoute('GET', '/dashboard', 'customer', '无 → Dashboard', c => {
       && instance.lifecycleAction !== 'refund_destroy' && expires > now && expires <= now + 7 * DAY;
   }).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))
     .map(({ id, kind, name, product, expiresAt }) => ({ id, kind, name: name || product?.name, expiresAt }));
+  const pendingOrders = ownerRows(c.db, 'orders', c.user).filter(o => ['unpaid', 'pending', 'provisioning'].includes(o.status) && !o.instanceIds?.length);
+  const live = instances.filter(vm => !['deleted','unclaimed'].includes(vm.status));
+  const tickets = ownerRows(c.db, 'tickets', c.user);
   return {
     user: asUser(c.user),
     staffRole: c.db.staff?.find(r => r.userId === c.user.id)?.role,
     serviceReminders: c.db.operationsNotices.filter(n => n.serviceKey && !n.withdrawnAt && n.userId === c.user.id
       && !c.db.noticeReceipts.some(r => r.userId === c.user.id && r.noticeId === n.id)).map(({ title, content }) => ({ title, content })),
-    instances: instances.slice(0, 5).map(customerInstance),
+    counts: {
+      cloud: live.filter(vm => vm.kind === 'cloud').length,
+      dedicated: live.filter(vm => vm.kind === 'dedicated').length,
+      pendingOrders: pendingOrders.length,
+      openTickets: tickets.filter(ticket => ticket.status === 'open').length,
+    },
+    instances: live.slice(0, 5).map(customerInstance),
     expiringInstances,
-    pendingOrders: ownerRows(c.db, 'orders', c.user).filter(o => ['unpaid', 'pending', 'provisioning'].includes(o.status) && (!o.instanceIds || o.instanceIds.length === 0))
-      .slice(0, 5),
-    tickets: ownerRows(c.db, 'tickets', c.user).slice(0, 5).map(customerTicket),
+    pendingOrders: pendingOrders.slice(0, 5),
+    tickets: tickets.slice(0, 5).map(customerTicket),
     notices: announcements(c.db).slice(0, 5)
   };
 });
@@ -4799,31 +4807,66 @@ addRoute('GET', '/admin/pve/direct-status', 'admin', '无 → PveDirectStatus', 
     return { enabled: true, configured: true, ok: false, message: error.message, ...directPve.safeInfo() };
   }
 });
-addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async c => {
-  const rows = [];
-  const nodes = [];
-  const seen = new Set();
-  const collect = async (node, driver) => {
-    if (!driver || typeof driver.listVms !== 'function') return;
-    const nodeName = node?.pve?.nodeName || driver.nodeName || 'pve';
-    try {
-      const vms = await driver.listVms();
-      nodes.push({ nodeId: node?.id || 'direct', nodeName, count: vms.length, ok: true,
-        canCreate: Boolean(driver.vmCreationOptions && driver.submitVmCreation) });
-      for (const vm of vms) {
-        const key = `${node?.id || 'direct'}:${vm.vmid}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        rows.push({ ...vm, nodeId: node?.id || 'direct', nodeName: vm.node || nodeName });
-      }
-    } catch (error) {
-      nodes.push({ nodeId: node?.id || 'direct', nodeName, count: 0, ok: false, error: error.message });
-    }
+// Share only raw live measurements. Ownership, templates and permissions are resolved per request.
+function createVmLoadReader() {
+  let cached;
+  return (nodes, direct, vault) => {
+    const version = JSON.stringify(nodes.map(node => [node.id, nodeMetricsIdentity(node), node.updatedAt]));
+    if (cached?.version === version && cached.direct === direct && cached.expiresAt > Date.now()) return cached.promise;
+    const entry = { version, direct, expiresAt: Infinity };
+    entry.promise = scanVmNodes(nodes, direct, vault, true).then(result => {
+      entry.expiresAt = Date.now() + 4000;
+      return result;
+    }, error => {
+      entry.expiresAt = 0;
+      throw error;
+    });
+    cached = entry;
+    return entry.promise;
   };
-  for (const node of (c.db.computeNodes || []).filter((row) => row.enabled && row.driverType === 'pve')) {
-    try { await collect(node, createNodeDriver(node, c.vault)); } catch (error) { nodes.push({ nodeId: node.id, nodeName: node.pve?.nodeName || 'pve', count: 0, ok: false, error: error.message }); }
+}
+
+async function scanVmNodes(configured, direct, vault, full = false) {
+  const targets = direct ? [...configured, null] : configured;
+  const results = [];
+  let next = 0;
+  async function collect() {
+    while (next < targets.length) {
+      const index = next++;
+      const node = targets[index];
+      const nodeId = node?.id || 'direct';
+      const nodeName = (node ? node.pve?.nodeName : direct?.nodeName) || 'pve';
+      try {
+        const driver = node ? createNodeDriver(node, vault) : direct;
+        if (!driver?.listVms) continue;
+        const vms = await driver.listVms({ full });
+        results[index] = { info: { nodeId, nodeName, count:vms.length, ok:true,
+          canCreate: Boolean(driver.vmCreationOptions && driver.submitVmCreation) }, vms };
+      } catch (error) {
+        results[index] = { info: { nodeId, nodeName, count:0, ok:false, error:error.message }, vms:[] };
+      }
+    }
   }
-  if (c.directPve) await collect(null, c.directPve);
+  await Promise.all(Array.from({length:Math.min(targets.length, 4)}, collect));
+  const nodes = [], rows = [], seen = new Set();
+  for (const result of results) {
+    if (!result) continue;
+    const { info, vms } = result;
+    nodes.push(info);
+    for (const vm of vms) {
+      const key = `${info.nodeId}:${vm.vmid}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push({ ...vm, nodeId:info.nodeId, nodeName:vm.node || info.nodeName });
+    }
+  }
+  return { nodes, rows, sampledAt: Date.now() };
+}
+
+addRoute('GET', '/admin/pve/inventory', 'admin', '?view=load 可选 → { nodes, vms }', async c => {
+  const live = c.url.searchParams.get('view') === 'load';
+  const configured = c.db.computeNodes.filter(row => row.enabled && row.driverType === 'pve');
+  const { nodes, rows, sampledAt: scanTime } = await (live ? c.readVmLoad : scanVmNodes)(configured, c.directPve, c.vault);
   const computeNodesById = new Map((c.db.computeNodes || []).map((row) => [row.id, row]));
   const bindings = (c.db.instances || []).filter(row => row.status !== 'deleted' && row.status !== 'unclaimed' && row.pve?.vmid);
   const bound = new Map(bindings.map(row => [`${row.pve.nodeId || row.node || 'direct'}:${row.pve.vmid}`, row]));
@@ -4849,6 +4892,7 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
   }
   return {
     nodes,
+    ...(live && { sampledAt: scanTime }),
     vms: rows.map((vm) => {
       const key = `${vm.nodeId}:${vm.vmid}`;
       const instance = bound.get(key) || legacyBound.get(`${vm.nodeName}:${vm.vmid}`);
@@ -4857,6 +4901,12 @@ addRoute('GET', '/admin/pve/inventory', 'admin', '无 → { nodes, vms }', async
       const infra = infraBound.get(key);
       const owner = instance ? usersById.get(instance.userId) : null;
       const templateAliases = nodeTemplateMap.get(vm.nodeId)?.get(String(vm.vmid)) || [];
+      if (live) {
+        const { nodeId, nodeName, vmid, name, status, template, sampledAt, uptime, cpus, cpu, mem, maxmem, netin, netout, diskread, diskwrite } = vm;
+        return { nodeId, nodeName, vmid, name, status, template, templateAliases, sampledAt: sampledAt ?? scanTime, uptime, cpus, cpu, mem, maxmem,
+          netin, netout, diskread, diskwrite, instanceId:instance?.id || null, ownerName:owner?.name || '',
+          ip:registered?.ip || infra?.managementIp || '', ipv6:registered?.ipv6 || '' };
+      }
       return {
         ...vm,
         instanceId: instance?.id || null,
@@ -6985,6 +7035,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
   const loginGuard = createLoginGuard();
   const sessions = new Map(), attempts = new Map(), totpChallenges = new Map(), oauthStates = new Map(), availabilityCache = {}, dummyHash = hashPassword(secret());
   const nodeMetricsCache = new Map();
+  const readVmLoad = createVmLoadReader();
   const cookie = (token, age) => `idc_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secureCookie ? '; Secure' : ''}`;
   return async (req, res, url) => {
     try {
@@ -7050,7 +7101,7 @@ export function createApi(store, { secureCookie = false, epay = createEpay(), em
         if (writing && req.headers['x-csrf-token'] !== session.csrf) throw fail(403, 'CSRF_REQUIRED', '请求令牌无效');
       }
       const ctx = {
-        req, secureCookie, body, db, params, url, user, session, dummyHash, loginGuard, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, nodeMetricsCache, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
+        req, secureCookie, body, db, params, url, user, session, dummyHash, loginGuard, directPve: resolveDirectPve(), vault, vncBroker, configCenter, reloadConfig, epay, email, identity, emailVerifier, loginEmailVerifier, totpChallenges, oauthStates, availabilityCache, nodeMetricsCache, readVmLoad, store, ip: requestIp(req, isTrustProxy()), read: store.read, write: store.write,
         setOAuthCookie(token) {
           res.setHeader('Set-Cookie', 'idc_oauth=' + token + '; Path=/api/v1/oauth; HttpOnly; SameSite=Lax; Max-Age=600' + (secureCookie ? '; Secure' : ''));
         },

@@ -244,7 +244,7 @@ export class PveClient {
   }
 
   nodes() { return this.#request('/nodes'); }
-  qemu(node) { return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu`); }
+  qemu(node, { full = false } = {}) { return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/qemu${full ? '?full=1' : ''}`); }
   nodeStatus(node) { return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/status`); }
   nodeVersion(node) { return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/version`); }
   nodePower(node, command) { return this.#request(`/nodes/${encodeURIComponent(safeNode(node))}/status`, { method: 'POST', body: { command } }); }

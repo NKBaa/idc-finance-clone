@@ -25,7 +25,7 @@ export async function homePage() {
     })),
     ...instances.map(instance => ({
       href: instancesLink(instance),
-      title: instance.product?.name || instance.name || (instance.kind === 'cloud' ? '云服务器' : '物理服务器'),
+      title: instance.name || instance.product?.name || (instance.kind === 'cloud' ? '云服务器' : '物理服务器'),
       sub: `#${instance.id} / ${instance.ip || '待分配'}`,
       dateText: expiryDate(instance.expiresAt),
       badge: instanceBillingBadge(instance),
@@ -45,45 +45,54 @@ export async function homePage() {
     </a>`).join('')}</div>` : empty('暂无公告', '', '', 'notice');
   const ticketRows = data.tickets.length ? `<div class="notice-list">${data.tickets.map(row =>
     feedLink(`/tickets/ticket?id=${row.id}`, row.title, statusBadge(row.status))).join('')}</div>` : empty('暂无工单', '', '', 'tickets');
-  const overview = `<section class="tile account-summary">
-    <div class="account-meta">
-      <span class="summary-icon">${icon('user')}</span>
-      <div><span>${data.user.role === 'admin' ? '管理员' : '普通账户'}</span>
-        <button type="button" data-copy-account aria-label="复制账户编号">#${e(data.user.id)} ${icon('copy')}</button>
-        <small>${e(data.user.email || '未绑定')}</small>
-      </div>
-    </div>
-    <a class="wallet-summary" href="/wallet">
-      <span class="summary-icon">${icon('wallet')}</span>
-      <div><small>可用余额</small><strong>${formatMoney(data.user.balance)}</strong></div>${icon('next')}
-    </a>
-    <div class="wallet-actions">${btn('提现', 'secondary', 'data-wallet-withdraw')}${btn('充值', 'primary', 'data-home-topup', 'plus')}</div>
+  const expiring = data.expiringInstances || [];
+  const counts = data.counts || {};
+  const metrics = [
+    ['/cloud-servers', '云服务器', 'cloud', counts.cloud],
+    ['/dedicated-servers', '物理服务器', 'server', counts.dedicated],
+    ['/orders', '待处理订单', 'order', counts.pendingOrders],
+    ['/tickets', '未关闭工单', 'tickets', counts.openTickets],
+    [expiring.length ? '#renewals' : '/cloud-servers', '7 天内到期', 'bell', expiring.length],
+  ];
+  const overview = `<section class="tile resource-strip">
+    <div class="tile-head"><strong>资源概览</strong></div>
+    <div class="resource-metrics">${metrics.map(([href,label,glyph,count]) => `<a href="${href}" class="resource-link"><span>${icon(glyph)}${label}</span><strong>${count ?? '—'}</strong></a>`).join('')}</div>
   </section>`;
-  const support = `<div class="home-support">
-    ${link('/tickets/create', '提交工单', '', 'tickets')}
-    ${brand().helpEnabled !== false ? link('/help', '帮助文档', '', 'book') : ''}
-    ${brand().availabilityEnabled !== false ? link('/status', '可用性监控', '', 'pulse') : ''}
-  </div>`;
+  const wallet = `<section class="tile customer-balance">
+    <div class="tile-head"><strong>账户余额</strong>${link('/statements','账单与发票','text-btn')}</div>
+    <a class="wallet-summary" href="/wallet"><div><small>可用余额</small><strong>${formatMoney(data.user.balance)}</strong></div>${icon('next')}</a>
+    <div class="wallet-actions">${btn('充值', 'primary', 'data-home-topup')}${btn('提现', 'secondary', 'data-wallet-withdraw')}</div>
+    <div class="account-meta"><a href="/account">${e(data.user.email || '未绑定')}</a><button type="button" data-copy-account aria-label="复制账户编号">#${e(data.user.id)} ${icon('copy')}</button></div>
+  </section>`;
+  const shortcuts = [
+    ['/products/cloud-server','订购云服务器','cart'], ['/security/groups','安全组','shield'],
+    ['/security/ssh-keys','SSH 密钥','key'], ['/transfer','实例转移','transfer'],
+    ['/tickets/create','提交工单','tickets'],
+    ...(brand().helpEnabled !== false ? [['/help','帮助文档','book']] : []),
+    ...(brand().availabilityEnabled !== false ? [['/status','可用性监控','pulse']] : []),
+    ['/logbook','日志','file'],
+  ];
+  const quick = tile('常用功能', `<div class="customer-shortcuts">${shortcuts.map(([href,label,glyph]) => link(href,label,'',glyph)).join('')}</div>`);
   const serverCard = `<section class="tile server-card">
     <div class="tile-head"><strong>服务器</strong><div class="server-links">
       ${link('/cloud-servers', '云服务器')}${link('/dedicated-servers', '物理服务器')}${link('/orders', '订单')}
     </div></div>${serviceRows}
   </section>`;
-  const expiring = data.expiringInstances || [];
-  const reminders = expiring.length ? tile('7 天内到期', `<div class="expiry-list">${expiring.map(instance =>
+  const reminders = expiring.length ? tile('7 天内到期', `<div class="expiry-list" id="renewals">${expiring.map(instance =>
     `<a href="${e(instancesLink(instance))}&amp;tab=billing">
       <span><strong>${e(instance.name || (instance.kind === 'cloud' ? '云服务器' : '物理服务器'))}</strong> <small>#${e(instance.id)}</small></span>
       <time datetime="${e(instance.expiresAt)}">${expiryDate(instance.expiresAt)}</time>${icon('next')}
     </a>`).join('')}</div>`, 'expiry-card') : '';
   const customHome = brand().homeContent ? tile('站点公告与介绍', '<div class="prose">' + e(brand().homeContent) + '</div>', 'home-custom-card') : '';
   const body = `<div class="customer-home">
-    ${pageHead(`欢迎回来，${data.user.name}`)}
-    ${data.staffRole ? link('/workbench','岗位工作台','primary') : ''}
-    ${data.serviceReminders?.length ? `<button type="button" class="btn secondary" data-notifications>${e(data.serviceReminders[0].title)} · ${data.serviceReminders.length} 条待确认提醒</button>` : ''}
+    <div class="customer-welcome">${pageHead(`欢迎回来，${data.user.name}`)}
+      <div class="action-row">${data.staffRole ? link('/workbench','岗位工作台','secondary') : ''}${link('/products', '订购产品', 'primary', 'plus')}</div>
+    </div>
+    ${data.serviceReminders?.length ? `<button type="button" class="btn secondary" data-notifications>${icon('bell')}${e(data.serviceReminders[0].title)} · ${data.serviceReminders.length} 条待确认提醒</button>` : ''}
     ${customHome}${overview}
     <div class="home-grid">
-      <div class="home-main">${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div>
-      <div class="home-side">${reminders}${tile('工单处理', ticketRows, 'tickets-card', '/tickets')}${tile('支持', support)}</div>
+      <div class="home-main">${quick}${serverCard}${tile('工单处理', ticketRows, 'tickets-card', '/tickets')}</div>
+      <div class="home-side">${wallet}${reminders}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div>
     </div>
   </div>`;
   return view('控制台首页', body, () => {
@@ -109,7 +118,7 @@ export async function withdrawModal() {
 }
 export async function ticketsPage() {
   const rows = await api('/tickets');
-  return list({ intro: alertBox('<p>尊敬的用户您好：</p><p>为了提升沟通效率，请在提交工单时描述问题场景，并附上相关信息，帮助工程师更精准定位问题。</p><p>也可在帮助文档中查看相关说明。</p>', 'info ticket-guidance'),
+  return list({ afterNavigation: '<p class="ticket-guidance">提交工单时，请注明关联产品、问题发生时间和具体表现。</p>',
     title: '工单', tableClass: 'tickets-table', actionInHead: true, action: link('/tickets/create', '创建工单', 'primary', 'plus'), columns: ['ID','标题','工单类型','优先级','SLA 截止','提交时间','最近回复时间','状态'],
     compactColumns: ['id','title','detail','detail','detail','detail','time','status'],
     filters: [filters('category','选择工单类型',categories),filters('status','选择工单状态',[['open','待回复'],['closed','已关闭']])],
@@ -575,7 +584,7 @@ export async function groupsPage() {
 export async function groupDetail(id) {
   const group = await api(`/security/groups/${id}`);
   const actions = `<div class="action-row" style="margin-top:0">${btn('新增规则','primary','data-rule','plus')}${btn('删除安全组','secondary danger','data-delete-group')}</div>`;
-  return view('安全组详情', pageHead(group.name, link('/security/groups','返回安全组','secondary', 'back')) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>安全组规则</h2><p class="muted">${e(group.description || '安全组规则同步到已绑定的 PVE 实例防火墙。')}</p></div><div class="z-box"><div class="z-box-head"><span>规则列表（${group.rules.length}）</span>${actions}</div><div class="z-box-body" id="group-rules"></div></div></section></div>`, () => {
+  return view('安全组详情', pageHead(group.name) + `<div class="z-section-stack"><section class="z-section-block"><div class="z-section-head"><h2>安全组规则</h2><p class="muted">${e(group.description || '安全组规则同步到已绑定的 PVE 实例防火墙。')}</p></div><div class="z-box"><div class="z-box-head"><span>规则列表（${group.rules.length}）</span>${actions}</div><div class="z-box-body" id="group-rules"></div></div></section></div>`, () => {
     attachTable(document.querySelector('#group-rules'),{simple:true,columns:['方向','协议','端口','地址','动作'],rows:group.rules.map(r=>record(r,[r.direction==='in'?'入站':'出站',e(r.protocol),e(r.port||'—'),e(r.source),r.action==='allow'?'允许':'拒绝']))});
     document.querySelector('[data-rule]').addEventListener('click', () => {
       modal('新增规则', field('方向', select('direction', [['in','入站'],['out','出站']], 'in'))

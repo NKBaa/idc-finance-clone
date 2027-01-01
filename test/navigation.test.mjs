@@ -101,7 +101,25 @@ test('operations search covers all grouped routes and matches localized labels a
   assert.deepEqual(links(' 用户管理 '), ['/admin/users', '/admin/realnames', '/admin/permissions']);
   assert.deepEqual(links('USER LIST'), ['/admin/users']);
   assert.deepEqual(links('config:templates'), ['/admin/system-config?group=templates']);
+  assert.deepEqual(links('支付网关'), ['/admin/billing-settings']);
   assert.deepEqual(links('未匹配的功能'), []);
+});
+
+test('customer search is scoped to sidebar links and prioritizes existing servers', () => {
+  const source = app.slice(app.indexOf('function customerSearchEntries'), app.indexOf('function bindWorkspaceHeader'));
+  const search = vm.runInNewContext(source + '\ncustomerSearchEntries');
+  const items = [
+    ['/products/cloud-server', '云服务器', '订购产品'], ['/cloud-servers', '云服务器', '服务器'], ['/statements', 'Statements and invoices', '账户'],
+  ].map(([href, name, group]) => ({
+    getAttribute: () => href, querySelector: () => ({ textContent: name }),
+    closest: () => ({ querySelector: () => ({ textContent: group }) }),
+  }));
+  const sidebar = { querySelectorAll: selector => selector === 'a.nav-item' ? items : [] };
+  const paths = query => Array.from(search(sidebar, query), item => item.href);
+  assert.deepEqual(paths('云服务器'), ['/cloud-servers', '/products/cloud-server']);
+  assert.deepEqual(paths(' INVOICES '), ['/statements']);
+  assert.deepEqual(paths('订购产品'), ['/products/cloud-server']);
+  assert.deepEqual(paths('/admin'), []);
 });
 
 test('operations sidebar groups the admin routes and keeps each section tab reachable', async () => {
@@ -128,6 +146,8 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   assert.ok(keysFor('settings').includes('config:identity'));
   assert.ok(keysFor('settings').includes('config:delivery'));
   assert.ok(keysFor('settings').includes('config:epay'));
+  assert.ok(keysFor('settings').includes('billing-settings'));
+  assert.ok(!keysFor('finance').includes('billing-settings'));
   assert.ok(!keysFor('settings').includes('config:smtp'));
   assert.ok(keysFor('settings').includes('email'));
   assert.deepEqual([...keysFor('logs')], ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']);
@@ -140,6 +160,8 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   const financeNav = adminNav('withdrawals');
   assert.match(financeNav, /<a href="\/admin\/orders" >订单交付<\/a>/);
   assert.match(financeNav, /<a href="\/admin\/withdrawals" aria-current="page">提现审核<\/a>/);
+  const settingsNav = adminNav('billing-settings');
+  assert.match(settingsNav, /href="\/admin\/billing-settings" aria-current="page">货币与支付网关/);
   const usersNav = adminNav('realname');
   assert.match(usersNav, /<a href="\/admin\/users" >用户列表<\/a>/);
   assert.match(usersNav, /<a href="\/admin\/realnames" aria-current="page">实名认证<\/a>/);
@@ -157,7 +179,7 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   for (const [path, active] of [
     ['/admin', '/admin'], ['/admin/overview', '/admin/overview'], ['/admin/products', '/admin/products'], ['/admin/tickets', '/admin/tickets'],
     ['/admin/withdrawals', '/admin/orders'], ['/admin/realnames', '/admin/users'], ['/admin/users/42/instances', '/admin/users'],
-    ['/admin/system-config?group=templates', '/admin/instances'], ['/admin/system-config?group=security', '/admin/system-config?group=runtime'],
+    ['/admin/billing-settings', '/admin/system-config?group=runtime'], ['/admin/system-config?group=templates', '/admin/instances'], ['/admin/system-config?group=security', '/admin/system-config?group=runtime'],
     ['/admin/ipv6-addresses', '/admin/ip-addresses'], ['/admin/coupons', '/admin/products'], ['/admin/audit', '/admin/jobs'],
     ['/cloud-servers/server?id=11&from=vms', '/admin/instances'], ['/cloud-servers/server?id=5&owner=42', '/admin/users'],
   ]) {
@@ -169,6 +191,8 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   assert.match(sidebar(), /data-nav-count="admin"/);
   assert.match(sidebar(), /订购产品/);
   session.user.role = 'customer';
+  location.pathname = '/statements';
+  assert.match(sidebar(), /href="\/statements" class="nav-item current".*账单与发票/);
   assert.doesNotMatch(sidebar(), /href="\/admin|workspace-switch/);
 });
 

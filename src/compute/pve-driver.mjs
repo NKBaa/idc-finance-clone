@@ -341,8 +341,9 @@ export class PveDriver {
     };
   }
 
-  async listVms() {
-    const vms = await this.client.qemu(this.nodeName);
+  async listVms({ full = false } = {}) {
+    // PVE only queries QMP block counters for full status. Inventory and alerts use the cheap list.
+    const vms = await this.client.qemu(this.nodeName, { full });
     const sampledAt = Date.now();
     return vms.map((vm) => ({
       node: this.nodeName,

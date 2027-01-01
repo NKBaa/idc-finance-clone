@@ -1,5 +1,5 @@
 import { opsPage } from './operations.js';
-import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, confirmAction, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, submitBackgroundTask, ticketPriorityLabel, view, vmDeletionDetails } from './app-core.js';
+import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, confirmAction, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, routeVersion, runAction, setBtnLoading, setupForm, showConfigError, submitBackgroundTask, ticketPriorityLabel, view, vmDeletionDetails } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, ipv6RemovalNotice, input, jobErrorText, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
@@ -960,7 +960,7 @@ function vmLoadPanel(embedded = false) {
         ${btn('刷新', 'secondary', 'data-vm-refresh', 'refresh')}
       </div>
     </header>
-    <small class="vm-load-note">每 10 秒刷新，网络和磁盘速率从第二次采样开始显示。CPU 或内存使用率达到 80% 标为高负载。</small>
+    <small class="vm-load-note">面板可见时每 5 秒刷新，网络和磁盘速率从第二次采样开始显示。CPU 或内存使用率达到 80% 标为高负载。</small>
     <div data-vm-error role="status"></div>
     <div data-vm-totals class="vm-load-totals"></div>
     <div data-vm-table class="compact-table vm-load-table"><div class="node-overview-loading" role="status" aria-label="正在读取虚拟机负载"><span class="btn-spinner"></span></div></div>
@@ -1021,8 +1021,12 @@ function vmLoadTotals(snapshot) {
 
 function vmLoadRecord(row) {
   const { vm, cpu, memory, high, rx, tx, read, write } = row;
-  const network = bytes => bytes == null ? '—' : `${(bytes * 8 / 1e6).toFixed(2)} Mbps`;
-  const disk = bytes => bytes == null ? '—' : `${formatBytes(Math.round(bytes))}/s`;
+  const rateLabel = (bytes, counter, network = false) => {
+    if (vm.status !== 'running') return '—';
+    if (nodeMetricNumber(counter) == null) return t('未上报');
+    if (bytes == null) return t('采样中');
+    return network ? `${(bytes * 8 / 1e6).toFixed(2)} Mbps` : `${formatBytes(Math.round(bytes))}/s`;
+  };
   const state = ['running', 'stopped'].includes(vm.status) ? pvePowerBadge(vm.status) : statusBadge('', vm.status || '—');
   const target = vm.instanceId ? `id=${encodeURIComponent(vm.instanceId)}`
     : `nodeId=${encodeURIComponent(vm.nodeId)}&vmid=${encodeURIComponent(vm.vmid)}`;
@@ -1031,8 +1035,54 @@ function vmLoadRecord(row) {
     state,
     vmLoadMeter(cpu, vm.cpus > 0 ? e(vm.cpus) + ' vCPU' : ''),
     vmLoadMeter(memory, memory == null ? '' : `${formatBytes(vm.mem)} / ${formatBytes(vm.maxmem)}`),
-    network(rx), network(tx), disk(read), disk(write),
+    rateLabel(rx, vm.netin, true), rateLabel(tx, vm.netout, true), rateLabel(read, vm.diskread), rateLabel(write, vm.diskwrite),
   ], { tags: high ? ['high'] : [], search: [vm.vmid, vm.name, vm.nodeName, vm.ownerName, vm.ip, vm.ipv6].join(' ') });
+}
+
+function pollVisibleVmLoad(root, button, read) {
+  let timer, request, observer;
+  let inView = typeof IntersectionObserver === 'undefined';
+  let leaving = false;
+  const visible = () => root.isConnected && inView && !document.hidden && !leaving;
+  const pause = () => {
+    clearTimeout(timer);
+    request?.abort();
+    request = null;
+    button.disabled = false;
+  };
+  async function refresh() {
+    if (!visible() || request) return;
+    clearTimeout(timer);
+    const current = request = new AbortController();
+    button.disabled = true;
+    try {
+      await read(current.signal);
+    } finally {
+      if (request === current) {
+        request = null;
+        button.disabled = false;
+        if (visible()) timer = setTimeout(refresh, 5000);
+      }
+    }
+  }
+  const sync = () => { if (visible()) void refresh(); else pause(); };
+  const pageHide = () => { leaving = true; pause(); };
+  const pageShow = () => { leaving = false; sync(); };
+  const lifetime = new AbortController();
+  const options = { signal:lifetime.signal };
+  document.addEventListener('visibilitychange', sync, options);
+  window.addEventListener('pagehide', pageHide, options);
+  window.addEventListener('pageshow', pageShow, options);
+  button.addEventListener('click', refresh, options);
+  if (!inView) {
+    observer = new IntersectionObserver(([entry]) => { inView = entry.isIntersecting; sync(); });
+    observer.observe(root);
+  } else sync();
+  routeVersion.cleanup = () => {
+    pageHide();
+    observer?.disconnect();
+    lifetime.abort();
+  };
 }
 
 function mountVmLoad() {
@@ -1042,19 +1092,19 @@ function mountVmLoad() {
   const refreshButton = root.querySelector('[data-vm-refresh]');
   const warning = root.querySelector('[data-vm-error]');
   let previous, replaceRows, nodeOptions;
-  const refresh = createPollingRefresh(root, async () => {
-    if (document.hidden) return true;
-    refreshButton.disabled = true;
+  pollVisibleVmLoad(root, refreshButton, async signal => {
     try {
-      const { nodes, vms } = await api('/admin/pve/inventory');
-      if (!root.isConnected) return false;
+      const { nodes, vms, sampledAt } = await api('/admin/pve/inventory?view=load', 'GET', undefined, signal);
+      if (signal.aborted || !root.isConnected) return;
       const failed = nodes.filter(node => !node.ok);
       if (failed.length && failed.length === nodes.length) throw new Error(t('所有节点采集失败'));
       warning.innerHTML = failed.length ? alertBox(e(t('统计不含采集失败的节点')) + ' · ' + failed.map(node => e(node.nodeName)).join(', '), 'warning') : '';
-      const snapshot = vmLoadSnapshot(vms, previous);
-      previous = snapshot.samples;
+      // A manual refresh or a quick return can hit the same shared sample.
+      if (sampledAt != null && previous?.sampledAt === sampledAt) return;
+      const snapshot = vmLoadSnapshot(vms, previous?.samples);
+      previous = { sampledAt, samples: snapshot.samples };
       root.querySelector('[data-vm-totals]').innerHTML = vmLoadTotals(snapshot);
-      root.querySelector('[data-vm-updated]').textContent = t('更新于') + ' ' + new Date().toTimeString().slice(0, 8);
+      root.querySelector('[data-vm-updated]').textContent = t('更新于') + ' ' + new Date(sampledAt ?? Date.now()).toTimeString().slice(0, 8);
       const rows = snapshot.rows.map(vmLoadRecord);
       const options = nodes.map(node => [node.nodeId, node.nodeName]);
       const nextOptions = JSON.stringify(options);
@@ -1077,17 +1127,12 @@ function mountVmLoad() {
       }
       nodeOptions = nextOptions;
     } catch (error) {
-      if (!root.isConnected) return false;
+      if (signal.aborted || !root.isConnected) return;
       previous = undefined;
       if (!replaceRows) table.innerHTML = '';
       warning.innerHTML = alertBox(e(error.message) + (replaceRows ? ' · ' + e(t('保留上次采样结果')) : ''), 'error');
-    } finally {
-      if (root.isConnected) refreshButton.disabled = false;
     }
-    return true;
-  }, 10000);
-  refreshButton.addEventListener('click', () => void refresh());
-  void refresh();
+  });
 }
 
 function nodeCapacityMetric(value) {

@@ -9,7 +9,7 @@ import { buildReconcileReport } from '../src/daily-reconcile.mjs';
 import { createEmailWorker } from '../src/email-outbox.mjs';
 import { runLifecycle } from '../src/lifecycle.mjs';
 import { recordMappings, lookupMappings, usage, enforceLimit } from '../src/operations-state.mjs';
-import { updateAlerts, scheduleBackups, tracked, deliverEvents } from '../src/operations-worker.mjs';
+import { monitorFleet, updateAlerts, scheduleBackups, tracked, deliverEvents } from '../src/operations-worker.mjs';
 import { revenue } from '../src/operations-routes.mjs';
 
 const at = Date.parse('2026-03-01T02:00:00+08:00');
@@ -76,6 +76,48 @@ test('expiry and traffic reset notifications deduplicate, cancel after renewal a
   assert.ok(store.read().operationsNotices.some(n=>n.serviceKey.includes('final')));
 });
 
+test('live load coalesces admin reads without changing inventory or background alert sampling', async t => {
+  const store = await createTestStore();
+  const login = {email:'load@example.test', password:'test-load-password'};
+  store.write(db => {
+    addUser(db, {...login, role:'admin', name:'Admin'});
+    db.instances.push({id:33, status:'running', pve:{vmid:100}}, {id:34, status:'running', pve:{vmid:101}});
+  });
+  const calls = [];
+  const directPve = {nodeName:'west', async listVms({full = false} = {}) {
+    calls.push(full);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return [{vmid:'100', status:'running', cpu:0.25, sampledAt:Date.now(), diskread: full ? 4096 : null, diskwrite:full ? 0 : null}];
+  }};
+  const app = createApp({store, directPve, bootstrapAdmin:false});
+  const server = createServer(app);
+  server.listen(0,'127.0.0.1'); await once(server,'listening'); t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/v1';
+  const url = base + '/admin/pve/inventory';
+  assert.equal((await fetch(url + '?view=load')).status, 401);
+  const auth = await fetch(base + '/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(login)});
+  const headers = {cookie:auth.headers.get('set-cookie').split(';')[0]};
+  const live = async () => (await (await fetch(url + '?view=load', {headers})).json()).data.vms[0];
+  const [a,b] = await Promise.all([live(), live()]);
+  assert.deepEqual(a,b);
+  assert.equal(a.diskread,4096);
+  assert.equal(a.diskwrite,0);
+  assert.equal(a.instanceId,33);
+  assert.equal('canReassignUser' in a,false);
+  assert.deepEqual(await live(),a);
+  const basic = (await (await fetch(url,{headers})).json()).data.vms[0];
+  assert.equal(basic.diskread,null);
+  assert.equal('canReassignUser' in basic,true);
+  assert.deepEqual(calls,[true,false]);
+  assert.equal(store.read().vmWatch?.length || 0,0);
+  await monitorFleet(app);
+  assert.deepEqual(calls,[true,false,false]);
+  assert.deepEqual(store.read().vmWatch.map(row=>[row.key,row.state]),[['direct/100','正常'],['direct/101','缺采样']]);
+  directPve.listVms = async () => { throw new Error('offline'); };
+  await monitorFleet(app);
+  assert.deepEqual(store.read().vmWatch.map(row=>row.key),['direct/节点']);
+});
+
 test('sustained VM load, recovery, SLA escalation and scheduler heartbeat',async()=>{
   const store=await createTestStore();
   const sample={nodeId:'pve',vmid:42,status:'running',cpu:.9};
@@ -120,6 +162,35 @@ test('reserved CPU and disk count against account limits, revenue distinguishes 
   db.transactions.push({orderId:3,amount:-10000,type:'新订单',createdAt:iso()});
   const {days:[day]}=revenue(db,'2026-03-01','2026-03-01');
   assert.equal(day.received,9000);assert.equal(day.consumed,10000);assert.equal(day.credited,10000);
+});
+
+test('dashboard totals cover all current customer resources while previews stay limited to five', async t => {
+  const store = await createTestStore();
+  const login = { email:'dashboard@example.test', password:'dashboard-password-123' };
+  store.write(db => {
+    const { id:userId } = addUser(db, { ...login, name:'Dashboard', role:'customer' });
+    for (let i = 0; i < 8; i++) {
+      const owner = { userId: i === 7 ? userId + 1 : userId };
+      addRow(db, 'instances', { ...owner, kind:i === 0 ? 'dedicated' : 'cloud', status:'running' });
+      addRow(db, 'orders', { ...owner, status:i ? 'pending' : 'fulfilled' });
+      addRow(db, 'tickets', { ...owner, status:i ? 'open' : 'closed' });
+    }
+    for (const status of ['deleted', 'unclaimed']) addRow(db, 'instances', { userId, status, kind:'cloud' });
+    addRow(db, 'instances', { userId, status:'running', kind:'cloud', recordRemovedAt:iso() });
+    addRow(db, 'orders', { userId, status:'pending', instanceIds:[1] });
+  });
+  const server = createServer(createApp({store, secureCookie:false, bootstrapAdmin:false}));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/v1';
+  const auth = await fetch(base + '/login', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(login) });
+  assert.equal(auth.status, 200);
+  const response = await fetch(base + '/dashboard', {headers:{cookie:auth.headers.get('set-cookie').split(';')[0]}});
+  const {data} = await response.json();
+  assert.deepEqual(data.counts, { cloud:6, dedicated:1, pendingOrders:6, openTickets:6 });
+  for (const rows of [data.instances, data.pendingOrders, data.tickets]) assert.equal(rows.length, 5);
+  assert.ok(data.instances.every(vm => vm.status === 'running' && !vm.recordRemovedAt));
 });
 
 test('customer, operator, support and finance isolation, approvals, invoice snapshots, rewards and scoped API keys',async t=>{
