@@ -16,6 +16,18 @@ import { createProvisionJobHandlers } from '../src/provisioning.mjs';
 import { nodeCapacity } from '../src/capacity.mjs';
 import { DEFAULT_DEDICATED_DISK_IO, DEFAULT_NAT_DISK_IO } from '../src/disk-io.mjs';
 
+test('pending system disk orders reserve only the added GB until settlement', () => {
+  const state = {
+    computeNodes: [{ id: 'node1', capacity: { diskGbBase: 200 } }],
+    instances: [{ id: 1, status: 'running', pve: { nodeId: 'node1' }, product: { disk: 20 }, options: { dataDisk: 100 } }],
+    orders: [{ id: 1, type: '升降级订单', nodeId: 'node1', status: 'provisioning', reservedDiskGB: 15 }],
+  };
+  assert.equal(nodeCapacity(state, 'node1').available.diskGB, 65);
+  state.orders[0].status = 'fulfilled';
+  state.instances[0].product.disk = 35;
+  assert.equal(nodeCapacity(state, 'node1').available.diskGB, 65);
+});
+
 test('upgrade orders reserve only paid CPU and memory increments until settlement', () => {
   const state = {
     computeNodes: [{ id: 'node1', capacity: { cpuBase: 8, memMbBase: 8192, diskGbBase: 200 } }],

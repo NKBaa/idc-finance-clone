@@ -1641,7 +1641,7 @@ export async function pveClaimModal(nodeId, vmid, name) {
         ${field('系统盘（GB）', input('disk', { type: 'number', min: 1, max: 1048576, value: d.diskGB || 10 }))}
         ${field('带宽上限（Mbps，选填）', input('bandwidth', { type: 'number', min: 1, max: 1000000, value: d.bandwidthMbps || '', placeholder: '留空沿用识别值或所选商品的带宽' }))}
         ${explicitLimitField('traffic', '流量配额（GB）', 0, { max: 100000000 })}
-        ${field('数据盘单价（元 / 100 GB）', input('dataDiskUnitPrice', { type: 'number', min: 0, max: 1000000, step: 0.01, placeholder: '沿用商品价格' }))}
+        ${field('数据盘与系统盘扩容单价（元 / 100 GB）', input('dataDiskUnitPrice', { type: 'number', min: 0, max: 1000000, step: 0.01, placeholder: '沿用商品价格' }))}
         <fieldset class="claim-fields" data-claim-nat-limit>${explicitLimitField('maxNatRules', '端口映射上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}</fieldset>
         ${explicitLimitField('maxWebsites', '网站数量上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}
         ${explicitLimitField('maxSnapshots', '快照上限', null, { inherit: true, max: 1000 })}
@@ -3386,7 +3386,7 @@ function claimedInstanceEditModal(instance, path, products) {
       + field('有效期', select('expiryMode', [['fixed', '固定期限'], ['unlimited', '无限期']], localExpiry ? 'fixed' : 'unlimited'))
       + field('到期时间', input('expiresAt', { type: 'datetime-local', value: localExpiry })))}
     ${claimEditSection('配额与价格', explicitLimitField('traffic', '流量配额（GB）', product.traffic, { max: Math.max(trafficMax, Number(product.traffic) || 0) })
-      + field('数据盘单价（元 / 100 GB）', moneyInput('dataDiskUnitPrice', product.addonPrices?.dataDisk))
+      + field('数据盘与系统盘扩容单价（元 / 100 GB）', moneyInput('dataDiskUnitPrice', product.addonPrices?.dataDisk))
       + quotaFields.map(([name, label]) => explicitLimitField(name, label, instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })).join(''))}
     ${claimEditSection('系统与登录凭据', field('操作系统名称（选填）', input('image', { value: instance.image, maxlength: 80 }))
       + field('登录用户名', input('initialUser', { value: instance.initialUser || 'root', maxlength: 64, required: true }))
@@ -6456,7 +6456,7 @@ export async function productModal(existing, onSaved, trigger) {
     <summary>${e('附加项与升降级价格')}</summary>
     <fieldset class="product-extra-price-fields" data-product-extra-price-fields>
     <div class="section-label">云服务器附加项单价（元 / 单位 / 月）</div><div class="modal-grid">
-      ${field('数据盘（每 100GB）',input('addon-dataDisk',{type:'number',value:(p.addonPrices?.dataDisk ?? 0) / 100,min:0,step:0.01,required:true}))}
+      ${field('数据盘与系统盘扩容（每 100GB）',input('addon-dataDisk',{type:'number',value:(p.addonPrices?.dataDisk ?? 0) / 100,min:0,step:0.01,required:true}))}
       ${field('额外 IPv4（每 1 个）',input('addon-ipv4',{type:'number',value:(p.addonPrices?.ipv4 ?? 0) / 100,min:0,step:0.01,required:true}))}
       ${field('额外 IPv6（每 1 个）',input('addon-ipv6',{type:'number',value:(p.addonPrices?.ipv6 ?? 0) / 100,min:0,step:0.01,required:true}))}
     </div><fieldset class="config-field"><legend>升降级单价（元 / 单位 / 月）</legend>

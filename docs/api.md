@@ -92,7 +92,7 @@ JSON 接口的成功响应为 `{ "data": ... }`。JSON 接口的错误响应为 
 | POST | `/instances/:id/vnc` | `{}` | `{ token, wsUrl, expiresIn }` |
 | POST | `/instances/:id/password` | `{ password }` | `Instance`，`passwordMethod` 标记来宾代理或待验证的 Cloud-Init 写入 |
 | GET | `/instances/:id/credentials` | 无 | `{ username, password }`（客户查看本人实例初始/最新密码） |
-| POST | `/instances/:id/resize-disk` | `{ sizeGB, restartConfirmed? }` | `Instance`。确认重启后，运行中实例重启，关机实例开机。返回 `restartStatus`（`restarted`、`started`、`unknown` 或 `failed`）。 |
+| POST | `/instances/:id/resize-disk` | `{ sizeGB, requestId?, restartConfirmed?, maxChargeCents?, monthlyDelta? }` | 返回 `Instance`，客户自助扩容另含 `order, chargedCents, monthlyDelta`。按实例的 `addonPrices.dataDisk × 新增 GB / 100` 四舍五入到分，最低 1 分。单价未配置或为零时不可自助扩容。固定期限按剩余周期折算并增加续费月价，无限期一次性收费。可传入扣款上限与预期月费增量（分），价格不符时拒绝提交。管理员代操作不扣客户余额。确认重启后，运行中实例重启，关机实例开机。返回 `restartStatus`（`restarted`、`started`、`unknown` 或 `failed`）。 |
 | POST | `/instances/:id/data-disk` | `{ sizeGB, requestId?, restartConfirmed? }` | `{ instance, order, chargedCents, monthlyDelta, action, disk, restartStatus? }`。重启行为同系统盘。按 100 GB 档新增或扩容数据盘，购买实例与认领实例均可使用。关联商品的固定期限实例按剩余周期折算，并调整续费月价。无限期或未关联商品的认领实例按档一次性收费。 |
 | POST | `/instances/:id/rescue` | `{ mode: enter\|exit }` | `Instance` |
 | POST | `/instances/:id/reinstall` | `{ image?, password?, sshKeyId? }` | `Instance`，未缓存云端模板时返回 `{ queued, job, instance }` 并在后台下载后继续重装，仅支持声明安全重装能力的驱动 |

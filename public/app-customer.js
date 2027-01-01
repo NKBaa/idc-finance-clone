@@ -5,6 +5,7 @@ import { withdrawModal } from './app-home.js';
 import { imageGroup, matchOsIcon, osFamily, osIconImage, osName, osSelectHtml, resourceFields } from './catalog.js';
 import { adminNav, periods } from './admin-nav.js';
 import { t } from './i18n.js';
+import { systemDiskQuote } from './disk-pricing.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal } from './nic-allocation.js';
 import { ipImportModalWithPool, resourceLimitsButton } from './app-admin.js';
 import { mountInstanceWebsites } from './websites.js';
@@ -2247,17 +2248,30 @@ export async function serviceDetail(id) {
       await refreshQuote();
     })));
     document.querySelectorAll('[data-resize]').forEach(btnEl => btnEl.addEventListener('click', () => {
-      const curDisk = Number(item.product.disk || 10);
+      const curDisk = Number(item.product.disk);
+      if (curDisk >= 4096) { flash('系统盘已达容量上限 4096GB', true); return; }
+      const unit = Number(item.product?.addonPrices?.dataDisk || 0);
+      if (isOwner && !unit) { flash('未配置系统盘扩容单价，请联系管理员', true); return; }
+      const reqKey = `sd-${id}-${requestId()}`;
+      const quoteFor = sizeGB => systemDiskQuote(unit, sizeGB - curDisk, item.expiresAt);
       const notice = zNoticeCard('扩容说明', [
         '系统盘容量仅支持扩容，扩容后不可缩减。',
+        ...(isOwner ? [t('每 100GB {price}，按新增 GB 比例计费。', { price: formatMoney(unit) }),
+          fixedBilling ? '新增费用按当前计费周期剩余天数折算；下周期续费按调整后总月价计算。' : '系统盘扩容费用一次性收取。'] : []),
         '磁盘扩容完成后，运行中的服务器会自动重启，服务将短暂中断；已关机服务器会自动开机。',
         '部分系统仍需在重启后在线扩展分区。',
       ], 'warning');
       const body = notice
         + zNoticeCard('操作前请确认已做好重要数据快照或备份。', [], 'danger')
-        + `<div class="z-box" style="margin:12px 0 4px"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>类型</th><th>当前容量</th><th>目标容量 (GB)</th></tr></thead><tbody><tr><td><strong>system (SSD)</strong></td><td>${curDisk} GB</td><td><div class="z-kv-inline"><input name="sizeGB" type="number" min="${curDisk + 1}" max="4096" value="${curDisk + 10}" required style="width:120px"> <span>GB</span></div></td></tr></tbody></table></div></div></div>`;
-      modal('扩容系统盘', body, '确认扩容并重启', async values => {
-        submitBackgroundTask(() => api(`/instances/${id}/resize-disk`, 'POST', { sizeGB: Number(values.sizeGB), restartConfirmed: true }), {
+        + `<div class="z-box" style="margin:12px 0 4px"><div class="z-box-body"><div class="table-wrap" style="margin:0"><table><thead><tr><th>类型</th><th>当前容量</th><th>目标容量 (GB)</th></tr></thead><tbody><tr><td><strong>system (${e(sysDiskType)})</strong></td><td>${curDisk} GB</td><td><div class="z-kv-inline"><input name="sizeGB" type="number" min="${curDisk + 1}" max="4096" value="${Math.min(4096, curDisk + 10)}" required style="width:120px"> <span>GB</span></div></td></tr></tbody></table></div></div></div>`;
+      const summary = isOwner ? `<div class="z-ip-price-line"><span>所需费用：<strong id="sd-charge-now">—</strong></span>${fixedBilling ? '<span class="muted">|</span><span>下周期续费：<strong id="sd-next-monthly">—</strong></span><span class="muted">|</span><span>较当前多付：<strong id="sd-monthly-delta">—</strong></span>' : ''}</div>` : '';
+      modal('扩容系统盘', body + summary, isOwner ? '确认支付并扩容重启' : '确认扩容并重启', async values => {
+        const sizeGB = Number(values.sizeGB);
+        const quote = isOwner && quoteFor(sizeGB);
+        if (isOwner && !quote) throw new Error(t('请先核对实例有效期和系统盘配置'));
+        submitBackgroundTask(() => api(`/instances/${id}/resize-disk`, 'POST', {
+          sizeGB, restartConfirmed: true, ...(quote && { requestId: reqKey, maxChargeCents: quote.chargedCents, monthlyDelta: quote.monthlyDelta }),
+        }), {
           pending: '系统盘扩容任务已提交，正在后台执行',
           success: result => diskChangeMessage(t('系统盘扩容已完成'), result.restartStatus),
           failure: '系统盘扩容失败，请检查实例状态',
@@ -2265,6 +2279,18 @@ export async function serviceDetail(id) {
         });
       }, { draft: false });
       dialog.classList.add('wizard-dialog');
+      if (!isOwner) return;
+      const sizeInput = dialog.querySelector('[name="sizeGB"]');
+      const updatePrice = () => {
+        const quote = sizeInput.validity.valid && quoteFor(Number(sizeInput.value));
+        dialog.querySelector('#sd-charge-now').textContent = quote ? formatMoney(quote.chargedCents) : '—';
+        if (fixedBilling) {
+          dialog.querySelector('#sd-next-monthly').textContent = quote ? formatMoney(Number(item.monthlyPrice || 0) + quote.monthlyDelta) + ' / 月' : '—';
+          dialog.querySelector('#sd-monthly-delta').textContent = quote ? '+' + formatMoney(quote.monthlyDelta) + ' / 月' : '—';
+        }
+      };
+      sizeInput.addEventListener('input', updatePrice);
+      updatePrice();
     }));
     document.querySelectorAll('[data-data-disk]').forEach(btnEl => btnEl.addEventListener('click', () => {
       const curData = Number(item.options?.dataDisk ?? 0);

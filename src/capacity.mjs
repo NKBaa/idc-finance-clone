@@ -15,6 +15,7 @@ export function nodeCapacity(state, nodeId, { excludeOrderId = null } = {}) {
   }
   for (const order of reservedOrders) {
     if (order.type === '升降级订单') {
+      if (order.status === 'provisioning') used.diskGB += num(order.reservedDiskGB);
       if (order.status === 'provisioning' && order.upgradeQuote && order.upgradeBaseline) {
         used.cpu += Math.max(0, order.upgradeQuote.target.cpu - order.upgradeQuote.current.cpu);
         used.memoryMB += Math.max(0, order.upgradeQuote.target.memory - order.upgradeQuote.current.memory) * 1024;

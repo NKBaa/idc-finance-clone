@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError, upgradeUnitPrice } from './pricing.mjs';
 import { nicAllocationProblem, NIC_BANDWIDTH_MAX_MBPS } from '../public/nic-allocation.js';
+import { proratedAddonCents, systemDiskQuote } from '../public/disk-pricing.js';
 import { createHash } from 'node:crypto';
 import { ipv6RemovalBilling, renewalIpv6MonthlyCents } from './ipv6-billing.mjs';
 import { createEpay, notifyPath, parseEpayMoney } from './epay.mjs';
@@ -420,7 +421,7 @@ const visibleInstance = async (c, instance) => {
       securityGroup: canOperate && Boolean(driver) && (owner || canManageInstanceAsOperator(instance, user)),
       config,
       natRules: instance.networkMode === 'nat' && canOperate && Boolean(driver) && canManageInstanceNatRules(instance, user),
-      resize: config && canOperate && typeof driver?.resizeSystemDisk === 'function',
+      resize: config && canOperate && !instance.pendingBillingChange && typeof driver?.resizeSystemDisk === 'function',
       dataDisk: canOperate && owner && instance.kind === 'cloud' && typeof driver?.resizeOrAttachDataDisk === 'function',
       nicBandwidth: canOperate && owner && !instance.pendingBillingChange && !instance.pendingNetworkChange
         && Number(instance.product?.bandwidth) > 0
@@ -1221,9 +1222,7 @@ function unitAddonMonthlyPrice(instance, key) {
 function remainingProratedCents(instance, monthlyCents) {
   if (!monthlyCents || monthlyCents <= 0) return 0;
   if (hasUnlimitedTerm(instance)) unlimitedTermBilling();
-  const remainMs = Math.max(0, Date.parse(instance.expiresAt || '') - Date.now());
-  const ratio = Math.min(1, Math.max(0.05, remainMs / (30 * 86400000)));
-  return Math.max(1, Math.round(monthlyCents * ratio));
+  return proratedAddonCents(monthlyCents, instance.expiresAt);
 }
 
 function instanceDriverFor(c, instance) {
@@ -2002,22 +2001,117 @@ async function restartAfterDiskChange(c, instanceId, driver, orderId) {
   });
 }
 
-addRoute('POST', '/instances/:id/resize-disk', 'customer', '{ sizeGB, restartConfirmed? } → Instance', async c => {
+async function reserveDiskChange(c, instance, { sizeGB, curSizeGB, reqKey, payload, chargedCents, monthlyDelta, systemPlan, node }) {
+  const system = Boolean(systemPlan);
+  const diskName = system ? '系统盘' : '数据盘';
+  const newMonthlyPrice = Number(instance.monthlyPrice || 0) + monthlyDelta;
+  if (!Number.isSafeInteger(newMonthlyPrice)) conflict('续费月价超出支持范围');
+  // Reserve funds and persist the intent before the node receives a write.
+  const orderId = c.write((db) => {
+    const row = instanceForActor(db, instance.id, c.user);
+    if (reqKey && db.idempotency.some(item => item.userId === c.user.id && item.key === reqKey)) conflict('请求编号已用于其他操作');
+    if (system && node && !canFitNode(db, node.id, { cpu: 0, memoryMB: 0, diskGB: sizeGB - curSizeGB })) {
+      throw fail(409, 'NODE_CAPACITY_INSUFFICIENT', '节点剩余存储容量不足，无法扩容系统盘');
+    }
+    const owner = get(db, 'users', row.userId);
+    if (chargedCents > 0 && owner.balance < chargedCents) {
+      throw fail(409, 'INSUFFICIENT_FUNDS', system ? '钱包余额不足以支付系统盘费用' : '钱包余额不足以支付数据盘费用');
+    }
+    const order = addRow(db, 'orders', {
+      userId: owner.id,
+      type: '升降级订单',
+      status: 'provisioning',
+      productId: row.productId,
+      product: {
+        ...(row.product || {}),
+        monthlyPrice: newMonthlyPrice,
+        ...(system ? { disk: sizeGB } : {
+          addonPrices: { ...row.product?.addonPrices, dataDiskDelta: monthlyDelta, dataDiskAction: curSizeGB > 0 ? 'resized' : 'attached' },
+        }),
+      },
+      months: 1,
+      quantity: 1,
+      image: row.image || '',
+      monthlyPrice: newMonthlyPrice,
+      total: chargedCents,
+      instanceIds: [row.id],
+      payment: '钱包',
+      ...(system ? {
+        requestedSystemDiskGB: sizeGB, monthlyDelta, hardwareVerification: { disk: systemPlan },
+        nodeId: node?.id, reservedDiskGB: sizeGB - curSizeGB,
+      } : { requestedDataDiskGB: sizeGB }),
+      deliveryMode: row.deliveryMode || (row.pve ? 'pve' : ''),
+    });
+    row.pendingBillingChange = { orderId: order.id, operation: system ? 'resize-disk' : 'data-disk', requestedAt: now() };
+    if (chargedCents > 0) {
+      money(db, owner, -chargedCents, '升降级订单', `实例 #${row.id} ${curSizeGB > 0 ? '扩容' : '添加'}${diskName}至 ${sizeGB}GB`, order.id, c.user.id);
+    }
+    if (reqKey) {
+      db.idempotency.push({ userId: c.user.id, key: reqKey, payload, orderId: order.id });
+    }
+    return order.id;
+  });
+
+  await c.store.persist?.();
+  return orderId;
+}
+
+function systemDiskResponse(db, instanceId, orderId) {
+  const order = get(db, 'orders', orderId);
+  return {
+    ...customerInstance(get(db, 'instances', instanceId)), order: publicOrder(order),
+    chargedCents: order.total, monthlyDelta: order.monthlyDelta, restartStatus: order.restartStatus,
+  };
+}
+
+addRoute('POST', '/instances/:id/resize-disk', 'customer', '{ sizeGB, requestId?, restartConfirmed?, maxChargeCents?, monthlyDelta? } → Instance + { order?, chargedCents?, monthlyDelta? }', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
   const sizeGB = integer(c.body.sizeGB, 'sizeGB', 1, 4096);
-  if (sizeGB <= Number(instance.product?.disk || 0)) conflict('新磁盘容量必须大于当前容量');
+  const reqKey = c.body.requestId ? text(c.body.requestId, 'requestId', 8, 100) : '';
+  const payload = JSON.stringify({ operation: 'resize-disk', instanceId: instance.id, sizeGB });
+  const prior = reqKey && c.db.idempotency.find(row => row.userId === c.user.id && row.key === reqKey);
+  if (prior) {
+    if (prior.payload !== payload) conflict('请求编号已用于其他操作');
+    const order = get(c.db, 'orders', prior.orderId, instance.userId);
+    if (order.status !== 'fulfilled') throw fail(409, 'INSTANCE_BILLING_PENDING', '系统盘变更待核对，未重复提交或扣款');
+    return systemDiskResponse(c.db, instance.id, order.id);
+  }
+  if (instance.pendingBillingChange) throw fail(409, 'INSTANCE_BILLING_PENDING', '实例有待核对的费用变更，暂不能再次提交');
+  const curSizeGB = Number(instance.product?.disk || 0);
+  if (sizeGB <= curSizeGB) conflict('新磁盘容量必须大于当前容量');
   const driver = instanceDriverFor(c, instance);
-  if (!driver || !instance.pve?.vmid) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属 PVE 驱动未配置');
-  await driver.resizeSystemDisk(instance.pve.vmid, sizeGB);
-  c.write(db => {
-    const row = instanceForActor(db, instance.id, c.user);
-    row.product = { ...(row.product || {}), disk: sizeGB };
-    row.diskGB = sizeGB;
-    row.updatedAt = now();
-    log(db, c.user, `实例 #${row.id} 系统盘扩容至 ${sizeGB}GB`, { instanceId: row.id });
-  });
-  const restart = await restartAfterDiskChange(c, instance.id, driver);
-  return { ...customerInstance(get(c.store.read(), 'instances', instance.id)), ...restart };
+  if (typeof driver?.resizeSystemDisk !== 'function' || !instance.pve?.vmid) throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属 PVE 驱动未配置');
+  // Operators managing someone else's VM must never debit the owner's wallet.
+  if (canManageInstanceAsOperator(instance, c.user)) {
+    await driver.resizeSystemDisk(instance.pve.vmid, sizeGB);
+    c.write(db => applySystemDiskSize(db, instanceForActor(db, instance.id, c.user), sizeGB, c.user));
+    const restart = await restartAfterDiskChange(c, instance.id, driver);
+    return { ...customerInstance(get(c.store.read(), 'instances', instance.id)), ...restart };
+  }
+
+  const deltaGB = sizeGB - curSizeGB;
+  const unit = unitAddonMonthlyPrice(instance, 'dataDisk');
+  if (!unit) throw fail(409, 'SYSTEM_DISK_PRICE_UNAVAILABLE', '未配置系统盘扩容单价，请联系管理员');
+  const quote = systemDiskQuote(unit, deltaGB, instance.expiresAt);
+  if (!quote) conflict('请先核对实例有效期和系统盘配置');
+  if ((c.body.maxChargeCents != null && quote.chargedCents > integer(c.body.maxChargeCents, 'maxChargeCents', 0, Number.MAX_SAFE_INTEGER))
+    || (c.body.monthlyDelta != null && quote.monthlyDelta !== c.body.monthlyDelta)) conflict('扩容费用已变更，请刷新后重新确认');
+  const node = instanceNodeFor(c.db, instance);
+  const config = c.liveVmConfig;
+  const disk = pveVmDisks(config).find(item => item.system);
+  if (config?.lock || !disk || !curSizeGB || disk.sizeGB !== curSizeGB) conflict('无法确认系统盘当前容量，请联系管理员核对');
+  const systemPlan = { disk: disk.slot, volume: pveDiskParts(config[disk.slot]).volume, action: 'resized' };
+  const orderId = await reserveDiskChange(c, instance, { sizeGB, curSizeGB, reqKey, payload, ...quote, systemPlan, node });
+  try {
+    await driver.resizeSystemDisk(instance.pve.vmid, sizeGB, config);
+    const applied = await verifyVmBinding(c.store.read(), instance, driver, { current: typeof driver.currentConfig === 'function' });
+    if (applied.lock || !matchesHardwareDisk(applied, get(c.store.read(), 'orders', orderId), systemPlan, instance.pve.vmid)) {
+      conflict('节点尚未确认系统盘目标容量');
+    }
+  } catch (error) { await recordPendingHardwareError(c, orderId, error); }
+  c.write(db => settleDiskChange(db, instanceForActor(db, instance.id, c.user), get(db, 'orders', orderId), systemPlan, c.user));
+  await restartAfterDiskChange(c, instance.id, driver, orderId);
+  return systemDiskResponse(c.store.read(), instance.id, orderId);
 });
 addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId?, restartConfirmed? } → { instance, order, chargedCents, monthlyDelta, action, disk }', async c => {
   const instance = instanceForActor(c.db, c.params.id, c.user);
@@ -2065,51 +2159,14 @@ addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId?, 
   const oneTime = hasUnlimitedTerm(instance) || isProductlessVm(instance);
   const monthlyDelta = oneTime ? 0 : addonCost;
   const chargedCents = oneTime ? addonCost : remainingProratedCents(instance, monthlyDelta);
-  const newMonthlyPrice = Number(instance.monthlyPrice || 0) + monthlyDelta;
-
   const driver = instanceDriverFor(c, instance);
   if (!driver || !instance.pve?.vmid || typeof driver.resizeOrAttachDataDisk !== 'function') {
     throw fail(503, 'PVE_DRIVER_NOT_CONFIGURED', '实例所属节点驱动未配置或不支持在线挂载数据盘');
   }
 
-  // Reserve funds and persist the intent before the node receives a write.
-  const settled = c.write((db) => {
-    const row = instanceForActor(db, instance.id, c.user);
-    const owner = get(db, 'users', row.userId);
-    if (chargedCents > 0 && owner.balance < chargedCents) {
-      throw fail(409, 'INSUFFICIENT_FUNDS', '钱包余额不足以支付数据盘费用');
-    }
-    const order = addRow(db, 'orders', {
-      userId: owner.id,
-      type: '升降级订单',
-      status: 'provisioning',
-      productId: row.productId,
-      product: {
-        ...(row.product || {}),
-        monthlyPrice: newMonthlyPrice,
-        addonPrices: { ...(row.product?.addonPrices || {}), dataDiskDelta: monthlyDelta, dataDiskAction: curSizeGB > 0 ? 'resized' : 'attached' },
-      },
-      months: 1,
-      quantity: 1,
-      image: row.image || '',
-      monthlyPrice: newMonthlyPrice,
-      total: chargedCents,
-      instanceIds: [row.id],
-      payment: '钱包',
-      requestedDataDiskGB: sizeGB,
-      deliveryMode: row.deliveryMode || (row.pve ? 'pve' : ''),
-    });
-    row.pendingBillingChange = { orderId: order.id, operation: 'data-disk', requestedAt: now() };
-    if (chargedCents > 0) {
-      money(db, owner, -chargedCents, '升降级订单', `实例 #${row.id} ${curSizeGB > 0 ? '扩容' : '添加'}数据盘至 ${sizeGB}GB`, order.id, c.user.id);
-    }
-    if (reqKey) {
-      db.idempotency.push({ userId: c.user.id, key: reqKey, payload: JSON.stringify({ instanceId: row.id, sizeGB }), orderId: order.id });
-    }
-    return { order: structuredClone(order) };
+  const orderId = await reserveDiskChange(c, instance, {
+    sizeGB, curSizeGB, reqKey, payload: JSON.stringify({ instanceId: instance.id, sizeGB }), chargedCents, monthlyDelta,
   });
-
-  await c.store.persist?.();
   let diskResult;
   try {
     diskResult = await driver.resizeOrAttachDataDisk(instance.pve.vmid, {
@@ -2117,7 +2174,7 @@ addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId?, 
       storage: node?.pve?.storage || undefined,
       diskIoLimits: instanceDiskIoLimits(instance),
       onPrepared: async plan => {
-        c.write(db => { get(db, 'orders', settled.order.id).hardwareVerification = { disk: plan }; });
+        c.write(db => { get(db, 'orders', orderId).hardwareVerification = { disk: plan }; });
         await c.store.persist?.();
       },
     });
@@ -2125,7 +2182,7 @@ addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId?, 
     if (['PVE_DATA_DISK_UNVERIFIED', 'PVE_DATA_DISK_SLOT_UNAVAILABLE', 'PVE_DATA_DISK_INVALID'].includes(error.code)) {
       c.write(db => {
         const row = instanceForActor(db, instance.id, c.user);
-        const order = get(db, 'orders', settled.order.id);
+        const order = get(db, 'orders', orderId);
         Object.assign(order, { status: 'refunded', refundedAt: now() });
         delete row.pendingBillingChange;
         if (chargedCents > 0) money(db, get(db, 'users', row.userId), chargedCents, '退款', '数据盘配置校验未通过，退回预留金额', order.id, c.user.id);
@@ -2134,18 +2191,18 @@ addRoute('POST', '/instances/:id/data-disk', 'customer', '{ sizeGB, requestId?, 
       await c.store.persist?.();
       throw error;
     }
-    await recordPendingHardwareError(c, settled.order.id, error);
+    await recordPendingHardwareError(c, orderId, error);
   }
 
   c.write(db => {
     const row = instanceForActor(db, instance.id, c.user);
-    settleDataDisk(db, row, get(db, 'orders', settled.order.id), diskResult, c.user);
+    settleDiskChange(db, row, get(db, 'orders', orderId), diskResult, c.user);
   });
-  const restart = await restartAfterDiskChange(c, instance.id, driver, settled.order.id);
+  const restart = await restartAfterDiskChange(c, instance.id, driver, orderId);
   return {
     ...restart,
     instance: customerInstance(get(c.store.read(), 'instances', instance.id)),
-    order: get(c.store.read(), 'orders', settled.order.id),
+    order: get(c.store.read(), 'orders', orderId),
     chargedCents,
     monthlyDelta,
     action: diskResult.action,
@@ -2912,20 +2969,32 @@ async function confirmUpgradeHardware(c, instance, driver, plan) {
   return power;
 }
 
-function settleDataDisk(db, row, order, diskResult, actor) {
-  const sizeGB = order.requestedDataDiskGB;
-  const newMonthlyPrice = order.monthlyPrice;
-  const curSizeGB = Number(row.options?.dataDisk || 0);
-  row.options = { ...(row.options || {}), dataDisk: sizeGB };
-  row.pve.dataDiskSlot = diskResult.disk;
+function applySystemDiskSize(db, row, sizeGB, actor, orderId) {
+  row.product = { ...row.product, disk: sizeGB };
+  if (row.spec) row.spec = { ...row.spec, disk: sizeGB };
+  row.diskGB = sizeGB;
+  row.updatedAt = now();
+  log(db, actor, `实例 #${row.id} 系统盘扩容至 ${sizeGB}GB`, { instanceId: row.id, orderId });
+}
+
+function settleDiskChange(db, row, order, diskResult, actor) {
+  if (order.requestedSystemDiskGB) {
+    applySystemDiskSize(db, row, order.requestedSystemDiskGB, actor, order.id);
+  } else {
+    const sizeGB = order.requestedDataDiskGB;
+    const curSizeGB = Number(row.options?.dataDisk || 0);
+    row.options = { ...(row.options || {}), dataDisk: sizeGB };
+    row.pve.dataDiskSlot = diskResult.disk;
+    Object.assign(order.product.addonPrices, { dataDiskSlot: diskResult.disk, dataDiskAction: diskResult.action });
+    log(db, actor, `实例 #${row.id} ${curSizeGB > 0 ? '数据盘扩容' : '新增数据盘'}至 ${sizeGB}GB（槽位 ${diskResult.disk}）`, { instanceId: row.id, orderId: order.id });
+  }
   Object.assign(order, { status: 'fulfilled', deliveredAt: now(), provisionStatus: 'completed', provisionError: '' });
   delete order.hardwareVerification;
-  Object.assign(order.product.addonPrices, { dataDiskSlot: diskResult.disk, dataDiskAction: diskResult.action });
+  delete order.reservedDiskGB;
   delete row.pendingBillingChange;
-  row.monthlyPrice = newMonthlyPrice;
-  if (row.product) row.product.monthlyPrice = newMonthlyPrice;
+  row.monthlyPrice = order.monthlyPrice;
+  if (row.product) row.product.monthlyPrice = order.monthlyPrice;
   row.updatedAt = now();
-  log(db, actor, `实例 #${row.id} ${curSizeGB > 0 ? '数据盘扩容' : '新增数据盘'}至 ${sizeGB}GB（槽位 ${diskResult.disk}）`, { instanceId: row.id, orderId: order.id });
 }
 
 function settleUpgrade(db, row, order, actor) {
@@ -5923,6 +5992,11 @@ function matchesHardwareConfig(config, desired) {
 
 function matchesHardwareDisk(config, order, plan, vmid) {
   const target = String(config[plan.disk] || '');
+  if (order.requestedSystemDiskGB) {
+    const disk = pveVmDisks(config).find(item => item.system);
+    return disk?.slot === plan.disk && disk.sizeGB === order.requestedSystemDiskGB
+      && Boolean(plan.volume) && pveDiskParts(target).volume === plan.volume;
+  }
   if (!/^scsi[0-9]+$/.test(plan.disk) || /media=cdrom|:cloudinit/.test(target)) return false;
   const volume = pveDiskParts(target).volume;
   const size = target.match(/(?:^|,)size=([0-9.]+)([MGT])(?:,|$)/);
@@ -5964,7 +6038,7 @@ addRoute('POST', '/admin/orders/:id/reconcile-hardware', 'admin', '{ confirmed: 
       } catch (error) { await recordPendingHardwareError(c, order.id, error); }
     } else {
       const config = typeof driver.currentConfig === 'function' ? await driver.currentConfig(instance.pve.vmid) : boundConfig;
-      const diskIoLimits = plan.disk && instanceDiskIoLimits(instance);
+      const diskIoLimits = plan.disk && !order.requestedSystemDiskGB && instanceDiskIoLimits(instance);
       if (diskIoLimits && !diskIoConfigMatches({ [plan.disk.disk]: config?.[plan.disk.disk] }, diskIoLimits)) {
         conflict('数据盘 I/O 限制尚未与实例策略一致，请在节点核对后再结算');
       }
@@ -5976,7 +6050,7 @@ addRoute('POST', '/admin/orders/:id/reconcile-hardware', 'admin', '{ confirmed: 
       const row = get(db, 'instances', instanceId);
       const pending = get(db, 'orders', order.id);
       if (confirmedPower && !row.lifecycleAction && ['active', 'running', 'stopped'].includes(row.status)) row.status = confirmedPower;
-      if (plan.disk) settleDataDisk(db, row, pending, plan.disk, c.user);
+      if (plan.disk) settleDiskChange(db, row, pending, plan.disk, c.user);
       else settleUpgrade(db, row, pending, c.user);
       log(db, c.user, '使用节点实际配置确认订单 #' + pending.id, { orderId: pending.id, instanceId });
       return publicOrder(pending, true);

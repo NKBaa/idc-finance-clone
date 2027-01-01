@@ -119,6 +119,7 @@ test('customers can power, reset password, resize and rescue their cloud instanc
   store.write(db => addUser(db, { email: 'admin@example.test', name: 'Admin', password: 'admin-password-123', role: 'admin' }));
   store.write(db => addUser(db, { email: 'user@example.test', name: 'User', password: 'user-password-123' }));
   const calls = [];
+  let diskGB = 10;
   const directPve = {
     nodeName: 'pve',
     status: async () => ({ status: 'running' }),
@@ -130,7 +131,7 @@ test('customers can power, reset password, resize and rescue their cloud instanc
     reboot: async (vmid) => { calls.push(['reboot', vmid]); },
     agentSetPassword: async (vmid, user, password) => { calls.push(['password', vmid, user, password]); },
     configure: async (vmid, body) => { calls.push(['configure', vmid, body]); },
-    resizeSystemDisk: async (vmid, size) => { calls.push(['resize', vmid, size]); },
+    resizeSystemDisk: async (vmid, size) => { calls.push(['resize', vmid, size]); diskGB = size; },
     rescue: async (vmid, options) => { calls.push(['rescue', vmid, options.mode]); },
     destroy: async () => ({}),
   };
@@ -165,8 +166,20 @@ test('customers can power, reset password, resize and rescue their cloud instanc
     assert.ok(calls.some(call => call[0] === 'password' && call[2] === 'Administrator' && call[3] === 'Windows#Pass55'));
     const credentials = await call(base, `/instances/${id}/credentials`, {}, customer);
     assert.equal(credentials.data.data.username, 'Administrator');
+    directPve.config = async () => ({ scsi0: 'local-lvm:vm-200-disk-0,size=' + diskGB + 'G' });
+    const unpriced = await call(base, `/instances/${id}/resize-disk`, { method: 'POST', body: { sizeGB: 20 } }, customer);
+    assert.equal(unpriced.data.error.code, 'SYSTEM_DISK_PRICE_UNAVAILABLE');
+    store.write(db => { db.instances.find(row => row.id === id).product.addonPrices.dataDisk = 800; });
+    const unfunded = await call(base, `/instances/${id}/resize-disk`, { method: 'POST', body: { sizeGB: 20 } }, customer);
+    assert.equal(unfunded.data.error.code, 'INSUFFICIENT_FUNDS');
+    assert.equal(diskGB, 10);
+    await call(base, `/admin/users/${customerId}/credit`, { method: 'POST', body: { amount: 80, note: 'test', requestId: 'ops-disk-credit' } }, admin);
     const resize = await call(base, `/instances/${id}/resize-disk`, { method: 'POST', body: { sizeGB: 20, restartConfirmed: true } }, customer);
+    assert.equal(resize.response.status, 200, JSON.stringify(resize.data));
     assert.equal(resize.data.data.restartStatus, 'restarted');
+    assert.equal(resize.data.data.chargedCents, 80);
+    assert.equal(resize.data.data.monthlyPrice, 1080);
+    assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, 0);
     assert.deepEqual(calls.slice(-2).map(row => row[0]), ['resize', 'reboot']);
     await call(base, `/instances/${id}/rescue`, { method: 'POST', body: { mode: 'enter' } }, customer);
     assert.ok(calls.some((call) => call[0] === 'start'));
@@ -647,6 +660,85 @@ test('customers can upgrade and downgrade CPU, memory, bandwidth (PVE rate MB/s)
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('system disk billing prorates added GB, charges once and reconciles only the original boot volume', async t => {
+  const store = await createTestStore();
+  const credentials = { email: 'disk@example.test', password: 'disk-user-password' };
+  const operator = { email: 'admin@example.test', password: 'disk-admin-password' };
+  const id = store.write(db => {
+    addUser(db, { ...operator, name: 'Admin', role: 'admin' });
+    const owner = addUser(db, { ...credentials, name: 'Owner' });
+    owner.balance = 5000;
+    return addRow(db, 'instances', {
+      userId: owner.id, productId: 1, kind: 'cloud', status: 'active', name: 'disk-502',
+      product: { disk: 20, monthlyPrice: 1000, addonPrices: { dataDisk: 800 } },
+      spec: { disk: 20 }, options: { dataDisk: 100 }, monthlyPrice: 1000,
+      expiresAt: new Date(Date.now() + 15 * 86400000).toISOString(),
+      pve: { nodeId: 'direct', vmid: '502', dataDiskSlot: 'scsi0' },
+    }).id;
+  });
+  const config = { digest: 'config-version', boot: 'order=virtio0;scsi0',
+    virtio0: 'local:vm-502-disk-0,size=20G', scsi0: 'local:vm-502-disk-1,size=100G' };
+  const calls = [];
+  const directPve = new PveDriver();
+  directPve.client = {
+    vmConfig: async () => ({ ...config }),
+    resizeDisk: async (node, vmid, slot, size, { digest }) => {
+      calls.push([slot, size, digest, store.read().users.find(u => u.email === credentials.email).balance]);
+      if (size === '55G') throw Error('timeout');
+      config[slot] = 'local:vm-502-disk-0,size=' + size;
+    },
+  };
+  const server = createServer(createApp({ store, directPve, bootstrapAdmin: false }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const customer = {}, admin = {};
+  const post = (path, body, actor = customer) => call(base, path, { method: 'POST', body }, actor);
+  await post('/login', credentials);
+  await post('/login', operator, admin);
+  const path = '/instances/' + id;
+  const resize = body => post(path + '/resize-disk', body);
+  const buy = { sizeGB: 35, requestId: 'system-disk-35', maxChargeCents: 60, monthlyDelta: 120 };
+  assert.equal((await resize({ ...buy, maxChargeCents: 59 })).response.status, 409);
+  const result = await resize(buy);
+  assert.equal(result.response.status, 200, JSON.stringify(result.data));
+  const { order, chargedCents, monthlyDelta, monthlyPrice, product, spec } = result.data.data;
+  assert.equal(chargedCents, 60);
+  assert.equal(monthlyDelta, 120);
+  assert.equal(monthlyPrice, 1120);
+  assert.equal(product.disk, 35);
+  assert.equal(spec.disk, 35);
+  assert.equal(order.status, 'fulfilled');
+  assert.equal((await resize(buy)).data.data.order.id, order.id);
+  assert.equal((await resize({ ...buy, sizeGB: 55 })).response.status, 409);
+  assert.deepEqual(calls, [['virtio0', '35G', 'config-version', 4940]]);
+  const renewal = await post(path + '/renew', { months: 1, requestId: 'renew-after-resize' });
+  assert.equal(renewal.data.data.order.total, 1120);
+
+  store.write(db => { db.instances[0].expiresAt = ''; });
+  const timed = { sizeGB: 55, requestId: 'system-disk-55' };
+  assert.equal((await resize(timed)).data.error.code, 'INSTANCE_BILLING_RECONCILIATION_REQUIRED');
+  assert.equal((await resize(timed)).data.error.code, 'INSTANCE_BILLING_PENDING');
+  assert.equal((await resize({ sizeGB: 75 })).data.error.code, 'INSTANCE_BILLING_PENDING');
+  assert.equal(store.read().instances[0].product.disk, 35);
+  const pending = store.read().orders.find(row => row.requestedSystemDiskGB === 55);
+  const reconcile = () => post('/admin/orders/' + pending.id + '/reconcile-hardware', { confirmed: true }, admin);
+  config.virtio0 = 'local:foreign,size=55G';
+  assert.equal((await reconcile()).response.status, 409);
+  config.virtio0 = 'local:vm-502-disk-0,size=55G';
+  assert.equal((await reconcile()).data.data.status, 'fulfilled');
+  const replay = (await resize(timed)).data.data;
+  assert.equal(replay.chargedCents, 160);
+  assert.equal(replay.monthlyDelta, 0);
+  assert.equal(replay.monthlyPrice, 1120);
+  assert.equal(replay.diskGB, 55);
+  assert.equal(replay.options.dataDisk, 100);
+  assert.equal(store.read().instances[0].pve.dataDiskSlot, 'scsi0');
+  assert.equal(calls.length, 2);
+  assert.equal((await call(base, '/wallet', {}, customer)).data.data.balance, 3660);
 });
 
 test('customer can attach and upgrade data disk with prorated wallet billing and node capacity check', async () => {

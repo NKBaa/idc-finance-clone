@@ -795,10 +795,10 @@ export class PveDriver {
     if (Object.keys(patch).length) await this.configure(vmid, { ...patch, ...(config.digest && { digest: config.digest }) });
   }
   async agentSetPassword(vmid, username, password) { return this.client.agentSetPassword(this.nodeName, vmid, username, password); }
-  async resizeSystemDisk(vmid, sizeGB) {
-    const config = await this.client.vmConfig(this.nodeName, vmid).catch(() => ({}));
+  async resizeSystemDisk(vmid, sizeGB, verifiedConfig) {
+    const config = verifiedConfig || await this.config(vmid);
     const disk = primaryDisk(config);
-    const task = await this.client.resizeDisk(this.nodeName, vmid, disk.key, `${sizeGB}G`);
+    const task = await this.client.resizeDisk(this.nodeName, vmid, disk.key, `${sizeGB}G`, { digest: config.digest });
     if (typeof task === 'string' && task.startsWith('UPID:')) await this.client.waitForTask(this.nodeName, task);
     return { vmid, sizeGB, disk: disk.key };
   }
