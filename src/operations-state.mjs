@@ -74,21 +74,11 @@ export function enforceLimit(db, userId, keys = resources) {
 }
 
 // Keep events and attribution in the same snapshot as the change that caused them.
-export function trackChanges(before, db) {
+export function trackChanges(db) {
   recordMappings(db);
   for (const plan of db.backupPlans) if (plan.enabled && !db.instances.some(v => v.id === plan.instanceId && v.userId === plan.userId && !['unclaimed','deleted'].includes(v.status))) {
     plan.enabled = false;
     plan.error = '原实例归属已变更';
-  }
-  const keys = db.apiKeys.filter(k => !k.revokedAt && k.webhook);
-  const old = keys.length ? new Map(before.instances.map(vm => [vm.id, vm])) : null;
-  if (keys.length) for (const vm of db.instances) {
-    const prev = old.get(vm.id);
-    if (!vm.userId || (prev?.status === vm.status && prev?.expiresAt === vm.expiresAt && prev?.userId === vm.userId)) continue;
-    const event = !prev || prev.userId !== vm.userId ? 'assigned' : prev.expiresAt !== vm.expiresAt ? 'expiry_changed' : 'status_changed';
-    for (const key of keys) if (key.userId === vm.userId && (!key.instanceId || key.instanceId === vm.id)) {
-      addRow(db, 'webhookEvents', { keyId: key.id, instanceId: vm.id, event, status: vm.status, expiresAt: vm.expiresAt, attempts: 0, state: 'queued' });
-    }
   }
   const live = db.operationsNotices.filter(n => n.serviceKey && !n.withdrawnAt);
   if (!live.length) return;

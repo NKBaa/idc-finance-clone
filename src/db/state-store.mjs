@@ -139,7 +139,7 @@ export async function createDatabaseStateStore({ db, mirror = false, initializeF
     write(fn) {
       const next = structuredClone(state);
       const result = fn(next);
-      trackChanges(state, next);
+      trackChanges(next);
       const payload = JSON.stringify(next);
       state = next;
       if (payload !== latest.payload) latest = enqueue(payload);

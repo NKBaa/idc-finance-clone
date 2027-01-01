@@ -1,4 +1,4 @@
-import { monitorFleet, scheduleBackups, tracked, deliverEvents } from './src/operations-worker.mjs';
+import { monitorFleet, scheduleBackups, tracked } from './src/operations-worker.mjs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -218,7 +218,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const dailyReconcileTimer = setInterval(() => runInBackground(dailyReconcileTick, '[daily-reconcile]'), 300000).unref();
   const autoRenewTimer = setInterval(() => runInBackground(autoRenewTick, '[auto-renew]'),
     renewInterval).unref();
-  const opsTimers = [['虚拟机负载', monitorFleet], ['计划备份', scheduleBackups], ['事件投递', deliverEvents]].map(([name, fn]) => {
+  const opsTimers = [['虚拟机负载', monitorFleet], ['计划备份', scheduleBackups]].map(([name, fn]) => {
     const task = tracked(app.store, name, 60000, () => fn(app));
     runInBackground(task, name);
     return setInterval(() => runInBackground(task, name), 60000).unref();

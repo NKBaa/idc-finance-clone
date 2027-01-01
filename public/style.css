@@ -312,7 +312,7 @@ dialog[open]{animation:dialog-enter .18s cubic-bezier(.2,.8,.2,1)}
 .switch-check input:focus-visible+.pill-switch-track{outline:2px solid var(--blue);outline-offset:2px}
 .product-summary-card .field input{width:100%}
 @media(max-width:1023px){.filters .search-field,.filters select{flex:none;width:100%}.selection-bar{margin-top:10px}}
-.form-card.narrow{width:100%}.form-card .field{margin:14px 0}.form-card .field input:not([type=checkbox]):not([type=radio]),.form-card .field select,.form-card .field textarea{width:100%}.section-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:0 0 10px;margin:0 0 12px;border-bottom:1px solid var(--line)}.section-heading .section-label{padding:0;margin:0;border-bottom:0}.section-heading+p.muted{margin-bottom:16px}.form-card .info-grid{margin:14px 0;padding:10px 14px;border:1px solid var(--line);border-radius:7px;background:var(--panel);align-items:center;grid-template-columns:110px minmax(0,1fr)}.social-label{margin-top:22px}.social-account{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;border:1px solid var(--line);border-radius:7px;background:var(--panel);margin-bottom:8px}.social-account strong,.social-account small{display:block}.social-account small{color:var(--muted);margin-top:3px}
+.form-card.narrow{width:100%}.form-card .field{margin:14px 0}.form-card .field input:not([type=checkbox]):not([type=radio]),.form-card .field select,.form-card .field textarea{width:100%}.section-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:0 0 10px;margin:0 0 12px;border-bottom:1px solid var(--line)}.section-heading .section-label{padding:0;margin:0;border-bottom:0}.section-heading+p.muted{margin-bottom:16px}.form-card .info-grid{margin:14px 0;padding:10px 14px;border:1px solid var(--line);border-radius:7px;background:var(--panel);align-items:center;grid-template-columns:110px minmax(0,1fr)}.social-label{margin-top:22px}
 .profile-fields,.password-fields,.ticket-fields{display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr))}
 .image-fields{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr))}
 .profile-fields>.field:last-child,.password-fields>.field:first-child{grid-column:1/-1}
@@ -321,8 +321,6 @@ dialog[open]{animation:dialog-enter .18s cubic-bezier(.2,.8,.2,1)}
 .form-card :is(.profile-fields,.password-fields,.ticket-fields) input,.form-card :is(.profile-fields,.ticket-fields) select,#ticket-form input[name=title]{min-height:40px}
 .z-account-container .section-heading{margin-bottom:18px;padding-bottom:14px}
 .z-account-container .section-heading h2,.z-account-container .section-label{font-size:16px;font-weight:650}
-.z-account-container .section-label.social-label{margin-top:24px}
-.z-account-container .social-account+p{font-size:13px}
 :is(.z-account-container,#ticket-form,#system-config-form) .form-actions:last-of-type{border-top:1px solid var(--divider);padding-top:16px;margin-top:20px}
 #ticket-form .config-field{margin:0 0 18px}
 #ticket-form textarea{min-height:154px}
@@ -480,11 +478,6 @@ dialog[open]{animation:dialog-enter .18s cubic-bezier(.2,.8,.2,1)}
 @media(max-width:768px){.config-grid{grid-template-columns:1fr}}
 .tile .alert:last-child{margin-bottom:0}.tile .action-row+.alert{margin-top:14px}
 /* 运营导航与平台管理首页 */
-.workspace-switch{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;margin:0 14px 18px;padding:3px;border:1px solid var(--line);border-radius:9px;background:var(--bg)}
-.workspace-switch a{position:relative;display:flex;justify-content:center;align-items:center;min-height:32px;padding:4px 2px;border-radius:6px;color:var(--muted);font-size:13px;font-weight:600;letter-spacing:0;text-decoration:none;transition:background-color .18s,color .18s}
-.workspace-switch a:hover{color:var(--text)}
-.workspace-switch [aria-current]{background:var(--segment-active);color:var(--text);box-shadow:0 1px 4px #0f172a14}
-.workspace-switch .nav-badge{position:absolute;top:-12px;right:-10px;margin:0}
 .summary-icon{display:grid;flex:none;place-items:center;width:40px;aspect-ratio:1;border-radius:11px;background:color-mix(in srgb,var(--blue) 12%,transparent);color:var(--blue)}
 .summary-icon .icon{width:21px;height:21px}
 .brand-mark{overflow:hidden}.brand-mark.has-logo{background:transparent}.brand-mark img{width:100%;height:100%;object-fit:cover;display:block}

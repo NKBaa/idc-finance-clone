@@ -76,7 +76,7 @@ test('new UI controls keep data attributes closed', () => {
   assert.match(source, /backupProgressHtml\(backup, task\)/);
   assert.match(source, /function progressBar\(/);
   assert.match(source, /function jobProgressHtml\(/);
-  assert.match(source, /user\.features\?\.telegramLinking === true/);
+  assert.doesNotMatch(source, /telegramLinking|data-telegram(?!-login)/);
   assert.match(source, /id="system-config-form"/);
   assert.match(source, /role="switch"/);
   assert.match(source, /pill-switch-track/);

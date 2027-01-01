@@ -3,7 +3,6 @@ import { enqueueEmail } from './email-outbox.mjs';
 import { resolveInstanceNode, createNodeDriver } from './node-management.mjs';
 import { createAndEnqueueBackup, enqueueBackup } from './snapshot-backup.mjs';
 import { beijingDay } from './daily-reconcile.mjs';
-import { createHmac } from 'node:crypto';
 
 function alert(db, email, content, at = Date.now()) {
   const row = addRow(db, 'alerts', { content, createdAt: new Date(at).toISOString() });
@@ -12,7 +11,6 @@ function alert(db, email, content, at = Date.now()) {
     enqueueEmail(db, email, { type: 'operations_alert', eventId: row.id, alertId: row.id, operatorCopy: true });
   }
 }
-
 export function updateAlerts(db, samples, email, at = Date.now()) {
   const prior = new Map((db.vmWatch || []).map(r => [r.key,r]));
   const threshold = db.settings.loadThreshold || 80;
@@ -145,33 +143,5 @@ export async function scheduleBackups({ store, email }, at = Date.now()) {
       if (!records.some(r => r.requestId === name)) await createAndEnqueueBackup(store, { instance, node, user, name, requestId: name });
       save({ lastDay: day });
     } catch (err) { save({}, err.message); }
-  }
-}
-
-// Outbound destinations are provisioned by the operator, never taken from a customer URL.
-export async function deliverEvents({ store, vault }, send = fetch) {
-  for (const item of store.read().webhookEvents.filter(e => e.state === 'queued' && !(e.next > Date.now())).slice(-10)) {
-    const db = store.read();
-    const key = db.apiKeys.find(k => k.id === item.keyId && !k.revokedAt);
-    if (!key || !db.users.some(u => !u.disabled && u.id === key.userId)) {
-      store.write(next => { const row = next.webhookEvents.find(e => e.id === item.id); if (row) row.state = 'cancelled'; });
-      continue;
-    }
-    let ok = false;
-    try {
-      const { id, instanceId, event, status, expiresAt, createdAt } = item;
-      const body = JSON.stringify({ id, instanceId, event, status, expiresAt, createdAt });
-      const signature = createHmac('sha256',vault.decrypt(key.signingEnc)).update(body).digest('hex');
-      const res = await send(key.webhook, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000), body,
-        headers: { 'Content-Type': 'application/json', 'X-IDC-Signature': signature } });
-      ok = res.ok; await res.body?.cancel();
-    } catch { /* The event remains available for retry. */ }
-    store.write(next => {
-      const row = next.webhookEvents.find(e => e.id === item.id);
-      if (!row || row.state !== 'queued') return;
-      row.attempts++;
-      row.state = ok ? 'sent' : row.attempts >= 5 ? 'failed' : 'queued';
-      row.next = Date.now() + 60000 * 2 ** (row.attempts - 1);
-    });
   }
 }

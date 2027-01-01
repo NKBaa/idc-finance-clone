@@ -116,22 +116,10 @@ try {
   assert.equal(restored.orders.find(row=>row.id===pending.data.data.id).status,'refunded');
 
   const request = async (path, state, method='GET', body, expect=200) => (await call(env.base, path, { method, body, expect }, state)).data.data;
-  const prevSocial = process.env.SOCIAL_TELEGRAM_ENABLED;
-  try {
-    delete process.env.SOCIAL_TELEGRAM_ENABLED;
-    assert.equal((await request('/account', customer)).features.telegramLinking, false);
-    await request('/account', customer, 'PATCH', { telegram:'@blocked_user' }, 409);
-    process.env.SOCIAL_TELEGRAM_ENABLED = '1';
-    assert.equal((await request('/account', customer)).features.telegramLinking, true);
-    const linkedAccount = await request('/account', customer, 'PATCH', { telegram:'@smoke_user' });
-    assert.equal(linkedAccount.telegram, '@smoke_user');
-    delete process.env.SOCIAL_TELEGRAM_ENABLED;
-    const unlinkedAccount = await request('/account', customer, 'PATCH', { telegram:'' });
-    assert.equal(unlinkedAccount.telegram, '');
-  } finally {
-    if (prevSocial === undefined) delete process.env.SOCIAL_TELEGRAM_ENABLED;
-    else process.env.SOCIAL_TELEGRAM_ENABLED = prevSocial;
-  }
+  const account = await request('/account', customer);
+  assert.equal(Object.hasOwn(account, 'features'), false);
+  assert.equal(Object.hasOwn(account, 'telegram'), false);
+  await request('/account', customer, 'PATCH', { telegram:'@removed_feature' }, 400);
   const ipChange = await request('/ip-changes', customer, 'POST', { instanceId, requestId:'ip-change-request-123' });
   assert.equal(ipChange.status, 'pending');
   assert.equal((await request('/ip-changes', customer)).length, 1);

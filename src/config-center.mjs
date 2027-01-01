@@ -64,9 +64,6 @@ export const CONFIG_FIELDS = [
   { key: 'TRUST_PROXY', label: '信任反向代理', group: 'security', type: 'boolean', hotReload: true },
   { key: 'IDC_SECURE_COOKIE', label: '仅 HTTPS 发送 Cookie（重启生效）', group: 'security', type: 'boolean', requiresRestart: true },
 
-  // 社交账户（可选）
-  { key: 'SOCIAL_TELEGRAM_ENABLED', label: '启用 Telegram 社交账户关联', group: 'social', type: 'boolean', hotReload: true },
-
   // 全局交付策略
   { key: 'AUTO_PROVISION_ON_PAYMENT', label: '支付后自动开通', group: 'delivery', type: 'boolean', defaultValue: '0', hotReload: true },
   { key: 'UNPAID_ORDER_LOCK_MINUTES', label: '未支付订单占用库存时间（分钟）', group: 'delivery', type: 'number', ...minuteRange, min: 1, placeholder: '15', hotReload: true },
@@ -185,7 +182,6 @@ export function createConfigCenter(db, vault) {
         { id: 'epay', name: '易支付', description: '在线充值网关、商户凭据与支持渠道；保存后立即热重载。' },
         { id: 'identity', name: '实名认证', description: '第三方实名渠道与强制实名开关；保存后立即热重载。' },
         { id: 'security', name: '安全与反代', description: '反向代理与 Cookie 安全策略。' },
-        { id: 'social', name: '社交账户（可选）', description: '控制个人资料页是否允许关联 Telegram 等社交账户；保存后立即生效。' },
         { id: 'delivery', name: '全局交付设置', description: '自动开通按商品、节点、全局的优先级生效。关闭自动开通的订单可在「订单交付」手动开通。' },
         { id: 'monitoring', name: '节点监控告警', description: '定时探测已启用的计算节点；节点连续探测失败判定为离线，以及恢复在线时，邮件通知管理员和 SMTP 中配置的运营收件人。' },
         { id: 'reconcile', name: '资金对账', description: '每天按北京时间汇总前一天的订单、钱包流水和在线充值，核对流水连续性、订单扣款与支付网关，并把报告发给管理员和运营收件人。' },

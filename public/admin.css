@@ -83,7 +83,8 @@
   .ops-mark {width:22px}
   .ops-topbar .btn.bare:is(.nav-toggle),.ops-topbar .btn.bare,.ops-find,.ops-topbar .user-menu summary {width:36px;padding:0;flex:none}
   .ops-find {margin-right:0;background:none;border:0;justify-content:center}
-  .ops-topbar .user-menu summary :is(span,.icon:last-child),.ops-find :is(span,kbd),.ops-console {display:none}
+  .ops-topbar .user-menu summary :is(span,.icon:last-child),.ops-find :is(span,kbd) {display:none}
+  .ops-console {width:38px;padding:0;justify-content:center;font-size:0;gap:0}
   .ops-topbar + .shell.has-nav>main.console {padding:12px}
   :root:has(.ops-topbar) {--panel-pad:14px;--panel-gap:12px;--title-size:19px}
 }
@@ -318,10 +319,8 @@ body:has(.public-topbar) .auth-card .btn[type=submit] {min-height:44px;font-size
 .sidebar[data-workspace=console] .nav-child {padding:7px 10px 7px 47px;min-height:34px;font-size:13px}
 .sidebar[data-workspace=console] .nav-children-inner {gap:0}
 .sidebar[data-workspace=console] .nav-group:not(.open) .nav-children {visibility:hidden}
-.sidebar[data-workspace=console] .workspace-switch {border-radius:3px;margin:14px;background:var(--panel)}
-.sidebar[data-workspace=console] .workspace-switch a {border-radius:2px}
 @media(min-width:1024px){
-  .ops-compact :is(.nav-children,.chevron,.workspace-switch) {display:none}
+  .ops-compact :is(.nav-children,.chevron) {display:none}
   .sidebar.ops-compact .nav-group:has(.current) .nav-group-toggle {background:var(--ops-active);border-color:var(--accent)}
 }
 .customer-topbar+.shell .console {font-variant-numeric:tabular-nums}

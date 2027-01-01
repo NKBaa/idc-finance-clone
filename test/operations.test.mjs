@@ -9,7 +9,7 @@ import { buildReconcileReport } from '../src/daily-reconcile.mjs';
 import { createEmailWorker } from '../src/email-outbox.mjs';
 import { runLifecycle } from '../src/lifecycle.mjs';
 import { recordMappings, lookupMappings, usage, enforceLimit } from '../src/operations-state.mjs';
-import { monitorFleet, updateAlerts, scheduleBackups, tracked, deliverEvents } from '../src/operations-worker.mjs';
+import { monitorFleet, updateAlerts, scheduleBackups, tracked } from '../src/operations-worker.mjs';
 import { revenue } from '../src/operations-routes.mjs';
 
 const at = Date.parse('2026-03-01T02:00:00+08:00');
@@ -27,7 +27,6 @@ test('reconcile discounts and all 201 rows, isolate timeouts and flag genuine di
   assert.deepEqual(report.checks.channelMismatched,[3]);
   assert.equal(report.recharge.discount,201000);
 });
-
 test('add-on charges do not count as sales and downgrade credits do not require a debit',async()=>{
   const db = createEmptyState();
   const order = { createdAt: iso(), payment: '钱包', status: 'fulfilled', userId: 1 };
@@ -270,23 +269,8 @@ test('customer, operator, support and finance isolation, approvals, invoice snap
   const reward='/admin/ops/referrals/'+store.read().referrals[0].id;
   await call('admin',reward,{approve:true});await call('admin',reward,{approve:true},409);
   assert.equal((await call('agent','/wallet')).balance,300);
-  const key=await call('admin','/admin/ops/keys',{userId:ids.buyer,instanceId:42});
-  cookies.client={authorization:'Bearer '+key.token};
-  assert.deepEqual((await call('client','/open/instances')).map(r=>r.id),[42]);
-  await call('admin','/admin/ops/keys/'+key.id+'/revoke',{});
-  await call('client','/open/instances',null,403);
+  await call('admin','/admin/ops/keys',null,404);
+  await call('admin','/admin/ops/events/1/retry',null,404);
+  await call('client','/open/instances',null,404);
   assert.equal((await call('cashier','/ops/revenue?from=2026-03-01&until=2026-03-01')).days[0].consumed,3000);
-});
-
-test('webhook keeps event id across retry, sends only within scope',async()=>{
-  const store=await createTestStore();
-  store.write(db=>{db.users.push({id:1});db.apiKeys.push({id:3,userId:1,instanceId:42,webhook:'https://example.test'});});
-  store.write(db=>{for (const id of [42,43]) db.instances.push({id,userId:1,status:'active'});});
-  const app={store,vault:{decrypt:()=> 'test-key'}};
-  const events=[];
-  const send=async(_,req)=>{ events.push(JSON.parse(req.body));return {ok:events.length>1}; };
-  await deliverEvents(app,send);
-  assert.equal(events.length,1);assert.equal(events[0].instanceId,42);
-  store.write(db=>{db.webhookEvents[0].next=0;});
-  await deliverEvents(app,send);assert.equal(events[0].id,events[1].id);assert.equal(store.read().webhookEvents[0].state,'sent');
 });

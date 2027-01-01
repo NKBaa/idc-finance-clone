@@ -33,10 +33,10 @@ test('config center encrypts secrets, masks reads and applies values to env', as
     const identity = described.fields.find((field) => field.key === 'IDENTITY_PROVIDER');
     assert.ok(identity);
     assert.equal(described.groups.some((group) => group.id === 'identity'), true);
-    assert.equal(described.groups.some((group) => group.id === 'social'), true);
+    assert.equal(described.groups.some((group) => group.id === 'social'), false);
     assert.equal(described.groups.some(group => group.id === 'quotas'), false);
     assert.equal(described.fields.some(field => field.key.startsWith('GLOBAL_')), false);
-    assert.ok(described.fields.find((field) => field.key === 'SOCIAL_TELEGRAM_ENABLED'));
+    assert.equal(described.fields.some((field) => field.key === 'SOCIAL_TELEGRAM_ENABLED'), false);
     await center.applyToEnv();
     assert.equal(process.env.SMTP_HOST, 'smtp.example.test');
     assert.equal(process.env.SMTP_PASS, 'super-secret');

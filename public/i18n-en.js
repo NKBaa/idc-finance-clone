@@ -24,7 +24,6 @@ export const en = {
   '已处理': 'Already processed', '余额已变动，请驳回并重新提交': 'The balance changed. Reject and resubmit.', '提现已变更': 'Withdrawal changed',
   '该月份已申请开票': 'An invoice was already requested for this month.', '当月没有可申请的消费': 'No eligible charges this month.',
   '无法处理此申请': 'This request cannot be processed.', '尚无可结算的有效订单': 'No eligible paid order yet.',
-  '请先配置平台 HTTPS 事件接收地址与密钥存储': 'Configure the HTTPS webhook URL and secret storage first.', '事件无法重试': 'Cannot retry this event.',
   '账单与发票': 'Statements and invoices', '查看续费': 'Renewal details', '查看流量': 'Traffic details', '下载明细': 'Download statement', '申请开票': 'Request an invoice',
   '虚拟机总数': 'Total VMs', '网络接收': 'Network in', '网络发送': 'Network out', '磁盘读取': 'Disk read', '磁盘写入': 'Disk write',
   '虚拟机负载': 'VM load', '虚拟机负载概览': 'VM load overview', '高负载': 'High load',

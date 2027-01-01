@@ -495,12 +495,9 @@ function operationsMenu() {
 }
 export function sidebar() {
   const operations = Boolean(activeAdminPath());
-  const switcher = operations ? `<div class="ops-sidebar-title">运营管理</div>` : isAdmin(session.user) ? `<div class="workspace-switch">
-    <a href="/console" aria-current="true">控制台</a>
-    <a href="/admin">运营${navBadge('admin')}</a>
-  </div>` : '<div class="ops-sidebar-title">客户控制台</div>';
+  const heading = operations ? '运营管理' : '客户控制台';
   return `<aside class="sidebar" id="sidebar" data-workspace="${operations ? 'operations' : 'console'}"><nav aria-label="${operations ? '运营导航' : '控制台导航'}">
-    ${switcher}${operations ? operationsMenu() : consoleMenu()}
+    <div class="ops-sidebar-title">${heading}</div>${operations ? operationsMenu() : consoleMenu()}
   </nav></aside>`;
 }
 function consoleMenu() {
@@ -542,7 +539,9 @@ function workspaceNavigation(b, siteTitle, operations, withNav) {
     ${btn('', 'bare nav-toggle', 'data-toggle-nav aria-label="切换导航" aria-controls="sidebar" aria-expanded="false"', 'menu')}
     ${btn('', 'bare ops-collapse', 'data-ops-collapse aria-label="切换导航" aria-controls="sidebar" aria-expanded="true"', 'menu')}
     ${brandLink}
-    ${operations ? `<a class="ops-console" href="/console">${icon('transfer')}客户控制台</a>` : `<a class="ops-console" href="/products">${icon('grid')}产品与服务</a>`}
+    ${operations ? `<a class="ops-console" href="/console" aria-label="客户控制台">${icon('transfer')}客户控制台</a>`
+      : withNav && isAdmin(session.user) ? `<a class="ops-console" href="/admin" aria-label="运营管理">${icon('transfer')}运营管理${navBadge('admin')}</a>`
+        : `<a class="ops-console" href="/products" aria-label="产品与服务">${icon('grid')}产品与服务</a>`}
     <button type="button" class="ops-find" popovertarget="ops-search" aria-label="${searchLabel}" aria-keyshortcuts="Control+k Meta+k">
       ${icon('search')}<span>${searchLabel}</span><kbd>Ctrl K</kbd>
     </button>
@@ -1130,16 +1129,54 @@ export function refreshableTable(root) {
     else replaceRows = attachTable(root, spec);
   };
 }
-export function createPollingRefresh(root, readAndRender, delay = 1500, initiallyActive = false) {
+export function createPollingRefresh(root, readAndRender, delay = 1000, initiallyActive = false) {
   let timer = null, pending = null, active = initiallyActive;
+  let inViewport = typeof IntersectionObserver !== 'function', observer = null, watching = false;
+  const canPoll = () => Boolean(root?.isConnected && inViewport && !globalThis.document?.hidden);
   function schedule() {
-    if (!active || pending || timer !== null || !root?.isConnected) return;
+    if (!active || pending || timer !== null) return;
+    startWatching();
+    if (!canPoll()) return;
     timer = setTimeout(() => {
       timer = null;
+      if (!canPoll()) return;
       // Keep the last result visible through a transient polling failure.
       void refresh().catch(() => {});
     }, typeof delay === 'function' ? delay() : delay);
   }
+  const stopScheduledPoll = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const stopWatching = () => {
+    if (!watching) return;
+    watching = false;
+    globalThis.document?.removeEventListener?.('visibilitychange', onVisibilityChange);
+    observer?.disconnect?.();
+    observer = null;
+  };
+  const onVisibilityChange = () => {
+    if (!root?.isConnected) {
+      stopScheduledPoll();
+      stopWatching();
+      return;
+    }
+    if (!active) { stopScheduledPoll(); stopWatching(); return; }
+    if (canPoll()) schedule();
+    else stopScheduledPoll();
+  };
+  function startWatching() {
+    if (watching) return;
+    watching = true;
+    inViewport = typeof IntersectionObserver !== 'function';
+    if (typeof IntersectionObserver === 'function' && root) observer = new IntersectionObserver(entries => {
+      inViewport = Boolean(entries.some(entry => entry.target === root && entry.isIntersecting));
+      onVisibilityChange();
+    });
+    observer?.observe(root);
+    globalThis.document?.addEventListener?.('visibilitychange', onVisibilityChange);
+  }
+  if (active) startWatching();
   function refresh(request) {
     if (!root?.isConnected) return Promise.resolve();
     if (timer !== null) clearTimeout(timer);
@@ -1150,7 +1187,8 @@ export function createPollingRefresh(root, readAndRender, delay = 1500, initiall
     }).finally(() => {
       if (pending === next) {
         pending = null;
-        schedule();
+        if (active) schedule();
+        else stopWatching();
       }
     });
     pending = next;

@@ -4,7 +4,7 @@ import { e, date, formatMoney as money, link, pageHead } from './ui.js';
 import { adminNav } from './admin-nav.js';
 
 export const opsTitles = { insights: '经营分析', watch: '告警与调度', 'mapping-history': '端口归属历史', plans: '备份计划',
-  'finance-review': '财务复核与开票', permissions: '岗位与配额', integrations: '开放接口', support: '客服工作台' };
+  'finance-review': '财务复核与开票', permissions: '岗位与配额', support: '客服工作台' };
 const roles = { support: '客服', operator: '运维', finance: '财务', viewer: '只读', none: '撤销岗位' };
 const pages = { support: ['support'], operator: ['watch','plans','mapping-history'], viewer: ['insights','watch'], finance: ['finance-review','insights'] };
 const states = { queued:'待投递', cancelled:'已取消', failed:'失败', sent:'已发送', pending:'待审核', approved:'已通过', credited:'已入账', issued:'已交付', rejected:'已驳回', active:'生效', disabled:'停用' };
@@ -120,12 +120,6 @@ async function finance(admin) {
     card('开票申请',table(['月份','用户','抬头 / 税号','申请金额','处理'],invoices.map(i => [e(i.month),i.userId,e(i.title) + '<br>' + e(i.taxId),money(i.amount),i.status === 'pending' ? form('/ops/invoices/'+i.id,options('status','处理结果',[['issued','已开票并交付'],['rejected','退回']])+field('note','交付记录或原因','','text'),'确认') : state(i.status) + ' · ' + e(i.note)])), '请先核对跨月退款和线下交付情况。本页仅登记开票结果。') +
     (admin ? card('推广结算',table(['推荐人','受邀人','有效首单','比例','奖励','审核'],referrals.map(r=>[r.userId,r.invited,money(r.base),r.percent+'%',money(r.amount ?? Math.floor(r.base*r.percent/100)),r.status === 'pending' ? review('/admin/ops/referrals/' + r.id) : state(r.status)])),'审核通过后奖励直接进入钱包。请在退款期结束后确认。') : '');
 }
-async function keys() {
-  const { keys, events } = await api('/admin/ops/keys');
-  return card('只读实例接口',form('/admin/ops/keys',field('userId','用户 ID') + field('instanceId','实例 ID · 留空为该用户全部') + `<label><input type='checkbox' name='webhook'> 推送至平台事件接收地址</label>`,'签发密钥') + '<pre hidden></pre>' +
-    table(['密钥 ID','用户','实例','事件','操作'],keys.map(k=>[k.id,k.userId,k.instanceId || '全部',k.webhook ? '开启' : '关闭',k.revokedAt ? '已撤销' : act('/admin/ops/keys/'+k.id+'/revoke','撤销')])), 'GET /api/v1/open/instances · Authorization Bearer · 凭据仅在签发时显示一次。') +
-    card('最近事件',table(['编号','密钥 ID','实例','事件','尝试次数','状态','操作'],events.map(r=>[r.id,r.keyId,r.instanceId,e(r.event),r.attempts,state(r.state),r.state === 'failed' ? act('/admin/ops/events/'+r.id+'/retry','重新投递') : '—'])));
-}
 async function support() {
   const tickets = await api('/ops/support');
   return tickets.map(t=>card('#' + t.id + ' ' + t.title,`<div class='thread'>${t.messages.map(m=>`<article>${m.internal ? '内部备注' : m.author === 'admin' ? '客服' : '客户'}<p>${e(m.content)}</p>${ticketImage(m)}</article>`).join('')}</div>` + form('/ops/support/'+t.id,imageUpload(true) + `<label>回复<textarea name='content' required></textarea></label>`,'回复'), '首次回复截止 ' + when(t.slaDueAt))).join('') || card('待回复工单','暂无工单');
@@ -138,7 +132,7 @@ export async function opsPage(section,admin=false) {
   const title = opsTitles[section];
   const nav = admin ? adminNav(section) : `<div class='action-row'>${allowed.map(k => link('/workbench?page='+k,opsTitles[k],k===section?'primary':'secondary')).join('')}</div>`;
   const params = Object.fromEntries(new URLSearchParams(location.search));
-  const body = await ({ insights: () => insights(params), watch: () => watch(role), 'mapping-history': () => historyPage(params), plans, permissions, 'finance-review': () => finance(role==='admin'), integrations:keys, support })[section]();
+  const body = await ({ insights: () => insights(params), watch: () => watch(role), 'mapping-history': () => historyPage(params), plans, permissions, 'finance-review': () => finance(role==='admin'), support })[section]();
   return view(title,pageHead(title,link(location.pathname + location.search,'刷新','secondary')) + nav + `<div id='ops-page'>${body}</div>`,mount);
 }
 export async function statementPage() {

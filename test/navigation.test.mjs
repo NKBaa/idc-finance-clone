@@ -42,7 +42,7 @@ test('console shortcut uses the dedicated console route', () => {
 test('admin navigation and TOTP login challenge are available in the UI', () => {
   assert.match(app, /const isAdmin = user => user\?\.role === 'admin'/);
   assert.doesNotMatch(app, /super_admin/);
-  assert.match(app, /isAdmin\(session\.user\) \? .+workspace-switch/);
+  assert.match(app, /isAdmin\(session\.user\).*href=\"\/admin\"/);
   assert.match(app, /result\.requiresTotp/);
   assert.match(app, /\/login\/totp\/confirm/);
   assert.match(app, /totpField/);
@@ -122,6 +122,20 @@ test('customer search is scoped to sidebar links and prioritizes existing server
   assert.deepEqual(paths('/admin'), []);
 });
 
+test('workspace navigation uses topbar links for switching between admin and customer consoles', () => {
+  const source = app.slice(app.indexOf('function workspaceNavigation'), app.indexOf('function operationsTrail'));
+  const render = vm.runInNewContext(source + '\nworkspaceNavigation', {
+    btn: () => '', icon: name => `<svg data-icon="${name}"></svg>`, brandMarkHtml: () => '<b>IDC</b>',
+    e: String, link: () => '', location: { pathname: '/console' },
+    session: { user: { role: 'admin' } }, isAdmin: user => user.role === 'admin', navBadge: () => '',
+  });
+  const customer = render({}, 'IDC', false, true);
+  assert.match(customer, /class="ops-console" href="\/admin" aria-label="运营管理"[^>]*>.*运营管理/);
+  const operations = render({}, 'IDC', true, true);
+  assert.match(operations, /class="ops-console" href="\/console" aria-label="客户控制台"[^>]*>.*客户控制台/);
+  assert.doesNotMatch(customer, /workspace-switch/);
+});
+
 test('operations sidebar groups the admin routes and keeps each section tab reachable', async () => {
   const session = { user: { role: 'admin' } };
   const location = new URL('http://example.test/admin/overview');
@@ -188,7 +202,7 @@ test('operations sidebar groups the admin routes and keeps each section tab reac
   }
   location.pathname = '/';
   assert.match(sidebar(), /data-workspace="console"/);
-  assert.match(sidebar(), /data-nav-count="admin"/);
+  assert.doesNotMatch(sidebar(), /workspace-switch|data-nav-count="admin"/);
   assert.match(sidebar(), /订购产品/);
   session.user.role = 'customer';
   location.pathname = '/statements';

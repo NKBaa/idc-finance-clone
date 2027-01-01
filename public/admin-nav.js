@@ -11,7 +11,6 @@ export const adminSections = [
   ['plans','备份计划','/admin/plans'],
   ['finance-review','财务复核与开票','/admin/finance-review'],
   ['permissions','岗位与配额','/admin/permissions'],
-  ['integrations','开放接口','/admin/integrations'],
   ['products', '商品管理', '/admin/products'],
   ['users', '用户列表', '/admin/users'],
   ['realname', '实名认证', '/admin/realnames'],
@@ -54,7 +53,7 @@ export const adminGroups = [
   ['instances', '实例管理', 'server', ['instances', 'vms', 'vm-load', 'nodes', 'backups', 'plans', 'watch', 'config:templates']],
   ['network', '网络管理', 'network', ['ipam', 'ipv6-pool', 'nat', 'mapping-history', 'ip-changes'], 'ipChanges'],
   ['content', '站点内容', 'book', ['branding', 'notices', 'help-docs', 'operations']],
-  ['settings', '系统设置', 'cog', ['config:runtime', 'integrations', 'auth-settings', 'config:identity', 'config:security', 'config:social', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'billing-settings', 'email', 'assistant']],
+  ['settings', '系统设置', 'cog', ['config:runtime', 'auth-settings', 'config:identity', 'config:security', 'config:delivery', 'config:lifecycle', 'config:monitoring', 'config:reconcile', 'config:epay', 'billing-settings', 'email', 'assistant']],
   ['logs', '日志中心', 'file', ['jobs', 'lifecycle', 'email-logs', 'audit', 'log-cleanup']]
 ];
 export const adminSidebarGroups = [
@@ -66,7 +65,6 @@ const adminEntryMeta = {
   'config:epay': ['config:epay', '易支付参数', '/admin/system-config?group=epay'],
   'config:identity': ['config:identity', '实名渠道参数', '/admin/system-config?group=identity'],
   'config:security': ['config:security', '安全与反代', '/admin/system-config?group=security'],
-  'config:social': ['config:social', '社交账户开关', '/admin/system-config?group=social'],
   'config:runtime': ['config:runtime', '服务运行参数', '/admin/system-config?group=runtime'],
   'config:delivery': ['config:delivery', '全局交付设置', '/admin/system-config?group=delivery'],
   'config:lifecycle': ['config:lifecycle', '生命周期与冷却', '/admin/system-config?group=lifecycle'],

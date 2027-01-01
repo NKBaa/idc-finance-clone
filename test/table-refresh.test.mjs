@@ -233,3 +233,45 @@ test('active delivery polls again after the first request fails', async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(attempts, 2);
 });
+
+test('default polling runs once per second only while its component is visible', async () => {
+  const timers = new Map();
+  const document = new EventTarget();
+  document.hidden = false;
+  let intersect;
+  class IntersectionObserver {
+    constructor(callback) { this.callback = callback; intersect = visible => callback([{ target: root, isIntersecting: visible }]); }
+    observe() {}
+    disconnect() {}
+  }
+  const root = { isConnected: true };
+  const createPollingRefresh = runInNewContext(helpers + '\ncreatePollingRefresh', {
+    document, IntersectionObserver,
+    setTimeout(fn, delay) { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  let calls = 0;
+  const refresh = createPollingRefresh(root, async () => { calls++; return true; }, undefined, true);
+  assert.equal(timers.size, 0);
+  intersect(true);
+  assert.equal([...timers.values()][0].delay, 1000);
+  const [id, timer] = timers.entries().next().value;
+  timers.delete(id); timer.fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal([...timers.values()][0].delay, 1000);
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(timers.size, 0);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(timers.size, 1);
+  intersect(false);
+  assert.equal(timers.size, 0);
+  intersect(true);
+  assert.equal(timers.size, 1);
+  await refresh();
+  root.isConnected = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(timers.size, 0);
+});

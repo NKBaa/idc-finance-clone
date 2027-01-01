@@ -1,18 +1,15 @@
-import { createHash } from 'node:crypto';
-import { addRow, log, now, secret } from './store.mjs';
+import { addRow, log, now } from './store.mjs';
 import { lookupMappings, resources, usage } from './operations-state.mjs';
 import { beijingDay } from './daily-reconcile.mjs';
 import { normalizeDnatProtocol } from './ipam.mjs';
 import { createIkuaiClient, resolveInstanceNode } from './node-management.mjs';
 import { resolveBackupLimit } from './snapshot-backup.mjs';
 
-const digest = key => createHash('sha256').update(key).digest('hex');
 const dateOf = stamp => stamp && Number.isFinite(Date.parse(stamp)) ? beijingDay(Date.parse(stamp)) : '';
 const amount = rows => rows.reduce((s,r) => s + r.amount,0);
 // 降配退回的差价沿用升降级订单类型，正数表示退回钱包。
 const isOrderMovement = tx => tx.orderId && (tx.amount < 0 ||
   (tx.amount > 0 && (tx.type === '升降级订单' || /退款|退还/.test(tx.type))));
-const safeKey = ({ id, userId, instanceId, createdAt, revokedAt, webhook }) => ({ id, userId, instanceId, createdAt, revokedAt, webhook: !!webhook });
 const publicSettings = s => ({ loadMinutes: s.loadMinutes || 5, loadThreshold: s.loadThreshold || 80, netMbps: s.netMbps || 0, mutedUntil: s.mutedUntil,
   approvalCents: s.approvalCents || 0, referralPercent: s.referralPercent || 0 });
 
@@ -264,36 +261,4 @@ export function registerOperations(add, { invalid, integer, text, get, choose, f
     } else r.status = 'rejected';
     log(db,c.user,'处理推广奖励 #' + r.id); return r;
   }));
-  add('GET','/admin/ops/keys','admin','接口凭据和事件状态', c => ({ keys: c.db.apiKeys.map(safeKey), events: c.db.webhookEvents.slice(0,200) }));
-  add('POST','/admin/ops/keys','admin','签发仅可读取实例状态的密钥', c => c.write(db => {
-    const u = get(db,'users',c.body.userId);
-    const instanceId = c.body.instanceId ? get(db,'instances',c.body.instanceId,u.id).id : null;
-    const token = secret(), signing = secret();
-    const webhook = c.body.webhook ? process.env.IDC_EVENT_WEBHOOK_URL : '';
-    if (c.body.webhook && (!webhook || !webhook.startsWith('https://') || !c.vault)) conflict('请先配置平台 HTTPS 事件接收地址与密钥存储');
-    const key = addRow(db,'apiKeys',{ userId: u.id, instanceId, digest: digest(token), webhook, signingEnc: webhook ? c.vault.encrypt(signing) : '' });
-    log(db,c.user,'签发只读接口密钥 #' + key.id);
-    return { ...safeKey(key), token, signing: webhook ? signing : undefined };
-  }));
-  add('POST','/admin/ops/keys/:id/revoke','admin','撤销接口凭据', c => c.write(db => {
-    const key = get(db,'apiKeys',c.params.id);
-    key.revokedAt = now(); key.signingEnc = '';
-    for (const e of db.webhookEvents) if (e.keyId === key.id && e.state === 'queued') e.state = 'cancelled';
-    log(db,c.user,'撤销接口密钥 #' + key.id); return safeKey(key);
-  }));
-  add('POST','/admin/ops/events/:id/retry','admin','重投失败事件', c => c.write(db => {
-    const event = get(db,'webhookEvents',c.params.id);
-    if (event.state !== 'failed' || get(db,'apiKeys',event.keyId).revokedAt) conflict('事件无法重试');
-    log(db,c.user,'重投事件 #' + event.id);
-    return Object.assign(event,{ state: 'queued', attempts: 0, next: 0 });
-  }));
-  add('GET','/open/instances','public','需 Bearer 只读密钥，仅返回授权实例', c => {
-    const header = c.req.headers.authorization || '';
-    if (!header.startsWith('Bearer ')) forbidden();
-    const hash = digest(header.slice(7));
-    const key = c.db.apiKeys.find(k => !k.revokedAt && k.digest === hash);
-    if (!key || !c.db.users.some(u => u.id === key.userId && !u.disabled)) forbidden();
-    return c.db.instances.filter(v => v.userId === key.userId && (!key.instanceId || key.instanceId === v.id) && !['unclaimed','deleted'].includes(v.status))
-      .map(({ id, name, status, expiresAt, trafficUsedBytes }) => ({ id, name, status, expiresAt, trafficUsedBytes }));
-  });
 }

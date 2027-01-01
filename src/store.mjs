@@ -14,7 +14,7 @@ export function verifyPassword(password, hash) {
   const b = Buffer.from(hash);
   return a.length === b.length && timingSafeEqual(a, b);
 }
-export function asUser({ passwordHash, totpSecretEnc, totpPendingEnc, realnameDataEnc, realnameCertifyId, mustChangePassword = false, emailVerifiedAt = null, emailNotifications = true, ...user }) {
+export function asUser({ passwordHash, totpSecretEnc, totpPendingEnc, realnameDataEnc, realnameCertifyId, telegram, mustChangePassword = false, emailVerifiedAt = null, emailNotifications = true, ...user }) {
   return { ...user, mustChangePassword, emailVerifiedAt, emailNotifications };
 }
 export function addRow(db, collection, row) {

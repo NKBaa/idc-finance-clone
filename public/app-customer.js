@@ -38,7 +38,7 @@ export async function ordersPage() {
         if (!root.isConnected) return false;
         replaceRows(orders.map(orderRow));
         return orders.some(isTracking);
-      }, () => orders.some(deliveryIsActive) ? 3500 : 15000, true);
+      }, 1000, true);
       void refresh().catch(() => {});
     },
   });
@@ -225,7 +225,7 @@ export async function transferPage() {
         const next = await api('/transfers');
         if (root.isConnected) replaceRows(rows(next));
         return processing(next);
-      }, 3000, true);
+      }, 1000, true);
       void refresh().catch(() => {});
     }
     document.querySelector('[data-copy-code]').addEventListener('click', async () => {await copyTextSafe(data.code, '转移码已复制');});
@@ -472,17 +472,13 @@ export async function accountPage() {
   const title = isPass ? '密码' : '资料';
   const roleLabel = user.role === 'admin' ? '管理员' : '普通账户';
   const countries = [...new Set([user.country, '中国香港', '中国大陆', '中国台湾', '日本', '新加坡', '美国', '德国', '英国', '澳大利亚', '加拿大', '其他'].filter(Boolean))];
-  const socialEnabled = user.features?.telegramLinking === true;
-  const socialSection = socialEnabled || user.telegram
-    ? `<div class="section-label social-label">社交账户（可选）</div><div class="social-account"><div><strong>Telegram</strong><small>${user.telegram ? `已关联 ${e(user.telegram)}` : '未关联'}</small></div>${socialEnabled || user.telegram ? btn(user.telegram ? '取消关联' : '关联', 'secondary', 'data-telegram') : ''}</div><p class="muted">${socialEnabled ? '可按需绑定 Telegram 用户名，用于联系与工单沟通备注。' : '当前平台已关闭新增社交账户关联，仅保留已有绑定供取消。'}</p>`
-    : '';
   const profileControls = `<div class="profile-fields">
     ${field('姓名', input('name', { value: user.name, required: true }))}
     ${!user.email && user.username === 'admin' ? info([['用户名', e(user.username)]]) : usernameField(user.username)}
     ${field('组织机构名称', input('organization', { value: user.organization }))}
     ${field('国家/地区', select('country', countries, user.country, '选择国家/地区'))}
     ${field('地址', input('address', { value: user.address }))}
-  </div>${socialSection}`;
+  </div>`;
   const controls = isPass ? `<div class="password-fields">
     ${field('当前密码', input('currentPassword', { type: 'password', autocomplete: 'current-password', required: true }))}
     ${field('新密码', input('password', { type: 'password', autocomplete: 'new-password', required: true, minlength: 12 }))}
@@ -504,17 +500,6 @@ export async function accountPage() {
         session.user = await api('/account', 'PATCH', values);
       }
       flash('已保存'); await rerender();
-    });
-    document.querySelector('[data-telegram]')?.addEventListener('click', () => {
-      if (user.telegram) {
-        modal('取消 Telegram 关联', '<p>取消后需要重新关联才能使用快捷登录。</p>', '取消关联', () => submitBackgroundTask(async () => {
-          session.user = await api('/account', 'PATCH', { telegram: '' });
-        }, { success: 'Telegram 已取消关联', failure: 'Telegram 取消关联失败，请检查账户设置' }));
-      } else {
-        modal('关联 Telegram', field('Telegram 用户名', input('telegram', { placeholder: '@username', required: true, maxlength: 64 })), '保存', values => submitBackgroundTask(async () => {
-          session.user = await api('/account', 'PATCH', { telegram: values.telegram });
-        }, { success: 'Telegram 已关联', failure: 'Telegram 关联失败，请检查账户设置' }));
-      }
     });
   });
 }
@@ -1355,7 +1340,7 @@ export async function orderDetail(id, { operator = false } = {}) {
       if (!section.isConnected) return false;
       updateDetail(latest);
       return shouldPoll(latest);
-    }, () => deliveryAwaitsScheduling(currentOrder) ? 15000 : 3500, shouldPoll(order));
+    }, 1000, shouldPoll(order));
     if (shouldPoll(order)) void refresh().catch(() => {});
     if (operator) {
       section.addEventListener('click', event => {

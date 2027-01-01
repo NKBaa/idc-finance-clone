@@ -281,7 +281,7 @@ export async function serviceList(kind) {
         pendingOrders = latest;
         replaceRows(buildRows());
         return shouldPoll();
-      }, () => active() ? 3500 : 15000, true);
+      }, 1000, true);
       void refresh().catch(() => {});
     },
   });

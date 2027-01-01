@@ -124,7 +124,6 @@ export async function adminPage(section = 'overview') {
   if (section === 'plans') return opsPage(section, true);
   if (section === 'finance-review') return opsPage(section, true);
   if (section === 'permissions') return opsPage(section, true);
-  if (section === 'integrations') return opsPage(section, true);
   if (section === 'vm-load') {
     const title = '虚拟机负载';
     return view(title, pageHead(title) + adminNav(section) + vmLoadPanel(), mountVmLoad);
@@ -407,7 +406,7 @@ export async function adminPage(section = 'overview') {
           if (!root.isConnected) return false;
           replaceRows(latest.map(backupRow));
           return hasActiveBackup(latest);
-        }, 2500, true);
+        }, 1000, true);
         void refresh().catch(() => {});
       },
     });
@@ -476,7 +475,7 @@ export async function adminPage(section = 'overview') {
           const nextJobs = latest.jobs || [];
           replaceRows(nextJobs.map(jobRow));
           return nextJobs.some(job => ['pending', 'running'].includes(job.status));
-        }, 2500, true);
+        }, 1000, true);
         void refresh().catch(() => {});
       },
     });

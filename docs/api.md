@@ -607,8 +607,3 @@ Invoke-RestMethod "$base/logout" -Method Post -ContentType 'application/json' -B
 | POST | `/billing/invoices` | 上月及以前的消费开票申请 |
 | POST | `/ops/invoices/:id` | 开票交付记录或退回原因 |
 | POST | `/admin/ops/referrals/:id` | 首单奖励审核入钱包 |
-| GET | `/admin/ops/keys` | 接口凭据和事件状态 |
-| POST | `/admin/ops/keys` | 签发仅可读取实例状态的密钥 |
-| POST | `/admin/ops/keys/:id/revoke` | 撤销接口凭据 |
-| POST | `/admin/ops/events/:id/retry` | 重投失败事件 |
-| GET | `/open/instances` | 需 Bearer 只读密钥，仅返回授权实例 |
