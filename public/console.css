@@ -6,6 +6,8 @@
   --surface: #2c303a;
   --muted: #b7bfce;
   --accent: #97baff;
+  --primary: #2563bf;
+  --primary-hover: #1d4f9c;
   --screen: #101217;
 }
 * { box-sizing: border-box; }
@@ -43,7 +45,7 @@ html, body { margin: 0; height: 100%; background: var(--screen); color: #edf3fc;
   flex: none;
   border: 1px solid #ffffff22;
   border-radius: 4px;
-  background: #d92932;
+  background: var(--primary);
   color: white;
 }
 .brand-icon svg { width: 21px; height: 21px; }
@@ -85,8 +87,8 @@ html, body { margin: 0; height: 100%; background: var(--screen); color: #edf3fc;
 .tool-btn:disabled { opacity: .45; cursor: default; }
 .console-shell .tool-btn:enabled:hover, .tool-select-wrap:hover { background: #2a3649; color: white; }
 .console-shell .tool-btn:is([aria-expanded=true], .sticky-mod[aria-pressed=true]) { background: #19385f; color: #b4d6ff; border-color: #4675af; }
-.console-shell .tool-btn.primary { color: white; background: #d92932; border-color: #d92932; }
-.console-shell .tool-btn.primary:enabled:hover { background: #be1f29; }
+.console-shell .tool-btn.primary { color: white; background: var(--primary); border-color: var(--primary); }
+.console-shell .tool-btn.primary:enabled:hover { background: var(--primary-hover); }
 .tool-btn:focus-visible, .tool-select-wrap:focus-within, #clip-text:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tool-select-wrap select:focus { outline: none; }
 

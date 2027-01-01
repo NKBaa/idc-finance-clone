@@ -2,8 +2,8 @@
 :root:has(.ops-topbar) {
   --bg:#f3f5f8; --card:#fff; --panel:#f2f4f8; --head:#f5f6f9;
   --text:#1b202b; --muted:#626b7b; --line:#e3e6ed; --control-line:#c4c9d3;
-  --control-text:#303644; --blue:#205acb; --accent:#d92932; --on:white; --tint:#edf4ff;
-  --ops-active:#fff1f0; --ops-highlight:#cf222b; --ops-shadow:0 1px 4px #1925390c;
+  --control-text:#303644; --blue:#205acb; --accent:#205acb; --on:white; --tint:#edf4ff;
+  --ops-active:#edf4ff; --ops-highlight:#205acb; --ops-shadow:0 1px 4px #1925390c;
   --title-size:21px; --panel-radius:4px; --panel-pad:20px; --panel-gap:16px;
   --sidebar-size:208px; --bar-size:50px;
   font-family:Arial,"PingFang SC","Microsoft YaHei",sans-serif;
@@ -11,8 +11,8 @@
 :root[data-theme=dark]:has(.ops-topbar) {
   --bg:#12141a; --card:#20232c; --panel:#2b303c; --head:#282d38;
   --text:#f1f3f8; --muted:#abb4c5; --line:#373d49; --control-line:#535b6e;
-  --control-text:#dfe4ee; --blue:#8cb9ff; --tint:#223753; --control-bg:#1a1e27;
-  --ops-active:#43282e; --ops-highlight:#ff8589; --drawer-bg:var(--card);
+  --control-text:#dfe4ee; --blue:#8cb9ff; --accent:#8cb9ff; --tint:#223753; --control-bg:#1a1e27;
+  --ops-active:#223753; --ops-highlight:#8cb9ff; --drawer-bg:var(--card);
 }
 /* Top bar and searchable directory */
 .ops-topbar {height:var(--bar-size);border-bottom:0;background:#20232b;color:white;box-shadow:none;backdrop-filter:none;z-index:18}
@@ -206,7 +206,7 @@ body:has(.ops-topbar) {
   & .empty .icon:not(.btn .icon) {color:var(--control-line);width:44px;height:44px}
   & .btn:not(.bare,.text-btn,.segment,.page-current) {min-height:32px;padding-block:5px;border-radius:3px;font-size:13px}
   & .btn:is(.primary,.secondary):hover:not(:disabled) {filter:none;border-color:var(--accent);color:var(--ops-highlight)}
-  & .btn.primary:hover:not(:disabled) {background:#be1f29;color:#fff}
+  & .btn.primary:hover:not(:disabled) {background:color-mix(in srgb,var(--accent) 88%,#000);color:var(--on)}
   & .btn.text-btn {border-radius:3px;font-size:13px}
   & .btn.text-btn:hover {text-decoration:underline;filter:none}
   & .btn.segment {border-radius:2px;padding:2px;min-height:32px;font-size:13px}
