@@ -996,7 +996,7 @@ function vmLoadSnapshot(vms, previous = new Map()) {
     }
     rows.push({ id, vm, cpu, memory, high, rx: rate('netin'), tx: rate('netout'), read: rate('diskread'), write: rate('diskwrite') });
   }
-  rows.sort((a, b) => Number(b.high) - Number(a.high) || (b.cpu ?? -1) - (a.cpu ?? -1));
+  rows.sort((a, b) => Number(a.vm.vmid) - Number(b.vm.vmid));
   return { samples, rows, running, busy, cpuUsed, cpuTotal, memUsed, memTotal };
 }
 
@@ -1114,7 +1114,7 @@ function mountVmLoad() {
           filters: [filters('nodeId', '全部节点', options), filters('status', '全部状态', [['running', '运行中'], ['stopped', '已停止'], ['high', '高负载']])],
           columns: ['虚拟机', '状态', 'CPU', '内存', '网络接收', '网络发送', '磁盘读取', '磁盘写入'],
           compactColumns: ['title', 'status', 'cpu', 'memory', 'detail', 'detail', 'detail', 'detail'],
-          orderBy: { 0: row => row.vm.name, 2: row => row.cpu, 3: row => row.memory, 4: row => row.rx, 5: row => row.tx, 6: row => row.read, 7: row => row.write },
+          orderBy: { 0: row => Number(row.vm.vmid), 2: row => row.cpu, 3: row => row.memory, 4: row => row.rx, 5: row => row.tx, 6: row => row.read, 7: row => row.write },
           emptyMarkup: empty('暂无匹配的虚拟机', '', '', 'server'),
         });
       } else {

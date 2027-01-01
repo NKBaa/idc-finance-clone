@@ -376,6 +376,7 @@ test('VM load weights running guests, excludes templates and only rates continuo
   const first = snapshot([a, b, { ...a, vmid: 102, status: 'stopped' }, { ...a, vmid: 103, template: true },
     { ...b, vmid: 104, templateAliases: ['debian'] }, { vmid: 105, nodeId: 'a', status: 'running' }]);
   assert.equal(first.rows.length, 4);
+  assert.deepEqual([...first.rows.map(row => row.vm.vmid)], [101, 101, 102, 105]);
   assert.equal(first.running, 3);
   assert.equal(first.busy, 1);
   assert.equal(first.rows[0].rx, null);
