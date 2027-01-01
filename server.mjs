@@ -1,3 +1,4 @@
+import { monitorFleet, scheduleBackups, tracked, deliverEvents } from './src/operations-worker.mjs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,6 @@ import { VncSessionBroker, attachVncWebSocket } from './src/vnc-proxy.mjs';
 import { createConfigCenter } from './src/config-center.mjs';
 import { migrateResourceSettings } from './src/resource-settings-migration.mjs';
 import { startJobWorker } from './src/jobs.mjs';
-import { scheduleWebsites, websiteHandlers } from './src/website-sync.mjs';
 import { reconcilePendingPayments } from './src/payment-reconcile.mjs';
 import { createProvisionJobHandlers, retireUpstreamJobs } from './src/provisioning.mjs';
 import { createIdentityService } from './src/identity.mjs';
@@ -33,9 +33,8 @@ import { createInstanceTransferJobHandlers } from './src/instance-transfer.mjs';
 
 const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const assets = new Map([
-  ['/websites.js', 'text/javascript'],
-  ['/website-certificates.js', 'text/javascript'],
-  ['/app.js', 'text/javascript'], ['/app-core.js', 'text/javascript'], ['/app-home.js', 'text/javascript'], ['/app-customer.js', 'text/javascript'], ['/app-admin.js', 'text/javascript'], ['/app-router.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
+  ['/admin.css', 'text/css'], ['/admin-cloud.svg', 'image/svg+xml'],
+  ['/operations.js', 'text/javascript'], ['/app.js', 'text/javascript'], ['/app-core.js', 'text/javascript'], ['/app-home.js', 'text/javascript'], ['/app-customer.js', 'text/javascript'], ['/app-admin.js', 'text/javascript'], ['/app-router.js', 'text/javascript'], ['/style.css', 'text/css'], ['/api-docs.md', 'text/plain'],
   ['/console.html', 'text/html'], ['/console.js', 'text/javascript'], ['/console.css', 'text/css'],
   ['/terminal.html', 'text/html'], ['/terminal.js', 'text/javascript'], ['/remote-ui.js', 'text/javascript'],
   ['/disk-pricing.js', 'text/javascript'],
@@ -82,7 +81,6 @@ export function createApp({
     ...createProvisionJobHandlers({ store, directPve: resolveDirectPve, vault, email }),
     ...createSnapshotBackupJobHandlers({ store, directPve: resolveDirectPve, vault }),
     ...createNodeComponentJobHandlers({ store, vault, ikuaiFactory: node => createIkuaiClient(node, vault) }),
-    ...websiteHandlers({ store, vault }),
     ...createAdminVmJobHandlers({ store, vault, directPve: resolveDirectPve }),
     ...createInstanceTransferJobHandlers({ store, vault, directPve: resolveDirectPve, revokeConsole: id => vncBroker.revokeInstance(id) }),
   };
@@ -177,22 +175,23 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     let active;
     return () => active ||= Promise.resolve().then(fn).finally(() => { active = null; });
   };
-  const lifecycleTick = singleFlight(async () => {
-    runLifecycle(app.store);
+  const lifecycleTick = singleFlight(tracked(app.store, '实例生命周期', 60000, async () => {
+    runLifecycle(app.store, { email: app.email });
     await app.store.persist?.();
     return processLifecycleActions(app.store, {
       driverFor: instanceDriver, ikuaiFor,
       cleanupBackups: (instanceId, reason) => cleanupInstanceBackups({ store: app.store, directPve: app.getDirectPve?.() ?? app.directPve, vault: app.vault }, instanceId, { reason, lockHeld: true }),
       revokeConsole: instanceId => app.vncBroker.revokeInstance(instanceId),
     });
-  });
+  }));
   // 到期自动续费：仅在实例显式开启 autoRenew 且进入续费窗口时从钱包扣款展期。
-  const autoRenewTick = singleFlight(async () => {
+  const renewInterval = Math.max(60000, Number(process.env.AUTO_RENEW_INTERVAL_MS) || 21600000);
+  const autoRenewTick = singleFlight(tracked(app.store, '自动续费', renewInterval, async () => {
     if (!autoRenewEnabled()) return { skipped: true };
     const summary = runAutoRenew(app.store, { email: app.email });
     if (summary.renewed) await app.store.persist?.();
     return summary;
-  });
+  }));
   const running = new Map();
   let closing = false;
   const runInBackground = (fn, label) => {
@@ -204,7 +203,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   };
   const drain = () => runInBackground(app.drainEmail, '[email]');
   const reconcile = singleFlight(() => reconcilePendingPayments(app.store, app.epay, { email: app.email }));
-  const collectTraffic = singleFlight(() => collectPveTraffic(app.store, instanceDriver).then(lifecycleTick));
+  const collectTraffic = singleFlight(tracked(app.store, '流量采集', 300000, () => collectPveTraffic(app.store, instanceDriver).then(lifecycleTick)));
   const refreshTemplates = async () => {
     await refreshDeliveryTemplateCatalog(app.store);
     await app.store.persist?.();
@@ -212,15 +211,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const syncTemplates = () => runInBackground(refreshTemplates, '[template catalog]');
   const timer = setInterval(drain, 3000).unref();
   const lifecycleTimer = setInterval(() => runInBackground(lifecycleTick, '[lifecycle]'), 60000).unref();
-  const websiteTick = () => scheduleWebsites(app.store, app.jobHandlers.website_sync);
-  const websiteTimer = setInterval(() => runInBackground(websiteTick, '[websites]'), 60000).unref();
   // 节点监控：固定每 30 秒检查一次，各节点按自己的探测间隔决定是否到期。
   const nodeMonitorTick = singleFlight(() => runNodeMonitor(app.store, { email: app.email, vault: app.vault }));
   const nodeMonitorTimer = setInterval(() => runInBackground(nodeMonitorTick, '[node-monitor]'), 30000).unref();
-  const dailyReconcileTick = singleFlight(() => runDailyReconcile(app.store, { email: app.email, epay: app.epay }));
+  const dailyReconcileTick = singleFlight(tracked(app.store, '资金对账检查', 300000, () => runDailyReconcile(app.store, { email: app.email, epay: app.epay })));
   const dailyReconcileTimer = setInterval(() => runInBackground(dailyReconcileTick, '[daily-reconcile]'), 300000).unref();
   const autoRenewTimer = setInterval(() => runInBackground(autoRenewTick, '[auto-renew]'),
-    Math.max(60000, Number(process.env.AUTO_RENEW_INTERVAL_MS) || 21600000)).unref();
+    renewInterval).unref();
+  const opsTimers = [['虚拟机负载', monitorFleet], ['计划备份', scheduleBackups], ['事件投递', deliverEvents]].map(([name, fn]) => {
+    const task = tracked(app.store, name, 60000, () => fn(app));
+    runInBackground(task, name);
+    return setInterval(() => runInBackground(task, name), 60000).unref();
+  });
   const trafficTimer = setInterval(() => runInBackground(collectTraffic, '[traffic]'), 300000).unref();
   const jobWorker = startJobWorker(app.store, {
     ...app.jobHandlers,
@@ -258,9 +260,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (closing) return;
     closing = true;
     console.log(`收到 ${signal}，正在关闭...`);
+    opsTimers.forEach(clearInterval);
     clearInterval(timer);
     clearInterval(lifecycleTimer);
-    clearInterval(websiteTimer);
     clearInterval(trafficTimer);
     clearInterval(epayTimer);
     clearInterval(templateCatalogTimer);

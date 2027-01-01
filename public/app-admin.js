@@ -1,8 +1,8 @@
+import { opsPage } from './operations.js';
 import { activeModalDraftKey, api, attachTable, bindConfigErrors, clearConfigError, clearModalDraft, confirmAction, copyTextSafe, createPollingRefresh, dialog, filters, flash, instancesLink, legacyUpstreamProduct, list, loadModalDraft, localAction, menuLink, modal, orderBadge, record, refreshableTable, refreshNavCounts, runAction, setBtnLoading, setupForm, showConfigError, submitBackgroundTask, ticketPriorityLabel, view, vmDeletionDetails } from './app-core.js';
 import { adminIpPoolPage, adminTab, instanceBillingBadge, ipChangeBadge, ipChangeStates, rechargeChannel, selectedIpPoolNode, serviceState, transferPhaseLabel, userVmsPath, vmAccountLabel } from './app-customer.js';
 import { alertBox, area, backupProgressHtml, btn, date, e, empty, expiryDate, field, fieldGroup, formatBytes, formatMoney, icon, info, ipv6RemovalNotice, input, jobErrorText, jobProgressHtml, jobStateLabel, link, multipartJobActions, natEndpoint, optionalBoolean, overrideSelect, pageHead, pillToggle, select, statusBadge, tile, zNoticeCard, zPanel, zTipIcon } from './ui.js';
 import { adminNav, adminSections, periods, resolveAdminEntry } from './admin-nav.js';
-import { websitesPage } from './websites.js';
 import { imageGroup, resourceFields, templateMappingSuggestion, templateOsLabel } from './catalog.js';
 import { t } from './i18n.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal, NIC_BANDWIDTH_MAX_MBPS } from './nic-allocation.js';
@@ -116,14 +116,24 @@ export async function adminUserVmsPage(userId) {
     emptyMarkup: empty('该用户名下暂无虚拟机', '', '', 'server'),
   });
 }
+const isTemplateVm = vm => Boolean(vm.template || vm.templateAliases?.length);
 export async function adminPage(section = 'overview') {
-  if (section === 'websites') return websitesPage(true);
+  if (section === 'insights') return opsPage(section, true);
+  if (section === 'watch') return opsPage(section, true);
+  if (section === 'mapping-history') return opsPage(section, true);
+  if (section === 'plans') return opsPage(section, true);
+  if (section === 'finance-review') return opsPage(section, true);
+  if (section === 'permissions') return opsPage(section, true);
+  if (section === 'integrations') return opsPage(section, true);
+  if (section === 'vm-load') {
+    const title = '虚拟机负载';
+    return view(title, pageHead(title) + adminNav(section) + vmLoadPanel(), mountVmLoad);
+  }
   if (!adminSections.some(([key]) => key === section)) return view('页面不存在',pageHead('页面不存在')+empty('找不到这个栏目','',link('/admin','返回平台管理','primary', 'back')));
   if (section === 'vms') {
     const inventory = await api('/admin/pve/inventory');
     const nodes = inventory.nodes || [];
     const allVms = inventory.vms || [];
-    const isTemplateVm = vm => Boolean(vm.template || (Array.isArray(vm.templateAliases) && vm.templateAliases.length > 0));
     const vms = allVms.filter(vm => !isTemplateVm(vm));
     const failed = nodes.filter(node => !node.ok).map(node => `${node.nodeName}: ${node.error}`).join('；');
     const nodeFilters = [...new Set(vms.map(vm => vm.nodeName).filter(Boolean))].map(n => [n, n]);
@@ -682,7 +692,7 @@ export async function adminPage(section = 'overview') {
     return adminTab(section, {
       title: '充值记录', placeholder: '搜索订单号、流水号或客户', columns: ['创建时间','订单 ID','客户','金额','渠道','状态','商户订单号','网关流水号','钱包流水','到账时间'],
       filters: [filters('status','选择状态',[['awaiting_payment','待支付'],['credited','已到账']])],
-      rows: rows.map(row => record(row, [date(row.createdAt),`#${row.id}`,e(`${row.userName} #${row.userId}`),formatMoney(row.amount),e(rechargeChannel(row.channel)),statusBadge(row.status),e(row.outTradeNo),e(row.tradeNo ?? '—'),row.transactionId ? `#${row.transactionId}` : '—',date(row.paidAt)], {
+      rows: rows.map(row => record(row, [date(row.createdAt),`#${row.id}`,e(`${row.userName} #${row.userId}`),row.payAmount != null ? `实付 ${formatMoney(row.payAmount)}<br>入账 ${formatMoney(row.amount)}<br>优惠 ${formatMoney(row.amount-row.payAmount)}` : formatMoney(row.amount),e(rechargeChannel(row.channel)),statusBadge(row.status),e(row.outTradeNo),e(row.tradeNo ?? '—'),row.transactionId ? `#${row.transactionId}` : '—',date(row.paidAt)], {
         search: `${row.id} ${row.userId} ${row.userName} ${row.outTradeNo} ${row.tradeNo ?? ''} ${row.transactionId ?? ''}`
       })), emptyMarkup: empty('暂无充值记录')
     });
@@ -825,7 +835,22 @@ export async function adminPage(section = 'overview') {
     <div data-node-overview-error role="status"></div>
     <div class="admin-overview-grid" data-node-overview-grid><div class="node-overview-loading" role="status" aria-label="${e(t('读取节点状态'))}"><span class="btn-spinner" aria-hidden="true"></span></div></div>
   </section>`;
-  return view(overviewTitle, `${pageHead(overviewTitle)}<div class="metric-grid dashboard-metrics">${[['商品',products.length,'/admin/products'],['待交付订单',orders.filter(x=>x.status==='pending').length,'/admin/orders'],['客户',users.filter(x=>x.role==='customer').length,'/admin/users'],['待处理工单',tickets.filter(x=>x.status==='open').length,'/admin/tickets'],['待审提现',withdrawals.filter(x=>x.status==='pending').length,'/admin/withdrawals'],['待处理 IP 更换',ipChanges.filter(x=>x.status==='pending').length,'/admin/ip-changes']].map(([label,value,href])=>`<a class="metric" href="${href}"><span>${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>${liveNodes}${summaryGrid}`, () => mountNodeOverview(document.querySelector('#node-overview')));
+  const metrics = [
+    ['商品', products.length, 'products', 'cart'],
+    ['客户', users.filter(x => x.role === 'customer').length, 'users', 'user'],
+    ['待交付订单', orders.filter(x => x.status === 'pending').length, 'orders', 'order'],
+    ['待处理工单', tickets.filter(x => x.status === 'open').length, 'tickets', 'tickets'],
+    ['待审提现', withdrawals.filter(x => x.status === 'pending').length, 'withdrawals', 'wallet'],
+    ['待处理 IP 更换', ipChanges.filter(x => x.status === 'pending').length, 'ip-changes', 'transfer'],
+  ];
+  return view(overviewTitle, `${pageHead(overviewTitle, link('/admin/compute-nodes', '计算节点', 'secondary', 'server'))}
+    <div class="action-row">${link('/admin/insights','经营分析','text-btn')}${link('/admin/watch','告警与调度','text-btn')}${link('/admin/finance-review','财务复核','text-btn')}</div>
+    <div class="metric-grid dashboard-metrics">${metrics.map(([label, value, key, glyph]) =>
+      `<a class="metric" href="${resolveAdminEntry(key)[2]}"><span>${icon(glyph)}${label}</span><strong>${value}</strong>${icon('next')}</a>`).join('')}</div>
+    ${vmLoadPanel(true)}${liveNodes}${summaryGrid}`, () => {
+    mountNodeOverview(document.querySelector('#node-overview'));
+    mountVmLoad();
+  });
 }
 
 const platformShortcuts = [
@@ -836,7 +861,6 @@ const platformShortcuts = [
   ['资源管理', [
     ['instances', 'server'], ['vms', 'desktop'], ['nodes', 'database'], ['backups', 'cloud'],
     ['ipam', 'network'], ['ipv6-pool', 'grid'], ['nat', 'transfer'], ['ip-changes', 'refresh'],
-    ['websites', 'globe'],
   ]],
   ['平台设置', [
     ['branding', 'desktop'], ['notices', 'notice'], ['help-docs', 'book'], ['operations', 'bell'],
@@ -845,10 +869,10 @@ const platformShortcuts = [
 ];
 
 function platformDirectory() {
-  return platformShortcuts.map(([title, items]) => `<section class="platform-group">
+  return platformShortcuts.map(([title, items]) => `<section class="platform-panel platform-group">
     <h2>${title}</h2><div class="platform-links">${items.map(([key, glyph, label]) => {
       const [, name, href] = resolveAdminEntry(key);
-      return `<a href="${e(href)}">${icon(glyph)}<span>${e(label || name)}</span></a>`;
+      return `<a href="${e(href)}"><span class="shortcut-icon">${icon(glyph)}</span><span>${e(label || name)}</span></a>`;
     }).join('')}</div>
   </section>`).join('');
 }
@@ -861,27 +885,33 @@ function pendingWork(counts) {
     ['realname', '待审实名', 'shield', counts?.realnames],
     ['ip-changes', '待处理 IP 更换', 'transfer', counts?.ipChanges],
   ];
-  return `<section class="platform-tasks" aria-label="待办事项">${tasks.map(([key, label, glyph, count]) =>
+  return `<section class="platform-panel platform-pending"><h2>待办事项</h2><div class="platform-tasks">${tasks.map(([key, label, glyph, count]) =>
     `<a href="${e(resolveAdminEntry(key)[2])}" class="platform-task${count > 0 ? ' has-work' : ''}">
-      <span class="task-icon">${icon(glyph)}</span><span class="task-label">${label}</span>
-      <strong>${count ?? '—'}</strong>${icon('next')}
-    </a>`).join('')}</section>`;
+      <span class="task-label">${icon(glyph)}${label}</span>
+      <strong>${count ?? '—'}</strong>
+    </a>`).join('')}</div></section>`;
 }
 
 function platformResources(status, products, customers) {
   const metric = (key, label, count) => `<a href="${e(resolveAdminEntry(key)[2])}"><span>${label}</span><strong>${count ?? '—'}</strong></a>`;
-  const capacity = (key, label, current, total) => `<a class="platform-capacity" href="${e(resolveAdminEntry(key)[2])}">
-    <span>${label}</span><strong>${current ?? '—'} / ${total ?? '—'}</strong>
-    <meter min="0" max="${total || 1}" value="${current || 0}" aria-label="${label}"></meter>
-  </a>`;
+  const capacity = (key, label, current, total) => {
+    const percent = total > 0 && current != null ? Math.min(100, Math.max(0, Math.round(current * 100 / total))) : null;
+    return `<a class="platform-capacity" href="${e(resolveAdminEntry(key)[2])}">
+      <span class="capacity-ring" aria-hidden="true">
+        <svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="17"/><circle cx="20" cy="20" r="17" pathLength="100" stroke-dasharray="${percent ?? 0} 100"/></svg>
+        ${percent == null ? '—' : percent + '%'}
+      </span>
+      <span><span>${label}</span><strong>${current ?? '—'} / ${total ?? '—'}</strong></span>
+    </a>`;
+  };
   return `<section class="platform-panel platform-resources">
     <header><h2>资源概况</h2>${link('/admin/overview', '数据看板', 'platform-more', 'pulse')}</header>
     <div class="platform-totals">
       ${metric('products', '商品', products)}${metric('users', '客户', customers)}
       ${metric('instances', '实例', status.instances)}${metric('instances', '逾期', status.expiredInstances)}
     </div>
-    ${capacity('nodes', '已启用节点', status.enabledNodes, status.nodes)}
-    ${capacity('ipam', '可用 IP 地址', status.availableIps, status.ipAddresses)}
+    <div class="capacity-row">${capacity('nodes', '已启用节点', status.enabledNodes, status.nodes)}
+    ${capacity('ipam', '可用 IP 地址', status.availableIps, status.ipAddresses)}</div>
     <div class="platform-counts">
       ${metric('nat', 'NAT 规则', status.natRules)}${metric('coupons', '优惠码', status.coupons)}${metric('jobs', '异步任务', status.asyncJobs)}
     </div>
@@ -904,10 +934,10 @@ async function platformManagementPage() {
   </section>`;
   const title = '平台管理';
   return view(title, `<div class="platform-home">
-    ${pageHead(title, btn('刷新', 'secondary', 'data-platform-refresh', 'refresh'))}
+    ${pageHead(title, `<span class="platform-time"><span>更新于</span> ${new Date().toTimeString().slice(0, 8)}</span>` + btn('刷新', 'secondary', 'data-platform-refresh', 'refresh'))}
     ${pendingWork(counts)}
     <div class="platform-layout">
-      <div class="platform-panel platform-directory">${platformDirectory()}</div>
+      <div class="platform-directory">${platformDirectory()}</div>
       <div class="platform-status">${platformResources(status, products.length, users.filter(user => user.role === 'customer').length)}${environment}</div>
     </div>
   </div>`, () => {
@@ -919,6 +949,145 @@ async function platformManagementPage() {
 function nodeMetricNumber(value) {
   const parsed = typeof value === 'string' && value.trim() ? Number(value) : value;
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function vmLoadPanel(embedded = false) {
+  return `<section class="vm-load" id="vm-load" data-page-size-limit="${embedded ? 5 : 15}" aria-labelledby="vm-load-title">
+    <header class="node-overview-head">
+      <h2 id="vm-load-title">虚拟机负载概览</h2>
+      <div class="page-head-actions"><span class="muted" data-vm-updated></span>
+        ${embedded ? link('/admin/vm-load', '查看全部', 'text-btn') : ''}
+        ${btn('刷新', 'secondary', 'data-vm-refresh', 'refresh')}
+      </div>
+    </header>
+    <small class="vm-load-note">每 10 秒刷新，网络和磁盘速率从第二次采样开始显示。CPU 或内存使用率达到 80% 标为高负载。</small>
+    <div data-vm-error role="status"></div>
+    <div data-vm-totals class="vm-load-totals"></div>
+    <div data-vm-table class="compact-table vm-load-table"><div class="node-overview-loading" role="status" aria-label="正在读取虚拟机负载"><span class="btn-spinner"></span></div></div>
+  </section>`;
+}
+
+// PVE 返回 CPU 比例和累计字节。按节点与 VMID 配对，开机、计数重置或采样中断时重新建立基线。
+function vmLoadSnapshot(vms, previous = new Map()) {
+  const samples = new Map();
+  const rows = [];
+  let running = 0, busy = 0, cpuUsed = 0, cpuTotal = 0, memUsed = 0, memTotal = 0;
+  for (const vm of vms) {
+    if (isTemplateVm(vm)) continue;
+    const id = `${vm.nodeId}:${vm.vmid}`;
+    const active = vm.status === 'running';
+    const last = previous.get(id);
+    const seconds = (vm.sampledAt - last?.sampledAt) / 1000;
+    const rate = key => {
+      if (!active || !(seconds >= 1 && seconds <= 60) || vm.uptime < last.uptime) return null;
+      const now = nodeMetricNumber(vm[key]), before = nodeMetricNumber(last[key]);
+      return now != null && before != null && now >= before ? (now - before) / seconds : null;
+    };
+    const cpu = active ? nodeMetricNumber(vm.cpu) : null;
+    const mem = active ? nodeMetricNumber(vm.mem) : null;
+    const cpus = nodeMetricNumber(vm.cpus), maxmem = nodeMetricNumber(vm.maxmem);
+    const memory = mem != null && maxmem > 0 ? mem / maxmem : null;
+    const high = cpu >= 0.8 || memory >= 0.8;
+    if (active) {
+      running++;
+      samples.set(id, vm);
+      if (high) busy++;
+      if (cpu != null && cpus > 0) { cpuUsed += cpu * cpus; cpuTotal += cpus; }
+      if (memory != null) { memUsed += mem; memTotal += maxmem; }
+    }
+    rows.push({ id, vm, cpu, memory, high, rx: rate('netin'), tx: rate('netout'), read: rate('diskread'), write: rate('diskwrite') });
+  }
+  rows.sort((a, b) => Number(b.high) - Number(a.high) || (b.cpu ?? -1) - (a.cpu ?? -1));
+  return { samples, rows, running, busy, cpuUsed, cpuTotal, memUsed, memTotal };
+}
+
+function vmLoadMeter(fraction, detail) {
+  if (fraction == null) return '—';
+  const percent = (fraction * 100).toFixed(1);
+  return `<div class="vm-load-meter${fraction >= 0.8 ? ' high' : ''}">
+    <strong>${percent}%</strong><small>${detail}</small>
+    <div aria-hidden="true"><i style="width:${Math.min(100, fraction * 100)}%"></i></div></div>`;
+}
+
+function vmLoadTotals(snapshot) {
+  const { rows, running, busy, cpuUsed, cpuTotal, memUsed, memTotal } = snapshot;
+  const item = (label, value) => `<div><span>${label}</span>${value}</div>`;
+  return item('虚拟机总数', `<strong>${rows.length}</strong>`)
+    + item('运行中', `<strong>${running}</strong>`)
+    + item('高负载', `<strong class="${busy ? 'negative' : ''}">${busy}</strong>`)
+    + item('运行中 CPU 使用率', vmLoadMeter(cpuTotal ? cpuUsed / cpuTotal : null, `${cpuUsed.toFixed(1)} / ${cpuTotal} vCPU`))
+    + item('运行中内存使用率', vmLoadMeter(memTotal ? memUsed / memTotal : null, `${formatBytes(memUsed)} / ${formatBytes(memTotal)}`));
+}
+
+function vmLoadRecord(row) {
+  const { vm, cpu, memory, high, rx, tx, read, write } = row;
+  const network = bytes => bytes == null ? '—' : `${(bytes * 8 / 1e6).toFixed(2)} Mbps`;
+  const disk = bytes => bytes == null ? '—' : `${formatBytes(Math.round(bytes))}/s`;
+  const state = ['running', 'stopped'].includes(vm.status) ? pvePowerBadge(vm.status) : statusBadge('', vm.status || '—');
+  const target = vm.instanceId ? `id=${encodeURIComponent(vm.instanceId)}`
+    : `nodeId=${encodeURIComponent(vm.nodeId)}&vmid=${encodeURIComponent(vm.vmid)}`;
+  return record({ ...row, nodeId: vm.nodeId, status: vm.status }, [
+    `<a data-i18n-skip href="/cloud-servers/server?${e(target)}&amp;from=vms">${e(vm.name || 'VM ' + vm.vmid)}</a><small data-i18n-skip>#${e(vm.vmid)} · ${e(vm.nodeName)}</small>`,
+    state,
+    vmLoadMeter(cpu, vm.cpus > 0 ? e(vm.cpus) + ' vCPU' : ''),
+    vmLoadMeter(memory, memory == null ? '' : `${formatBytes(vm.mem)} / ${formatBytes(vm.maxmem)}`),
+    network(rx), network(tx), disk(read), disk(write),
+  ], { tags: high ? ['high'] : [], search: [vm.vmid, vm.name, vm.nodeName, vm.ownerName, vm.ip, vm.ipv6].join(' ') });
+}
+
+function mountVmLoad() {
+  const root = document.querySelector('#vm-load');
+  if (!root) return;
+  const table = root.querySelector('[data-vm-table]');
+  const refreshButton = root.querySelector('[data-vm-refresh]');
+  const warning = root.querySelector('[data-vm-error]');
+  let previous, replaceRows, nodeOptions;
+  const refresh = createPollingRefresh(root, async () => {
+    if (document.hidden) return true;
+    refreshButton.disabled = true;
+    try {
+      const { nodes, vms } = await api('/admin/pve/inventory');
+      if (!root.isConnected) return false;
+      const failed = nodes.filter(node => !node.ok);
+      if (failed.length && failed.length === nodes.length) throw new Error(t('所有节点采集失败'));
+      warning.innerHTML = failed.length ? alertBox(e(t('统计不含采集失败的节点')) + ' · ' + failed.map(node => e(node.nodeName)).join(', '), 'warning') : '';
+      const snapshot = vmLoadSnapshot(vms, previous);
+      previous = snapshot.samples;
+      root.querySelector('[data-vm-totals]').innerHTML = vmLoadTotals(snapshot);
+      root.querySelector('[data-vm-updated]').textContent = t('更新于') + ' ' + new Date().toTimeString().slice(0, 8);
+      const rows = snapshot.rows.map(vmLoadRecord);
+      const options = nodes.map(node => [node.nodeId, node.nodeName]);
+      const nextOptions = JSON.stringify(options);
+      if (!replaceRows) {
+        replaceRows = attachTable(table, {
+          rows, pageSize: Number(root.dataset.pageSizeLimit), patchCells: true,
+          placeholder: '搜索 VMID、名称、节点、IP 或客户',
+          filters: [filters('nodeId', '全部节点', options), filters('status', '全部状态', [['running', '运行中'], ['stopped', '已停止'], ['high', '高负载']])],
+          columns: ['虚拟机', '状态', 'CPU', '内存', '网络接收', '网络发送', '磁盘读取', '磁盘写入'],
+          compactColumns: ['title', 'status', 'cpu', 'memory', 'detail', 'detail', 'detail', 'detail'],
+          orderBy: { 0: row => row.vm.name, 2: row => row.cpu, 3: row => row.memory, 4: row => row.rx, 5: row => row.tx, 6: row => row.read, 7: row => row.write },
+          emptyMarkup: empty('暂无匹配的虚拟机', '', '', 'server'),
+        });
+      } else {
+        if (nodeOptions !== nextOptions) {
+          const field = table.querySelector('select[name=nodeId]');
+          field.outerHTML = select('nodeId', options, field.value, '全部节点');
+        }
+        replaceRows(rows);
+      }
+      nodeOptions = nextOptions;
+    } catch (error) {
+      if (!root.isConnected) return false;
+      previous = undefined;
+      if (!replaceRows) table.innerHTML = '';
+      warning.innerHTML = alertBox(e(error.message) + (replaceRows ? ' · ' + e(t('保留上次采样结果')) : ''), 'error');
+    } finally {
+      if (root.isConnected) refreshButton.disabled = false;
+    }
+    return true;
+  }, 10000);
+  refreshButton.addEventListener('click', () => void refresh());
+  void refresh();
 }
 
 function nodeCapacityMetric(value) {
@@ -1643,7 +1812,6 @@ export async function pveClaimModal(nodeId, vmid, name) {
         ${explicitLimitField('traffic', '流量配额（GB）', 0, { max: 100000000 })}
         ${field('数据盘与系统盘扩容单价（元 / 100 GB）', input('dataDiskUnitPrice', { type: 'number', min: 0, max: 1000000, step: 0.01, placeholder: '沿用商品价格' }))}
         <fieldset class="claim-fields" data-claim-nat-limit>${explicitLimitField('maxNatRules', '端口映射上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}</fieldset>
-        ${explicitLimitField('maxWebsites', '网站数量上限', null, { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' })}
         ${explicitLimitField('maxSnapshots', '快照上限', null, { inherit: true, max: 1000 })}
         ${explicitLimitField('maxBackups', '备份上限', null, { inherit: true, max: 1000 })}
         <div class="claim-wide">${toggle('applyPveBandwidth', '同步带宽上限到 PVE 网卡')}</div>`), d.cpus ? '' : 'open')
@@ -1726,7 +1894,6 @@ export async function pveClaimModal(nodeId, vmid, name) {
       image: values.image || '',
       ...(values.networkMode === 'nat' && values.maxNatRulesMode !== 'inherit'
         ? { maxNatRules: readExplicitLimit(values, 'maxNatRules') } : {}),
-      ...(values.maxWebsitesMode !== 'inherit' ? { maxWebsites: readExplicitLimit(values, 'maxWebsites') } : {}),
       ...(values.maxSnapshotsMode !== 'inherit' ? { maxSnapshots: readExplicitLimit(values, 'maxSnapshots') } : {}),
       ...(values.maxBackupsMode !== 'inherit' ? { maxBackups: readExplicitLimit(values, 'maxBackups') } : {}),
       applyPveBandwidth: values.applyPveBandwidth === 'on',
@@ -2221,7 +2388,6 @@ function readNodeSettings(values, form, backupSwitches, section) {
   if (include('network')) {
     body.bandwidth = { maxMbps: values.bandwidthMaxMbps === '' ? null : Number(values.bandwidthMaxMbps) };
     body.maxNatRulesPerInstance = readExplicitLimit(values, 'maxNatRulesPerInstance');
-    body.maxWebsitesPerInstance = readExplicitLimit(values, 'maxWebsitesPerInstance');
     body.ipCooldownMinutes = values.ipCooldownMinutes === '' ? null : Number(values.ipCooldownMinutes);
     body.ikuai = {
       endpoint: values.ikuaiEndpoint,
@@ -2363,7 +2529,6 @@ export function nodeModal(existing, modernPreset) {
   </details>`)}
       ${fieldGroup('网络配额', `<div class="modal-grid">
         ${explicitLimitField('maxNatRulesPerInstance', '单机 NAT 映射上限', existing?.maxNatRulesPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
-        ${explicitLimitField('maxWebsitesPerInstance', '单机网站数量上限', existing?.maxWebsitesPerInstance, { inherit: true, max: 1000, inheritLabel: '不提供默认配额' })}
         ${field('单机升降级带宽上限（Mbps）', input('bandwidthMaxMbps', { type: 'number', min: 1, max: 1000000, value: existing?.bandwidth?.maxMbps ?? '', placeholder: '未设置' }))}
         ${field('IP 回收冷却（分钟，0 立即释放）', input('ipCooldownMinutes', { type: 'number', min: 0, max: 525600, value: existing?.ipCooldownMinutes ?? '', placeholder: '跟随全局' }))}
       </div>`)}
@@ -3058,9 +3223,9 @@ export function adjustBalanceModal(u) {
       throw new Error(mode === 'set' ? '请输入有效的非负金额' : '请输入大于 0 的金额');
     }
     const amountCents = Math.round(rawAmt * 100);
-    await api(`/admin/users/${u.id}/adjust-balance`, 'POST', { mode, amount: amountCents, note: values.note || '' });
+    const result = await api(`/admin/users/${u.id}/adjust-balance`, 'POST', { mode, amount: amountCents, note: values.note || '' });
     dialog.close();
-    flash('用户额度已更新');
+    flash(result.approval ? '已提交财务复核，余额尚未变更' : '用户额度已更新');
     await rerender();
   }, { draft: false });
 
@@ -3300,7 +3465,7 @@ function flashDiskIoResult(result) {
 
 export function adminInstanceEditModal(instance, path, { userScoped = false, products = [] } = {}) {
   if (instance.canEditClaim) return claimedInstanceEditModal(instance, path, products);
-  const limitField = name => explicitLimitField(name, name === 'maxNatRules' ? '端口映射上限' : name === 'maxWebsites' ? '网站数量上限' : name === 'maxSnapshots' ? '快照上限' : '备份上限', instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' });
+  const limitField = name => explicitLimitField(name, name === 'maxNatRules' ? '端口映射上限' : name === 'maxSnapshots' ? '快照上限' : '备份上限', instance[name], { inherit: true, max: 1000, inheritLabel: '跟随商品或节点' });
   const nat = (instance.networkMode || instance.product?.networkMode) !== 'dedicated';
   const canExtend = (instance.kind === 'cloud' || instance.pve?.vmid) && Number.isFinite(Date.parse(instance.expiresAt));
   const fields = [
@@ -3308,7 +3473,6 @@ export function adminInstanceEditModal(instance, path, { userScoped = false, pro
       field('备注', input('remark', { value: instance.remark || '', maxlength: 120 }))] : []),
     field('登记 IP（留空清除）', input('ip', { value: instance.ip, maxlength: 45 })),
     ...(nat ? [limitField('maxNatRules')] : []),
-    limitField('maxWebsites'),
     limitField('maxSnapshots'),
     limitField('maxBackups'),
     ...(canExtend ? [field('延长有效期（天）', input('extendDays', { type: 'number', min: 1, max: 36500, step: 1, placeholder: '留空则不延期' }))] : []),
@@ -3318,12 +3482,12 @@ export function adminInstanceEditModal(instance, path, { userScoped = false, pro
       + `<div class="modal-grid">${fields.join('')}</div>`,
     '保存', async (values, form) => {
       const patch = { ...values };
-      for (const key of ['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups']) {
+      for (const key of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
         if (Object.hasOwn(values, `${key}Mode`)) patch[key] = readExplicitLimit(values, key);
         delete patch[`${key}Mode`];
         delete patch[`${key}Value`];
       }
-      for (const key of ['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups']) {
+      for (const key of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
         if (Object.hasOwn(values, key)) patch[key] = values[key] === '' ? null : Number(values[key]);
       }
       if (!instance.ip && !patch.ip) delete patch.ip;
@@ -3370,7 +3534,6 @@ function claimedInstanceEditModal(instance, path, products) {
   const moneyInput = (name, cents) => input(name, { type: 'number', min: 0, max: 1000000, step: 0.01, value: ((cents || 0) / 100).toFixed(2), required: true });
   const quotaFields = [
     ...((instance.networkMode || product.networkMode) !== 'dedicated' ? [['maxNatRules', '端口映射上限']] : []),
-    ['maxWebsites', '网站数量上限'],
     ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限'],
   ];
   const password = instance.hasInitialPassword ? '••••••••••••••••' : '';
@@ -3976,7 +4139,6 @@ export async function nodeComponentsModal(nodeId) {
   let pollTimer = null;
   let pollingBusy = false;
   let confirmingTemplateDeletion = false;
-  let gatewayRemovalPending = false;
   const deletions = templateDeletesByNode.get(nodeId) || { vmids: new Set() };
   let templateDeleteFeedback = null;
   const clearPoll = () => {
@@ -4096,7 +4258,7 @@ export async function nodeComponentsModal(nodeId) {
     content.querySelector('[data-nc-tab="images"]').textContent = imageTabLabel(count);
   };
 
-  const renderModal = async ({ refreshComponents = true, resetGateway = false } = {}) => {
+  const renderModal = async ({ refreshComponents = true } = {}) => {
     if (imageConfirm) return;
     if (refreshComponents || !compData || (componentsDirty && activeTab !== 'images')) await fetchComponents();
     if (!isCurrent() || imageConfirm) return;
@@ -4224,72 +4386,19 @@ export async function nodeComponentsModal(nodeId) {
     };
     const linuxCompRows = renderCompRows((data.components || []).filter(item => item.osFamily !== 'windows'));
     const winCompRows = renderCompRows((data.components || []).filter(item => item.osFamily === 'windows'));
-    const gateway = data.gateway;
-    const successfulGatewayJobs = (data.jobs || []).filter(job => job.status === 'completed'
-      && (job.type === 'node_gateway_upgrade' || (job.type === 'node_component_install' && job.payload?.componentId === gateway?.id)));
-    const jobsList = (data.jobs || []).filter(job => {
-      if (job.status !== 'failed' || !(job.type === 'node_gateway_upgrade'
-          || (job.type === 'node_component_install' && job.payload?.componentId === gateway?.id))) return true;
-      const vmid = job.payload?.vmid;
-      const retiredUpgrade = job.type === 'node_gateway_upgrade' && Array.isArray(gateway?.instances)
-        && !gateway.instances.some(vm => String(vm.id) === String(job.payload?.gatewayId) || String(vm.vmid) === String(vmid));
-      return !successfulGatewayJobs.some(success => {
-        const completedAt = Date.parse(success.updatedAt || success.createdAt);
-        const failedAt = Date.parse(job.updatedAt || job.createdAt);
-        const newer = Number.isFinite(completedAt) && Number.isFinite(failedAt)
-          ? completedAt > failedAt : Number(success.id) > Number(job.id);
-        const sameGateway = vmid && String(vmid) === String(success.payload?.vmid || success.result?.vmid);
-        return newer && (sameGateway || retiredUpgrade || (job.type === 'node_component_install' && !vmid));
-      });
-    });
-    const gatewayNetworkOptions = gateway?.networkOptions?.length ? gateway.networkOptions : gateway?.network ? [gateway.network] : [];
-    const gatewayAddressOptions = gatewayNetworkOptions.map(network => [network.addressId, `${network.bridge} · ${network.ip}/${network.prefix}${network.vlanTag ? ` · VLAN ${network.vlanTag}` : ''}`]);
-    const gatewayJob = gateway && jobsList.find(job => job.type === 'node_component_install' && job.payload?.componentId === gateway.id);
-    const gatewayDownloadJob = gateway && jobsList.find(job => job.type === 'node_component_install' && job.payload?.componentId === gateway.downloadId);
-    const gatewayUpgradeJob = gateway && jobsList.find(job => job.type === 'node_gateway_upgrade');
-    const gatewayRemovals = jobsList.filter(job => job.type === 'node_component_delete');
-    const visibleGatewayJob = job => job && !['completed', 'cancelled'].includes(job.status) ? job : null;
+    const jobsList = data.jobs || [];
     const visibleJobs = jobsList.filter(job => !['completed', 'cancelled'].includes(job.status));
-    const removingGateway = gatewayRemovalPending || gatewayRemovals.some(job => ['pending', 'running'].includes(job.status));
-    const downloadingGateway = ['pending', 'running'].includes(gatewayDownloadJob?.status);
-    const deploying = ['pending', 'running'].includes(gatewayJob?.status);
-    const upgrading = ['pending', 'running'].includes(gatewayUpgradeJob?.status);
     const activeJobCount = jobsList.filter(j => ['pending', 'running'].includes(j.status)).length;
     const jobsHtml = visibleJobs.slice(0, 12).map(j => {
       const title = j.type === 'node_component_delete' ? t(j.payload?.gateway ? '删除已部署网关' : '删除网关模板')
-        : j.type === 'node_gateway_upgrade' ? t('升级网关')
         : j.type === 'node_template_import'
         ? `GitHub 模板导入 · ${e(j.payload?.alias || j.payload?.filename || '')}${j.result?.vmid ? ` (#${e(j.result.vmid)})` : ''}`
         : j.type === 'node_image_download'
           ? `远程镜像 · ${e(j.payload?.filename || '')}`
-        : j.payload?.componentId === 'idc-web-gateway' ? t('部署反向代理网关')
-        : j.payload?.componentId === 'idc-web-gateway-image' ? t('下载网关模板') : e(j.payload?.componentId || j.type);
+        : e(j.payload?.componentId || j.type);
       const bar = jobProgressHtml(j);
-      const retryGateway = j.status === 'failed' && j.type === 'node_component_install' && j.payload?.componentId === gateway?.id
-        ? btn('继续任务', 'text-btn', `data-retry-node-job="${j.id}"`) : '';
-      return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(jobErrorText(j))}</small>` : ''}</div><div class="comp-actions">${retryGateway}${multipartJobActions(j)}</div></div>`;
+      return `<div class="comp-job"><div class="comp-job-head"><span>#${j.id} · ${title}</span>${statusBadge(j.status === 'completed' ? 'active' : j.status === 'failed' ? 'pending' : 'warning', jobStateLabel(j))}</div><div data-node-job-progress="${j.id}">${bar}${j.error ? `<small class="negative">${e(jobErrorText(j))}</small>` : ''}</div><div class="comp-actions">${multipartJobActions(j)}</div></div>`;
     }).join('');
-    const gatewayDeploymentFields = `<div class="nc-gateway-deployment-fields">
-      <fieldset>
-        <legend>${icon('network')}网络配置</legend>
-        <div class="nc-gateway-network">
-          ${field('网关内网地址', select('gatewayAddressId', gatewayAddressOptions, gatewayAddressOptions[0]?.[0] || ''))}
-          ${field('默认网关', input('gatewayDefaultGateway', { inputmode: 'decimal', required: true, placeholder: '192.168.9.1' }))}
-          ${field('DNS 服务器', input('gatewayDnsServers', { required: true, placeholder: '1.1.1.1, 8.8.8.8' }))}
-          ${field('公网入口（自动获取）', input('gatewayPublicIngress', { value: gateway?.publicIngress || '', placeholder: '从 iKuai 所选 WAN 自动获取' }))}
-        </div>
-        <p class="nc-gateway-hint">${icon('info')}<span>公网 IPv4 将从节点 iKuai 所选 WAN 自动获取，也可填入域名。部署时自动映射 TCP 80、443 到网关内网地址。</span></p>
-      </fieldset>
-      <fieldset>
-        <legend>${icon('server')}虚拟机资源</legend>
-        <div class="nc-gateway-resources">
-          ${field('CPU 核心', input('gatewayCpus', { type: 'number', min: 1, max: 16, required: true, placeholder: '1–16' }))}
-          ${field('内存（GiB）', input('gatewayMemoryGB', { type: 'number', min: 1, max: 64, required: true, placeholder: '1–64' }))}
-          ${field('系统盘（GiB）', input('gatewayDiskGB', { type: 'number', min: 8, max: 512, required: true, placeholder: '8–512' }))}
-        </div>
-      </fieldset>
-    </div>`;
-
     const templatesPanel = `<div class="nc-panel" ${activeTab === 'templates' ? '' : 'hidden'}>
       <div class="nc-card-block">
         <div class="nc-block-head"><h3>已有 PVE 模板虚拟机（${templates.length}）</h3><span class="muted">将已转为模板的 VM 绑定为系统镜像</span></div>
@@ -4339,46 +4448,6 @@ export async function nodeComponentsModal(nodeId) {
       </div>
     </div>`;
 
-    const gatewayBusy = removingGateway || downloadingGateway || deploying || upgrading;
-    const downloadGateway = gateway && btn(downloadingGateway ? '下载中...' : gateway.installed ? '重新下载网关模板' : '下载网关模板', gateway.installed ? 'secondary' : 'primary', 'data-download-gateway' + (gatewayBusy || !gateway.canDownload ? ' disabled' : ''), 'cloud');
-    const gatewayPanel = gateway ? `<div class="nc-panel" ${activeTab === 'services' ? '' : 'hidden'}>
-      <section class="nc-gateway">
-        <header class="nc-gateway-head">
-          <details class="nc-gateway-details">
-            <summary>
-              <span class="nc-gateway-title"><strong>反向代理网关</strong> v${e(gateway.version)}</span>
-              ${downloadingGateway ? statusBadge('warning', '下载中...') : gateway.installed ? statusBadge('active', '网关模板已就绪') : statusBadge('pending', '未下载网关模板')}
-              <span class="nc-gateway-more">模板与节点详情${icon('next')}</span>
-            </summary>
-            <p>Debian 13 · Caddy · Cloud-Init</p>
-            <dl class="nc-gateway-config">
-              <dt>存储</dt><dd>${e(gateway.storage)}</dd>
-              <dt>模板路径</dt><dd><code>${e(gateway.path)}</code></dd>
-            </dl>
-            ${gateway.installed || gateway.present ? `<div class="nc-gateway-actions">
-              ${gateway.installed ? downloadGateway : ''}
-              ${btn('删除网关模板', 'secondary danger', 'data-delete-gateway-template' + (gatewayBusy || !data.ssh?.ok ? ' disabled' : ''))}
-            </div>` : ''}
-            ${activeTab === 'services' ? statusSummary : ''}
-          </details>
-          ${gateway.installed ? '' : `<div class="nc-gateway-download"><span>模板下载并校验完成后即可部署。</span>${downloadGateway}</div>`}
-        </header>
-        ${!gatewayNetworkOptions.length ? alertBox(t('请先配置可用的网关内网地址'), 'warning') : ''}
-        ${!gateway.canDownload ? alertBox(t('请先启用节点并确认 SSH 连接、curl 和 python3 可用。'), 'warning') : ''}
-        ${!gateway.ready && gateway.installed ? alertBox(t('请检查节点 SSH、PVE 连接和恢复工具。'), 'warning') : ''}
-        ${visibleGatewayJob(gatewayDownloadJob) ? `<div class="comp-job" role="status">${t('下载网关模板')} · #${e(gatewayDownloadJob.id)} · ${e(jobStateLabel(gatewayDownloadJob.status))}
-          ${jobProgressHtml(gatewayDownloadJob)}${gatewayDownloadJob.error ? `<small class="negative">${e(gatewayDownloadJob.error)}</small>` : ''}</div>` : ''}
-        ${visibleGatewayJob(gatewayUpgradeJob) ? `<div class="comp-job" role="status">升级网关 · #${e(gatewayUpgradeJob.id)} · ${e(jobStateLabel(gatewayUpgradeJob))}
-          ${jobProgressHtml(gatewayUpgradeJob)}${gatewayUpgradeJob.error ? `<small class="negative">${e(jobErrorText(gatewayUpgradeJob))}</small>` : ''}</div>` : ''}
-        ${visibleGatewayJob(gatewayJob) ? `<div class="comp-job" role="status">#${e(gatewayJob.id)} · ${e(jobStateLabel(gatewayJob))}
-          ${jobProgressHtml(gatewayJob)}${gatewayJob.error ? `<small class="negative">${e(jobErrorText(gatewayJob))}</small>` : ''}
-          ${gatewayJob.status === 'failed' && gatewayJob.payload?.vmid ? `<div class="comp-actions">${btn('查看虚拟机', 'secondary', 'data-inspect-gateway')}</div>` : ''}</div>` : ''}
-        ${gatewayRemovals.filter(job => !['completed', 'cancelled'].includes(job.status)).slice(0, 3).map(job => `<div class="comp-job" role="status"><span>${e(t(job.payload?.force ? '强制删除网关' : job.payload?.gateway ? '删除已部署网关' : '删除网关模板'))} · #${e(job.id)} · ${e(jobStateLabel(job.status))}</span>${job.error ? `<small class="negative">${e(job.error)}</small>` : ''}</div>`).join('')}
-        ${(gateway.instances || []).map(vm => `<div class="comp-row nc-gateway-instance"><div class="comp-info"><strong>#${e(vm.vmid)} · ${e(vm.name)}</strong><small>${e(vm.ip || '—')} · v${e(vm.version)}${vm.needsUpgrade ? ' · 有可用升级' : ''}${vm.upgradeRecovery === 'verified' ? ' · 旧版本恢复校验通过' : vm.upgradeRecovery === 'unconfirmed' ? ' · 上次升级未确认，请查看任务' : ''}</small></div><div class="comp-actions">${vm.needsUpgrade ? btn(upgrading ? '升级中...' : '升级网关', 'secondary', `data-upgrade-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''), 'refresh') : ''}${btn('删除已部署网关', 'secondary danger', `data-delete-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''))}${btn('强制删除', 'text-btn danger', `data-force-delete-gateway="${e(vm.id)}"` + (gatewayBusy ? ' disabled' : ''))}</div></div>`).join('')}
-        ${gatewayDeploymentFields}
-        ${btn(deploying ? '部署中' : '部署生产网关', gateway.installed ? 'primary' : 'secondary', 'data-deploy-gateway' + (gatewayBusy || !gateway.ready || !gatewayNetworkOptions.length ? ' disabled' : ''), 'plus')}
-      </section>
-    </div>` : '';
     const jobsPanel = `<div class="nc-panel" ${activeTab === 'jobs' ? '' : 'hidden'}>
       <div class="nc-card-block">
         <div class="nc-block-head"><h3>最近下载与导入任务（${visibleJobs.length}）</h3></div>
@@ -4412,17 +4481,12 @@ export async function nodeComponentsModal(nodeId) {
       <button type="button" class="nc-subtab${activeTab === 'templates' ? ' is-active' : ''}" data-nc-tab="templates">系统模板 (${templates.length})</button>
       <button type="button" class="nc-subtab${activeTab === 'rescue' ? ' is-active' : ''}" data-nc-tab="rescue">救援镜像</button>
       <button type="button" class="nc-subtab${activeTab === 'images' ? ' is-active' : ''}" data-nc-tab="images">${imageTabLabel(images.length)}</button>
-      ${gateway ? `<button type="button" class="nc-subtab${activeTab === 'services' ? ' is-active' : ''}" data-nc-tab="services">服务组件</button>` : ''}
       <button type="button" class="nc-subtab${activeTab === 'jobs' ? ' is-active' : ''}" data-nc-tab="jobs">${jobsTabLabel(jobsList.length, activeJobCount)}</button>
     </div>`;
 
-    // Only carry the draft across renders of this node's component dialog.
-    const previousFields = componentContent.querySelector('.nc-gateway-deployment-fields');
-    const gatewayDetailsOpen = componentContent.querySelector('.nc-gateway-details')?.open;
     const previousError = isCurrent() ? dialog.querySelector('.form-error')?.textContent : '';
-    const showGateway = gateway && activeTab === 'services';
     modal(`节点模板与组件 · ${nodeId}`,
-      `<div class="nc-modal-body">${showGateway ? '' : statusSummary}${subTabs}${templatesPanel}${rescuePanel}${imagePanel}${gatewayPanel}${jobsPanel}</div>`,
+      `<div class="nc-modal-body">${statusSummary}${subTabs}${templatesPanel}${rescuePanel}${imagePanel}${jobsPanel}</div>`,
       '刷新状态', async () => {
         if (imageAction) return;
         if (activeTab === 'images') await refreshImages();
@@ -4430,26 +4494,10 @@ export async function nodeComponentsModal(nodeId) {
       }, { draft: false, preserveFeedback: true });
     dialog.classList.add('wizard-dialog');
     const closeBtn = dialog.querySelector('.modal-footer [data-close-dialog]');
-    if (closeBtn) closeBtn.textContent = showGateway ? t('关闭窗口') : '关闭';
     const content = dialog.querySelector('.modal-content');
     componentContent = content;
     const errorBox = dialog.querySelector('.form-error');
     if (errorBox && previousError) errorBox.textContent = previousError;
-    const deployButton = content.querySelector('[data-deploy-gateway]');
-    const refreshButton = dialog.querySelector('.modal-footer [type="submit"]');
-    if (refreshButton && gateway) refreshButton.formNoValidate = true;
-    if (showGateway) {
-      refreshButton.className = 'btn text-btn';
-      closeBtn.before(refreshButton);
-      closeBtn.after(deployButton);
-      content.querySelector('.nc-gateway-details').open = Boolean(gatewayDetailsOpen);
-    }
-    if (gateway && previousFields && !resetGateway) {
-      for (const control of previousFields.querySelectorAll('[name]')) {
-        if (control.name === 'gatewayAddressId' && !control.options.length) continue;
-        content.querySelector(`[name="${control.name}"]`).value = control.value;
-      }
-    }
     if (activeTab === 'templates') {
       closeBtn?.insertAdjacentHTML('beforebegin', '<p class="nc-image-delete-feedback" data-template-feedback role="status"></p>');
       if (templateDeleteFeedback) showTemplateFeedback(templateDeleteFeedback);
@@ -4798,146 +4846,6 @@ export async function nodeComponentsModal(nodeId) {
       flash(`已切换启用 ${osType === 'windows' ? 'Windows PE' : 'Linux'} 救援镜像：${volid}`, false, componentFeedbackContext);
       await renderModal();
     }, '切换中...', componentFeedbackContext)));
-    const removeGateway = async (button, vm, force = false) => {
-      if (confirmingTemplateDeletion || gatewayRemovalPending || removingGateway) return;
-      confirmingTemplateDeletion = true;
-      let confirmed;
-      try {
-        confirmed = await confirmAction(vm
-          ? t(force
-            ? '将关闭并永久删除此网关虚拟机及其磁盘，一并删除关联网站配置、证书配置及待执行的网站任务，清除网关登记并释放预留地址。关联网站将无法访问，请确认已完成备份。'
-            : '将关闭并永久删除此网关虚拟机及其磁盘，清除网关登记并释放预留地址。请先清理关联网站。') + ` #${vm.vmid} · ${vm.name}`
-          : t('将删除节点上的网关模板文件及未完成的下载文件，后续部署需要重新下载。'), {
-          title: vm ? (force ? '强制删除网关' : '删除已部署网关') : '删除网关模板', confirmTitle: force ? '确认强制删除' : '确认删除', tone: 'danger', requireDelete: true,
-        });
-      } finally { confirmingTemplateDeletion = false; }
-      if (!confirmed || !isCurrent()) return;
-      gatewayRemovalPending = true;
-      button.disabled = true;
-      submitBackgroundTask(async () => {
-        try {
-          const componentId = vm ? gateway.id : gateway.downloadId;
-          const query = vm ? '?gatewayId=' + encodeURIComponent(vm.id) + (force ? '&force=1' : '') : '';
-          const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/${encodeURIComponent(componentId)}${query}`, 'DELETE');
-          if (isCurrent()) await renderModal();
-          while (true) {
-            await new Promise(resolve => setTimeout(resolve, 2000));
-            const { jobs } = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/jobs');
-            const job = jobs.find(row => row.id === result.job.id);
-            if (!job) throw new Error('网关删除任务状态暂不可用，请查看任务列表');
-            if (job.status === 'completed') return;
-            if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error || '网关删除失败，请查看任务列表');
-          }
-        } catch (error) {
-          gatewayRemovalPending = false;
-          if (isCurrent()) await renderModal();
-          throw error;
-        } finally {
-          gatewayRemovalPending = false;
-          if (button.isConnected !== false) button.disabled = false;
-        }
-      }, { pending: '正在提交服务组件删除任务', success: vm ? (force ? '网关及关联网站配置已删除' : '网关已删除') : '网关模板已删除',
-        failure: '网关删除状态暂不可用，请查看任务列表', closeDialog: false,
-        context: componentFeedbackContext,
-        refresh: async () => { if (isCurrent()) await renderModal(); } });
-    };
-    content.querySelector('[data-delete-gateway-template]')?.addEventListener('click', event => removeGateway(event.currentTarget));
-    content.querySelectorAll('[data-delete-gateway]').forEach(button => button.addEventListener('click', () => {
-      const vm = gateway.instances?.find(row => String(row.id) === button.dataset.deleteGateway);
-      if (vm) return removeGateway(button, vm);
-    }));
-    content.querySelectorAll('[data-force-delete-gateway]').forEach(button => button.addEventListener('click', () => {
-      const vm = gateway.instances?.find(row => String(row.id) === button.dataset.forceDeleteGateway);
-      if (vm) return removeGateway(button, vm, true);
-    }));
-    content.querySelectorAll('[data-upgrade-gateway]').forEach(button => button.addEventListener('click', async () => {
-      const vm = gateway.instances?.find(row => String(row.id) === button.dataset.upgradeGateway);
-      if (!vm) return;
-      if (!await confirmAction(`将升级网关虚拟机 #${vm.vmid}，保留当前路由、证书和配置。升级失败会自动恢复旧版本并校验服务状态。`, { title: '升级反向代理网关', confirmTitle: '确认升级' })) return;
-      submitBackgroundTask(async () => {
-        const result = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/gateways/' + encodeURIComponent(vm.id) + '/upgrade', 'POST', {});
-        if (result.upToDate) return;
-        const jobId = result.job.id;
-        flash('网关升级任务已提交 #' + jobId, false, componentFeedbackContext);
-        while (true) {
-          await new Promise(resolve => setTimeout(resolve, 2000));
-          const { jobs } = await api('/admin/compute-nodes/' + encodeURIComponent(nodeId) + '/jobs');
-          const job = jobs.find(row => row.id === jobId);
-          if (!job) throw new Error('网关升级任务状态暂不可用，请查看任务列表');
-          if (job.status === 'completed') return;
-          if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error || '网关升级失败，请查看恢复结果');
-        }
-      }, { pending: '正在提交网关升级任务', success: '网关升级已完成，服务校验通过',
-        failure: '网关升级状态暂不可用，请查看任务列表', closeDialog: false,
-        context: componentFeedbackContext,
-        refresh: async () => { if (isCurrent()) await renderModal(); } });
-    }));
-    content.querySelector('[data-download-gateway]')?.addEventListener('click', event => runAction(event.currentTarget, async () => {
-      const result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
-        componentId: gateway.downloadId, applyToNode: false, async: true,
-      });
-      flash(t('网关模板下载任务已提交') + ' #' + result.job.id, false, componentFeedbackContext);
-      if (content.isConnected && dialog.open) await renderModal();
-    }, '', componentFeedbackContext));
-    content.querySelector('[data-inspect-gateway]')?.addEventListener('click', () => {
-      dialog.close();
-      goTo(`/cloud-servers/server?nodeId=${encodeURIComponent(nodeId)}&vmid=${encodeURIComponent(gatewayJob.payload.vmid)}&from=vms`);
-    });
-    deployButton?.addEventListener('click', event => runAction(event.currentTarget, async () => {
-      const fields = {
-        'network.addressId': content.querySelector('[name="gatewayAddressId"]'),
-        'network.gateway': content.querySelector('[name="gatewayDefaultGateway"]'),
-        'network.dnsServers': content.querySelector('[name="gatewayDnsServers"]'),
-        'network.publicIngress': content.querySelector('[name="gatewayPublicIngress"]'),
-        'resources.cpus': content.querySelector('[name="gatewayCpus"]'),
-        'resources.memoryGB': content.querySelector('[name="gatewayMemoryGB"]'),
-        'resources.diskGB': content.querySelector('[name="gatewayDiskGB"]'),
-      };
-      const address = fields['network.addressId'];
-      const selectedNetwork = gatewayNetworkOptions.find(network => String(network.addressId) === address.value);
-      if (!selectedNetwork) return showConfigError(address, t('请先配置可用的网关内网地址'));
-      for (const control of Object.values(fields)) {
-        if (!control.value.trim()) return showConfigError(control, t('请填写此配置项'));
-        if (control.validity && !control.validity.valid) return showConfigError(control, control.validationMessage);
-      }
-      const dnsInput = fields['network.dnsServers'];
-      // Remove spacing inside an IPv4 address before splitting on spaces between addresses.
-      const addresses = dnsInput.value.split('.').map(part => part.trim()).join('.').split(/[\s,，;；]+/).filter(Boolean);
-      const dnsServers = [...new Set(addresses)];
-      const validDns = value => {
-        if (value.includes(':')) return /^[a-f0-9:.]+$/i.test(value) && URL.canParse('http://[' + value + ']/');
-        const octets = value.split('.');
-        return octets.length === 4 && octets.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
-      };
-      if (!dnsServers.length || dnsServers.length > 3 || !dnsServers.every(validDns)) {
-        return showConfigError(dnsInput, t('请填写 1 至 3 个有效的 DNS 服务器 IP 地址，多个地址用逗号或空格分隔'));
-      }
-      dnsInput.value = dnsServers.join(', ');
-      const network = {
-        ...selectedNetwork, gateway: fields['network.gateway'].value.trim(), dnsServers,
-        publicIngress: fields['network.publicIngress'].value.trim(),
-      };
-      const resources = {
-        cpus: Number(fields['resources.cpus'].value),
-        memoryGB: Number(fields['resources.memoryGB'].value),
-        diskGB: Number(fields['resources.diskGB'].value),
-      };
-      if (!await confirmAction(t('将新建一台生产反向代理网关虚拟机，并启用销毁保护。请确认公网入口、DNS 和资源配置正确。') + ' '
-          + `${network.bridge} · ${network.ip}/${network.prefix} · DNS ${dnsServers.join(', ')} · ${network.publicIngress} · ${resources.cpus} vCPU · ${resources.memoryGB} GiB · ${resources.diskGB} GiB`, {
-        title: '部署反向代理网关', confirmTitle: '确认部署',
-      })) return;
-      let result;
-      try {
-        result = await api(`/admin/compute-nodes/${encodeURIComponent(nodeId)}/components/install`, 'POST', {
-          componentId: gateway.id, mode: 'public', sha256: gateway.sha256, network, resources,
-        });
-      } catch (error) {
-        if (!content.isConnected || !Object.hasOwn(fields, error.field)) throw error;
-        return showConfigError(fields[error.field], t(error.message));
-      }
-      flash(t('网关部署任务已提交') + ' #' + result.job.id, false, componentFeedbackContext);
-      if (content.isConnected && dialog.open) await renderModal({ resetGateway: true });
-    }, '', componentFeedbackContext));
     content.querySelectorAll('[data-install-comp]').forEach(button => button.addEventListener('click', async () => {
       button.disabled = true;
       const cid = button.dataset.installComp;
@@ -4947,18 +4855,6 @@ export async function nodeComponentsModal(nodeId) {
         await renderModal();
       } catch (err) { flash(err.message, true, componentFeedbackContext); button.disabled = false; }
     }));
-    content.querySelectorAll('[data-retry-node-job]').forEach(button => button.addEventListener('click', async () => {
-      button.disabled = true;
-      try {
-        const result = await api(`/admin/jobs/${button.dataset.retryNodeJob}/retry`, 'POST', {});
-        flash(`网关任务已继续 #${result.id}`, false, componentFeedbackContext);
-        await renderModal();
-      } catch (error) {
-        flash(error.message, true, componentFeedbackContext);
-        button.disabled = false;
-      }
-    }));
-
     const hasActiveNodeJobs = (data.jobs || []).some(j => ['pending', 'running'].includes(j.status));
     if (hasActiveNodeJobs && !pollTimer && typeof setInterval === 'function') {
       pollTimer = setInterval(async () => {
@@ -4977,10 +4873,7 @@ export async function nodeComponentsModal(nodeId) {
                 && previousJobs.some(previous => previous.id === job.id && ['pending', 'running'].includes(previous.status))) {
               flash(job.status === 'completed' ? '服务组件已删除' : job.error || '服务组件删除失败', job.status === 'failed', componentFeedbackContext);
             }
-            if (job.type === 'node_gateway_upgrade' && ['completed', 'failed'].includes(job.status)
-                && previousJobs.some(previous => previous.id === job.id && ['pending', 'running'].includes(previous.status))) {
-              flash(job.status === 'completed' ? '网关升级已完成，服务校验通过' : job.error || '网关升级失败，已反馈恢复结果', job.status === 'failed', componentFeedbackContext);
-            }
+
           }
           const prevActive = previousJobs.some(j => ['pending', 'running'].includes(j.status));
           const nextActiveCount = nextJobs.filter(j => ['pending', 'running'].includes(j.status)).length;
@@ -5723,7 +5616,7 @@ async function adminBillingSettingsPage(section) {
       </div>
 
       <div class="oauth-pane" data-gw-pane="stripe" ${activeGateway === 'stripe' ? '' : 'hidden'}>
-        <div class="setting-switch-list">${switchRow('gw_stripe_enabled', '启用 Stripe', '支持国际信用卡 / Apple Pay / Google Pay 收款（凭据加密存储）', st.enabled)}</div>
+        <div class="setting-switch-list"><span class="muted">Stripe 仅保存配置，暂不可收款</span></div>
         <div class="config-grid">
           ${field('Publishable Key', input('gw_stripe_pk', { value: st.publishableKey || '', placeholder: 'pk_live_...' }))}
           ${field('Secret Key', input('gw_stripe_sk', { type: 'password', value: '', placeholder: st.hasSecret ? '已配置（留空不修改）' : 'sk_live_...' }))}
@@ -5732,7 +5625,7 @@ async function adminBillingSettingsPage(section) {
       </div>
 
       <div class="oauth-pane" data-gw-pane="creem" ${activeGateway === 'creem' ? '' : 'hidden'}>
-        <div class="setting-switch-list">${switchRow('gw_creem_enabled', '启用 Creem', 'Creem 全球 SaaS 支付网关凭据管理', cr.enabled)}</div>
+        <div class="setting-switch-list"><span class="muted">Creem 仅保存配置，暂不可收款</span></div>
         <div class="config-grid">
           ${field('Product ID', input('gw_creem_productId', { value: cr.productId || '', placeholder: 'prod_...' }))}
           ${field('API Key', input('gw_creem_apiKey', { type: 'password', value: '', placeholder: cr.hasSecret ? '已配置（留空不修改）' : 'creem_...' }))}
@@ -5741,7 +5634,7 @@ async function adminBillingSettingsPage(section) {
       </div>
 
       <div class="oauth-pane" data-gw-pane="waffoPancake" ${activeGateway === 'waffoPancake' ? '' : 'hidden'}>
-        <div class="setting-switch-list">${switchRow('gw_wp_enabled', '启用 Waffo Pancake', 'Waffo Pancake 收银台通道配置', wp.enabled)}</div>
+        <div class="setting-switch-list"><span class="muted">Waffo Pancake 仅保存配置，暂不可收款</span></div>
         <div class="config-grid">
           ${field('网关地址', input('gw_wp_endpoint', { value: wp.endpoint || '', placeholder: 'https://pancake.waffo.com' }))}
           ${field('Merchant ID', input('gw_wp_merchantId', { value: wp.merchantId || '' }))}
@@ -5750,7 +5643,7 @@ async function adminBillingSettingsPage(section) {
       </div>
 
       <div class="oauth-pane" data-gw-pane="waffo" ${activeGateway === 'waffo' ? '' : 'hidden'}>
-        <div class="setting-switch-list">${switchRow('gw_wf_enabled', '启用 Waffo', 'Waffo 聚合支付通道配置', wf.enabled)}</div>
+        <div class="setting-switch-list"><span class="muted">Waffo 仅保存配置，暂不可收款</span></div>
         <div class="config-grid">
           ${field('网关地址', input('gw_wf_endpoint', { value: wf.endpoint || '', placeholder: 'https://api.waffo.com' }))}
           ${field('Merchant ID', input('gw_wf_merchantId', { value: wf.merchantId || '' }))}
@@ -5911,25 +5804,25 @@ async function adminBillingSettingsPage(section) {
             ...(values.gw_epay_key ? { key: values.gw_epay_key } : {}),
           },
           stripe: {
-            enabled: form.elements.gw_stripe_enabled.checked,
+            enabled: false,
             publishableKey: values.gw_stripe_pk || '',
             ...(values.gw_stripe_sk ? { secretKey: values.gw_stripe_sk } : {}),
             ...(values.gw_stripe_wh ? { webhookSecret: values.gw_stripe_wh } : {}),
           },
           creem: {
-            enabled: form.elements.gw_creem_enabled.checked,
+            enabled: false,
             productId: values.gw_creem_productId || '',
             ...(values.gw_creem_apiKey ? { apiKey: values.gw_creem_apiKey } : {}),
             ...(values.gw_creem_wh ? { webhookSecret: values.gw_creem_wh } : {}),
           },
           waffoPancake: {
-            enabled: form.elements.gw_wp_enabled.checked,
+            enabled: false,
             endpoint: values.gw_wp_endpoint || '',
             merchantId: values.gw_wp_merchantId || '',
             ...(values.gw_wp_secret ? { secretKey: values.gw_wp_secret } : {}),
           },
           waffo: {
-            enabled: form.elements.gw_wf_enabled.checked,
+            enabled: false,
             endpoint: values.gw_wf_endpoint || '',
             merchantId: values.gw_wf_merchantId || '',
             ...(values.gw_wf_secret ? { secretKey: values.gw_wf_secret } : {}),
@@ -5957,6 +5850,7 @@ export function reconcileSummaryText(report) {
   const parts = [`当日订单 ${report.orders.count} 笔，合计 ${money(report.orders.total)}`,
     `钱包收入 ${money(report.wallet.inflow.total)}、支出 ${money(Math.abs(report.wallet.outflow.total))}`,
     `待处理提现 ${report.withdrawals.pendingCount} 笔，合计 ${money(report.withdrawals.pendingTotal)}`];
+  if (report.recharge) parts.push(`渠道实收 ${formatMoney(report.recharge.received)} · 钱包入账 ${formatMoney(report.recharge.credit)} · 优惠 ${formatMoney(report.recharge.discount)}`);
   parts.push(report.channelEnabled ? `已向支付网关核对 ${report.checks.channelChecked} 笔在线充值，其中 ${report.checks.channelMatched} 笔一致` : '未启用支付网关查单，在线充值未与网关核对');
   return parts;
 }
@@ -6474,7 +6368,6 @@ export async function productModal(existing, onSaved, trigger) {
   <section ${pane('advanced')} class="product-options"><div class="section-label">网络与服务限制</div><div class="modal-grid">
     ${field('允许 NAT 切换独立 IP',select('allowDedicatedSwitch',[[false,'不允许（仅 NAT）'],[true,'允许用户切换为独立公网 IP']],Boolean(p.allowDedicatedSwitch)))}
     ${explicitLimitField('maxNatRules', '端口映射上限', p.maxNatRules, { inherit: true, max: 1000, inheritLabel: '跟随节点' })}
-    ${explicitLimitField('maxWebsites', '允许创建网站数量', p.maxWebsites, { inherit: true, max: 1000, inheritLabel: '跟随节点' })}
     ${explicitLimitField('maxSnapshots', '快照上限', p.maxSnapshots, { inherit: true, max: 1000 })}
     ${explicitLimitField('maxBackups', '备份上限', p.maxBackups, { inherit: true, max: 1000 })}
     ${field('DDoS 防护等级（仅标注）',select('ddosProtectionLevel',[['','不标注'], ...[10,20,50,100].map(level => [String(level), `${level} Gbps`])],String(p.ddosProtectionLevel ?? '')))}
@@ -6498,7 +6391,7 @@ export async function productModal(existing, onSaved, trigger) {
       showConfigError(control, t('请至少选择一个系统模板'));
       return false;
     }
-    const body = { name, kind, region, family, billingMode, description, nodeId:values.nodeId || null, networkMode:values.networkMode || 'nat', allowDedicatedSwitch: values.allowDedicatedSwitch === 'true', maxNatRules: readExplicitLimit(values, 'maxNatRules'), maxWebsites: readExplicitLimit(values, 'maxWebsites'), maxSnapshots: readExplicitLimit(values, 'maxSnapshots'), maxBackups: readExplicitLimit(values, 'maxBackups'), monthlyPrice, stock:Number(values.stock), images: selectedImages,active:values.active==='on', cpuVendor:values.cpuVendor, cpuFrequency:values.cpuFrequency, ssd:Number(values.ssd), hdd:Number(values.hdd), deliveryTime:values.deliveryTime };
+    const body = { name, kind, region, family, billingMode, description, nodeId:values.nodeId || null, networkMode:values.networkMode || 'nat', allowDedicatedSwitch: values.allowDedicatedSwitch === 'true', maxNatRules: readExplicitLimit(values, 'maxNatRules'), maxSnapshots: readExplicitLimit(values, 'maxSnapshots'), maxBackups: readExplicitLimit(values, 'maxBackups'), monthlyPrice, stock:Number(values.stock), images: selectedImages,active:values.active==='on', cpuVendor:values.cpuVendor, cpuFrequency:values.cpuFrequency, ssd:Number(values.ssd), hdd:Number(values.hdd), deliveryTime:values.deliveryTime };
     for (const [key] of resourceFields) body[key] = key === 'traffic' && (dynamic ? values.trafficDefaultMode === 'unlimited' : values.trafficMode === 'unlimited') ? 0 : Number(values[dynamic ? `${key}-default` : key]);
     body.cpuModel = values.cpuModel;
     body.ddosProtectionLevel = values.ddosProtectionLevel === '' ? null : Number(values.ddosProtectionLevel);
@@ -6534,7 +6427,7 @@ export async function productModal(existing, onSaved, trigger) {
   bindExplicitLimitFields(form);
   const productErrorField = fieldName => {
     const controls = form.elements;
-    if (['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups'].includes(fieldName)) {
+    if (['maxNatRules', 'maxSnapshots', 'maxBackups'].includes(fieldName)) {
       return [controls[`${fieldName}Mode`]];
     }
     if (fieldName === 'images') {

@@ -1,10 +1,10 @@
+import { bindPresets, opsPage, statementPage, imageUpload, readAttachment, ticketImage } from './operations.js';
 import { activeModalDraftKey, api, applyTheme, clearConfigError, clearModalDraft, confirmAction, copyTextSafe, dialog, flash, formHandler, initialTheme, legacyUpstreamProduct, localAction, loginStep, modal, modalHasFormFields, notifications, routeVersion, runAction, setBtnLoading, shell, showFormError, submitBackgroundTask, switchTheme, ticketPriorityLabel, view, vmDeletionModal } from './app-core.js';
 import { brand, clearSession, defaultBranding, isAdmin, registerRouter, session, setSession } from './context.js';
 import { accountPage, authPage, changePasswordPage, dedicatedCatalog, emailPasswordField, ipChangesPage, logbookPage, noticeDetail, noticesPage, oauthCallbackPage, openEpay, orderDetail, ordersPage, productPage, productsIndexPage, readInjectedAuthOptions, serviceDetail, ticketDetail, transferPage, walletPage } from './app-customer.js';
 import { adjustBalanceModal, adminResourceLimitsModal, adminInstanceEditModal, adminPage, adminUserVmUnclaimModal, adminUserVmsPage, bindingModal, helpPage, infraVmEditModal, nodeComponentsModal, nodeControlModal, nodeModal, pveClaimModal, renderBrandPolicyCard, statusPage, userAdminModal, userDetailModal } from './app-admin.js';
 import { adminVmDetail, groupDetail, groupsPage, homePage, keysPage, serviceList, ticketCreatePage, ticketsPage } from './app-home.js';
 import { adminSections } from './admin-nav.js';
-import { websitesPage } from './websites.js';
 import { alertBox, area, date, e, empty, field, formatMoney, icon, info, input, link, pageHead, pillToggle, requestId, select, statusBadge, zGenPassword, zPanel } from './ui.js';
 import { language, setLanguage, t } from './i18n.js';
 export async function render({ preserveScroll = false, navigation = false } = {}) {
@@ -50,7 +50,6 @@ export async function render({ preserveScroll = false, navigation = false } = {}
       }
 
       if (path === '/console') page = await homePage();
-      else if (path === '/websites') page = await websitesPage();
       else if (path === '/tickets') page = await ticketsPage();
       else if (path === '/tickets/create') page = await ticketCreatePage();
       else if (path === '/cloud-servers') page = await serviceList('cloud');
@@ -61,6 +60,8 @@ export async function render({ preserveScroll = false, navigation = false } = {}
       else if (path === '/ip-changes') page = await ipChangesPage();
       else if (path === '/transfer') page = await transferPage();
       else if (path === '/account') page = await accountPage();
+      else if (path === '/workbench') page = await opsPage(params.get('page'));
+      else if (path === '/statements') page = await statementPage();
       else if (path === '/wallet') page = await walletPage();
       else if (path === '/orders') page = await ordersPage();
       else if (path === '/logbook') page = await logbookPage();
@@ -301,14 +302,15 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-admin-ticket]')) {
       const [ticket, users] = await Promise.all([api('/admin/tickets/' + el.dataset.adminTicket), api('/admin/users')]);
       const admins = users.filter(user => user.role === 'admin').map(user => [String(user.id), `${user.name} #${user.id}`]);
-      const thread = `<div class="thread">${ticket.messages.map(message=>`<article><strong>${message.author==='admin'?'平台运营':'客户'}${message.internal ? ' · 内部备注' : ''}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>`;
-      const controls = info([['优先级', e(ticketPriorityLabel(ticket.priority))],['SLA 截止', date(ticket.slaDueAt)],['指派', ticket.assignedTo ? `#${ticket.assignedTo}` : '未指派']]) + field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], ticket.priority || 'normal')) + field('指派给', select('assignedTo', [['','未指派'], ...admins], ticket.assignedTo ? String(ticket.assignedTo) : '')) + (ticket.status==='open' ? field('回复 / 内部备注', area('content','输入回复内容')) + `<label class="check switch-check"><input type="checkbox" name="internal"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>仅管理员可见的内部备注</span></label>` : '');
+      const thread = `<div class="thread">${ticket.messages.map(message=>`<article><strong>${message.author==='admin'?'平台运营':'客户'}${message.internal ? ' · 内部备注' : ''}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p>${ticketImage(message)}</article>`).join('')}</div>`;
+      const controls = info([['优先级', e(ticketPriorityLabel(ticket.priority))],['SLA 截止', date(ticket.slaDueAt)],['指派', ticket.assignedTo ? `#${ticket.assignedTo}` : '未指派']]) + field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], ticket.priority || 'normal')) + field('指派给', select('assignedTo', [['','未指派'], ...admins], ticket.assignedTo ? String(ticket.assignedTo) : '')) + (ticket.status==='open' ? imageUpload(true) + field('回复 / 内部备注', area('content','输入回复内容')) + `<label class="check switch-check"><input type="checkbox" name="internal"><span class="pill-switch-track" aria-hidden="true"><span class="pill-switch-thumb"></span></span><span>仅管理员可见的内部备注</span></label>` : '');
       modal(ticket.title, thread + controls, '保存', async values => {
         const patch = { priority: values.priority, assignedTo: values.assignedTo ? Number(values.assignedTo) : null };
         await api(`/admin/tickets/${ticket.id}`, 'PATCH', patch);
-        if (ticket.status === 'open' && values.content?.trim()) await api(`/admin/tickets/${ticket.id}/replies`, 'POST', { content: values.content, internal: values.internal === 'on' });
+        if (ticket.status === 'open' && values.content?.trim()) await api(`/admin/tickets/${ticket.id}/replies`, 'POST', { attachment: await readAttachment(dialog), content: values.content, internal: values.internal === 'on' });
         dialog.close(); flash('工单已更新'); await render();
       });
+      bindPresets(dialog);
     }
     if (el.matches('[data-recharge-refresh],[data-pve-refresh]')) await render();
     if (el.matches('[data-recharge-checkout]') && !el.disabled) {
@@ -584,7 +586,7 @@ document.addEventListener('click', async event => {
     if (el.matches('[data-withdrawal-action]')) {
       const { withdrawalId,withdrawalAction:action } = el.dataset;
       localAction(action === 'reject' ? '拒绝提现' : '登记已付款', action === 'reject' ? '拒绝后将释放本地预留金额。' : '确认已经通过平台外部流程完成付款。', () => submitBackgroundTask(() => api(`/admin/withdrawals/${withdrawalId}/decision`, 'POST', { action }), {
-        success: action === 'reject' ? '提现已拒绝' : '已登记付款', failure: '提现处理失败，请检查提现状态',
+        success: result => result.approval ? '已提交复核，待另一人确认' : action === 'reject' ? '提现已拒绝' : '已登记付款', failure: '提现处理失败，请检查提现状态',
       }));
     }
     if (el.matches('[data-ip-change]')) {
@@ -638,6 +640,15 @@ document.addEventListener('click', async event => {
 });
 window.addEventListener('popstate', () => render({ navigation: true }));
 document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !dialog.open && !event.defaultPrevented) {
+    const search = document.querySelector('#ops-search');
+    if (search) {
+      event.preventDefault();
+      search.showPopover();
+      search.querySelector('input').select();
+    }
+    return;
+  }
   if (event.key !== 'Escape' || dialog.open || event.defaultPrevented) return;
   const openMenu = document.querySelector('.z-more-menu[open]');
   if (openMenu) {

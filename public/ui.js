@@ -62,15 +62,10 @@ export const templateJobPhases = {
 };
 export const jobStateLabel = job => {
   const status = job.status ?? job;
-  if (status === 'pending' && job.error && job.payload?.componentId === 'idc-web-gateway') return t('等待重试');
   return ({ pending: '排队中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消' })[status] || status;
 };
 export function jobErrorText(job) {
-  const error = String(job.error || '');
-  if (job.payload?.componentId !== 'idc-web-gateway') return error;
-  if (error.includes('found no device mapping information')) return t('网关模板缺少系统盘映射，请重试原部署任务');
-  if (error.includes('Traceback (most recent call last)')) return t('网关部署失败，请查看 PVE 节点任务日志');
-  return error;
+  return String(job.error || '');
 }
 export function multipartJobActions(job) {
   if (job.payload?.archiveKind !== 'multipart') return '';
@@ -84,12 +79,6 @@ export function multipartJobActions(job) {
 }
 export function jobProgressHtml(job, { note = '' } = {}) {
   const p = job.progress;
-  if (job.payload?.componentId === 'idc-web-gateway') {
-    const operation = job.type === 'node_gateway_upgrade' ? '升级反向代理网关' : '部署反向代理网关';
-    const stage = job.status === 'running' ? operation : jobStateLabel(job);
-    return progressBar({ stage, percent: p?.percent, showTransfer: false, indeterminate: !p && job.status !== 'failed',
-      tone: job.status === 'completed' ? 'done' : job.status === 'failed' ? 'failed' : '' });
-  }
   if (!p && !['pending', 'running'].includes(job.status)) return '';
   if (job.status === 'completed') {
     const size = Number(p?.total || p?.bytes || job.result?.sizeBytes || 0);

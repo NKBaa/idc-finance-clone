@@ -1,5 +1,5 @@
 import { brand, goTo, isAdmin, rerender, session } from './context.js';
-import { adminGroupFor, adminGroups, adminSections, adminSidebarGroups, resolveAdminEntry } from './admin-nav.js';
+import { adminGroupFor, adminGroups, adminSearchEntries, adminSections, adminSidebarGroups, resolveAdminEntry } from './admin-nav.js';
 import { language, t } from './i18n.js';
 import { alertBox, btn, date, e, empty, field, icon, input, link, pageHead, progressBar, select, statusBadge, templateJobPhases, zNoticeCard, zSettingRow } from './ui.js';
 export const app = document.querySelector('#app');
@@ -495,9 +495,9 @@ function operationsMenu() {
 }
 export function sidebar() {
   const operations = Boolean(activeAdminPath());
-  const switcher = isAdmin(session.user) ? `<div class="workspace-switch">
-    <a href="/console" ${operations ? '' : 'aria-current="true"'}>控制台</a>
-    <a href="/admin" ${operations ? 'aria-current="true"' : ''}>运营${operations ? '' : navBadge('admin')}</a>
+  const switcher = operations ? `<div class="ops-sidebar-title">运营管理</div>` : isAdmin(session.user) ? `<div class="workspace-switch">
+    <a href="/console" aria-current="true">控制台</a>
+    <a href="/admin">运营${navBadge('admin')}</a>
   </div>` : '';
   return `<aside class="sidebar" id="sidebar" data-workspace="${operations ? 'operations' : 'console'}"><nav aria-label="${operations ? '运营导航' : '控制台导航'}">
     ${switcher}${operations ? operationsMenu() : consoleMenu()}
@@ -508,8 +508,7 @@ function consoleMenu() {
     ${navSection('产品与服务', navGroup('订购产品', 'cart', [['/products/cloud-server', '云服务器'], ['/products/dedicated-server', '物理服务器']])
       + navGroup('服务器', 'server', [['/cloud-servers', '云服务器'], ['/dedicated-servers', '物理服务器']])
       + navGroup('安全', 'shield', [['/security/groups', '安全组'], ['/security/ssh-keys', 'SSH 密钥']])
-      + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']])
-      + menuLink('/websites', '网站管理', 'globe'))}
+      + navGroup('服务变更', 'transfer', [['/ip-changes', 'IP 更换记录'], ['/transfer', '实例转移']]))}
     ${navSection('账户', menuLink('/account', '账户', 'user') + menuLink('/wallet', '钱包', 'wallet') + menuLink('/orders', '订单', 'order', false, 'orders') + menuLink('/logbook', '日志', 'file'))}
     ${navSection('支持', (brand().availabilityEnabled !== false ? menuLink('/status', '可用性监控', 'pulse') : '') + (brand().helpEnabled !== false ? menuLink('/help', '帮助文档', 'book') : '') + menuLink('/notices', '公告', 'notice'))}
   `;
@@ -531,22 +530,90 @@ function siteFooterHtml(b) {
   }
   return '<footer class="site-footer">' + (b.footerText ? '<span>' + e(b.footerText) + '</span>' : '<span></span>') + (legal.length ? '<div class="site-footer-links">' + legal.join('') + '</div>' : '') + '</footer>';
 }
+function operationsNavigation(b, siteTitle) {
+  const mark = b.logoUrl ? brandMarkHtml(b) : `<svg class="ops-mark" viewBox="0 0 32 32" aria-hidden="true">
+    <path fill="#ff585d" d="M16 1 31 9 16 17 1 9Z"/><path fill="#ec242f" d="m1 12 15 8 15-8v5l-15 8-15-8Z"/><path fill="#c71f2a" d="m1 20 15 8 15-8v4l-15 8-15-8Z"/>
+  </svg>`;
+  return `
+    ${btn('', 'bare nav-toggle', 'data-toggle-nav aria-label="切换导航" aria-controls="sidebar" aria-expanded="false"', 'menu')}
+    ${btn('', 'bare ops-collapse', 'data-ops-collapse aria-label="切换导航" aria-controls="sidebar" aria-expanded="true"', 'menu')}
+    <a class="brand" href="/admin">${mark}<span data-i18n-skip>${e(siteTitle)}</span></a>
+    <a class="ops-console" href="/console">${icon('transfer')}客户控制台</a>
+    <button type="button" class="ops-find" popovertarget="ops-search" aria-label="搜索管理功能" aria-keyshortcuts="Control+k Meta+k">
+      ${icon('search')}<span>搜索管理功能</span><kbd>Ctrl K</kbd>
+    </button>
+    <div id="ops-search" popover role="search" aria-label="搜索管理功能">
+      <label>${icon('search')}<input type="search" autofocus placeholder="搜索管理功能" aria-label="搜索管理功能" autocomplete="off"></label>
+      <div class="ops-results"></div>
+    </div>`;
+}
+
+function operationsTrail(title) {
+  const path = activeAdminPath();
+  if (path === '/admin' && title === '平台管理') return '';
+  const group = [...adminSidebarItems.values()].find(item => item.href === path);
+  const parent = group && group.title !== title ? `<a href="${e(path)}">${e(group.title)}</a>${icon('next')}` : '';
+  return `<nav class="ops-trail" aria-label="面包屑"><a href="/admin">平台管理</a>${icon('next')}${parent}<span aria-current="page">${e(title)}</span></nav>`;
+}
+
+function bindOperationsHeader() {
+  const sidebar = document.querySelector('#sidebar');
+  const collapse = document.querySelector('[data-ops-collapse]');
+  if (!sidebar || !collapse) return;
+  const setCompact = value => {
+    sidebar.classList.toggle('ops-compact', value);
+    collapse.setAttribute('aria-expanded', String(!value));
+  };
+  for (const item of sidebar.querySelectorAll('.nav-item')) item.title = item.querySelector('.nav-text').textContent;
+  try { setCompact(localStorage.getItem('idc-ops-compact') === '1'); } catch { /* 当前页面仍可切换 */ }
+  collapse.onclick = () => {
+    const compact = !sidebar.classList.contains('ops-compact');
+    setCompact(compact);
+    try { localStorage.setItem('idc-ops-compact', compact ? '1' : '0'); } catch { /* 当前页面仍可切换 */ }
+  };
+  const search = document.querySelector('#ops-search');
+  const input = search.querySelector('input');
+  const results = search.querySelector('.ops-results');
+  function updateResults() {
+    const entries = adminSearchEntries(input.value).map(({ href, name, group, glyph }) =>
+      `<a href="${e(href)}">${icon(glyph)}<span>${e(name)}</span><small>${e(group)}</small></a>`).join('');
+    results.innerHTML = entries || '<p role="status">未找到匹配的功能</p>';
+    results.scrollTop = 0;
+  }
+  search.addEventListener('beforetoggle', event => {
+    if (event.newState === 'open') { input.value = ''; updateResults(); }
+  });
+  input.oninput = updateResults;
+  search.onkeydown = event => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter' && event.target === input) results.querySelector('a')?.click();
+    if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const items = [input, ...results.querySelectorAll('a')];
+    const next = items.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1);
+    items[(next + items.length) % items.length].focus();
+  };
+}
+
 export function shell(content, title, mode = 'console') {
   const b = brand();
   const siteTitle = b.siteName || 'IDC 控制台';
   document.title = t(title) + ' - ' + siteTitle;
   const activeUser = session.user && !session.user.mustChangePassword;
   const withNav = activeUser && mode === 'console';
-  const topbarHtml = '<header class="topbar"><div class="topbar-inner"><a class="brand" href="/products" aria-label="' + e(siteTitle) + ' 首页">' + brandMarkHtml(b) + '<span>' + e(siteTitle) + '</span></a>'
+  const operations = withNav && Boolean(activeAdminPath());
+  const navigation = operations ? operationsNavigation(b, siteTitle) : '<a class="brand" href="/products" aria-label="' + e(siteTitle) + ' 首页">' + brandMarkHtml(b) + '<span>' + e(siteTitle) + '</span></a>'
   + (withNav ? btn('', 'bare nav-toggle', 'data-toggle-nav aria-label="切换导航" aria-controls="sidebar" aria-expanded="false"', 'menu') : '')
-  + ((withNav && location.pathname !== '/console') || mode === 'product' ? '<nav class="crumb" aria-label="面包屑"><a href="/console" aria-label="首页">' + icon('home') + '</a>' + icon('next') + (location.pathname !== '/products' && (mode === 'product' || location.pathname.startsWith('/products')) ? link('/products', '产品与服务') + icon('next') : '') + '<span>' + e((mode === 'product' || location.pathname.startsWith('/products')) && title === '创建云服务器实例' ? '云服务器' : title === '订单' ? '订单列表' : title) + '</span></nav>' : '')
-  + '<div class="top-actions">' + (activeUser ? btn('', 'bare', 'data-notifications aria-label="打开事件通知"', 'bell') : '') + '<button type="button" class="btn bare lang-toggle" data-lang-toggle data-i18n-skip aria-label="' + (language() === 'en' ? '切换到中文' : 'Switch to English') + '" aria-pressed="' + (language() === 'en') + '"><span>' + (language() === 'en' ? '中文' : 'EN') + '</span></button>' + btn('', 'bare', 'data-theme-toggle aria-label="切换深色模式" aria-pressed="' + (theme() === 'dark') + '"', theme() === 'dark' ? 'sun' : 'moon')
-  + (activeUser ? '<details class="user-menu"><summary aria-label="用户菜单">' + icon('user') + '</summary><div class="menu-panel"><strong>' + e(session.user.name) + '</strong>' + link('/account', '账户') + link('/wallet', '钱包') + (isAdmin(session.user) ? link('/admin', '平台管理') : '') + btn('退出登录', 'secondary', 'data-logout') + '</div></details>' : mode !== 'auth' ? link('/login', '登录', 'secondary', 'user') : '')
-  + (activeUser && mode === 'product' ? link('/console', '控制台', 'primary console-shortcut', 'home') : '') + '</div></div></header>';
-  const mainHtml = content + siteFooterHtml(b);
+  + ((withNav && location.pathname !== '/console') || mode === 'product' ? '<nav class="crumb" aria-label="面包屑"><a href="/console" aria-label="首页">' + icon('home') + '</a>' + icon('next') + (location.pathname !== '/products' && (mode === 'product' || location.pathname.startsWith('/products')) ? link('/products', '产品与服务') + icon('next') : '') + '<span>' + e((mode === 'product' || location.pathname.startsWith('/products')) && title === '创建云服务器实例' ? '云服务器' : title === '订单' ? '订单列表' : title) + '</span></nav>' : '');
+  const userLabel = operations ? `<span data-i18n-skip>${e(session.user.name)}</span>${icon('next')}` : '';
+  const actions = '<div class="top-actions">' + (activeUser ? btn('', 'bare', 'data-notifications aria-label="打开事件通知"', 'bell') : '') + '<button type="button" class="btn bare lang-toggle" data-lang-toggle data-i18n-skip aria-label="' + (language() === 'en' ? '切换到中文' : 'Switch to English') + '" aria-pressed="' + (language() === 'en') + '"><span>' + (language() === 'en' ? '中文' : 'EN') + '</span></button>' + btn('', 'bare', 'data-theme-toggle aria-label="切换深色模式" aria-pressed="' + (theme() === 'dark') + '"', theme() === 'dark' ? 'sun' : 'moon')
+  + (activeUser ? '<details class="user-menu"><summary aria-label="用户菜单">' + icon('user') + userLabel + '</summary><div class="menu-panel"><strong>' + e(session.user.name) + '</strong>' + (operations ? link('/console', '客户控制台') : '') + link('/account', '账户') + link('/wallet', '钱包') + (isAdmin(session.user) ? link('/admin', '平台管理') : '') + btn('退出登录', 'secondary', 'data-logout') + '</div></details>' : mode !== 'auth' ? link('/login', '登录', 'secondary', 'user') : '')
+  + (activeUser && mode === 'product' ? link('/console', '控制台', 'primary console-shortcut', 'home') : '') + '</div>';
+  const topbarHtml = `<header class="topbar${operations ? ' ops-topbar' : ''}"><div class="topbar-inner">${navigation}${actions}</div></header>`;
+  const mainHtml = (operations ? operationsTrail(title) : '') + content + siteFooterHtml(b);
   const existingMain = app.querySelector?.(':scope > .shell > main');
   const existingSidebar = app.querySelector?.(':scope > .shell > #sidebar');
-  const workspace = activeAdminPath() ? 'operations' : 'console';
+  const workspace = operations ? 'operations' : 'console';
   if (withNav && existingMain && existingSidebar?.dataset.workspace === workspace && existingMain.className === 'console') {
     const existingHeader = app.querySelector(':scope > header.topbar');
     if (existingHeader) existingHeader.outerHTML = topbarHtml;
@@ -561,6 +628,7 @@ export function shell(content, title, mode = 'console') {
     app.innerHTML = topbarHtml
     + '<div class="shell ' + (withNav ? 'has-nav' : '') + '">' + (withNav ? sidebar() + '<button class="backdrop" data-toggle-nav aria-label="关闭导航" hidden></button>' : '') + '<main class="' + mode + '">' + mainHtml + '</main></div>';
   }
+  if (operations) bindOperationsHeader();
   document.querySelector('.tabs [aria-current]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   // 侧边栏渲染完后刷新角标：有缓存就先画出来，再按需在后台更新。
   if (withNav) { paintNavCounts(); void refreshNavCounts(); }
@@ -661,7 +729,7 @@ export async function notifications() {
   const show = () => {
     const visible = rows.filter(row => Boolean(row.acknowledgedAt) === (state === 'acknowledged'));
     const stateTabs = rows.length ? `<div class="action-row">${[['pending','待确认'],['acknowledged','已确认']].map(([key,label]) => btn(label, `option ${key === state ? 'selected' : ''}`, `data-notice-state="${key}" aria-pressed="${key === state}"`)).join('')}</div>` : '';
-    content.innerHTML = `${stateTabs}${visible.length ? `<div class="thread">${visible.map(row => `<article><strong>${e(row.title)}</strong><small>${date(row.createdAt)}</small><p>${e(row.content)}</p>${row.acknowledgedAt ? `<small>确认于 ${date(row.acknowledgedAt)}</small>` : btn('确认收到','secondary',`data-acknowledge="${row.id}"`)}</article>`).join('')}</div>` : empty(rows.length && state === 'acknowledged' ? '暂无已确认通知' : '暂无运维通知', rows.length ? '' : '目前没有任何待确认的运维通知', '', 'bell')}`;
+    content.innerHTML = `${stateTabs}${visible.length ? `<div class="thread">${visible.map(row => `<article><strong>${e(row.title)}</strong><small>${date(row.createdAt)}</small><p>${e(row.content)}</p>${row.instanceId ? link(instancesLink({ id: row.instanceId, kind: row.instanceKind }) + '&tab=billing', row.traffic ? '查看流量' : '查看续费', 'secondary') : ''}${row.acknowledgedAt ? `<small>确认于 ${date(row.acknowledgedAt)}</small>` : btn('确认收到','secondary',`data-acknowledge="${row.id}"`)}</article>`).join('')}</div>` : empty(rows.length && state === 'acknowledged' ? '暂无已确认通知' : '暂无运维通知', rows.length ? '' : '目前没有任何待确认的运维通知', '', 'bell')}`;
   };
   const load = async () => {
     try { rows = await api('/operations-notices'); if (current()) show(); }

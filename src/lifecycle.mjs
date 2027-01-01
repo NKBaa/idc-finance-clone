@@ -1,3 +1,4 @@
+import { serviceNotices } from './service-notices.mjs';
 import { addRow, log, now } from './store.mjs';
 import { releaseAddressesForInstance } from './ipam.mjs';
 import { deleteRemoteNatRule } from './nat-service.mjs';
@@ -196,6 +197,7 @@ export function runLifecycle(store, opts = {}) {
         if (owner) log(db, owner, `实例 #${instance.id} 流量已达到 ${Math.round(trafficUsed / trafficLimit * 100)}%`, { instanceId: instance.id, source: 'lifecycle' });
       }
     }
+    serviceNotices(db, { currentTime, warningDays, trafficWarnRatio, email: opts.email });
     return { expired, warned, trafficReset, expiredOrders, graceExpired, trafficWarnings, trafficPurchases };
   });
 }

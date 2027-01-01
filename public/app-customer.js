@@ -1,3 +1,4 @@
+import { imageUpload, readAttachment, ticketImage } from './operations.js';
 import { accountTabs, api, attachTable, autoRenewHint, autoRenewLabel, autoRenewPolicy, copyTextSafe, createPollingRefresh, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, detailPageSize, dialog, filters, flash, instanceTraffic, instancesLink, list, localAction, loginStep, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, routeVersion, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, backupProgressHtml, btn, date, ddosGradeFromSnapshot, ddosGradeRow, e, empty, expiryDate, feedLink, field, fieldGroup, formatMoney, icon, info, ipv6RemovalNotice, input, jobProgressHtml, link, natEndpoint, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zNoticeCard, zPanel, zPwdInputGroup, zSettingRow, zTipIcon } from './ui.js';
 import { brand, brandName, clearSession, goTo, isAdmin, rerender, session, setSession } from './context.js';
@@ -8,7 +9,6 @@ import { t } from './i18n.js';
 import { systemDiskQuote } from './disk-pricing.js';
 import { nicAllocationMessages, nicAllocationProblem, nicBandwidthTotal } from './nic-allocation.js';
 import { ipImportModalWithPool, resourceLimitsButton } from './app-admin.js';
-import { mountInstanceWebsites } from './websites.js';
 export async function ordersPage() {
   let orders = await api('/orders');
   const orderRow = row => record(row, [date(row.createdAt), aId(`/orders/order?id=${row.id}`, row.id), e(row.type),
@@ -118,7 +118,7 @@ export async function walletPage() {
       <span class="summary-icon">${icon('wallet')}</span>
       <div><span class="muted">可用余额</span><strong>${formatMoney(data.balance)}</strong></div>
     </div>
-    <div class="wallet-hero-actions">
+    <div class="wallet-hero-actions">${link('/statements','账单与发票','secondary')}
       ${btn('提现', 'secondary', 'data-wallet-withdraw')}${btn('充值', 'primary', 'data-wallet-topup', 'plus')}
     </div>
   </section>`;
@@ -410,6 +410,7 @@ export function authPage(register = false) {
       } else {
         if (register && !values.username?.trim()) delete values.username;
         if (turnstileBox) values.turnstileToken = turnstileToken;
+        if (register) values.inviter = Number(new URLSearchParams(location.search).get('ref')) || undefined;
         result = await api(register ? '/register' : '/login', 'POST', values);
         if (result.requiresEmailVerification) {
           if (version !== routeVersion) return;
@@ -1731,7 +1732,6 @@ export async function serviceDetail(id) {
     <thead><tr><th scope="col">IP 地址</th><th scope="col">${maskLabel}</th><th scope="col">网关</th></tr></thead>
     <tbody>${rows}</tbody></table></div>`;
   const sysDiskType = item.product?.ssd ? 'SSD' : 'NVMe / SSD';
-  const websitePath = (!isOwner ? '/admin/websites' : '/websites') + '?instance=' + id;
 
   const zSettingRow = (label, rightHtml, desc = '', rowClass = '') => `<div class="z-setting-row${rowClass ? ' ' + e(rowClass) : ''}">
     <div class="z-setting-label"><strong>${e(label)}</strong>${desc ? zTipIcon(t(desc)) : ''}</div>
@@ -1832,16 +1832,6 @@ export async function serviceDetail(id) {
           ${zSettingRow('访问控制', `<div id="nat-load-status" aria-live="polite">加载端口映射…</div><div id="instance-nat" hidden></div>${canManageNatRules && !item.networkChangePending ? `<div class="action-row">${btn('新增端口映射', 'primary', 'data-nat-add disabled', 'plus')}</div>` : ''}`)}
         </div>
       </section>`}
-      ${!isNat ? '' : `<section class="z-section-block" aria-labelledby="instance-websites-title">
-        <div class="z-section-head z-websites-head">
-          <h2 id="instance-websites-title">网站管理</h2>
-          ${link(websitePath, '管理网站', 'secondary', 'network')}
-        </div>
-        <div id="instance-websites">
-          <div data-sites-feedback role="status" class="muted">正在加载网站…</div>
-          <div data-sites-table hidden></div>
-        </div>
-      </section>`}
       ${securityGroupPane}
       <section class="z-section-block">
         <div class="z-section-head"><h2>网络流量</h2><p class="muted">当前周期已用流量 <strong>${usedTrafficGB.toFixed(2)} GB</strong> / 总配额 <strong>${totalTrafficGB} GB</strong>（剩余 ${remainTrafficGB.toFixed(0)} GB）。</p></div>
@@ -1924,8 +1914,6 @@ export async function serviceDetail(id) {
   const body = heroHeader + navTabs + rescueBanner + `<div class="z-tab-content">${pane[active]}</div>`;
   return view(item.name, body, async () => {
     if (active === 'monitor') mountVmMonitorCharts(pts);
-    const websiteRoot = document.querySelector('#instance-websites');
-    if (websiteRoot) mountInstanceWebsites(websiteRoot, websitePath, id);
     paginateDeviceTables();
     const activityRoot = document.querySelector('#instance-activity');
     if (activityRoot) {
@@ -2898,8 +2886,8 @@ export async function ticketDetail(id) {
     ['优先级', e(ticketPriorityLabel(item.priority))],
     ['SLA 截止', date(item.slaDueAt)],
     ...(item.instanceId ? [['关联产品', aId(`/cloud-servers/server?id=${item.instanceId}`, item.instanceId)]] : [])
-  ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p></article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
-    setupForm('#reply-form',async values=>{await api(`/tickets/${id}/replies`,'POST',values); await rerender();});
+  ])}</section><section class="z-section-block"><div class="z-section-head"><h2>沟通记录</h2></div><div class="z-box" style="padding:16px"><div class="thread" style="margin-top:0">${item.messages.map(message => `<article><strong>${message.author === 'admin' ? '平台运营' : '客户'}</strong><small>${date(message.createdAt)}</small><p data-i18n-skip>${e(message.content)}</p>${ticketImage(message)}</article>`).join('')}</div>${item.status === 'open' ? `<form id="reply-form" style="margin-top:16px">${imageUpload()}${field('回复',area('content','输入回复内容'))}<div class="form-actions">${btn('关闭工单','secondary','data-ticket-close')}<button class="btn primary" type="submit">回复</button></div><p class="form-error" role="alert"></p></form>` : ''}</div></section></div>`, () => {
+    setupForm('#reply-form',async (values,form)=>{values.attachment=await readAttachment(form);await api(`/tickets/${id}/replies`,'POST',values); await rerender();});
     document.querySelector('[data-ticket-close]')?.addEventListener('click', () => localAction('关闭工单', '关闭后的工单将停止接收回复。', () => submitBackgroundTask(() => api(`/tickets/${id}/close`, 'POST', {}), {
       success: '工单已关闭', failure: '关闭工单失败，请检查工单状态',
     })));
@@ -2959,8 +2947,7 @@ export async function adminIpPoolPage(section) {
       ...(ipv6 ? [e(row.bridgeOverride || '跟随节点 IPv6 网桥')] : []),
       statusBadge(row.status === 'available' ? 'active' : row.status === 'disabled' ? 'pending' : 'warning', ipPoolStatuses[row.status] || row.status),
       ownership,
-      row.canReleaseGateway ? btn('核验并接管', 'text-btn', `data-recover-gateway="${e(row.id)}"`)
-        + btn('核验并释放', 'text-btn', `data-release-gateway="${e(row.id)}"`)
+      row.canReleaseGateway ? btn('核验并释放', 'text-btn', 'data-release-gateway="' + e(row.id) + '"')
         : row.status === 'available' ? btn('删除', 'text-btn danger', `data-delete-ip="${e(row.id)}"`) : '—'
     ]);
   });
@@ -3038,16 +3025,10 @@ export async function adminIpPoolPage(section) {
             .catch(error => flash(error.message, true));
           return;
         }
-        const gatewayAction = event.target.closest('[data-release-gateway], [data-recover-gateway]')?.dataset;
-        const addressId = gatewayAction?.releaseGateway || gatewayAction?.recoverGateway;
+        const gatewayAction = event.target.closest('[data-release-gateway]')?.dataset;
+        const addressId = gatewayAction?.releaseGateway;
         const reserved = addressId && addresses.find(row => row.id === addressId && row.canReleaseGateway);
         if (reserved) {
-          if (gatewayAction.recoverGateway) {
-            return localAction('核验并接管', reserved.ip + ' · ' + t('核对原虚拟机身份、网络和服务状态后，恢复网关登记。'), () =>
-              submitBackgroundTask(() => api('/admin/ip-addresses/' + reserved.id + '/recover-gateway', 'POST', { reservation: reserved.gatewayReservation }), {
-                success: '网关登记已恢复',
-              }));
-          }
           return localAction('核验并释放', reserved.ip + ' · ' + t('确认网关虚拟机不存在后，按节点冷却策略释放预留地址。'), () =>
             submitBackgroundTask(() => api('/admin/ip-addresses/' + reserved.id + '/release-gateway', 'POST', { reservation: reserved.gatewayReservation }), {
               success: '网关预留地址已释放',

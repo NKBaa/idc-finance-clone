@@ -1,3 +1,4 @@
+import { imageUpload, readAttachment } from './operations.js';
 import { api, attachTable, copyTextSafe, createPollingRefresh, deliveredCount, deliveryAwaitsScheduling, deliveryIsActive, deliveryProgressHtml, deploymentFailed, dialog, filters, flash, instanceTraffic, instancesLink, list, listTrafficHtml, localAction, modal, orderBadge, paginateDeviceTables, passwordChangeMessage, record, refreshableTable, runAction, setupForm, snapshotSection, snapshotTable, submitBackgroundTask, templateStage, ticketPriorityLabel, upstreamSystemLabel, view } from './app-core.js';
 import { aId, alertBox, area, btn, categories, date, e, empty, expiryDate, feedLink, field, formatMoney, icon, input, labels, link, openSerialTerminal, openVncConsole, pageHead, requestId, select, statusBadge, tabs, tile, zSettingRow } from './ui.js';
 import { brand, goTo, rerender } from './context.js';
@@ -77,6 +78,8 @@ export async function homePage() {
   const customHome = brand().homeContent ? tile('站点公告与介绍', '<div class="prose">' + e(brand().homeContent) + '</div>', 'home-custom-card') : '';
   const body = `<div class="customer-home">
     ${pageHead(`欢迎回来，${data.user.name}`)}
+    ${data.staffRole ? link('/workbench','岗位工作台','primary') : ''}
+    ${data.serviceReminders?.length ? `<button type="button" class="btn secondary" data-notifications>${e(data.serviceReminders[0].title)} · ${data.serviceReminders.length} 条待确认提醒</button>` : ''}
     ${customHome}${overview}
     <div class="home-grid">
       <div class="home-main">${serverCard}${tile('公告板', noticeRows, 'notices-card', '/notices')}</div>
@@ -124,11 +127,12 @@ export async function ticketCreatePage() {
       ${field('优先级', select('priority', [['low','低'],['normal','普通'],['high','高'],['urgent','紧急']], 'normal'))}
       ${field('关联产品', select('instanceId', instances.map(x => [x.id, `${x.name} #${x.id}`]), new URLSearchParams(location.search).get('instance'), '选择关联产品'))}
     </div>
+    ${imageUpload()}
     ${field('工单内容', area('content', '请尽可能详细地描述问题'))}
     <div class="form-actions">${link('/tickets', '取消', 'secondary')}<button class="btn primary" type="submit">提交工单</button></div>
     <p class="form-error" role="alert"></p>
   </form>`;
-  return view('创建工单', body, () => setupForm('#ticket-form', async values => { const ticket = await api('/tickets', 'POST', { ...values, instanceId: values.instanceId ? Number(values.instanceId) : null }); flash('工单已提交'); await goTo(`/tickets/ticket?id=${ticket.id}`); }));
+  return view('创建工单', body, () => setupForm('#ticket-form', async (values, form) => { values.attachment = await readAttachment(form); const ticket = await api('/tickets', 'POST', { ...values, instanceId: values.instanceId ? Number(values.instanceId) : null }); flash('工单已提交'); await goTo(`/tickets/ticket?id=${ticket.id}`); }));
 }
 export async function serviceList(kind) {
   const readInstances = () => api(`/instances?kind=${kind}`);

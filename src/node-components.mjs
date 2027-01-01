@@ -6,7 +6,7 @@ import { downloadNodeImage } from './node-images.mjs';
 import { cacheKeyFor, confirmedTemplate, importedTemplateName, rememberTemplateCatalog, templateJobInUse, templateNodeScope, verifiedReleaseAsset, verifiedTemplateCache } from './template-delivery.mjs';
 import { WINDOWS_RELEASE_TEMPLATES, registeredMultipartAsset } from './windows-release-templates.mjs';
 import { runMultipartTemplate } from './multipart-template-import.mjs';
-import { deployGateway, gatewayAgentVersion, gatewayComponent, gatewayOperationLocks, removeGatewayComponent, upgradeGateway } from './web-gateway.mjs';
+import { gatewayComponent, gatewayOperationLocks, removeGatewayComponent } from './legacy-gateway.mjs';
 
 const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   {
@@ -47,17 +47,9 @@ const OFFICIAL_COMPONENT_CATALOG = Object.freeze([
   },
 ]);
 
-export const gatewayImageComponent = Object.freeze({
-  id: 'idc-web-gateway-image',
-  kind: 'gateway_image',
-  url: 'https://github.com/NKBaa/pve-vm-templates/releases/download/idc-web-gateway-v' + gatewayComponent.version + '/' + gatewayComponent.path.split('/').pop(),
-  filename: gatewayComponent.path.split('/').pop(),
-  targetDir: gatewayComponent.path.slice(0, gatewayComponent.path.lastIndexOf('/')),
-  sizeBytes: gatewayComponent.size,
-  sha256: gatewayComponent.sha256,
-});
+export const gatewayImageComponent = Object.freeze({ id: 'idc-web-gateway-image' });
 
-const CATALOG_MAP = new Map([...OFFICIAL_COMPONENT_CATALOG, gatewayImageComponent].map((item) => [item.id, item]));
+const CATALOG_MAP = new Map(OFFICIAL_COMPONENT_CATALOG.map((item) => [item.id, item]));
 
 function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
@@ -276,8 +268,6 @@ export async function inspectNodeComponents(node, vault, { sshRunner = runSshCom
     alias, target, path: resolveRemotePathForVolume(target),
   }));
   const probePaths = [
-    gatewayComponent.path,
-    gatewayComponent.path + '.part',
     ...OFFICIAL_COMPONENT_CATALOG.map((item) => `${item.targetDir}/${item.filename}`),
     configuredRescuePath,
     configuredWinRescuePath,
@@ -301,18 +291,6 @@ export async function inspectNodeComponents(node, vault, { sshRunner = runSshCom
   }
 
   const statOf = (p) => (p && fileStats[p]) ? fileStats[p] : { exists: false, size: 0 };
-  if (node.driverType === 'pve') {
-    const archive = statOf(gatewayComponent.path);
-    result.gateway = {
-      ...gatewayComponent, storage: node.pve.storage,
-      downloadId: gatewayImageComponent.id,
-      installed: Boolean(archive.exists && archive.size === gatewayComponent.size),
-      present: Boolean(archive.exists || statOf(gatewayComponent.path + '.part').exists),
-      canDownload: Boolean(node.enabled && result.ssh.ok && result.ssh.tools.curl && result.ssh.tools.python3),
-      ready: Boolean(node.enabled && result.pve.ok && result.ssh.ok && result.ssh.tools.qmrestore
-        && archive.exists && archive.size === gatewayComponent.size),
-    };
-  }
   const components = [];
 
   for (const item of OFFICIAL_COMPONENT_CATALOG) {
@@ -362,11 +340,6 @@ export async function installNodeComponent({ store, node, vault, componentId, cu
   if (!node?.ssh?.enabled) throw Object.assign(new Error('请先在计算节点开启「节点 SSH 直传」并配置 SSH 凭据'), { status: 409, code: 'NODE_SSH_DISABLED' });
   const preset = CATALOG_MAP.get(componentId);
   if (!preset && !customUrl) throw Object.assign(new Error('未知组件或缺少下载地址'), { status: 400, code: 'COMPONENT_INVALID' });
-  const gatewayImage = componentId === gatewayImageComponent.id;
-  if (gatewayImage && (node.driverType !== 'pve' || !node.enabled || customUrl || filename || requestedKind)) {
-    throw Object.assign(new Error('请核对节点及隔离网关模板版本'), { status: 409, code: 'GATEWAY_DOWNLOAD_INVALID', retryable: false });
-  }
-  if (gatewayImage) applyToNode = false;
 
   const credentials = nodeSshCredentials(node, vault);
   const kind = preset?.kind || (['rescue_iso', 'win_rescue_iso', 'cloud_image'].includes(requestedKind) ? requestedKind : 'cloud_image');
@@ -389,8 +362,6 @@ export async function installNodeComponent({ store, node, vault, componentId, cu
     targetPath,
     expectedBytes: Number(preset?.sizeBytes || 0),
     sha256: preset?.sha256 || '',
-    httpsOnly: gatewayImage,
-    lockPath: gatewayImage ? targetDir + '/.download.lock' : '',
     includeImportedMarker: false,
   });
 
@@ -935,51 +906,6 @@ export async function importGitHubTemplate({
 
 export function createNodeComponentJobHandlers({ store, vault = null, sshRunner = runSshCommand, driverFactory = createNodeDriver, ikuaiFactory = createIkuaiClient } = {}) {
   return {
-    node_gateway_upgrade: async (job) => {
-      const db = store.read();
-      const node = (db.computeNodes || []).find(row => row.id === job.targetId || row.id === job.payload?.nodeId);
-      const gateway = (db.infraVms || []).find(row => row.id === Number(job.payload?.gatewayId));
-      if (!node || !gateway || gateway.role !== 'gateway' || gateway.nodeId !== node.id) {
-        throw Object.assign(new Error('网关升级目标不存在'), { status: 404, code: 'GATEWAY_NOT_FOUND', retryable: false });
-      }
-      const unchanged = (currentNode, current) => currentNode && current && currentNode.id === job.payload.nodeId
-        && job.targetId === currentNode.id && templateNodeScope(currentNode) === job.payload.nodeScope
-        && current.nodeId === currentNode.id && current.gatewayIdentity === job.payload.identity
-        && String(current.vmid) === job.payload.vmid && current.gatewayScope === job.payload.nodeScope
-        && job.payload.toVersion === gatewayAgentVersion
-        && [job.payload.fromVersion, job.payload.toVersion].includes(current.gatewayVersion);
-      if (!unchanged(node, gateway)) throw Object.assign(new Error('网关升级目标已变更'), { retryable: false });
-      const locks = gatewayOperationLocks(store);
-      if (locks.has(gateway.id)) return { deferred: true, retryAfterMs: 5000 };
-      locks.add(gateway.id);
-      const onProgress = createJobProgressUpdater(store, job.id);
-      try {
-        const result = await upgradeGateway({ vault, node, gateway, onProgress, sshRunner, jobId: job.id });
-        store.write(state => {
-          const current = state.infraVms.find(row => row.id === gateway.id);
-          if (!unchanged(state.computeNodes.find(row => row.id === node.id), current)) {
-            throw Object.assign(new Error('网关身份在升级期间发生变化'), { retryable: false });
-          }
-          current.gatewayVersion = result.version;
-          current.gatewayUpgradeAt = now();
-          current.gatewayUpgradeRecovery = '';
-          const actor = (state.users || []).find(user => user.id === Number(job.payload?.actorId));
-          if (actor) addRow(state, 'logs', { userId: actor.id, description: `网关 ${node.id}/${gateway.vmid} 升级到 ${result.version}，服务与配置校验通过` });
-        });
-        onProgress(normalizeProgressState('completed', 100, 100));
-        return result;
-      } catch (error) {
-        store.write(state => {
-          const current = state.infraVms.find(row => row.id === gateway.id);
-          if (unchanged(state.computeNodes.find(row => row.id === node.id), current)) {
-            current.gatewayUpgradeRecovery = error.code === 'GATEWAY_UPGRADE_FAILED' ? 'verified' : 'unconfirmed';
-          }
-        });
-        throw error;
-      } finally {
-        locks.delete(gateway.id);
-      }
-    },
     node_maintenance: async (job) => {
       const node = (store.read().computeNodes || []).find((row) => row.id === job.targetId || row.id === job.payload?.nodeId);
       if (!node) throw Object.assign(new Error('计算节点不存在'), { status: 404, code: 'NODE_NOT_FOUND' });
@@ -1092,7 +1018,7 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
       const node = store.read().computeNodes.find(row => row.id === job.targetId);
       if (![gatewayComponent.id, gatewayImageComponent.id].includes(job.payload?.componentId)
           || (job.payload.componentId === gatewayComponent.id) !== Boolean(job.payload.gateway)) {
-        throw Object.assign(new Error('网关部署参数无效'), { retryable: false });
+        throw Object.assign(new Error('旧网关清理参数无效'), { retryable: false });
       }
       const gatewayId = job.payload.gateway?.id;
       const locks = gatewayOperationLocks(store);
@@ -1108,12 +1034,7 @@ export function createNodeComponentJobHandlers({ store, vault = null, sshRunner 
       const node = (store.read().computeNodes || []).find((row) => row.id === job.targetId || row.id === job.payload?.nodeId);
       if (!node) throw Object.assign(new Error('计算节点不存在'), { status: 404, code: 'NODE_NOT_FOUND' });
       const onProgress = createJobProgressUpdater(store, job.id);
-      if (job.payload?.componentId === gatewayComponent.id) {
-        return deployGateway({ store, vault, node, job, driverFactory, sshRunner, ikuaiFactory, onProgress });
-      }
-      if (job.payload?.componentId === gatewayImageComponent.id && (!node.enabled || templateNodeScope(node) !== job.payload.nodeScope)) {
-        throw Object.assign(new Error('网关下载目标已变更或停用'), { retryable: false });
-      }
+      if (job.payload?.componentId?.startsWith(gatewayComponent.id)) throw Object.assign(new Error('旧托管功能已退役'), { retryable: false });
       const result = await installNodeComponent({
         store,
         node,

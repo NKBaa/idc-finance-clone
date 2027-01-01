@@ -1,3 +1,5 @@
+import { registerOperations, pendingReview } from './operations-routes.mjs';
+import { enforceLimit } from './operations-state.mjs';
 import { isIP } from 'node:net';
 import { configuration, hasLegacyDdosCharge, normalizeOptions, normalizePricing, normalizeDdosProtectionLevel, optionPrice, legacyDdosRefundError, upgradeUnitPrice } from './pricing.mjs';
 import { nicAllocationProblem, NIC_BANDWIDTH_MAX_MBPS } from '../public/nic-allocation.js';
@@ -15,9 +17,7 @@ import { MODERN_VM_PREFERENCES } from './vm-preferences.mjs';
 import { isNetworkInterfaceName, networkInterfaceTotals, nodeBandwidthSummary, nodeNetworkIdentity, readNodeNetwork } from './node-network-metrics.mjs';
 import { bindNodeTemplate, unbindNodeTemplate, removeNodeTemplateBindings, selectNodeRescueIso, DEFAULT_GITHUB_TEMPLATE_REPO, gatewayImageComponent, importGitHubTemplate, inspectNodeComponents, installNodeComponent, listGitHubTemplates, runNodeMaintenance } from './node-components.mjs';
 import { deleteNodeImage, isActiveNodeDownload, listNodeImages, NODE_DOWNLOAD_TYPES, parseNodeImageDownload, requireNodeImageTarget } from './node-images.mjs';
-import { checkGatewayRemoval, confirmGatewayAbsent, gatewayAgentVersion, gatewayComponent, gatewayNetwork, gatewayNetworkChoices, gatewayReleaseTarget, productionGatewayNetwork, productionGatewayResources, recoverGateway, releaseGatewayAddress } from './web-gateway.mjs';
-import { websiteAgent } from './website-agent.mjs';
-import { registerWebsiteRoutes, resolveWebsiteLimit } from './website-routes.mjs';
+import { checkGatewayRemoval, confirmGatewayAbsent, gatewayComponent, gatewayReleaseTarget, releaseGatewayAddress } from './legacy-gateway.mjs';
 import { detectedPveNetworkMode, extractPveVmSpecs, hasNodeMetrics, hasPveSerialConsole, pveBandwidthNicSlots, pveNetworkInterfaces, pveNicBandwidthPatch, pvePlanBandwidthPatch, pveVmDisks } from './compute/pve-driver.mjs';
 import { normalizeIpEntry, parseIpRanges, normalizeNatRule, allocateAddress, canonicalIpAddress, isAddressAvailable, isPublicIpv4, releaseAddress, releaseAddressesForInstance } from './ipam.mjs';
 import { normalizeCoupon, couponAvailable } from './coupons.mjs';
@@ -154,7 +154,6 @@ function productInput(body, old = {}) {
     networkMode: value.networkMode == null || value.networkMode === '' ? 'nat' : choose(value.networkMode, 'networkMode', ['nat', 'dedicated']),
     allowDedicatedSwitch: choose(value.allowDedicatedSwitch ?? false, 'allowDedicatedSwitch', [true, false]),
     maxNatRules: optionalLimit(value.maxNatRules, 'maxNatRules'),
-    maxWebsites: optionalLimit(value.maxWebsites, 'maxWebsites'),
     maxSnapshots: optionalLimit(value.maxSnapshots, 'maxSnapshots'),
     maxBackups: optionalLimit(value.maxBackups, 'maxBackups'),
     diskIoLimits: normalizeDiskIoLimits(value.diskIoLimits),
@@ -716,6 +715,8 @@ addRoute('POST', '/register', 'guest', '{ email, name, password, username?, turn
     if (db.users.some(row => row.email === fields.email)) conflict('邮箱已注册');
     if (Object.hasOwn(c.body, 'username')) fields.username = assignableUsername(db, c.body.username);
     const created = addUser(db, fields);
+    const invitedBy = db.users.find(u => u.id === c.body.inviter && !u.disabled && u.role === 'customer' && u.id !== created.id);
+    if (db.settings?.referralPercent && invitedBy) addRow(db,'referrals',{ userId: invitedBy.id, invited: created.id, percent: db.settings.referralPercent, status: 'pending' });
     if (c.ip) created.registeredIp = c.ip;
     return created;
   });
@@ -834,10 +835,10 @@ addRoute('POST', '/account/totp/disable', 'customer', '{ code } → User', c => 
     return asUser(row);
   });
 });
+registerOperations(addRoute, { invalid, integer, text, get, choose, forbidden, conflict, money, reply, attachment, customerTicket });
 registerIdentityRoutes(addRoute, { fail, invalid, conflict, text, choose, get, now, log });
 registerBackupRoutes(addRoute, { fail, notFound, text, now, log, instanceForActor, canManageInstanceAsOperator, adminCheckoutOwner, historyPage });
 registerAdminVmCreationRoutes(addRoute, { invalid, text, choose, integer, decimal });
-registerWebsiteRoutes(addRoute);
 addRoute('POST', '/logout', 'customer', '{} → { ok: true }', async c => { await c.logout(); return { ok: true }; });
 function localCheckoutNode(db, product, image) {
   if (isLegacyUpstreamProduct(product) || product.kind !== 'cloud') return null;
@@ -992,6 +993,9 @@ addRoute('GET', '/dashboard', 'customer', '无 → Dashboard', c => {
     .map(({ id, kind, name, product, expiresAt }) => ({ id, kind, name: name || product?.name, expiresAt }));
   return {
     user: asUser(c.user),
+    staffRole: c.db.staff?.find(r => r.userId === c.user.id)?.role,
+    serviceReminders: c.db.operationsNotices.filter(n => n.serviceKey && !n.withdrawnAt && n.userId === c.user.id
+      && !c.db.noticeReceipts.some(r => r.userId === c.user.id && r.noticeId === n.id)).map(({ title, content }) => ({ title, content })),
     instances: instances.slice(0, 5).map(customerInstance),
     expiringInstances,
     pendingOrders: ownerRows(c.db, 'orders', c.user).filter(o => ['unpaid', 'pending', 'provisioning'].includes(o.status) && (!o.instanceIds || o.instanceIds.length === 0))
@@ -1588,6 +1592,7 @@ function submitCheckout(c, admin = false) {
       ...(templateSelection && { templateSelection, nodeId: templateSelection.nodeId }),
       hostname: text(c.body.hostname ?? '', 'hostname', 0, 63), autoRenew: choose(c.body.autoRenew ?? false, 'autoRenew', [true, false]), instanceIds: [], payment: '钱包',
       ...(admin && { total: 0, payment: '管理员开通', createdByAdmin: c.user.id, permanent, nodeId: checkoutNode.id }) });
+    enforceLimit(db, user.id);
     if (initialPassword) (db.orderCredentials ||= {})[order.id] = c.vault.encrypt(initialPassword);
     if (!admin && !deferred) money(db, user, -q.total, '新订单', '订单扣款', order.id);
     if (q.couponId) {
@@ -2042,6 +2047,8 @@ async function reserveDiskChange(c, instance, { sizeGB, curSizeGB, reqKey, paylo
       } : { requestedDataDiskGB: sizeGB }),
       deliveryMode: row.deliveryMode || (row.pve ? 'pve' : ''),
     });
+    order.quotaDiskDelta = Math.max(0,sizeGB-curSizeGB);
+    enforceLimit(db, owner.id, ['disk']);
     row.pendingBillingChange = { orderId: order.id, operation: system ? 'resize-disk' : 'data-disk', requestedAt: now() };
     if (chargedCents > 0) {
       money(db, owner, -chargedCents, '升降级订单', `实例 #${row.id} ${curSizeGB > 0 ? '扩容' : '添加'}${diskName}至 ${sizeGB}GB`, order.id, c.user.id);
@@ -2814,6 +2821,7 @@ addRoute('POST', '/instances/:id/upgrade', 'customer', '{ cpu?, memory?, bandwid
       total: Math.max(0, q.proratedCents), instanceIds: [row.id], payment: '钱包',
       deliveryMode: row.deliveryMode || (row.pve ? 'pve' : ''),
     });
+    enforceLimit(db, row.userId, Object.keys(q.target).filter(k => q.target[k] > q.current[k]));
     if (reqKey) db.idempotency.push({ userId: c.user.id, key: reqKey, payload: signature, orderId: order.id });
     log(db, c.user, `创建实例 #${row.id} 升降级订单 #${order.id}`, { orderId: order.id, instanceId: row.id });
     return structuredClone(order);
@@ -2909,6 +2917,7 @@ async function payUpgradeOrder(c, orderId) {
     Object.assign(pending, { status: 'provisioning', paidAt: now(), lockedUntil: '', nodeId: node?.id || null,
       ...(plan && { hardwareVerification: plan }),
     });
+    enforceLimit(db, row.userId, Object.keys(q.target).filter(k => q.target[k] > q.current[k]));
     row.pendingBillingChange = { orderId: order.id, operation: 'upgrade', requestedAt: now() };
     if (q.proratedCents > 0) {
       money(db, owner, -q.proratedCents, '升降级订单', `实例 #${row.id} 规格升降级`, order.id, c.user.id);
@@ -3274,7 +3283,7 @@ addRoute('POST', '/instances/:id/renew', 'customer', '{ months, requestId } → 
   const createdAt = now();
   const startAt = new Date(Math.max(Date.parse(createdAt), Date.parse(instance.expiresAt) || 0)).toISOString();
   const endAt = new Date(Date.parse(startAt) + months * MONTH).toISOString();
-  const order = addRow(db, 'orders', { createdAt, servicePeriod: { startAt, endAt }, userId: user.id, type: '续费订单', status: 'fulfilled', productId: instance.productId, product: instance.product,
+  const order = addRow(db, 'orders', { createdAt, previousExpiry: instance.expiresAt, servicePeriod: { startAt, endAt }, userId: user.id, type: '续费订单', status: 'fulfilled', productId: instance.productId, product: instance.product,
     image: instance.image, months, quantity: 1, total: instance.monthlyPrice * months, payment: '钱包', instanceIds: [instance.id],
     ipv6MonthlyCents: renewalIpv6MonthlyCents(db, instance) });
   money(db, user, -order.total, '续费订单', '续费扣款', order.id); instance.expiresAt = endAt;
@@ -3391,14 +3400,21 @@ addRoute('POST', '/tickets', 'customer', '{ title, category, content, instanceId
   const instanceId = c.body.instanceId == null ? null : get(db, 'instances', integer(c.body.instanceId, 'instanceId', 1), c.user.id).id;
   const priority = choose(c.body.priority ?? 'normal', 'priority', ['low', 'normal', 'high', 'urgent']);
   const row = addRow(db, 'tickets', { userId: c.user.id, instanceId, status: 'open', updatedAt: now(), title: text(c.body.title, 'title'),
-    category: choose(c.body.category, 'category', CATEGORIES), priority, slaDueAt: ticketSlaDue(priority), assignedTo: null, messages: [{ author: 'customer', content: text(c.body.content, 'content', 1, 10000), createdAt: now() }] });
+    category: choose(c.body.category, 'category', CATEGORIES), priority, slaDueAt: ticketSlaDue(priority), assignedTo: null, messages: [{ author: 'customer', ...attachment(c.body.attachment), content: text(c.body.content, 'content', 1, 10000), createdAt: now() }] });
   log(db, c.user, `创建工单 #${row.id}`);
   return customerTicket(row);
 }));
-function reply(db, id, owner, actor, content, email, internal = false) {
+function attachment(value) {
+  if (!value) return {};
+  if (typeof value !== 'string' || value.length > 410000 || !/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) invalid('attachment');
+  const bytes = Buffer.from(value.split(',')[1], 'base64');
+  if (bytes.length > 300 * 1024 || !bytes.subarray(0, value.startsWith('data:image/png') ? 8 : 3).equals(Buffer.from(value.startsWith('data:image/png') ? '89504e470d0a1a0a' : 'ffd8ff','hex'))) invalid('attachment');
+  return { attachment: value };
+}
+function reply(db, id, owner, actor, content, email, internal = false, image = {}) {
   const ticket = get(db, 'tickets', id, owner);
   if (ticket.status === 'closed') conflict('工单已关闭');
-  ticket.messages.push({ author: actor.role, content: text(content, 'content', 1, 10000), internal: internal === true, createdAt: now() });
+  ticket.messages.push({ ...image, author: actor.role, content: text(content, 'content', 1, 10000), internal: internal === true, createdAt: now() });
   ticket.updatedAt = now();
   let emailJob;
   if (!internal && owner === undefined && actor.role === 'admin' && actor.id !== ticket.userId) {
@@ -3407,7 +3423,7 @@ function reply(db, id, owner, actor, content, email, internal = false) {
   log(db, actor, `回复工单 #${id}`, { ticketId: id, ...(emailJob ? { emailJobId: emailJob.id } : {}) });
   return ticket;
 }
-addRoute('POST', '/tickets/:id/replies', 'customer', '{ content } → Ticket', c => c.write(db => customerTicket(reply(db, c.params.id, c.user.id, c.user, c.body.content, c.email))));
+addRoute('POST', '/tickets/:id/replies', 'customer', '{ content } → Ticket', c => c.write(db => customerTicket(reply(db, c.params.id, c.user.id, c.user, c.body.content, c.email, false, attachment(c.body.attachment)))));
 addRoute('POST', '/tickets/:id/close', 'customer', '{} → Ticket', c => c.write(db => {
   const row = get(db, 'tickets', c.params.id, c.user.id);
   if (row.status !== 'closed') { row.status = 'closed'; row.updatedAt = now(); log(db, c.user, `关闭工单 #${row.id}`); }
@@ -3910,23 +3926,8 @@ addRoute('POST', '/admin/jobs/:id/retry', 'admin', '{} → AsyncJob', async c =>
       conflict('创建结果待核对，请在 PVE 检查该 VMID');
     }
     if (row.status !== 'failed' && !(row.status === 'cancelled' && row.payload?.archiveKind === 'multipart')) conflict('仅失败或已取消的分卷任务可以重试');
-    if (row.type === 'node_gateway_upgrade') {
-      if (db.asyncJobs.some(other => other.id !== row.id && other.targetId === row.targetId
-          && other.payload?.componentId?.startsWith(gatewayComponent.id) && ['pending', 'running'].includes(other.status))) {
-        conflict('请等待网关任务结束后再升级');
-      }
-      return addPendingJob(db, { type: row.type, targetType: row.targetType, targetId: row.targetId, payload: { ...row.payload } });
-    }
-    if (row.type === 'node_component_install' && row.payload?.componentId === gatewayComponent.id) {
-      const node = db.computeNodes.find(item => item.id === row.targetId);
-      if (!node || templateNodeScope(node) !== row.payload.nodeScope || row.payload.gatewayMode !== 'public') {
-        conflict('网关部署节点或网络配置已变化，请重新提交部署任务');
-      }
-      if (db.asyncJobs.some(other => other.id !== row.id && other.targetId === row.targetId
-          && other.payload?.componentId === gatewayComponent.id && ['pending', 'running'].includes(other.status))) {
-        conflict('该节点已有网关部署任务正在执行');
-      }
-    }
+    if (row.type?.startsWith('website_') || row.type === 'node_gateway_upgrade'
+        || (row.type === 'node_component_install' && row.payload?.componentId?.startsWith(gatewayComponent.id))) conflict('旧托管功能已退役');
     if (row.payload?.archiveKind === 'multipart') {
       if (db.asyncJobs.some(other => other.id !== row.id && other.payload?.cacheKey === row.payload.cacheKey && ['pending','running'].includes(other.status))) conflict('相同版本已有导入任务');
       if (row.status === 'cancelled') {
@@ -4068,26 +4069,20 @@ addRoute('POST', '/admin/ip-addresses', 'admin', '{ nodeId, poolType, addresses,
   log(db, c.user, `导入 IP 地址 ${created.length} 个`);
   return created;
 }));
-addRoute('POST', '/admin/ip-addresses/:id/recover-gateway', 'admin', '{ reservation } → { id, vmid }', async c => {
-  const address = c.db.ipAddresses.find(row => row.id === c.params.id);
-  const target = gatewayReleaseTarget(c.db, address);
-  if (!target || address.gatewayReservation !== c.body.reservation) conflict('网站网关正在使用该地址');
-  return withRawVmLock(c.store, address.nodeId, target.vmid, () => recoverGateway({
-    store: c.store, addressId: address.id, reservation: address.gatewayReservation, actor: c.user,
-    verify: async (node, gateway) => websiteAgent(node, gateway, c.vault).status({ recover: true }),
-  }));
-});
 addRoute('POST', '/admin/ip-addresses/:id/release-gateway', 'admin', '{ reservation } → IpAddress', async c => {
   const address = c.db.ipAddresses.find(row => row.id === c.params.id);
   const target = gatewayReleaseTarget(c.db, address);
-  if (!target || address.gatewayReservation !== c.body.reservation) conflict('网站网关正在使用该地址');
+  if (!target || address.gatewayReservation !== c.body.reservation) conflict('旧托管网关正在使用该地址');
   return withRawVmLock(c.store, address.nodeId, target.vmid, async () => {
     if (!await confirmGatewayAbsent(target, c.vault).catch(() => false)) conflict('无法确认网关虚拟机已移除，地址仍保留');
+    for (const rule of c.store.read().natRules.filter(row => row.gatewayIdentity === target.identity)) {
+      await removeNatMapping(c.store, node => createIkuaiClient(node, c.vault), rule);
+    }
     return c.write(db => {
       const entry = db.ipAddresses.find(row => row.id === c.params.id);
       const latest = gatewayReleaseTarget(db, entry);
       if (latest?.identity !== target.identity || latest.scope !== target.scope || latest.vmid !== target.vmid
-          || entry.gatewayReservation !== c.body.reservation) conflict('网站网关正在使用该地址');
+          || entry.gatewayReservation !== c.body.reservation) conflict('旧托管网关正在使用该地址');
       releaseGatewayAddress(db, entry);
       log(db, c.user, `核对网关 ${entry.nodeId}/${target.vmid} 后释放预留地址 ${entry.ip}`);
       return entry;
@@ -4098,10 +4093,10 @@ addRoute('PATCH', '/admin/ip-addresses/:id', 'admin', 'Partial<IpAddressInput> �
   const index = db.ipAddresses.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
   if (isAdminVmAddressReserved(db, c.params.id)) conflict('地址已被虚拟机创建任务预留');
-  if (db.ipAddresses[index].gatewayReservation) conflict('网站网关正在使用该地址');
-  if (db.ipAddresses[index].websiteGatewayId) conflict('请先停用网站并等待网关清理完成');
+  if (db.ipAddresses[index].gatewayReservation) conflict('旧托管网关正在使用该地址');
+  if (db.ipAddresses[index].websiteGatewayId) conflict('请先退役旧托管网关');
   const entry = normalizeIpEntry({ ...db.ipAddresses[index], ...c.body }, db.ipAddresses[index]);
-  if (db.ipAddresses.some(row => row.nodeId === entry.nodeId && row.ip === entry.ip && row.gatewayReservation)) conflict('网站网关正在使用该地址');
+  if (db.ipAddresses.some(row => row.nodeId === entry.nodeId && row.ip === entry.ip && row.gatewayReservation)) conflict('旧托管网关正在使用该地址');
   db.ipAddresses[index] = entry;
   log(db, c.user, `更新 IP 地址 ${entry.ip}`);
   return entry;
@@ -4129,8 +4124,8 @@ addRoute('POST', '/admin/ip-addresses/batch-delete', 'admin', '{ ids: string[] }
 addRoute('DELETE', '/admin/ip-addresses/:id', 'admin', '路径 id → { id }', c => c.write(db => {
   const index = db.ipAddresses.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
-  if (db.ipAddresses[index].gatewayReservation) conflict('网站网关正在使用该地址');
-  if (db.ipAddresses[index].websiteGatewayId) conflict('请先停用网站并等待网关清理完成');
+  if (db.ipAddresses[index].gatewayReservation) conflict('旧托管网关正在使用该地址');
+  if (db.ipAddresses[index].websiteGatewayId) conflict('请先退役旧托管网关');
   if (['reserved', 'allocated'].includes(db.ipAddresses[index].status)) conflict('地址已分配，不能删除');
   const [entry] = db.ipAddresses.splice(index, 1);
   log(db, c.user, `删除 IP 地址 ${entry.ip}`);
@@ -4191,6 +4186,7 @@ addRoute('POST', '/admin/nat-rules', 'admin', 'NatRuleInput → NatRule', async 
 addRoute('DELETE', '/admin/nat-rules/:id', 'admin', '路径 id → { id }', async c => {
   const rule = c.db.natRules.find(row => row.id === c.params.id);
   if (!rule) notFound();
+  if (rule.gatewayIdentity) conflict('请先退役旧托管网关');
   const remove = async () => {
     const current = c.store.read().natRules.find(row => row.id === rule.id);
     if (!current) return { id: rule.id };
@@ -4260,6 +4256,12 @@ addRoute('PATCH', '/admin/compute-nodes/:id', 'admin', 'Partial<ComputeNodeInput
   const index = db.computeNodes.findIndex((row) => row.id === c.params.id);
   if (index < 0) notFound();
   const node = normalizeComputeNode(c.body, db.computeNodes[index], { vault: c.vault });
+  const previous = db.computeNodes[index];
+  if (db.infraVms.some(row => row.nodeId === node.id && row.gatewayIdentity)
+      && (templateNodeScope(previous) !== templateNodeScope(node) || previous.ikuai?.endpoint !== node.ikuai?.endpoint || previous.ikuai?.mode !== node.ikuai?.mode
+        || previous.ikuai?.proxyViaSsh !== node.ikuai?.proxyViaSsh || previous.ssh?.host !== node.ssh?.host || previous.ssh?.port !== node.ssh?.port
+        || previous.ikuai?.wanInterface !== node.ikuai?.wanInterface || previous.ikuai?.publicHost !== node.ikuai?.publicHost))
+    conflict('请先退役旧托管网关');
   db.computeNodes[index] = node;
   log(db, c.user, `更新计算节点 ${node.id}`);
   return publicComputeNode(node, c.vault);
@@ -4388,21 +4390,6 @@ addRoute('GET', '/admin/compute-nodes/:id/components', 'admin', '无 → NodeCom
   const db = c.store.read();
   const current = get(db, 'computeNodes', node.id);
   const jobs = nodeJobs(db, node.id);
-  if (status.gateway) {
-    const wanName = current.ikuai?.wanInterface || 'wan1';
-    const wan = current.ikuai && typeof createIkuaiClient(current, c.vault).getWanInterfaces === 'function'
-      ? await createIkuaiClient(current, c.vault).getWanInterfaces().catch(() => [])
-      : [];
-    status.gateway.publicIngress = wan.find(row => row.name === wanName && row.enabled)?.publicAddress
-      || current.ikuai?.publicHost || '';
-    status.gateway.network = gatewayNetwork(db, current, { interfaces: status.pve.bridges });
-    status.gateway.networkOptions = gatewayNetworkChoices(db, current, { interfaces: status.pve.bridges });
-    status.gateway.instances = db.infraVms.filter(row => row.nodeId === node.id && row.gatewayIdentity)
-      .map(({ id, vmid, name, gatewayVersion, gatewayNetwork, gatewayUpgradeRecovery }) => ({
-        id, vmid, name, version: gatewayVersion, ip: gatewayNetwork?.ip,
-        needsUpgrade: gatewayVersion !== gatewayAgentVersion, upgradeRecovery: gatewayUpgradeRecovery || '',
-      }));
-  }
   const aliases = new Map(Object.entries(db.nodeTemplateCache || {})
     .filter(([key, cache]) => cache.nodeId === node.id && status.templates?.some(vm =>
       vm.vmid === cache.vmid && vm.name === importedTemplateName(key))).map(([, cache]) => [cache.vmid, cache.alias]));
@@ -4422,32 +4409,12 @@ addRoute('GET', '/admin/compute-nodes/:id/jobs', 'admin', '无 → { jobs }', c 
   const jobs = nodeJobs(c.db, node.id, true);
   return { jobs };
 });
-addRoute('POST', '/admin/compute-nodes/:id/gateways/:gatewayId/upgrade', 'admin', '无 → { job }', c => {
-  const db = c.store.read();
-  const node = get(db, 'computeNodes', c.params.id);
-  const gateway = get(db, 'infraVms', Number(c.params.gatewayId));
-  if (gateway.role !== 'gateway' || gateway.nodeId !== node.id) notFound();
-  if (!node.enabled || node.driverType !== 'pve' || !node.ssh?.enabled) conflict('请先启用节点并确认 SSH 连接');
-  if (gateway.gatewayScope !== templateNodeScope(node) || !gateway.gatewayIdentity) conflict('网关虚拟机身份未确认，请先核对上次恢复结果');
-  if (gateway.gatewayVersion === gatewayAgentVersion) return { job: null, upToDate: true, version: gateway.gatewayVersion };
-  const active = db.asyncJobs.find(job => job.targetId === node.id && ['pending', 'running'].includes(job.status)
-    && job.payload?.componentId?.startsWith(gatewayComponent.id)
-    && (job.type === 'node_gateway_upgrade' || job.type === 'node_component_install' || job.type === 'node_component_delete'));
-  if (active?.type === 'node_gateway_upgrade' && active.payload?.gatewayId === gateway.id) return { job: active };
-  if (active) conflict('请等待网关任务结束后再升级');
-  const job = enqueueJob(c.store, { type: 'node_gateway_upgrade', targetType: 'node', targetId: node.id,
-    payload: { nodeId: node.id, gatewayId: gateway.id, componentId: gatewayComponent.id,
-      identity: gateway.gatewayIdentity, vmid: String(gateway.vmid), nodeScope: templateNodeScope(node),
-      actorId: c.user.id, fromVersion: gateway.gatewayVersion, toVersion: gatewayAgentVersion } });
-  c.write(state => log(state, c.user, `提交网关升级任务 #${job.id} (${node.id}/${gateway.vmid})`));
-  return { job };
-});
-addRoute('DELETE', '/admin/compute-nodes/:id/components/:componentId', 'admin', '?gatewayId= 可选，force=1 一并删除关联网站配置 → { job }', c => {
+addRoute('DELETE', '/admin/compute-nodes/:id/components/:componentId', 'admin', '?gatewayId= 旧托管网关标识 → { job }', c => {
   const db = c.store.read();
   const node = get(db, 'computeNodes', c.params.id);
   const componentId = choose(c.params.componentId, 'componentId', [gatewayComponent.id, gatewayImageComponent.id]);
   const gateway = componentId === gatewayComponent.id ? get(db, 'infraVms', Number(c.url.searchParams.get('gatewayId'))) : null;
-  const force = Boolean(gateway) && c.url.searchParams.get('force') === '1';
+  const force = Boolean(gateway);
   if (gateway && (!gateway.gatewayIdentity || gateway.nodeId !== node.id)) conflict('网关虚拟机身份未确认，请先核对上次恢复结果');
   const duplicate = db.asyncJobs.find(job => job.type === 'node_component_delete' && job.targetId === node.id
     && job.payload?.componentId === componentId && job.payload.gateway?.id === gateway?.id
@@ -4469,24 +4436,11 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   if (!node) notFound();
   if (!node.ssh?.enabled) throw fail(409, 'NODE_SSH_DISABLED', '请先开启该计算节点的「节点 SSH 直传」并填写 SSH 凭据');
   const componentId = text(c.body.componentId || 'custom', 'componentId', 1, 80);
-  const gateway = componentId === gatewayComponent.id;
-  const gatewayDownload = componentId === gatewayImageComponent.id;
-  if ((gateway || gatewayDownload) && c.db.asyncJobs.some(job => job.type === 'node_gateway_upgrade'
-      && job.targetId === node.id && ['pending', 'running'].includes(job.status))) conflict('请等待网关升级结束后再操作');
-  if ((gateway || gatewayDownload) && c.db.asyncJobs.some(job => job.type === 'node_component_delete'
-      && job.targetId === node.id && ['pending', 'running'].includes(job.status))) conflict('网关删除任务正在执行，请稍后重试');
-  if (gatewayDownload && (node.driverType !== 'pve' || !node.enabled || c.body.async === false
-      || c.body.customUrl || c.body.filename || c.body.kind)) {
-    throw fail(409, 'GATEWAY_DOWNLOAD_INVALID', '请核对节点及隔离网关模板版本');
-  }
-  if (gateway && (node.driverType !== 'pve' || !node.enabled || c.body.async === false || c.body.customUrl
-      || c.body.mode !== 'public' || c.body.sha256 !== gatewayComponent.sha256)) {
-    throw fail(409, 'GATEWAY_DEPLOY_INVALID', '请核对节点及生产网关模板版本');
-  }
+  if (componentId.startsWith(gatewayComponent.id)) conflict('旧托管功能已退役');
   const customUrl = text(c.body.customUrl ?? '', 'customUrl', 0, 500);
   const filename = text(c.body.filename ?? '', 'filename', 0, 120);
   const kind = text(c.body.kind ?? '', 'kind', 0, 32);
-  const applyToNode = !gatewayDownload && c.body.applyToNode !== false;
+  const applyToNode = c.body.applyToNode !== false;
   if (c.body.async === false) {
     const result = await installNodeComponent({ store: c.store, node, vault: c.vault, componentId, customUrl, filename, kind, applyToNode });
     c.write(db => log(db, c.user, `节点 ${node.id} 安装组件 ${componentId}`));
@@ -4494,23 +4448,11 @@ addRoute('POST', '/admin/compute-nodes/:id/components/install', 'admin', '{ comp
   }
   const duplicate = (c.db.asyncJobs || []).find((j) => j.type === 'node_component_install' && j.targetId === node.id && j.payload?.componentId === componentId && ['pending', 'running'].includes(j.status));
   if (duplicate) return { job: duplicate };
-  let requestedNetwork = c.body.network;
-  if (gateway && !String(requestedNetwork?.publicIngress || '').trim()) {
-    const wanName = node.ikuai?.wanInterface || 'wan1';
-    const wan = node.ikuai ? await createIkuaiClient(node, c.vault).getWanInterfaces().catch(() => []) : [];
-    requestedNetwork = { ...requestedNetwork, publicIngress: wan.find(row => row.name === wanName && row.enabled)?.publicAddress
-      || node.ikuai?.publicHost || '' };
-  }
-  const network = gateway && productionGatewayNetwork(c.db, node, requestedNetwork, { invalid });
-  const resources = gateway && productionGatewayResources(c.body.resources, invalid);
   const job = enqueueJob(c.store, {
     type: 'node_component_install',
     targetType: 'node',
     targetId: node.id,
-    payload: gateway
-      ? { nodeId: node.id, componentId, gatewayMode: 'public', network, resources, nodeScope: templateNodeScope(node), storage: node.pve.storage, sha256: gatewayComponent.sha256, actorId: c.user.id }
-      : { nodeId: node.id, componentId, customUrl, filename, kind, applyToNode, actorId: c.user.id,
-        ...(gatewayDownload && { nodeScope: templateNodeScope(node) }) },
+    payload: { nodeId: node.id, componentId, customUrl, filename, kind, applyToNode, actorId: c.user.id },
   });
   c.write(db => log(db, c.user, `节点 ${node.id} 提交组件下载任务 #${job.id} (${componentId})`));
   return { job };
@@ -5055,12 +4997,14 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/resize-disk', 'admin', '{ sizeGB 
 });
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/rescue', 'admin', '{ mode: enter|exit } → { vmid, mode }', async c => {
   const { nodeId, vmid, node, driver } = resolveAdminPveVm(c);
+  if (c.db.infraVms.some(row => row.nodeId === nodeId && String(row.vmid) === vmid && row.gatewayIdentity)) conflict('请先退役旧托管网关');
   if (typeof driver.rescue !== 'function') throw fail(409, 'PVE_RESCUE_UNAVAILABLE', '虚拟机没有可用的救援接口');
   const instance = c.linkedInstanceId ? get(c.db, 'instances', c.linkedInstanceId) : null;
   return changeVmRescue(c, { instance, driver, vmid, nodeId, node });
 });
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/reinstall', 'admin', '{ image?, cores?, memoryMB?, diskGB? } → { vmid, reinstalled }', async c => {
   const { nodeId, vmid, node, driver } = resolveAdminPveVm(c);
+  if (c.db.infraVms.some(row => row.nodeId === nodeId && String(row.vmid) === vmid && row.gatewayIdentity)) conflict('请先退役旧托管网关');
   if (!canReinstall(driver, true)) throw safeReinstallUnavailable();
   const cfg = await driver.config?.(vmid).catch(() => ({})) || {};
   const diskIoLimits = c.linkedInstanceId ? instanceDiskIoLimits(get(c.db, 'instances', c.linkedInstanceId)) : null;
@@ -5097,6 +5041,7 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/snapshots', 'admin', '{ name, des
 });
 addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/snapshots/:snapName/rollback', 'admin', '{} → { rolledBack }', async c => {
   const { nodeId, vmid, driver } = resolveAdminPveVm(c);
+  if (c.db.infraVms.some(row => row.nodeId === nodeId && String(row.vmid) === vmid && row.gatewayIdentity)) conflict('请先退役旧托管网关');
   const instance = c.linkedInstanceId ? get(c.db, 'instances', c.linkedInstanceId) : null;
   const diskIoLimits = instanceDiskIoLimits(instance);
   const result = await driver.rollbackSnapshot(vmid, c.params.snapName,
@@ -5140,7 +5085,7 @@ addRoute('POST', '/admin/pve/vms/:nodeId/:vmid/power', 'admin', '{ action: start
   return { vmid, status: status?.status || (action === 'stop' || action === 'shutdown' ? 'stopped' : 'running') };
 });
 function removeInfraVm(db, infra) {
-  if (db.websites?.some(site => site.gatewayId === infra.id)) conflict('请先清理网关上的网站');
+  if (infra.gatewayIdentity) conflict('请先退役旧托管网关');
   db.infraVms = db.infraVms.filter(row => row.id !== infra.id);
   unlinkInfraVm(db, infra);
 }
@@ -5211,7 +5156,7 @@ async function destroyAdminPveVm(c, { nodeId, vmid, purgeBackups = true, templat
     throw fail(409, 'PVE_TEMPLATE_IN_USE', '正在使用该模板开通实例，请稍后删除');
   }
   const infraEntry = (c.db.infraVms || []).find((row) => String(row.vmid) === vmid && (row.nodeId || 'direct') === nodeId);
-  if (infraEntry && c.db.websites?.some(site => site.gatewayId === infraEntry.id)) conflict('请先清理网关上的网站');
+  if (infraEntry?.gatewayIdentity) conflict('请先退役旧托管网关');
   if (infraEntry && infraEntry.protected !== false && !c.body?.forceInfra) {
     throw fail(409, 'INFRA_VM_PROTECTED', `虚拟机 #${vmid} 已认领为基础设施（${infraEntry.name || infraEntry.role}），受销毁保护；如需删除请先解除基础设施认领`);
   }
@@ -5355,6 +5300,7 @@ addRoute('PATCH', '/admin/infra-vms/:id', 'admin', '{ name?, role?, managementIp
   const row = get(c.db, 'infraVms', c.params.id);
   return withRawVmLock(c.store, row.nodeId || 'direct', String(row.vmid), () => c.write(db => {
     const infra = get(db, 'infraVms', c.params.id);
+    if (infra.gatewayIdentity) conflict('请先退役旧托管网关');
     const next = infraClaimFields(c.body, infra);
     syncInfraClaim(db, { ...infra, ...next }, infra);
     const { syncToNode, ...fields } = next;
@@ -5501,7 +5447,7 @@ function claimAddressEntries(db, nodeId, addressesByPool, reusableInstanceId) {
     conflict('地址已被虚拟机创建任务预留');
   }
   const reusable = row => reusableInstanceId != null && row.instanceId === reusableInstanceId;
-  if (entries.some(row => row.gatewayReservation || (row.websiteGatewayId && !reusable(row)))) conflict('网站网关正在使用该地址');
+  if (entries.some(row => row.gatewayReservation || (row.websiteGatewayId && !reusable(row)))) conflict('旧托管网关正在使用该地址');
   const occupied = entries.find(row => !reusable(row)
     && (row.instanceId != null || row.orderId != null || row.status === 'allocated'));
   if (occupied) conflict(`IP 地址 ${occupied.ip} 已关联其他订单或实例`);
@@ -5613,7 +5559,6 @@ async function claimAdminVm(c, vmid) {
     ? integer(Number(c.body.monthlyPrice), 'monthlyPrice', 0) : product.monthlyPrice;
   const actualImage = text(c.body.image ?? '', 'image', 0, 80) || detached?.image || product.images?.[0] || '';
   const claimMaxNat = optionalLimit(c.body.maxNatRules, 'maxNatRules');
-  const claimMaxWebsites = optionalLimit(c.body.maxWebsites, 'maxWebsites');
   const claimMaxSnaps = optionalLimit(c.body.maxSnapshots, 'maxSnapshots');
   const claimMaxBackups = optionalLimit(c.body.maxBackups, 'maxBackups');
 
@@ -5741,7 +5686,6 @@ async function claimAdminVm(c, vmid) {
       initialUser: detected.cloudUser || 'root',
       ...(encryptedPassword ? { initialPasswordEnc: encryptedPassword } : {}),
       ...(claimMaxNat !== null ? { maxNatRules: claimMaxNat } : {}),
-      ...(claimMaxWebsites !== null ? { maxWebsites: claimMaxWebsites } : {}),
       ...(claimMaxSnaps !== null ? { maxSnapshots: claimMaxSnaps } : {}),
       ...(claimMaxBackups !== null ? { maxBackups: claimMaxBackups } : {}),
       networkMode, bridge: effectiveBridge,
@@ -6080,14 +6024,13 @@ addRoute('GET', '/admin/instances', 'admin', '无 → AdminInstance[]', c => {
       ownerName: owner?.name ?? '',
       effectiveLimits: {
         maxNatRules: resolveNatRuleLimit(instance, node, c.db),
-        maxWebsites: resolveWebsiteLimit(instance, node, c.db),
         maxSnapshots: resolveSnapshotLimit(node, instance, c.db),
         maxBackups: resolveBackupLimit(node, instance, c.db),
       },
     };
   });
 });
-const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxWebsites?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim?: { productId?, expiryMode?, expiresAt?, monthlyPrice?, traffic?, dataDiskUnitPrice?, image?, initialUser?, currentPassword? } } → Instance';
+const adminInstanceFields = '{ name?, remark?, ip?, maxNatRules?, maxSnapshots?, maxBackups?, deletionLocked?, extendDays?, claim?: { productId?, expiryMode?, expiresAt?, monthlyPrice?, traffic?, dataDiskUnitPrice?, image?, initialUser?, currentPassword? } } → Instance';
 addRoute('GET', '/admin/instances/:id', 'admin', '路径 id → AdminInstance', c => {
   const instance = get(c.db, 'instances', c.params.id);
   if (instance.recordRemovedAt) notFound();
@@ -6404,7 +6347,7 @@ async function updateAdminInstance(c) {
     ip = text(c.body.ip, 'ip', 0, 45);
     if (ip && !isIP(ip)) invalid('ip');
   }
-  const quotaFields = [['maxNatRules', '端口映射上限'], ['maxWebsites', '网站数量上限'], ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限']]
+  const quotaFields = [['maxNatRules', '端口映射上限'], ['maxSnapshots', '快照上限'], ['maxBackups', '备份上限']]
     .filter(([field]) => Object.hasOwn(c.body, field))
     .map(([field, label]) => [field, label, optionalLimit(c.body[field], field)]);
   if (Object.hasOwn(c.body, 'bandwidth')) invalid('bandwidth');
@@ -6412,7 +6355,7 @@ async function updateAdminInstance(c) {
     const instance = lookup(db);
     const checkedQuotas = new Map(quotaFields.map(([field, , value]) => [field, value]));
     if (claim && claim.productId !== instance.productId) {
-      for (const field of ['maxNatRules', 'maxWebsites', 'maxSnapshots', 'maxBackups']) {
+      for (const field of ['maxNatRules', 'maxSnapshots', 'maxBackups']) {
         if (!checkedQuotas.has(field) && instance[field] == null) checkedQuotas.set(field, null);
       }
     }
@@ -6722,6 +6665,7 @@ addRoute('POST', '/admin/users', 'admin', '{ name, email?, username?, password, 
     ? integer(Number(c.body.balance), 'balance', 0)
     : 0;
   const user = addUser(db, { email, name, ...(username ? { username } : {}), password: pass, role });
+  if (db.settings?.approvalCents && initialBalance >= db.settings.approvalCents) conflict('请先创建零余额账号，再通过调整额度提交复核');
   if (initialBalance > 0) money(db, user, initialBalance, '管理员调账', '创建账户初始余额', null, c.user.id);
   user.disabled = c.body.disabled === true;
   user.mustChangePassword = c.body.mustChangePassword === true;
@@ -6758,6 +6702,7 @@ addRoute('PATCH', '/admin/users/:id', 'admin', '{ name?, email?, username?, pass
     if (c.body.balance !== undefined && c.body.balance !== '' && c.body.balance !== null) {
       const nextBalance = integer(Number(c.body.balance), 'balance', 0);
       const delta = nextBalance - Number(user.balance || 0);
+      if (db.settings?.approvalCents && Math.abs(delta) >= db.settings.approvalCents) conflict('请通过调整额度提交复核');
       if (delta !== 0) {
         money(db, user, delta, '管理员调账', `后台调整余额至 ￥${(nextBalance / 100).toFixed(2)}`, null, c.user.id);
       }
@@ -6790,6 +6735,8 @@ addRoute('POST', '/admin/users/:id/adjust-balance', 'admin', '{ mode: add|subtra
   if (target < 0) throw fail(409, 'INSUFFICIENT_FUNDS', '调整后余额不能小于 0');
   const delta = target - cur;
   const noteText = text(c.body.note ?? '', 'note', 0, 200) || (mode === 'add' ? '管理员增加额度' : mode === 'subtract' ? '管理员扣减额度' : `管理员覆盖额度为 ￥${(target / 100).toFixed(2)}`);
+  const approval = pendingReview(db,c.user,{ kind: 'adjust', target: user.id, userId: user.id, amount: delta, balance: cur, note: noteText });
+  if (approval) return { approval };
   let tx = null;
   if (delta !== 0) {
     tx = money(db, user, delta, '管理员调账', noteText, null, c.user.id);
@@ -6806,6 +6753,7 @@ addRoute('POST', '/admin/users/:id/credit', 'admin', '{ amount, note, requestId 
     if (prior.payload !== payload) conflict('请求编号已使用');
     return get(db, 'transactions', prior.transactionId, user.id);
   }
+  if (db.settings?.approvalCents && amount >= db.settings.approvalCents) conflict('请通过调整额度提交复核');
   const row = money(db, user, amount, '人工充值', note, null, c.user.id);
   db.idempotency.push({ userId: c.user.id, key, payload, transactionId: row.id });
   const emailJob = enqueueEmail(db, c.email, { type: 'recharge_credited', eventId: row.id, userId: user.id, transactionId: row.id });
@@ -6882,13 +6830,18 @@ addRoute('POST', '/admin/withdrawals/:id/decision', 'admin', '{ action: record_p
   const target = action === 'record_paid' ? 'paid' : 'rejected';
   if (row.status === target) return row;
   if (row.status !== 'pending') conflict('提现已处理');
+  if (target === 'rejected' && db.approvals.some(a => a.kind === 'withdraw' && a.target === row.id && a.status === 'pending')) conflict('请先处理待复核的付款登记');
+  if (target === 'paid') {
+    const approval = pendingReview(db,c.user,{ kind: 'withdraw', target: row.id, userId: row.userId, amount: row.amount });
+    if (approval) return { approval };
+  }
   if (target === 'rejected') money(db, get(db, 'users', row.userId), row.amount, '提现退回', `提现 #${row.id} 退回`, null, c.user.id);
   row.status = target;
   log(db, c.user, `处理提现 #${row.id}：${action}`);
   return row;
 }));
 addRoute('GET', '/admin/tickets', 'admin', '无 → Ticket[]', c => c.db.tickets);
-addRoute('POST', '/admin/tickets/:id/replies', 'admin', '{ content, internal? } → Ticket', c => c.write(db => reply(db, c.params.id, undefined, c.user, c.body.content, c.email, c.body.internal === true)));
+addRoute('POST', '/admin/tickets/:id/replies', 'admin', '{ content, internal? } → Ticket', c => c.write(db => reply(db, c.params.id, undefined, c.user, c.body.content, c.email, c.body.internal === true, attachment(c.body.attachment))));
 addRoute('GET', '/admin/tickets/:id', 'admin', '路径 id → Ticket', c => get(c.db, 'tickets', c.params.id));
 addRoute('PATCH', '/admin/tickets/:id', 'admin', '{ priority?, assignedTo? } → Ticket', c => c.write(db => {
   const ticket = get(db, 'tickets', c.params.id);

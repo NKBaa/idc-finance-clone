@@ -1,10 +1,11 @@
+import { recordMappings, trackChanges } from '../operations-state.mjs';
 import { fileURLToPath } from 'node:url';
 import { createEmptyState, normalizeBranding, now } from '../store.mjs';
 import { openDatabase } from './index.mjs';
 import { migrate } from './migrate.mjs';
 import { syncRelationalState } from './relational-mirror.mjs';
 
-function normalizeState(value) {
+export function normalizeState(value) {
   const base = createEmptyState();
   const state = value && typeof value === 'object' ? { ...base, ...value } : base;
   for (const key of Object.keys(base)) if (Array.isArray(base[key])) state[key] = Array.isArray(state[key]) ? state[key] : [];
@@ -14,6 +15,28 @@ function normalizeState(value) {
   for (const ticket of state.tickets) {
     for (const message of ticket.messages || []) {
       if (message.author === 'super_admin') message.author = 'admin';
+    }
+  }
+  // Keep the historical gateway records and address holds until foreign routes are retired.
+  for (const site of state.websites || []) {
+    const instance = state.instances.find(row => row.id === site.instanceId);
+    const gateway = state.infraVms.find(row => row.id === site.gatewayId && row.gatewayIdentity);
+    if (!instance || !gateway || instance.pve?.nodeId !== gateway.nodeId) continue;
+    for (const address of state.ipAddresses) {
+      if (address.nodeId === gateway.nodeId && address.instanceId === instance.id && address.ip === (instance.ip || instance.ipv4)) address.websiteGatewayId ||= gateway.id;
+    }
+  }
+  for (const key of ['websites', 'websiteAccounts', 'websiteCertificates', 'websiteReview']) delete state[key];
+  for (const row of [...state.products, ...state.instances, ...state.orders]) {
+    delete row.maxWebsites;
+    if (row.product) delete row.product.maxWebsites;
+  }
+  for (const node of state.computeNodes) delete node.maxWebsitesPerInstance;
+  for (const job of state.asyncJobs) {
+    if (job.type?.startsWith('website_') || job.type === 'node_gateway_upgrade'
+        || (job.type === 'node_component_install' && job.payload?.componentId?.startsWith('idc-web-gateway'))) {
+      if (['pending', 'running', 'failed'].includes(job.status)) Object.assign(job, { status: 'cancelled', error: '旧托管功能已退役', lockedAt: '', lockedBy: '' });
+      if (job.type?.startsWith('website_')) { job.payload = {}; delete job.result; }
     }
   }
   state.settings = state.settings && typeof state.settings === 'object' ? state.settings : {};
@@ -44,6 +67,7 @@ export async function createDatabaseStateStore({ db, mirror = false, initializeF
   const row = await db.get('SELECT payload FROM state_documents WHERE id = 1');
   let state = normalizeState(row ? JSON.parse(row.payload) : null);
   if (!row) initializeFreshState?.(state);
+  recordMappings(state, now(), true);
   let queue = Promise.resolve();
   let mirrorWork = null;
   let mirrorTimer = null;
@@ -115,6 +139,7 @@ export async function createDatabaseStateStore({ db, mirror = false, initializeF
     write(fn) {
       const next = structuredClone(state);
       const result = fn(next);
+      trackChanges(state, next);
       const payload = JSON.stringify(next);
       state = next;
       if (payload !== latest.payload) latest = enqueue(payload);

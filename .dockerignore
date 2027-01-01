@@ -9,6 +9,7 @@ runtime
 *.log
 coverage
 preview-shots
+.tmp
 test
 docs/*
 !docs/api.md

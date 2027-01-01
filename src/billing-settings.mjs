@@ -114,7 +114,7 @@ export function normalizeBillingSettings(input = {}, existing = null, { vault = 
   const stIn = inGw.stripe || {};
   const stOld = prevGw.stripe || {};
   const stripe = {
-    enabled: bool(stIn.enabled, stOld.enabled ?? false),
+    enabled: false,
     publishableKey: stIn.publishableKey !== undefined ? cleanStr(stIn.publishableKey, 200) : (stOld.publishableKey || ''),
     secretKeyEnc: encSecret(stIn.secretKey, stIn.clearSecret, stOld.secretKeyEnc, stIn.secretKeyEnc),
     webhookSecretEnc: encSecret(stIn.webhookSecret, stIn.clearWebhookSecret, stOld.webhookSecretEnc, stIn.webhookSecretEnc),
@@ -123,7 +123,7 @@ export function normalizeBillingSettings(input = {}, existing = null, { vault = 
   const crIn = inGw.creem || {};
   const crOld = prevGw.creem || {};
   const creem = {
-    enabled: bool(crIn.enabled, crOld.enabled ?? false),
+    enabled: false,
     productId: crIn.productId !== undefined ? cleanStr(crIn.productId, 200) : (crOld.productId || ''),
     apiKeyEnc: encSecret(crIn.apiKey, crIn.clearSecret, crOld.apiKeyEnc, crIn.apiKeyEnc),
     webhookSecretEnc: encSecret(crIn.webhookSecret, crIn.clearWebhookSecret, crOld.webhookSecretEnc, crIn.webhookSecretEnc),
@@ -132,7 +132,7 @@ export function normalizeBillingSettings(input = {}, existing = null, { vault = 
   const wpIn = inGw.waffoPancake || {};
   const wpOld = prevGw.waffoPancake || {};
   const waffoPancake = {
-    enabled: bool(wpIn.enabled, wpOld.enabled ?? false),
+    enabled: false,
     endpoint: wpIn.endpoint !== undefined ? cleanStr(wpIn.endpoint, 500) : (wpOld.endpoint || ''),
     merchantId: wpIn.merchantId !== undefined ? cleanStr(wpIn.merchantId, 120) : (wpOld.merchantId || ''),
     secretKeyEnc: encSecret(wpIn.secretKey, wpIn.clearSecret, wpOld.secretKeyEnc, wpIn.secretKeyEnc),
@@ -141,7 +141,7 @@ export function normalizeBillingSettings(input = {}, existing = null, { vault = 
   const wfIn = inGw.waffo || {};
   const wfOld = prevGw.waffo || {};
   const waffo = {
-    enabled: bool(wfIn.enabled, wfOld.enabled ?? false),
+    enabled: false,
     endpoint: wfIn.endpoint !== undefined ? cleanStr(wfIn.endpoint, 500) : (wfOld.endpoint || ''),
     merchantId: wfIn.merchantId !== undefined ? cleanStr(wfIn.merchantId, 120) : (wfOld.merchantId || ''),
     secretKeyEnc: encSecret(wfIn.secretKey, wfIn.clearSecret, wfOld.secretKeyEnc, wfIn.secretKeyEnc),

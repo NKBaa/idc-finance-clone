@@ -460,6 +460,9 @@ export async function executeAssistantActions({
       }
       const note = String(act.note || 'AI 助手批量调整').slice(0, 200);
       store.write((db) => {
+        if (db.settings?.approvalCents && creditCents >= db.settings.approvalCents) {
+          throw Object.assign(new Error('单人充值金额达到复核门槛，请通过调整额度提交复核'), { status: 409, code: 'APPROVAL_REQUIRED' });
+        }
         const idSet = new Set(Array.isArray(act.userIds) ? act.userIds.map(Number) : []);
         const targets = db.users.filter(u => idSet.has(u.id) && (u.role === 'customer' || includeAdministrators));
         for (const u of targets) {

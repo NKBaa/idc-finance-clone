@@ -14,7 +14,6 @@
     "test": "node scripts/run-tests.mjs",
     "verify": "npm run check && npm run docs && npm test",
     "smoke": "node --test test/api.test.mjs",
-    "gateway:build": "node scripts/build-gateway.mjs",
     "db:migrate": "node src/db/cli-migrate.mjs",
     "pve:smoke": "node scripts/pve-smoke.mjs",
     "clean:runtime": "node scripts/clean-runtime.mjs"
@@ -24,7 +23,6 @@
     "@novnc/novnc": "^1.7.0",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
-    "acme-client": "^5.4.0",
     "bcryptjs": "^3.0.3",
     "mysql2": "^3.26.1",
     "nodemailer": "10.6.3",

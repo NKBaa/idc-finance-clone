@@ -89,7 +89,7 @@ test('application serves shell, API docs and allowed noVNC modules over HTTP', a
   for (const [path, text] of [
     ['/', 'id="app"'],
     ['/app.js', 'app-router.js'], ['/app-router.js', 'async function render'], ['/app-core.js', 'export function shell'], ['/app-customer.js', 'async function ordersPage'], ['/app-admin.js', 'async function adminPage'],
-    ['/style.css', ':root'],
+    ['/style.css', ':root'], ['/admin.css', 'ops-topbar'], ['/admin-cloud.svg', '<svg'],
     ['/console.html', '实例控制台'],
     ['/console.js', '/vendor/novnc/core/rfb.js'],
     ['/api-docs.md', 'API 接口文档'],

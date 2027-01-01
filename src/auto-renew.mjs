@@ -86,7 +86,7 @@ export function runAutoRenew(store, opts = {}) {
         continue;
       }
       const order = addRow(db, 'orders', {
-        createdAt, servicePeriod: { startAt, endAt }, userId: owner.id, type: '续费订单', status: 'fulfilled',
+        createdAt, previousExpiry: instance.expiresAt, servicePeriod: { startAt, endAt }, userId: owner.id, type: '续费订单', status: 'fulfilled',
         productId: instance.productId, product: instance.product, image: instance.image,
         months: 1, quantity: 1, total, payment: '钱包', instanceIds: [instance.id],
         ipv6MonthlyCents: renewalIpv6MonthlyCents(db, instance),

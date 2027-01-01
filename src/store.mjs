@@ -105,10 +105,8 @@ export function normalizeBranding(input = {}) {
 export function createEmptyState() {
   return {
     sequence: 1000, loginEmailVerification: false, branding: { ...DEFAULT_BRANDING }, authSettings: structuredClone(DEFAULT_AUTH_SETTINGS), billingSettings: structuredClone(DEFAULT_BILLING_SETTINGS), llmSettings: structuredClone(DEFAULT_LLM_SETTINGS), users: [], products: [], instances: [], orders: [], transactions: [],
-    websites: [],
-    websiteAccounts: [],
-    websiteCertificates: [],
     withdrawals: [], rechargeOrders: [], emailOutbox: [], emailDeliveryKeys: {}, groups: [], keys: [], tickets: [], logs: [], notices: [], helpDocs: DEFAULT_HELP_DOCS.map((d) => ({ ...d })), transfers: [], ipChanges: [],
+    settings: {}, natHistory: [], alerts: [], backupPlans: [], staff: [], approvals: [], invoices: [], accountLimits: [], apiKeys: [], webhookEvents: [], referrals: [], statements: [],
     idempotency: [], orderCredentials: {}, operationsNotices: [], noticeReceipts: [], computeNodes: [], nodeNetworkBindings: [], ipAddresses: [], natRules: [], coupons: [], couponUsages: [], asyncJobs: [], providers: [], instanceSnapshots: [], instanceBackups: [], infraVms: []
   };
 }

@@ -23,120 +23,8 @@ const explicitLimitTestHelpers = {
   readExplicitLimit: (values, name) => values[`${name}Mode`] === 'inherit' ? null : values[`${name}Mode`] === 'unlimited' ? 0 : Number(values[`${name}Value`]),
 };
 
-test('website management is the last item under Product and Services', () => {
-  const start = source.indexOf("navSection('产品与服务'");
-  const end = source.indexOf("navSection('账户'", start);
-  const navigation = source.slice(start, end);
-  assert.ok(start >= 0 && end > start);
-  assert.ok(navigation.indexOf("menuLink('/websites', '网站管理'") > navigation.indexOf("navGroup('服务变更'"));
-  assert.ok(navigation.includes("menuLink('/websites', '网站管理', 'globe')"));
-  const directory = source.slice(source.indexOf('const platformShortcuts ='), source.indexOf('function platformDirectory('));
-  assert.ok(directory.includes("['websites', 'globe']"));
-});
-
-test('website editor keeps the left menu and right settings pane on separate scroll areas', () => {
-  assert.match(styles, /.site-editor-body{[^}]*overflow:hidden/);
-  assert.match(styles, /.site-editor-menu{[^}]*overflow-y:auto[^}]*overscroll-behavior:contain/);
-  assert.match(styles, /.site-editor-main{[^}]*overflow-y:auto[^}]*overscroll-behavior:contain/);
-  assert.match(styles, /.site-editor-body{display:block;min-height:auto;overflow:visible/);
-});
-
-test('website creation follows the server, origin and publish steps before submitting deployment', () => {
-  const websiteSource = readFileSync(new URL('../public/websites.js', import.meta.url), 'utf8');
-  const start = websiteSource.indexOf('function createWebsiteFlow(');
-  const end = websiteSource.indexOf('\nfunction reviewSettings(', start);
-  assert.ok(start >= 0 && end > start);
-  let handler, markup, submitButton;
-  const panels = ['server', 'origin', 'publish'].map(id => ({ dataset: { deployPanel: id }, hidden: id !== 'server' }));
-  const steps = ['server', 'origin', 'publish'].map(id => ({ dataset: { deployStep: id }, classList: { toggle() {} } }));
-  const summary = { innerHTML: '' };
-  const form = {
-    elements: {
-      instanceId: { value: '7' }, domains: { value: 'example.com, www.example.com' },
-      protocol: { value: 'https' }, port: { value: '8443' }, group: { value: 'Main' }, notes: { value: 'Public site' },
-      forceHttps: { checked: true }, websocket: { checked: true },
-    },
-    querySelectorAll(selector) { return selector === '[data-deploy-panel]' ? panels : selector === '[data-deploy-step]' ? steps : []; },
-    querySelector(selector) { return selector === '[data-deploy-summary]' ? summary : { textContent: '' }; },
-    addEventListener() {},
-  };
-  submitButton = { isConnected: true, textContent: '' };
-  const vmContext = {
-    requests: [],
-    dialog: { querySelector: () => form },
-    modal(_title, html, _submitTitle, callback) { markup = html; handler = callback; },
-    field: (_label, value) => value, input: name => `<input name="${name}">`, btn: () => '<button type="button"></button>',
-    select: name => `<select name="${name}"></select>`, icon: () => '', alertBox: () => '',
-    e: value => String(value ?? ''), t: value => value, showConfigError() {},
-    setTimeout: callback => callback(),
-  };
-  vm.runInNewContext(`${websiteSource.slice(start, end)}\ncreateWebsiteFlow([{ id: 7, name: 'web-01', ip: '192.168.9.7', used: 0, limit: 3 }], '7', body => requests.push(body))`, vmContext);
-  assert.match(markup, /data-deploy-panel="server"/);
-  assert.match(markup, /data-deploy-panel="origin"/);
-  assert.match(markup, /data-deploy-panel="publish"/);
-  assert.equal(handler({ instanceId: '7', domains: 'example.com, www.example.com' }, form, submitButton), false);
-  assert.equal(panels[1].hidden, false);
-  assert.equal(handler({ port: '8443' }, form, submitButton), false);
-  assert.equal(panels[2].hidden, false);
-  assert.match(summary.innerHTML, /https:\/\/192\.168\.9\.7:8443/);
-  handler({ instanceId: '7', domains: 'example.com www.example.com', protocol: 'https', port: '8443', group: 'Main', notes: 'Public site' }, form, submitButton);
-  assert.deepEqual(JSON.parse(JSON.stringify(vmContext.requests[0])), {
-    action: 'create', ids: [], instanceId: 7, domains: ['example.com', 'www.example.com'], protocol: 'https', port: 8443,
-    group: 'Main', notes: 'Public site', policy: { ports: [], balance: 'round_robin', realIp: true },
-    proxy: { forceHttps: true, websocket: true },
-  });
-});
-
-test('a site awaiting gateway cleanup keeps a retry action after sync failure', () => {
-  const websiteSource = readFileSync(new URL('../public/websites.js', import.meta.url), 'utf8');
-  assert.ok(websiteSource.includes("if (!admin && site.removing) return"));
-  assert.ok(websiteSource.includes("operation(site, 'delete', '重试清理', true)"));
-  assert.ok(websiteSource.includes("site.removing || site.status === 'removing'"));
-});
-
-test('SSL certificate requests no longer offer self-signed certificates and accept a standalone domain', () => {
-  const certificateSource = readFileSync(new URL('../public/website-certificates.js', import.meta.url), 'utf8');
-  const toolbarStart = certificateSource.indexOf('export function certificateToolbar');
-  const toolbarEnd = certificateSource.indexOf('export function certificateRows', toolbarStart);
-  const configureStart = certificateSource.indexOf('function configureCertificate');
-  const configureEnd = certificateSource.indexOf('export function certificateAction', configureStart);
-  assert.ok(toolbarStart >= 0 && toolbarEnd > toolbarStart && configureStart >= 0 && configureEnd > configureStart);
-  const toolbar = certificateSource.slice(toolbarStart, toolbarEnd);
-  const configure = certificateSource.slice(configureStart, configureEnd);
-  assert.doesNotMatch(toolbar, /self|自签证书/);
-  assert.ok(configure.includes("input('domain'"));
-  assert.doesNotMatch(configure, /请先创建网站/);
-});
-
-test('website review settings show selectable categories and submit only selected category ids', () => {
-  const websiteSource = readFileSync(new URL('../public/websites.js', import.meta.url), 'utf8');
-  const start = websiteSource.indexOf('function reviewSettings(settings)');
-  const end = websiteSource.indexOf('\nasync function rootCertificate', start);
-  assert.ok(start >= 0 && end > start);
-  let displayed;
-  let request;
-  vm.runInNewContext(websiteSource.slice(start, end) + '\nreviewSettings(settings)', {
-    settings: { baseUrl: 'https://review.test/v1', model: 'test-model', hasApiKey: true, blockedCategories: ['adult'] },
-    e: String, t: value => value,
-    field: (_label, html) => html,
-    input: (name, options) => '<input name="' + name + '" value="' + (options.value || '') + '">',
-    alertBox: value => value,
-    modal(_title, html, _submitTitle, submit) { displayed = { html, submit }; },
-    submitBackgroundTask(task) { task(); },
-    api(path, method, body) { request = { path, method, body }; },
-  });
-  assert.equal((displayed.html.match(/data-review-category=/g) || []).length, 7);
-  assert.match(displayed.html, /data-review-category="adult" checked/);
-  assert.doesNotMatch(displayed.html, /data-review-category="gambling" checked/);
-  assert.match(displayed.html, /data-review-test/);
-  assert.match(displayed.html, /data-review-test-status/);
-  displayed.submit({ baseUrl: 'https://review.test/v1', model: 'test-model', apiKey: '', blockedCategoryAdult: 'on' }, {
-    querySelectorAll: () => [{ dataset: { reviewCategory: 'adult' } }, { dataset: { reviewCategory: 'spam' } }],
-  });
-  assert.deepEqual(JSON.parse(JSON.stringify(request)), {
-    path: '/admin/websites/review', method: 'PATCH',
-    body: { baseUrl: 'https://review.test/v1', model: 'test-model', apiKey: '', blockedCategories: ['adult', 'spam'] },
-  });
+test('retired hosting and domain mapping controls stay out of the console and admin menus', () => {
+  assert.doesNotMatch(source, /\/(?:admin\/)?(?:websites|domain-mappings)\b|网站托管|域名端口映射|maxWebsites|maxDomainMappings/);
 });
 
 test('the instance ledger removes an archived record only after confirmation', async () => {
@@ -439,6 +327,32 @@ async function boot(path, currentSession = guest, { emailVerification = false, f
   };
 }
 
+test('VM load weights running guests, excludes templates and only rates continuous counters on the same node', () => {
+  const helpers = source.slice(source.indexOf('function nodeMetricNumber('), source.indexOf('function vmLoadMeter('));
+  const isTemplate = source.slice(source.indexOf('const isTemplateVm ='), source.indexOf('async function adminPage('));
+  const snapshot = vm.runInNewContext(isTemplate + helpers + '\nvmLoadSnapshot');
+  const a = { nodeId: 'a', vmid: 101, cpu: 0.25, cpus: 2, mem: 90, maxmem: 100, status: 'running',
+    sampledAt: 10000, uptime: 100, netin: 10, netout: 12, diskread: 2, diskwrite: 0 };
+  const b = { ...a, nodeId: 'b', cpus: 6, cpu: 0.5, mem: 30, maxmem: 300, netin: 1000 };
+  const first = snapshot([a, b, { ...a, vmid: 102, status: 'stopped' }, { ...a, vmid: 103, template: true },
+    { ...b, vmid: 104, templateAliases: ['debian'] }, { vmid: 105, nodeId: 'a', status: 'running' }]);
+  assert.equal(first.rows.length, 4);
+  assert.equal(first.running, 3);
+  assert.equal(first.busy, 1);
+  assert.equal(first.rows[0].rx, null);
+  assert.equal(first.cpuUsed / first.cpuTotal, 3.5 / 8);
+  assert.equal(first.memUsed / first.memTotal, 120 / 400);
+  const next = { ...a, sampledAt: 20000, uptime: 110, netin: 110, netout: 2, diskread: 22 };
+  const [row] = snapshot([next], first.samples).rows;
+  assert.equal(row.rx, 10);
+  assert.equal(row.tx, null);
+  assert.equal(row.read, 2);
+  assert.equal(row.write, 0);
+  for (const change of [{ uptime: 2 }, { status: 'stopped' }, { sampledAt: 10000 }, { sampledAt: 90000 }, { netin: null }]) {
+    assert.equal(snapshot([{ ...next, ...change }], first.samples).rows[0].rx, null);
+  }
+});
+
 test('the dashboard shows live nodes and platform management links to pending work and resource pages', async () => {
   const fixtures = {
     '/api/v1/nav-counts': { orders: 2, tickets: 0, withdrawals: 3, realnames: 7, ipChanges: 1 },
@@ -453,9 +367,15 @@ test('the dashboard shows live nodes and platform management links to pending wo
     assert.match(dashboard.html, /服务器实时情况/);
     assert.match(dashboard.html, /data-node-overview-grid/);
     assert.match(dashboard.html, /data-refresh-nodes/);
+    assert.match(dashboard.html, /虚拟机负载概览/);
+    assert.match(dashboard.html, /href="\/admin\/vm-load"/);
   }
 
   const management = await boot('/admin', admin, { fixtures });
+  assert.match(management.html, /popovertarget="ops-search"/);
+  assert.match(management.html, /data-ops-collapse/);
+  assert.match(management.html, /stroke-dasharray="50 100"/);
+  assert.doesNotMatch(management.html, /NaN%|Infinity%/);
   assert.match(management.html, /<h1>平台管理<\/h1>/);
   assert.match(management.html, /href="\/admin\/realnames" class="platform-task has-work">[^]*?待审实名<\/span>\s*<strong>7<\/strong>/);
   assert.match(management.html, /href="\/admin\/tickets" class="platform-task">[^]*?待处理工单<\/span>\s*<strong>0<\/strong>/);
@@ -664,189 +584,6 @@ test('cloud template names can be set at binding and edited from the downloaded 
   assert.match(markup, /云端映射：生产 Debian/);
   assert.match(markup, /已下载 · #101/);
   assert.doesNotMatch(markup, /data-bind-template="101"/);
-});
-
-test('gateway services enable deployment after downloading and link failed restores to the reserved VM', async () => {
-  const gateway = { id: 'idc-web-gateway', downloadId: 'idc-web-gateway-image', version: '0.1.0',
-    sha256: 'gateway-hash', canDownload: true, installed: false, ready: false, size: 100, path: '/gateway.vma.zst', storage: 'local-lvm',
-    network: { addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33 },
-    networkOptions: [{ addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33 }] };
-  const requests = [];
-  let job, extraJobs = [], content, markup, tick, destination, confirmation, fieldError;
-  const dialog = { open: true, close() { this.open = false; }, classList: { add() {} }, addEventListener() {},
-    querySelector: selector => selector === '.modal-content' ? content : null };
-  const helpers = source.slice(source.indexOf('const e = '), source.indexOf('const categories = '));
-  const modalSource = source.slice(source.indexOf('async function nodeComponentsModal('), source.indexOf('async function bindingModal('));
-  await vm.runInNewContext(helpers + modalSource + 'nodeComponentsModal("edge")', {
-    dialog, ...componentFormHelpers, document: { activeElement: null }, btn: (label, _style, attrs) => '<button ' + attrs + '>' + label + '</button>',
-    t: message => message, alertBox: message => message, flash() {},
-    goTo: path => { destination = path; },
-    URL, showConfigError(control, message) { fieldError = { control, message }; },
-    runAction: (_button, action) => action(), async confirmAction(message) { confirmation = message; return true; },
-    setInterval: callback => { tick = callback; return 1; }, clearInterval() {},
-    modal(_title, html) {
-      markup = html;
-      if (content) content.isConnected = false;
-      const nodes = new Map();
-      for (const selector of ['[data-download-gateway]', '[data-deploy-gateway]', '[data-inspect-gateway]', '[data-nc-tab="jobs"]']) {
-        nodes.set(selector, { addEventListener(_type, listener) { this.click = () => listener({ currentTarget: this }); } });
-      }
-      for (const [name, value] of Object.entries({
-        gatewayAddressId: 'edge-ip', gatewayDefaultGateway: '192.168.9.1', gatewayDnsServers: '1.1.1.1, 8.8.8.8',
-        gatewayPublicIngress: 'gateway.example.com', gatewayCpus: '2', gatewayMemoryGB: '4', gatewayDiskGB: '20',
-      })) nodes.set(`[name="${name}"]`, { value });
-      nodes.set('.nc-modal-body', {});
-      content = { isConnected: true, querySelector: selector => nodes.get(selector), querySelectorAll: () => [], contains: () => false };
-    },
-    async api(path, method, body) {
-      if (path.endsWith('/components')) return { gateway: { ...gateway }, jobs: [...extraJobs, ...(job ? [structuredClone(job)] : [])] };
-      if (path.endsWith('/jobs')) return { jobs: [...extraJobs, structuredClone(job)] };
-      if (path.includes('/github-templates?')) return { templates: [] };
-      assert.equal(path, '/admin/compute-nodes/edge/components/install');
-      if (body.network?.gateway === '192.168.10.1') {
-        throw Object.assign(new Error('默认网关不在同一子网'), { field: 'network.gateway' });
-      }
-      requests.push({ method, body: JSON.parse(JSON.stringify(body)) });
-      job = { id: 12, type: 'node_component_install', status: 'pending', payload: { componentId: body.componentId } };
-      return { job };
-    },
-  });
-  assert.match(markup, /data-download-gateway>下载网关模板/);
-  assert.match(markup, /data-deploy-gateway disabled/);
-  assert.match(markup, /<section class="nc-gateway">/);
-  assert.match(markup, /<header class="nc-gateway-head">[\s\S]*<span class="badge warning">未下载网关模板<\/span>[\s\S]*<\/header>/);
-  assert.doesNotMatch(markup, /nc-gateway-specs|<dt>模板大小<\/dt>/);
-  assert.match(markup, /<div class="nc-gateway-network">[\s\S]*gatewayAddressId[\s\S]*gatewayPublicIngress/);
-  assert.match(markup, /<div class="nc-gateway-resources">[\s\S]*gatewayCpus[\s\S]*gatewayDiskGB/);
-  await content.querySelector('[data-download-gateway]').click();
-  assert.deepEqual(requests, [{ method: 'POST', body: { componentId: gateway.downloadId, applyToNode: false, async: true } }]);
-  assert.match(markup, /data-download-gateway disabled/);
-  assert.match(markup, /下载网关模板 · #12 · 排队中/);
-  assert.match(markup, /<header class="nc-gateway-head">[\s\S]*下载中\.\.\.[\s\S]*<\/header>/);
-  job.status = 'running';
-  job.progress = { phase: 'downloading', bytes: 50, total: 100, percent: 50 };
-  await tick();
-  assert.match(markup, /aria-valuenow="50"/);
-  job.status = 'completed';
-  job.progress = { phase: 'completed', bytes: 100, total: 100, percent: 100 };
-  gateway.installed = gateway.ready = true;
-  await tick();
-  assert.match(markup, /网关模板已就绪/);
-  assert.match(markup, /data-deploy-gateway>/);
-  assert.match(markup, /重新下载网关模板/);
-  assert.doesNotMatch(markup, /#12 · 已完成/);
-  const dns = content.querySelector('[name="gatewayDnsServers"]');
-  const router = content.querySelector('[name="gatewayDefaultGateway"]');
-  for (const value of ['8.8.8.256', '1.1.1.1 8.8.8.8 9.9.9.9 8.8.4.4', '2001:::1']) {
-    dns.value = value;
-    await content.querySelector('[data-deploy-gateway]').click();
-    assert.equal(fieldError.control, dns);
-    assert.match(fieldError.message, /DNS/);
-    assert.equal(confirmation, undefined);
-    assert.equal(requests.length, 1);
-  }
-  dns.value = '1.1.1.1 2001:4860:4860::8888';
-  router.value = '192.168.10.1';
-  await content.querySelector('[data-deploy-gateway]').click();
-  assert.match(confirmation, /DNS 1.1.1.1, 2001:4860:4860::8888/);
-  assert.equal(fieldError.control, router);
-  router.value = '192.168.9.1';
-  dns.value = '1.1.1.1, 8. 8. 8. 8';
-  await content.querySelector('[data-deploy-gateway]').click();
-  assert.equal(dns.value, '1.1.1.1, 8.8.8.8');
-  assert.match(confirmation, /DNS 1\.1\.1\.1, 8\.8\.8\.8/);
-  assert.deepEqual(requests[1], { method: 'POST', body: { componentId: gateway.id, mode: 'public', sha256: 'gateway-hash',
-    network: { addressId: 'edge-ip', bridge: 'vmbr7', ip: '192.168.9.8', prefix: 24, vlanTag: 33, gateway: '192.168.9.1',
-      dnsServers: ['1.1.1.1', '8.8.8.8'], publicIngress: 'gateway.example.com' }, resources: { cpus: 2, memoryGB: 4, diskGB: 20 } } });
-  job = { id: 13, type: 'node_component_install', status: 'running', payload: { componentId: gateway.id, vmid: '108' } };
-  await tick();
-  assert.doesNotMatch(markup, /data-inspect-gateway/);
-  job.status = 'pending';
-  job.error = "found no device mapping information for device 'drive-scsi0' Traceback (most recent call last)";
-  await tick();
-  assert.match(markup, /#13 · 等待重试/);
-  assert.match(markup, /网关模板缺少系统盘映射/);
-  assert.doesNotMatch(markup, /Traceback/);
-  job.status = 'failed';
-  job.error = '网关虚拟机身份未确认，请先核对上次恢复结果';
-  await tick();
-  assert.match(markup, /data-retry-node-job="13">继续任务/);
-  assert.match(markup, /网关虚拟机身份未确认，请先核对上次恢复结果/);
-  assert.match(markup, /data-inspect-gateway>查看虚拟机/);
-  extraJobs = [{ id: 1606, type: 'node_component_delete', status: 'completed', payload: { componentId: gateway.downloadId } }];
-  await tick();
-  assert.doesNotMatch(markup, /#1606/);
-  extraJobs.push({ id: 1607, type: 'node_gateway_upgrade', status: 'failed', payload: { vmid: '301' }, error: '旧网关升级失败' });
-  await tick();
-  assert.match(markup, /升级网关 · #1607/);
-  extraJobs.push({ id: 1608, type: 'node_gateway_upgrade', status: 'completed', payload: { vmid: '301' } });
-  await tick();
-  assert.doesNotMatch(markup, /#1607|旧网关升级失败/);
-  assert.match(markup, /data-inspect-gateway>查看虚拟机/);
-  await content.querySelector('[data-inspect-gateway]').click();
-  assert.equal(destination, '/cloud-servers/server?nodeId=edge&vmid=108&from=vms');
-  assert.equal(dialog.open, false);
-});
-
-test('successful gateway work clears recovered failure cards on every render', () => {
-  const start = source.indexOf('    const gateway = data.gateway;', source.indexOf('async function nodeComponentsModal('));
-  const end = source.indexOf('    const gatewayNetworkOptions =', start);
-  const failedUpgrade = { id: 10, type: 'node_gateway_upgrade', status: 'failed',
-    payload: { gatewayId: 7, vmid: '301' }, updatedAt: '2026-12-19T01:00:00Z' };
-  const failedDeployment = { id: 11, type: 'node_component_install', status: 'failed',
-    payload: { componentId: 'idc-web-gateway', vmid: '301' }, updatedAt: failedUpgrade.updatedAt };
-  const success = { id: 12, type: 'node_component_install', status: 'completed',
-    payload: { componentId: 'idc-web-gateway', vmid: '301' }, updatedAt: '2026-12-19T02:00:00Z' };
-  const visible = (jobs, instances = [{ id: 7, vmid: '301' }]) => Array.from(vm.runInNewContext(
-    source.slice(start, end) + 'jobsList.map(job => job.id)',
-    { data: { gateway: { id: 'idc-web-gateway', instances }, jobs } },
-  ));
-  assert.deepEqual(visible([failedUpgrade, failedDeployment]), [10, 11]);
-  assert.deepEqual(visible([failedUpgrade, failedDeployment, success]), [12]);
-  assert.deepEqual(visible([failedUpgrade, { ...success, status: 'running' }]), [10, 12]);
-  assert.deepEqual(visible([failedUpgrade, { ...success, type: 'node_gateway_upgrade' }]), [12]);
-  const otherVm = { ...success, payload: { ...success.payload, vmid: '302' } };
-  assert.deepEqual(visible([failedUpgrade, failedDeployment, otherVm]), [10, 11, 12]);
-  assert.deepEqual(visible([failedUpgrade, otherVm], [{ id: 8, vmid: '302' }]), [12]);
-  assert.deepEqual(visible([{ ...failedUpgrade, updatedAt: '2026-12-19T03:00:00Z' }, success]), [10, 12]);
-  assert.deepEqual(visible([failedUpgrade, { ...success, id: 9 }]), [9]);
-  assert.deepEqual(visible([{ ...failedUpgrade, updatedAt: '' }, { ...success, updatedAt: '' }]), [12]);
-});
-
-test('gateway upgrade keeps the component modal open and reports background completion or verified rollback', async () => {
-  const start = source.indexOf("    content.querySelectorAll('[data-upgrade-gateway]')");
-  const end = source.indexOf("    content.querySelector('[data-download-gateway]')", start);
-  const background = source.slice(source.indexOf('function submitBackgroundTask('), source.indexOf('function fallbackExecCopy('));
-  for (const terminal of ['completed', 'failed']) {
-    const messages = [];
-    let listener, polls = 0;
-    const dialog = { open: true, close() { this.open = false; } };
-    const button = { dataset: { upgradeGateway: '9' }, addEventListener(_event, handler) { listener = handler; } };
-    vm.runInNewContext(background + source.slice(start, end), {
-      dialog, nodeId: 'edge', gateway: { instances: [{ id: 9, vmid: '301' }] },
-      content: { querySelectorAll: () => [button] },
-      confirmAction: async () => true, isCurrent: () => dialog.open,
-      componentFeedbackContext: () => dialog.open ? {} : null, renderModal: async () => {},
-      flash: (message, error = false) => messages.push({ message, error }),
-      setTimeout: resolve => resolve(),
-      async api(path, method) {
-        assert.equal(dialog.open, true);
-        if (method === 'POST') {
-          assert.equal(path, '/admin/compute-nodes/edge/gateways/9/upgrade');
-          return { job: { id: 77 } };
-        }
-        polls++;
-        return { jobs: [{ id: 77, status: polls === 1 ? 'running' : terminal,
-          error: terminal === 'failed' ? '网关升级失败，旧版本已恢复' : '' }] };
-      },
-    });
-    await listener();
-    assert.equal(dialog.open, true);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(polls, 2);
-    assert.equal(messages.at(-1).error, terminal === 'failed');
-    assert.match(messages.at(-1).message, terminal === 'failed' ? /旧版本已恢复/ : /服务校验通过/);
-  }
 });
 
 test('node storage meters stay in name order when PVE changes the order and usage values', () => {

@@ -35,7 +35,7 @@ function dailyReconcileBackfillDays(env = process.env) {
   return Number.isFinite(value) && value >= 0 ? Math.min(60, Math.trunc(value)) : 7;
 }
 
-export async function buildReconcileReport(db, { day, epay = null, currentTime = Date.now(), channelLimit = 200 } = {}) {
+export async function buildReconcileReport(db, { day, epay = null, currentTime = Date.now(), channelLimit = Infinity } = {}) {
   const start = beijingDayStart(day);
   const end = start + DAY;
   const transactions = db.transactions || [];
@@ -68,7 +68,7 @@ export async function buildReconcileReport(db, { day, epay = null, currentTime =
     ledgerByOrder.get(row.orderId).push(row);
   }
   const dayOrders = (db.orders || []).filter((row) => within(row.createdAt, start, end));
-  const walletOrders = dayOrders.filter((row) => row.payment === '钱包' && !['unpaid', 'cancelled'].includes(row.status));
+  const walletOrders = dayOrders.filter((row) => row.payment === '钱包' && Number(row.total) !== 0 && !['unpaid', 'cancelled'].includes(row.status));
   const unmatchedWalletOrders = walletOrders
     .filter((row) => !(ledgerByOrder.get(row.id) || []).some((entry) => entry.amount === -Number(row.total)))
     .map((row) => row.id);
@@ -79,20 +79,33 @@ export async function buildReconcileReport(db, { day, epay = null, currentTime =
   const staleAwaiting = (db.rechargeOrders || []).filter((row) => row.status === 'awaiting_payment' && start - Date.parse(row.createdAt || '') >= DAY);
 
   // 4. 支付渠道：向网关重新查询当天到账的充值单，核对金额与交易号。
-  const channel = { enabled: Boolean(epay?.query && epay?.configured && epay.queryConfigured !== false && epay.account), checked: 0, matched: 0, mismatched: [] };
+  const channel = { enabled: Boolean(epay?.query && epay?.configured && epay.queryConfigured !== false && epay.account), checked: 0, matched: 0, mismatched: [], failed: [], pending: 0 };
   if (channel.enabled) {
-    for (const row of credited.slice(0, channelLimit)) {
-      try {
-        const paid = paidInfo(await epay.query(row.outTradeNo));
-        channel.checked += 1;
-        if (paid && paid.orderNo === row.outTradeNo && paid.amount === row.amount && row.tradeNo === paid.tradeNo) channel.matched += 1;
-        else channel.mismatched.push(row.id);
-      } catch {
-        channel.mismatched.push(row.id);
+    const queue = credited.slice(0, channelLimit);
+    channel.pending = credited.length - queue.length;
+    let index = 0;
+    async function worker() {
+      while (index < queue.length) {
+        const row = queue[index++];
+        if (row.gatewayAccount && row.gatewayAccount !== epay.account) { channel.failed.push(row.id); continue; }
+        try {
+          const paid = paidInfo(await epay.query(row.outTradeNo));
+          if (!paid) { channel.failed.push(row.id); continue; }
+          channel.checked += 1;
+          if (paid.orderNo === row.outTradeNo && paid.amount === (row.payAmount ?? row.amount)
+            && row.tradeNo === paid.tradeNo && (!paid.channel || paid.channel === row.channel)
+            && (!paid.currency || paid.currency === row.currency)) channel.matched += 1;
+          else channel.mismatched.push(row.id);
+        } catch {
+          channel.failed.push(row.id);
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(queue.length, 4) }, worker));
   }
 
+  const received = credited.reduce((sum, row) => sum + (row.payAmount ?? row.amount), 0);
+  const credit = describe(credited).total;
   const byPayment = {};
   for (const row of dayOrders) {
     byPayment[row.payment || '未标记'] ||= { count: 0, total: 0 };
@@ -113,6 +126,8 @@ export async function buildReconcileReport(db, { day, epay = null, currentTime =
   if (unmatchedWalletOrders.length) attention.push(`${unmatchedWalletOrders.length} 笔钱包支付订单没有对应的扣款流水（订单 #${unmatchedWalletOrders.slice(0, MAX_LISTED).join('、#')}）`);
   if (creditedWithoutLedger.length) attention.push(`${creditedWithoutLedger.length} 笔已到账的在线充值没有对应的钱包流水（充值单 #${creditedWithoutLedger.slice(0, MAX_LISTED).join('、#')}）`);
   if (staleAwaiting.length) attention.push(`${staleAwaiting.length} 笔在线充值超过 24 小时仍未到账，请在支付网关后台核对`);
+  if (channel.failed.length) attention.push(channel.failed.length + ' 笔渠道查单失败或商户已变更，请重新核对（充值单 #' + channel.failed.slice(0, MAX_LISTED).join('、#') + '）');
+  if (channel.pending) attention.push(channel.pending + ' 笔待查询');
   if (channel.enabled && channel.mismatched.length) attention.push(`${channel.mismatched.length} 笔在线充值与支付网关的金额或交易号不一致（充值单 #${channel.mismatched.slice(0, MAX_LISTED).join('、#')}）`);
 
   return {
@@ -121,7 +136,9 @@ export async function buildReconcileReport(db, { day, epay = null, currentTime =
     timezone: 'Asia/Shanghai',
     orders: { ...describe(dayOrders.map((row) => ({ amount: row.total }))), byPayment },
     wallet: { byType, inflow: describe(dayTransactions.filter((row) => row.amount > 0)), outflow: describe(dayTransactions.filter((row) => row.amount < 0)) },
+    recharge: { received, credit, discount: credit - received },
     checks: {
+      channelFailed: channel.failed, channelPending: channel.pending,
       ledgerBreaks: ledgerBreaks.length, balanceMismatches: balanceMismatches.length,
       unmatchedWalletOrders, creditedWithoutLedger, staleAwaiting: staleAwaiting.length,
       channelChecked: channel.checked, channelMatched: channel.matched, channelMismatched: channel.mismatched,
@@ -141,6 +158,7 @@ export function reconcileSummary(report) {
     `待处理提现 ${report.withdrawals.pendingCount} 笔，合计 ¥${yuan(report.withdrawals.pendingTotal)}`);
   if (report.channelEnabled) parts.push(`已向支付网关核对 ${report.checks.channelChecked} 笔在线充值，其中 ${report.checks.channelMatched} 笔一致`);
   else parts.push('未启用支付网关查单，在线充值未与网关核对');
+  if (report.recharge) parts.push(`渠道实收 ¥${yuan(report.recharge.received)}，钱包入账 ¥${yuan(report.recharge.credit)}，优惠 ¥${yuan(report.recharge.discount)}`);
   return parts;
 }
 

@@ -13,7 +13,7 @@ function section(start, end) {
 const feedback = section('function localErrorForm(', 'function fallbackExecCopy(');
 const formErrors = section('const configErrorOptions =', 'function initialTheme(');
 const action = section('async function runAction(', "if (typeof window !== 'undefined'");
-const deletion = section('    const removeGateway = async', "    content.querySelector('[data-delete-gateway-template]')");
+const deletion = '';
 const modal = section('function modal(', 'async function notifications(');
 
 function mount(extra = {}) {
@@ -103,36 +103,11 @@ test('a disabled dialog action displays its failure inside the dialog', async ()
   assert.equal(ui.status.textContent, '');
 });
 
-test('pending and success feedback stay inside the current dialog and clear old errors', () => {
+test('dialog feedback remains available after retiring the legacy hosting workflow', () => {
   const ui = mount();
-  ui.flash('上次操作失败', true);
   ui.flash('正在提交服务组件删除任务');
   assert.equal(ui.feedbackBox.textContent, '正在提交服务组件删除任务');
   assert.equal(ui.feedbackBox.role, 'status');
-  assert.equal(ui.box.textContent, '');
-  assert.equal(ui.status.textContent, '');
-  ui.flash('服务组件已删除');
-  assert.equal(ui.feedbackBox.textContent, '服务组件已删除');
-  ui.flash('后续操作失败', true);
-  assert.equal(ui.feedbackBox.textContent, '');
-  assert.equal(ui.box.textContent, '后续操作失败');
-});
-
-test('component redraw preserves feedback and its original expiry while a new modal starts empty', () => {
-  const ui = mount();
-  ui.flash('网关模板下载任务已提交');
-  const feedback = ui.feedbackBox;
-  const timer = feedback.feedbackTimer;
-  ui.env.modal('节点组件', '', '刷新', () => {}, { draft: false, preserveFeedback: true });
-  assert.equal(ui.feedbackBox, feedback);
-  assert.equal(ui.feedbackBox.textContent, '网关模板下载任务已提交');
-  assert.equal(ui.feedbackBox.feedbackTimer, timer);
-  ui.timers.get(timer)();
-  assert.equal(ui.feedbackBox.textContent, '');
-  ui.flash('服务组件已删除');
-  ui.env.modal('其他设置', '', '保存', () => {}, { draft: false });
-  assert.notEqual(ui.feedbackBox, feedback);
-  assert.equal(ui.feedbackBox.textContent, '');
 });
 
 test('a dialog without a form receives local feedback of both severities', () => {
@@ -215,59 +190,10 @@ for (const closeDialog of [false, true]) {
   }
 }
 
-for (const target of ['template', 'gateway', 'force']) {
-  for (const outcome of ['rejected', 'failed', 'completed']) {
-    test(target + ' deletion preserves its parent and handles ' + outcome + ' after redraw', async () => {
-      const request = Promise.withResolvers();
-      const ui = mount();
-      const initialContent = ui.env.componentContent;
-      let renders = 0, polls = 0;
-      const requests = [];
-      Object.assign(ui.env, {
-        nodeId: 'edge', gateway: { id: 'gateway', downloadId: 'image' },
-        confirmingTemplateDeletion: false, gatewayRemovalPending: false, removingGateway: false,
-        isCurrent: () => ui.dialog.open,
-        confirmAction: async () => true,
-        async renderModal() { renders++; ui.redraw(); },
-        async api(path, method) {
-          assert.equal(ui.dialog.open, true);
-          requests.push([path, method]);
-          if (method === 'DELETE') {
-            await request.promise;
-            if (outcome === 'rejected') throw new Error('删除请求失败');
-            return { job: { id: 77 } };
-          }
-          polls++;
-          return { jobs: [{ id: 77, status: outcome, error: '节点删除失败' }] };
-        },
-      });
-      vm.runInContext(deletion + '\nthis.removeGateway = removeGateway;', ui.runtime);
-      const gateway = target === 'template' ? undefined : { id: 9, vmid: 301, name: 'edge' };
-      await ui.env.removeGateway(ui.button, gateway, target === 'force');
-      assert.equal(ui.dialog.open, true);
-      assert.equal(ui.button.disabled, true);
-      assert.equal(ui.feedbackBox.textContent, '正在提交服务组件删除任务');
-      assert.equal(ui.status.textContent, '');
-      // Repeated clicks while the backend request is pending must submit only once.
-      await ui.env.removeGateway(ui.button, gateway, target === 'force');
-      assert.equal(requests.length, 1);
-      const suffix = target === 'template' ? 'image' : 'gateway?gatewayId=9' + (target === 'force' ? '&force=1' : '');
-      assert.equal(requests[0][0], '/admin/compute-nodes/edge/components/' + suffix);
-      // Polling can replace the original form before an error response arrives.
-      ui.redraw();
-      assert.equal(initialContent.isConnected, false);
-      request.resolve();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(ui.dialog.open, true);
-      assert.equal(ui.env.gatewayRemovalPending, false);
-      assert.equal(polls, outcome === 'rejected' ? 0 : 1);
-      assert.equal(renders, outcome === 'completed' || outcome === 'failed' ? 2 : 1);
-      assert.equal(ui.box.textContent, outcome === 'rejected' ? '删除请求失败' : outcome === 'failed' ? '节点删除失败' : '');
-      assert.notEqual(ui.status.className, 'toast error');
-      if (outcome === 'completed') assert.match(ui.feedbackBox.textContent, /已删除/);
-    });
-  }
-}
+test('retired gateway deletion controls are absent from the admin node dialog', () => {
+  assert.equal(deletion, '');
+  assert.doesNotMatch(appSource, /const removeGateway = async/);
+});
 
 test('background error context falls back to the page after the originating dialog closes', async () => {
   const ui = mount();

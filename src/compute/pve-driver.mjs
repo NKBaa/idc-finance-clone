@@ -343,12 +343,20 @@ export class PveDriver {
 
   async listVms() {
     const vms = await this.client.qemu(this.nodeName);
+    const sampledAt = Date.now();
     return vms.map((vm) => ({
       node: this.nodeName,
       vmid: String(vm.vmid),
       name: vm.name || `VM ${vm.vmid}`,
       status: vm.status || 'unknown',
       cpus: Number(vm.cpus || 0),
+      sampledAt,
+      cpu: nodeMetricNumber(vm.cpu),
+      mem: nodeMetricNumber(vm.mem),
+      netin: nodeMetricNumber(vm.netin),
+      netout: nodeMetricNumber(vm.netout),
+      diskread: nodeMetricNumber(vm.diskread),
+      diskwrite: nodeMetricNumber(vm.diskwrite),
       maxmem: Number(vm.maxmem || 0),
       maxdisk: Number(vm.maxdisk || 0),
       template: [true, 1, '1'].includes(vm.template),

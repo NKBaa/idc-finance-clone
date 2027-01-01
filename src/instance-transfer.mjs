@@ -1,7 +1,8 @@
+import { enforceLimit } from './operations-state.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { addRow, log, now } from './store.mjs';
-import { addPendingJob, queueWebsites } from './jobs.mjs';
+import { addPendingJob } from './jobs.mjs';
 import { createNodeDriver, resolveInstanceNode } from './node-management.mjs';
 import { confirmedTemplate, prepareDeliveryTemplate, resolveDeliveryTemplate } from './template-delivery.mjs';
 import { extractPveVmSpecs, hasPveCloudInit, pveBandwidthNicSlots, pveVmDisks } from './compute/pve-driver.mjs';
@@ -81,13 +82,8 @@ export function queueInstanceTransfer(db, instance, recipient, actorId, existing
     source: { ...instance.pve },
     nodeId: resolveInstanceNode(db, instance)?.id || instance.pve.nodeId || 'direct',
   });
+  enforceLimit(db, recipient.id);
   Object.assign(instance, { lifecycleAction: TRANSFER_LIFECYCLE, lifecycleActionAt: now(), lifecycleError: '', lifecycleAttempts: 0 });
-  for (const site of db.websites || []) {
-    if (site.instanceId !== instance.id) continue;
-    site.generation++;
-    site.status = 'pending';
-    queueWebsites(db, site.gatewayId);
-  }
   const job = addPendingJob(db, {
     type: INSTANCE_TRANSFER_JOB, targetType: 'instance', targetId: String(instance.id),
     payload: { transferId: row.id, instanceId: instance.id },
@@ -155,7 +151,6 @@ function completeTransfer(db, transfer, instance, recipient, work) {
     if (instance.options?.securityGroupId) instance.options.securityGroupId = replacement.id;
   }
   for (const rule of db.natRules) if (rule.instanceId === instance.id) rule.userId = recipient.id;
-  db.websites = (db.websites || []).filter(site => site.instanceId !== instance.id);
   db.instanceSnapshots = db.instanceSnapshots.filter(row => row.instanceId !== instance.id);
   db.instanceBackups = db.instanceBackups.filter(row => row.instanceId !== instance.id);
   Object.assign(instance, {
@@ -229,13 +224,9 @@ export function createInstanceTransferJobHandlers({ store, directPve, vault, dri
       }
       if (!work.switchStarted && blocker) throw blocker;
       if (recipient.disabled && !work.cleanupStarted && !work.destroySubmitted) throw fail('TRANSFER_RECIPIENT_INVALID', '接收账户不可用');
-      // The replacement reuses the source IP. Wait for a confirmed snapshot without the old owner's routes.
-      const pending = (state.websites || []).filter(site => site.instanceId === instance.id
-        && !['offline', 'blocked', 'stopped'].includes(site.status));
-      if (pending.length || state.ipAddresses.some(entry => entry.instanceId === instance.id && entry.websiteGatewayId)) {
-        if (!pending.some(site => state.asyncJobs.some(row => row.type === 'website_sync' && row.targetId === String(site.gatewayId)
-            && ['pending', 'running'].includes(row.status)))) throw fail('TRANSFER_GATEWAY_UNCONFIRMED', '旧网站路由清理未确认，请检查网关后重试');
-        return { deferred: true, retryAfterMs: 5000, message: '等待旧网站路由下线' };
+      // The replacement must not inherit traffic from the previous owner's retired site.
+      if (state.ipAddresses.some(entry => entry.instanceId === instance.id && entry.websiteGatewayId)) {
+        throw fail('TRANSFER_GATEWAY_UNCONFIRMED', '请先退役旧托管网关');
       }
       if (!work.created) {
         const config = await old(false);
@@ -381,7 +372,6 @@ export function createInstanceTransferJobHandlers({ store, directPve, vault, dri
           delete row.work;
           row.phase = 'failed';
           if (target?.lifecycleAction === TRANSFER_LIFECYCLE) Object.assign(target, { lifecycleAction: '', lifecycleActionAt: '', lifecycleError: message, updatedAt: now() });
-          for (const site of db.websites || []) if (site.instanceId === transfer.instanceId) queueWebsites(db, site.gatewayId);
         }
       });
       throw fail('TRANSFER_FAILED', message);

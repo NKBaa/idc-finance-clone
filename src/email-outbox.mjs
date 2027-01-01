@@ -5,6 +5,7 @@ import { reconcileSummary } from './daily-reconcile.mjs';
 
 // 邮件标题与正文按收件人的界面语言选择；没有记录语言的收件人（例如运营邮箱）用中文。
 const titles = {
+  service_notice: ['实例服务提醒', 'Service reminder'], operations_alert: ['运营告警', 'Operations alert'],
   ticket_reply: ['工单有新回复', 'New reply on your ticket'], recharge_credited: ['钱包充值已到账', 'Wallet top-up credited'],
   instance_opened: ['实例已开通', 'Your server is ready'], deployment_failed: ['部署失败', 'Provisioning failed'],
   smtp_test: ['SMTP 测试', 'SMTP test'], auto_renewed: ['自动续费成功', 'Auto-renewal completed'],
@@ -31,7 +32,7 @@ export function rememberCleanedEmail(db, row) {
   db.emailDeliveryKeys[eventDigest(row.eventKey)] = true;
 }
 
-export function enqueueEmail(db, email, { type, eventId, userId, orderId, ticketId, transactionId, operatorCopy = false, testRecipient }) {
+export function enqueueEmail(db, email, { type, eventId, userId, orderId, ticketId, transactionId, noticeId, alertId, operatorCopy = false, testRecipient }) {
   if (!email.enabled) return;
   const targets = new Map();
   const owner = db.users.find(user => user.id === userId);
@@ -54,7 +55,7 @@ export function enqueueEmail(db, email, { type, eventId, userId, orderId, ticket
     const existing = db.emailOutbox.find(row => row.eventKey === eventKey);
     const row = existing ?? addRow(db, 'emailOutbox', {
       eventKey, type, to, ...target, ...(userId && { userId }), ...(orderId && { orderId }), ...(ticketId && { ticketId }),
-      ...(transactionId && { transactionId }), status: 'queued', attempts: 0, updatedAt: now(), sentAt: null, errorCode: null
+      ...(noticeId && { noticeId }), ...(alertId && { alertId }), ...(transactionId && { transactionId }), status: 'queued', attempts: 0, updatedAt: now(), sentAt: null, errorCode: null
     });
     first ??= row;
   }
@@ -67,6 +68,11 @@ export function emailSummary(row) {
 }
 
 function skipReason(db, service, row) {
+  if (row.type === 'service_notice') {
+    const notice = db.operationsNotices.find(n => n.id === row.noticeId && !n.withdrawnAt);
+    const vm = notice && db.instances.find(v => v.id === notice.instanceId && v.userId === row.userId);
+    if (!vm || ['deleted','unclaimed'].includes(vm.status) || (notice.traffic ? (vm.trafficResetAt || '') : vm.expiresAt) !== notice.deadline) return 'NOTICE_RESOLVED';
+  }
   if (row.recipientSource === 'account' || row.recipientSource === 'admin') {
     const user = db.users.find(user => user.id === row.recipientUserId);
     if (userRecipient(user) !== row.to || (row.recipientSource === 'admin' && user?.role !== 'admin')) return 'RECIPIENT_CHANGED';
@@ -161,6 +167,17 @@ function messageFor(db, row) {
       }
       break;
     }
+    case 'service_notice': {
+      const notice = db.operationsNotices.find(n => n.id === row.noticeId);
+      if (!notice) return null;
+      body = notice.title + '\n' + notice.content + L('\n请登录控制台，在实例详情中办理。','\nOpen the instance in your console.');
+      break;
+    }
+    case 'operations_alert': {
+      body = db.alerts.find(a => a.id === row.alertId)?.content;
+      if (!body) return null;
+      break;
+    }
     case 'daily_reconcile': {
       const report = (db.reconcileReports || []).find((item) => item.day === String(row.eventKey).split(':')[1]);
       if (!report) return null;
@@ -188,6 +205,8 @@ function reconcileEmail(report, lang) {
   lines.push(report.channelEnabled ? `Checked ${report.checks.channelChecked} online top-ups against the payment gateway, ${report.checks.channelMatched} matched` : 'Payment gateway queries are not enabled; online top-ups were not checked against the gateway');
   const c = report.checks;
   const attention = [];
+  if (c.channelFailed?.length) attention.push('Gateway query failed for ' + list(c.channelFailed));
+  if (c.channelPending) attention.push(c.channelPending + ' top-ups awaiting verification');
   if (c.ledgerBreaks) attention.push(`${c.ledgerBreaks} wallet ledger entries with a broken running balance`);
   if (c.balanceMismatches) attention.push(`${c.balanceMismatches} accounts whose balance does not match their ledger total`);
   if (c.unmatchedWalletOrders?.length) attention.push(`${c.unmatchedWalletOrders.length} wallet-paid orders without a matching ledger entry (${list(c.unmatchedWalletOrders)})`);

@@ -8,6 +8,23 @@ import { PveDriver } from '../src/compute/pve-driver.mjs';
 import { createComputeDriver } from '../src/compute/index.mjs';
 import { createDirectPveDriver, directPveEnabled } from '../src/pve-direct.mjs';
 
+test('PVE VM inventory retains per-node counters and distinguishes missing values from zero', async () => {
+  const driver = new PveDriver({ nodeName: 'west' });
+  driver.client.qemu = async node => {
+    assert.equal(node, 'west');
+    return [
+      { vmid: 101, cpu: '0.25', mem: '2048', netin: 0, netout: '128', diskread: 1234, diskwrite: 56 },
+      { vmid: 102, mem: -1, cpu: 'invalid', netin: '', netout: null },
+    ];
+  };
+  const [vm, missing] = await driver.listVms();
+  assert.ok(Number.isFinite(vm.sampledAt));
+  assert.equal(vm.sampledAt, missing.sampledAt);
+  const fields = ['cpu', 'mem', 'netin', 'netout', 'diskread', 'diskwrite'];
+  assert.deepEqual(fields.map(key => vm[key]), [0.25, 2048, 0, 128, 1234, 56]);
+  assert.deepEqual(fields.map(key => missing[key]), Array(6).fill(null));
+});
+
 test('PVE connectivity distinguishes a reachable API from an unavailable selected node', async () => {
   const driver = new PveDriver({ nodeName: 'west' });
   driver.client.nodes = async () => [{ node: 'east', status: 'online' }];

@@ -11,7 +11,10 @@ import { SecretVault } from '../src/vault.mjs';
 import { normalizeComputeNode } from '../src/node-management.mjs';
 import { nodeBandwidthSummary } from '../src/node-network-metrics.mjs';
 import { gatewayImageComponent, inspectNodeComponents, createNodeComponentJobHandlers, installNodeComponent } from '../src/node-components.mjs';
-import { gatewayComponent } from '../src/web-gateway.mjs';
+import { normalizeState } from '../src/db/state-store.mjs';
+import { createEmptyState } from '../src/store.mjs';
+import { normalizeNatRule } from '../src/ipam.mjs';
+import { gatewayComponent, removeGatewayComponent } from '../src/legacy-gateway.mjs';
 import { templateNodeScope } from '../src/template-delivery.mjs';
 import { enqueueJob, runJobs } from '../src/jobs.mjs';
 
@@ -85,134 +88,7 @@ test('installNodeComponent downloads official rescue image and updates node conf
   await rm(root, { recursive: true, force: true });
 });
 
-test('gateway inspection offers download before an archive is present and deployment after it arrives', async () => {
-  const node = { id: 'edge', enabled: true, driverType: 'pve', pve: { storage: 'local-lvm' }, ssh: { enabled: true } };
-  let archiveSize = 0;
-  const options = {
-    driverFactory: () => ({ testConnection: async () => ({ ok: true }) }),
-    sshRunner: async () => ({ stdout: JSON.stringify({
-      files: { [gatewayComponent.path]: { exists: archiveSize > 0, size: archiveSize } },
-      tools: { curl: true, python3: true, qmrestore: true },
-    }) }),
-  };
-  const missing = (await inspectNodeComponents(node, null, options)).gateway;
-  assert.equal(missing.downloadId, gatewayImageComponent.id);
-  assert.equal(missing.installed, false);
-  assert.equal(missing.canDownload, true);
-  assert.equal(missing.ready, false);
-  archiveSize = gatewayComponent.size;
-  const ready = (await inspectNodeComponents(node, null, options)).gateway;
-  assert.equal(ready.installed, true);
-  assert.equal(ready.ready, true);
-  archiveSize--;
-  assert.equal((await inspectNodeComponents(node, null, options)).gateway.installed, false);
-  node.enabled = false;
-  assert.equal((await inspectNodeComponents(node, null, options)).gateway.canDownload, false);
-});
-
-test('gateway download pins the archive, verifies it and keeps customer template defaults', async () => {
-  const node = { id: 'edge', enabled: true, driverType: 'pve', pve: { importFrom: '/customer.img' }, ssh: { enabled: true } };
-  const db = { sequence: 0, computeNodes: [node], users: [], asyncJobs: [] };
-  const store = { read: () => db, write: fn => fn(db) };
-  const requests = [];
-  const handler = createNodeComponentJobHandlers({ store, sshRunner: async (_credentials, command, options) => {
-    requests.push(command);
-    options.onLine({ type: 'progress', phase: 'downloading', bytes: 100, total: gatewayComponent.size });
-    return { stdout: String(gatewayComponent.size) };
-  } }).node_component_install;
-  const job = enqueueJob(store, { type: 'node_component_install', targetType: 'node', targetId: node.id,
-    payload: { componentId: gatewayImageComponent.id, nodeScope: templateNodeScope(node), applyToNode: true } });
-  const result = await handler(job);
-  assert.equal(result.path, gatewayComponent.path);
-  assert.equal(result.applied, false);
-  assert.deepEqual(node.pve, { importFrom: '/customer.img' });
-  assert.equal(job.progress.phase, 'completed');
-  assert.ok(requests[0].includes(gatewayImageComponent.url));
-  assert.ok(requests[0].includes(gatewayComponent.sha256));
-  assert.match(requests[0], /https_only = True/);
-  assert.match(requests[0], /fcntl.flock/);
-  assert.match(requests[0], /os.replace/);
-  assert.ok(requests[0].includes('h.hexdigest() != sha256'));
-  for (const overrides of [{ customUrl: 'https://example.test/image' }, { filename: 'other.zst' }, { kind: 'cloud_image' }]) {
-    await assert.rejects(installNodeComponent({ node, componentId: gatewayImageComponent.id, ...overrides }), { code: 'GATEWAY_DOWNLOAD_INVALID' });
-  }
-  node.ssh.host = 'changed.example.test';
-  await assert.rejects(handler(job), /网关下载目标已变更或停用/);
-  assert.equal(requests.length, 1);
-});
-
-test('gateway downloads stop and reap the child before releasing the lock after a broken progress pipe', async () => {
-  let command;
-  await installNodeComponent({
-    node: { enabled: true, driverType: 'pve', pve: {}, ssh: { enabled: true } },
-    componentId: gatewayImageComponent.id,
-    sshRunner: async (_credentials, script) => { command = script; return { stdout: '1' }; },
-  });
-  const program = command.slice("python3 -u -c '".length, -1).replaceAll("'\"'\"'", "'");
-  const harness = String.raw`import builtins, json, os, pathlib, signal, subprocess, sys, tempfile, types
-from unittest.mock import patch
-spec = json.loads(sys.stdin.buffer.read().decode('utf-8'))
-for stubborn in (False, True):
-    with tempfile.TemporaryDirectory() as folder:
-        root = pathlib.Path(folder)
-        archive = root / 'image.zst'
-        partial = root / 'image.zst.part'
-        partial.write_bytes(b'partial download')
-        namespace = {}
-        calls = []
-        locks = []
-        output = []
-        def flock(stream, flags):
-            locks.append(stream)
-        def check_lock():
-            assert len(locks) == 1 and not locks[0].closed
-            os.fstat(locks[0].fileno())
-        class Download:
-            returncode = None
-            def poll(self): return self.returncode
-            def terminate(self):
-                check_lock()
-                calls.append('terminate')
-            def kill(self):
-                check_lock()
-                calls.append('kill')
-                self.returncode = -9
-            def wait(self, timeout=None):
-                check_lock()
-                calls.append(('wait', timeout))
-                if stubborn and timeout is not None:
-                    raise subprocess.TimeoutExpired('curl', timeout)
-                if self.returncode is None: self.returncode = -15
-                return self.returncode
-        def start(args, **options):
-            check_lock()
-            assert options.get('pass_fds') == (locks[0].fileno(),)
-            calls.append('start')
-            return Download()
-        def progress(*args, **kwargs):
-            output.append(args)
-            if len(output) == 2: raise BrokenPipeError('SSH disconnected')
-        script = spec['program'].replace(spec['path'], archive.as_posix())
-        script = script.replace('/var/lib/vz/idc-gateway/.download.lock', (root / '.download.lock').as_posix())
-        try:
-            with patch.dict(sys.modules, {'fcntl': types.SimpleNamespace(flock=flock, LOCK_EX=2)}), patch.object(signal, 'SIGHUP', getattr(signal, 'SIGHUP', signal.SIGINT), create=True), patch.object(signal, 'signal'), patch('shutil.which', return_value='curl'), patch.object(subprocess, 'Popen', start), patch.object(builtins, 'print', progress):
-                try: exec(script, namespace)
-                except BrokenPipeError: pass
-                else: raise AssertionError('the progress pipe must fail')
-            expected = ['start', 'terminate', ('wait', 5)]
-            if stubborn: expected += ['kill', ('wait', None)]
-            assert calls == expected, calls
-            assert partial.read_bytes() == b'partial download'
-            assert not archive.exists()
-        finally:
-            for lock in locks: lock.close()
-`;
-  const result = spawnSync(process.env.IDC_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
-    ['-c', harness], { input: JSON.stringify({ program, path: gatewayComponent.path }), encoding: 'utf8', timeout: 10000 });
-  assert.equal(result.status, 0, result.stderr || result.error?.message);
-});
-
-test('gateway component APIs queue admin-only downloads and deletions with reference and concurrency guards', async () => {
+test('legacy gateway endpoints reject new installs and allow admins to retire a bound VM', async () => {
   const { createServer } = await import('node:http');
   const { once } = await import('node:events');
   const { createApp } = await import('../server.mjs');
@@ -240,27 +116,19 @@ test('gateway component APIs queue admin-only downloads and deletions with refer
       method: 'POST', headers: { 'content-type': 'application/json', cookie: session.cookie, 'x-csrf-token': session.csrf },
       body: JSON.stringify({ componentId: gatewayImageComponent.id, ...extra }),
     });
-    const first = await post(admin);
-    assert.equal(first.status, 200);
-    const job = (await first.json()).data.job;
-    assert.equal(job.payload.nodeScope, templateNodeScope(node));
-    assert.equal(job.payload.applyToNode, false);
-    const duplicate = await post(admin);
-    assert.equal((await duplicate.json()).data.job.id, job.id);
-    assert.equal((await post(admin, { customUrl: 'https://example.test/foreign.vma.zst' })).status, 409);
-    assert.equal((await post(admin, { filename: 'foreign.vma.zst' })).status, 409);
-    assert.equal((await post(admin, { async: false })).status, 409);
+    assert.equal((await post(admin)).status, 409);
     const customer = await loginAs('gateway-customer@example.test');
     assert.equal((await post(customer)).status, 403);
-    assert.equal(store.read().asyncJobs.length, 1);
-    assert.equal(store.read().infraVms.length, 0);
-    assert.equal(store.read().ipAddresses.filter(row => row.gatewayReservation).length, 0);
+    for (const path of ['/websites', '/admin/websites', '/domain-mappings', '/admin/domain-mappings']) {
+      const session = path.startsWith('/admin/') ? admin : customer;
+      const response = await fetch(base + path, { headers: { cookie: session.cookie } });
+      assert.equal(response.status, 404, path);
+    }
+    assert.equal(store.read().asyncJobs.length, 0);
     const remove = (session, componentId = gatewayImageComponent.id, query = '') => fetch(base
       + '/admin/compute-nodes/' + node.id + '/components/' + componentId + query, { method: 'DELETE',
       headers: { cookie: session.cookie, 'x-csrf-token': session.csrf } });
     assert.equal((await remove(customer)).status, 403);
-    assert.equal((await remove(admin)).status, 409);
-    store.write(db => { db.asyncJobs[0].status = 'completed'; });
     assert.equal((await remove(admin, 'unknown')).status, 400);
     const removed = await remove(admin);
     assert.equal(removed.status, 200);
@@ -275,10 +143,8 @@ test('gateway component APIs queue admin-only downloads and deletions with refer
       gatewayScope: templateNodeScope(node), gatewayMode: 'isolated', protected: true };
     store.write(db => {
       db.infraVms.push(gateway);
-      db.websites.push({ id: 901, gatewayId: gateway.id });
+      db.ipAddresses.push({ id: 'held', nodeId: node.id, websiteGatewayId: gateway.id });
     });
-    assert.equal((await remove(admin, gatewayComponent.id, '?gatewayId=900')).status, 409);
-    store.write(db => { db.websites.length = 0; });
     const vmDeletion = (await (await remove(admin, gatewayComponent.id, '?gatewayId=900')).json()).data.job;
     assert.equal(vmDeletion.payload.gateway.gatewayIdentity, gateway.gatewayIdentity);
     assert.equal((await (await remove(admin, gatewayComponent.id, '?gatewayId=900')).json()).data.job.id, vmDeletion.id);
@@ -289,27 +155,6 @@ test('gateway component APIs queue admin-only downloads and deletions with refer
     assert.equal(change.status, 409);
     const jobs = await fetch(base + '/admin/compute-nodes/' + node.id + '/jobs', { headers: { cookie: admin.cookie } });
     assert.ok((await jobs.json()).data.jobs.some(row => row.id === vmDeletion.id));
-    store.write(db => {
-      db.asyncJobs.find(row => row.id === vmDeletion.id).status = 'completed';
-      db.nodeNetworkBindings.push({ nodeId: node.id, natBridge: 'vmbr1' });
-      db.ipAddresses.push({ id: 'gateway-ip', nodeId: node.id, ip: '192.168.9.202', prefix: 24, poolType: 'nat', status: 'available' });
-    });
-    const network = { addressId: 'gateway-ip', bridge: 'vmbr1', ip: '192.168.9.202', prefix: 24, vlanTag: null,
-      gateway: '192.168.9.1', dnsServers: ['1.1.1.1', '8. 8. 8. 8'], publicIngress: '203.0.113.10' };
-    const resources = { cpus: 1, memoryGB: 2, diskGB: 8 };
-    const deploy = overrides => post(admin, { componentId: gatewayComponent.id, mode: 'public', sha256: gatewayComponent.sha256,
-      network, resources, ...overrides });
-    for (const [field, value] of [['network.addressId', 'stale'], ['network.gateway', '192.168.10.1'],
-      ['network.dnsServers', ['8.8.8.999']], ['network.publicIngress', '192.168.9.1'],
-      ['resources.cpus', 0], ['resources.memoryGB', 65], ['resources.diskGB', 7]]) {
-      const [group, key] = field.split('.');
-      const response = await deploy({ [group]: { ...(group === 'network' ? network : resources), [key]: value } });
-      assert.equal(response.status, 400);
-      assert.equal((await response.json()).error.field, field);
-    }
-    const deployment = await deploy();
-    assert.equal(deployment.status, 200);
-    assert.deepEqual((await deployment.json()).data.job.payload.network.dnsServers, ['1.1.1.1', '8.8.8.8']);
   } finally {
     server.close();
   }
@@ -1260,4 +1105,38 @@ test('PveDriver.nodeHostStatus does not fetch VM/RRD network data and skips main
   assert.equal(second.status.uptime, 120);
   assert.equal(second.networkRate, undefined);
   assert.equal(calls.length, 0);
+});
+
+test('legacy state migration discards hosting secrets and remote cleanup preserves holds on router failure', async () => {
+  const node = { id: 'node-a', enabled: true, driverType: 'pve', ssh: { enabled: true, host: 'pve.example' },
+    pve: { nodeName: 'pve', endpoint: 'https://pve.example:8006' }, ikuai: { mode: 'v4', endpoint: 'http://router.example', wanInterface: 'wan1' } };
+  const gatewayId = 8, identity = 'a'.repeat(64);
+  const snapshot = createEmptyState();
+  snapshot.computeNodes.push(node);
+  snapshot.instances.push({ id: 50, ip: '10.1.1.10', pve: { nodeId: node.id } });
+  snapshot.ipAddresses.push({ id: 10, instanceId: 50, ip: '10.1.1.10', nodeId: node.id });
+  snapshot.websites = [{ id: 992, gatewayId, instanceId: 50, tls: { keyEnc: 'old-key' } }];
+  snapshot.websiteAccounts = [{ accessKey: 'old-credential' }];
+  snapshot.websiteCertificates = [{ key: 'old-cert' }];
+  snapshot.websiteReview = { apiKeyEnc: 'old-review' };
+  snapshot.instances[0].maxWebsites = 2;
+  snapshot.asyncJobs.push({ type: 'website_issue', status: 'running', payload: { privateKey: 'old-job-key' }, result: 'old-job-output' });
+  snapshot.infraVms[0] = { id: gatewayId, nodeId: node.id, vmid: '800', role: 'gateway', gatewayIdentity: identity,
+    gatewayScope: templateNodeScope(node), name: 'idc-web-gateway-800' };
+  const migrated = normalizeState(snapshot);
+  assert.doesNotMatch(JSON.stringify(migrated), /old-(key|credential|cert|review|job)/);
+  assert.equal(migrated.asyncJobs.at(-1).status, 'cancelled');
+  assert.equal(Object.hasOwn(migrated.instances[0], 'maxWebsites'), false);
+  assert.equal(migrated.ipAddresses[0].websiteGatewayId, gatewayId);
+  const legacy = await createTestStore(migrated);
+  legacy.write(db => { Object.assign(db, migrated); db.natRules.push({ ...normalizeNatRule({ nodeId: node.id, wanInterface: 'wan1',
+    publicIp: '203.0.113.10', publicPort: 80, privateIp: '192.168.80.2', privatePort: 80, protocol: 'tcp' }), gatewayIdentity: identity }); });
+  const job = { id: 500, payload: { gateway: migrated.infraVms[0], nodeScope: templateNodeScope(node), force: true, actorId: 102 } };
+  const cleanup = ikuaiFactory => removeGatewayComponent({ store: legacy, node, job, ikuaiFactory,
+    sshRunner: async () => ({ stdout: JSON.stringify({ deleted: true, identity }) }) });
+  await assert.rejects(cleanup(() => ({ getDnatRules: async () => { throw new Error('router offline'); } })), /router offline/);
+  assert.equal(legacy.read().ipAddresses[0].websiteGatewayId, gatewayId);
+  await cleanup(() => ({ getDnatRules: async () => [] }));
+  assert.equal(legacy.read().ipAddresses[0].websiteGatewayId, undefined);
+  assert.equal(legacy.read().infraVms.length, 0);
 });

@@ -1,3 +1,4 @@
+import { enforceLimit } from './operations-state.mjs';
 import { now } from './store.mjs';
 import { normalizeDnatProtocol, normalizeNatRule } from './ipam.mjs';
 import { isIPv4 } from 'node:net';
@@ -186,6 +187,7 @@ export async function createNatMapping(store, ikuaiFactory, node, instance, inpu
     if (jobId != null) Object.assign(rule, { natJobId: jobId, routerScope: scope });
     store.write(db => {
       db.natRules.push(rule);
+      enforceLimit(db, rule.userId, ['ports']);
       if (jobId != null) db.asyncJobs.find(row => row.id === jobId).payload.ruleId = rule.id;
     });
   }
