@@ -1010,9 +1010,7 @@ dialog.wizard-dialog .node-editor .modal-content{flex:1;min-height:0;max-height:
 /* Refined cloud virtual-machine configurator. */
 .topbar:has(+.shell main.product .cvm-purchase),.topbar:has(+.shell main.product .cvm-purchase) .topbar-inner{height:56px}
 .cvm-purchase .cvm-choice-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
-.cvm-purchase .cvm-route-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,165px),1fr));gap:9px}
-.cvm-purchase .cvm-route-options .cvm-choice{min-height:48px;padding:9px 12px}
-.cvm-purchase .cvm-family-options{display:grid;grid-auto-rows:minmax(48px,auto);grid-template-columns:repeat(auto-fill,minmax(min(100%,216px),1fr));gap:12px}
+.cvm-purchase .cvm-route-options,.cvm-purchase .cvm-family-options{display:grid;grid-auto-rows:minmax(48px,auto);grid-template-columns:repeat(auto-fill,minmax(min(100%,216px),1fr));gap:12px}
 .cvm-purchase .cvm-choice{width:100%;min-width:0;min-height:60px;height:auto;display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:12px 14px;text-align:left;white-space:normal;color:var(--text)}
 .product-grid .cvm-choice.selected,.product-grid .product-option.selected,.dedicated-items .dedicated-card.selected{border:1px solid var(--accent);background:var(--ops-active);box-shadow:none;color:var(--text)}
 .product-grid .product-option.selected .product-option-heading{background:transparent}
