@@ -40,7 +40,7 @@ test('order UI exposes advanced cloud options, bulk selection and stable paginat
   assert.match(app, /data-select-all/);
   assert.match(app, /bulk-actions/);
   assert.match(app, /btn\(String\(page\), 'page-current'/);
-  assert.match(css, /\.billing-card/);
+  assert.match(css, /\.cvm-family-options/);
   assert.match(css, /\.status-dot/);
   assert.match(css, /\.selection-bar\{[^}]*margin:0 0 14px/);
   assert.match(app, /toolbarRight: \[spec\.toolbarRight, spec\.action\]\.filter\(Boolean\)\.join\(''\)/);
@@ -50,7 +50,7 @@ test('order UI exposes advanced cloud options, bulk selection and stable paginat
   assert.match(css, /\.product-summary-card h3/);
   assert.match(app, /couponOpen = cloud/);
   assert.match(app, /config-traffic-mode/);
-  assert.match(app, /data-billing-mode/);
+  assert.doesNotMatch(app, /data-billing-mode|billing-card/);
   assert.match(css, /\.cvm-route-options/);
   assert.match(css, /\.cvm-traffic-inputs/);
   assert.match(css, /\.catalog\{grid-template-columns:minmax\(0,1fr\)\}/);

@@ -220,7 +220,7 @@ body:has(.ops-topbar) {
   & :is(input:not([type=checkbox],[type=radio],[type=range]),select,textarea) {border-radius:3px;font-size:13px}
   & :is(.filters,.pager) :is(input,select) {height:32px;min-height:32px;padding-block:4px}
   & :is(.field,.config-field)>span:first-child {font-weight:500;color:var(--control-text)}
-  & :is(.alert,.z-modal-notice,.config-section,.z-setting-row,.z-more-dropdown,.bulk-actions,.z-choice-card,.wizard-steps>*,.wizard-pane .tile,.brand-logo-box,.billing-card) {border-radius:3px}
+  & :is(.alert,.z-modal-notice,.config-section,.z-setting-row,.z-more-dropdown,.bulk-actions,.z-choice-card,.wizard-steps>*,.wizard-pane .tile,.brand-logo-box) {border-radius:3px}
   & :is(.tile-head,.z-box-head,.z-card-head) {font-size:15px}
   & .tile-head>strong {font-size:15px;font-weight:600}
   & dialog {border-radius:5px;border:0;box-shadow:0 10px 38px #11182740}

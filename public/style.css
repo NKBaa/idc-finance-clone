@@ -292,8 +292,6 @@ dialog[open]{animation:dialog-enter .18s cubic-bezier(.2,.8,.2,1)}
 .select-cell input{width:16px;height:16px;accent-color:var(--blue)}
 .status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);box-shadow:0 0 0 3px color-mix(in srgb,var(--muted) 18%,transparent)}
 .status-dot.active{background:#22c55e;box-shadow:0 0 0 3px #22c55e33}.status-dot.soon,.status-dot.provisioning,.status-dot.unpaid{background:#f59e0b;box-shadow:0 0 0 3px #f59e0b33}.status-dot.expired,.status-dot.suspended{background:#ef4444;box-shadow:0 0 0 3px #ef444433}
-.billing-card{border:1px solid var(--blue);border-radius:7px;background:var(--tint);padding:12px 14px;max-width:100%}
-.billing-card strong{display:block;font-weight:600}.billing-card p{margin-top:6px;color:var(--muted);max-width:68rem}
 .quantity-stepper{display:flex;align-items:stretch;gap:0}
 .quantity-stepper .btn{min-height:36.33px;border-radius:0;border-color:var(--control-line);background:var(--control-bg);color:var(--control-text);padding:0 11px}
 .quantity-stepper .btn:first-child{border-radius:6px 0 0 6px}.quantity-stepper .btn:last-child{border-radius:0 6px 6px 0}
@@ -1014,8 +1012,7 @@ dialog.wizard-dialog .node-editor .modal-content{flex:1;min-height:0;max-height:
 .cvm-purchase .cvm-choice-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
 .cvm-purchase .cvm-route-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,165px),1fr));gap:9px}
 .cvm-purchase .cvm-route-options .cvm-choice{min-height:48px;padding:9px 12px}
-.cvm-purchase .billing-card{display:flex;align-items:center;gap:12px;padding:6px 0;border:0;background:transparent;color:var(--muted);font-size:12px}
-.cvm-purchase .billing-card strong{font-size:12px;color:var(--text)}
+.cvm-purchase .cvm-family-options{display:grid;grid-auto-rows:minmax(48px,auto);grid-template-columns:repeat(auto-fill,minmax(min(100%,216px),1fr));gap:12px}
 .cvm-purchase .cvm-choice{width:100%;min-width:0;min-height:60px;height:auto;display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:12px 14px;text-align:left;white-space:normal;color:var(--text)}
 .product-grid .cvm-choice.selected,.product-grid .product-option.selected,.dedicated-items .dedicated-card.selected{border:1px solid var(--accent);background:var(--ops-active);box-shadow:none;color:var(--text)}
 .product-grid .product-option.selected .product-option-heading{background:transparent}
@@ -1023,7 +1020,7 @@ dialog.wizard-dialog .node-editor .modal-content{flex:1;min-height:0;max-height:
 .cvm-purchase .region-flag{font-size:20px;line-height:1;flex:none}
 .cvm-purchase .region-flag .icon{width:20px;height:20px;color:var(--muted)}
 .region-flag svg:not(.icon){display:block;border-radius:3px;box-shadow:0 0 0 1px var(--line)}
-.cvm-purchase .family-option{flex-direction:column;align-items:flex-start;justify-content:center;gap:5px}
+.cvm-purchase .family-option{overflow-wrap:anywhere;flex-direction:column;align-items:flex-start;justify-content:center;gap:5px}
 .cvm-purchase .family-option small{display:block;color:var(--muted);font-size:12px;font-weight:400}
 .cvm-purchase .cvm-billing-note{display:flex;align-items:center;gap:7px;margin:8px 0;padding:10px 12px;border-radius:6px;background:color-mix(in srgb,var(--blue) 10%,var(--card));color:var(--muted);font-size:12px}
 .cvm-purchase .cvm-billing-note .icon{color:var(--blue)}
@@ -1230,6 +1227,8 @@ select option,select optgroup{background-color:var(--card);color:var(--text)}
   :root[data-theme=dark] select option:hover,:root[data-theme=dark] select option:focus-visible{background:#1e293b;color:#fff}
   select option:checked{background:color-mix(in srgb,var(--blue) 18%,var(--card));color:var(--blue);font-weight:600}
   select::picker-icon{display:none}
+  #product-config select[name=image]{scroll-margin-block-end:min(10rem,35vh)}
+  #product-config select[name=image]::picker(select){position-try-order:normal}
 }
 
 /* Cloud/dedicated server list benchmark styling (traffic bar, OS icon, green pill badge) */

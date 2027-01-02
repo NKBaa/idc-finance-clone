@@ -853,8 +853,6 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
       root.querySelector('[data-summary-disk]').textContent = chosen && cloud ? `SSD | ${resourceText('disk')}` : resourceText('disk');
       root.querySelector('[data-summary-bandwidth]').textContent = resourceText('bandwidth');
       root.querySelector('[data-summary-traffic]').textContent = resourceText('traffic');
-      const billing = root.querySelector('[data-billing-mode]');
-      if (billing) billing.textContent = config.traffic === 0 ? '不限流量' : config.traffic > 0 ? '按流量配额计费' : '—';
       root.querySelector('[data-summary-ip]').textContent = chosen ? `${chosen.networkMode === 'dedicated' ? `${options.ipv4}IPv4` : 'NAT'}${options.ipv6 ? ` | ${options.ipv6}IPv6` : ''}` : '—';
       root.querySelector('[data-summary-data-disk]').textContent = options.dataDisk ? `${options.dataDisk}GB` : '未添加';
       const ddBadge = root.querySelector('[data-data-disk-badge]'); if (ddBadge) { ddBadge.textContent = options.dataDisk ? `${options.dataDisk}GB` : '未添加'; ddBadge.className = 'badge ' + (options.dataDisk ? 'info' : ''); }
@@ -972,8 +970,7 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
         <div class="product-main">
           ${adminCheckout ? productBlock('开通对象', field('归属用户', select('checkoutOwnerId', checkoutUsers.map(user => [String(user.id), `${user.name}${user.email ? ' · ' + user.email : ''}`]), checkoutOwnerId, '', { id: 'admin-checkout-owner', required: true }))) : ''}
           ${productBlock(cloud ? '选择线路' : '选择产品', products.length ? fieldGroup('区域', `<div class="cvm-route-options">${regionBtns}</div>`) +
-            fieldGroup('类型', `<div class="cvm-route-options">${familyBtns}</div>`) +
-            (cloud && chosen ? '<div class="billing-card"><span>计费方式</span><strong data-billing-mode></strong></div>' : '') +
+            fieldGroup('类型', `<div class="cvm-family-options">${familyBtns}</div>`) +
             fieldGroup('产品', `<div class="catalog">${catalog}</div>`) : emptyCatalog)}
           ${chosen && cloud ? productBlock('计算资源', resources(resourceFields.slice(0, 3)) + fieldGroup('数据盘', dataDisk)) + productBlock('网络与安全', resources(resourceFields.slice(3).toReversed()) + networkOptions) : ''}
           ${chosen ? productBlock('选择镜像', imageControls) + productBlock('其他设置', field('主机名（选填）', input('hostname',{value:hostname,placeholder:'输入主机名',maxlength:63})) + passwordField) : ''}
@@ -1235,7 +1232,17 @@ export async function productPage(kind, { adminCheckout = false } = {}) {
         checkCoupon();
       }
     });
+    // 镜像版本菜单向下展开，靠近视口底部时先为选项留出空间。
+    const revealImagePicker = target => {
+      if (target.name === 'image' && CSS.supports('appearance', 'base-select')) {
+        target.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      }
+    };
+    root.addEventListener('mousedown', event => {
+      if (event.button === 0) revealImagePicker(event.target);
+    });
     root.addEventListener('keydown', event => {
+      if (['Enter', ' ', 'ArrowDown', 'ArrowUp', 'F4'].includes(event.key)) revealImagePicker(event.target);
       if (event.key === 'Enter' && event.target.name === 'discountCode') {
         event.preventDefault(); root.querySelector('[data-coupon-apply]').click();
       }
